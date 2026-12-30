@@ -375,6 +375,25 @@ static void test_shared_race_catchup_2p_3p_4p()
         CHECK(r.tick(290.0) && !r.catchup_active && r.stage_finished && r.winner == 0, "4p: catch-up expires cleanly");
     }
 
+    // BUG-2193: 4p drop 2nd then 1st keeps original 3rd at rank 1 and awards 4th finisher rank 2
+    {
+        Race r;
+        r.reset(Stage::Creature);
+        for (int i = 0; i < 4; i++)
+            r.players[i].present = true;
+        CHECK(r.report_complete(1, 4, 200.0, 10.0) == 1, "BUG-2193: p1 #1");
+        CHECK(r.report_complete(2, 4, 200.0, 20.0) == 2, "BUG-2193: p2 #2");
+        CHECK(r.report_complete(3, 4, 200.0, 30.0) == 3, "BUG-2193: p3 #3");
+        r.clear_player(2);
+        CHECK(r.players[1].finish_rank == 1 && r.players[3].finish_rank == 2 && r.winner == 1 && r.rank1_claimed,
+              "BUG-2193: clearing #2 compacts #3 -> #2");
+        r.clear_player(1);
+        CHECK(r.players[3].finish_rank == 1 && r.winner == 3 && r.rank1_claimed,
+              "BUG-2193: clearing #1 promotes original #3 -> #1");
+        CHECK(r.report_complete(0, 2, 200.0, 40.0) == 2 && r.winner == 3 && r.stage_finished,
+              "BUG-2193: 4th finisher gets #2 behind original #3");
+    }
+
     // Unfinished player leaves -> remaining all finished ends catch-up immediately
     {
         Race r;
@@ -472,6 +491,26 @@ static void test_shared_draft_lifecycle()
     CHECK(d.take_pending_payout_for(Stage::Civ, 0) == 0, "wrong stage cannot consume Creature payout");
     CHECK(d.take_pending_payout_for(Stage::Creature, 0) == 150, "matching stage consumes Creature payout once");
     CHECK(d.take_pending_payout_for(Stage::Creature, 0) == 0, "second consume returns 0");
+
+    // BUG-2198: pending_payout_stage replicates over wire::rivals::Snapshot and resets to None on zero
+    {
+        State host, guest;
+        uint8_t r2[kMaxPlayers] = {2, 1, 0, 0};
+        bool p2[kMaxPlayers] = {true, true, false, false};
+        CHECK(host.draft.start(Stage::Tribe, 1, {{1, 1, "Axe"}}, 1, r2, p2, 10.0), "BUG-2198 equiv: Tribe draft");
+        CHECK(host.draft.pick(0, 1).empty(), "BUG-2198 equiv: pick credits winner");
+        auto sn = wire::rivals::Snapshot::from_state(host, 10.0);
+        net::Writer w;
+        sn.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::rivals::Snapshot dec;
+        CHECK(dec.read(r) && r.left() == 0 && dec.has_pending_payout_stage, "BUG-2198 equiv: wire roundtrip");
+        dec.apply_to(guest, 10.0);
+        CHECK(guest.draft.take_pending_payout_for(Stage::Creature, 1) == 0 &&
+                  guest.draft.take_pending_payout_for(Stage::Tribe, 1) == 100 &&
+                  guest.draft.pending_payout_stage[1] == Stage::None,
+              "BUG-2198 equiv: guest rejects Creature claim and pays Tribe once");
+    }
 }
 
 // ============================================================================
@@ -554,6 +593,29 @@ static void test_shared_chronicle_eviction_and_slot_reuse()
     PersistedWorld::remap_history_ids(st.chronicle.history, {{"guest_alice", 3}});
     CHECK(st.chronicle.history[0].player_id == 3 && st.chronicle.history[1].player_id == 3,
           "remap_history_ids restores slot 3 for returning player_key");
+
+    // BUG-2197: Snapshot wire roundtrip preserves evicted stage_wins & core_finisher and clears explicit zeros
+    {
+        State host, guest;
+        host.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");
+        host.chronicle.add_points(1, Stage::Cell, kPtsSecond, "2nd place");
+        host.chronicle.add_points(1, Stage::Creature, kPtsWarWon, "war won");
+        for (int i = 0; i < 16; i++) {
+            host.chronicle.add_points(0, Stage::Space, kPtsSpaceColony, "colony");
+            host.chronicle.add_points(1, Stage::Space, kPtsSpaceColony, "colony");
+        }
+        auto sn = wire::rivals::Snapshot::from_state(host, 10.0);
+        net::Writer w;
+        sn.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::rivals::Snapshot dec;
+        CHECK(dec.read(r) && r.left() == 0 && dec.has_chronicle_tiebreak, "BUG-2197 equiv: trailer roundtrip");
+        guest.chronicle.core_finisher[1] = true; // stale flag that explicit zero must wipe
+        dec.apply_to(guest, 10.0);
+        CHECK(host.chronicle.leader() == 0 && guest.chronicle.leader() == 0 && !guest.chronicle.core_finisher[1] &&
+                  guest.chronicle.stage_wins[0] == 1 && guest.chronicle.stage_wins[1] == 0,
+              "BUG-2197 equiv: host and guest agree on evicted tie-break and clear stale zeros");
+    }
 }
 
 // ============================================================================
@@ -589,10 +651,14 @@ static void test_shared_persistence_and_handoff()
     pw.finish_rank_by_key["k_host"] = {Stage::Cell, 1};
     pw.finish_rank_by_key["k_g1"] = {Stage::Cell, 2};
     pw.payout_by_key["k_host"] = {Stage::Civ, 250};
+    pw.race_catchup = {Stage::Civ, 1.5, false, true};
 
     auto blob = pw.encode();
     PersistedWorld dec;
     CHECK(dec.decode(blob), "PersistedWorld decode succeeds");
+    CHECK(dec.race_catchup.valid && dec.race_catchup.stage == Stage::Civ && !dec.race_catchup.stage_finished &&
+              near_d(dec.race_catchup.remaining_secs, 1.5, 0.11),
+          "BUG-2211: persisted catch-up remaining time roundtrips");
     CHECK(dec.config == pw.config, "config roundtrips exactly");
     CHECK(dec.rel_by_key.at(PersistedWorld::norm_pair("k_host", "k_g1")) == Relation::Ally, "Ally rel roundtrips");
     CHECK(dec.rel_by_key.at(PersistedWorld::norm_pair("k_host", "k_g2")) == Relation::War, "War rel roundtrips");

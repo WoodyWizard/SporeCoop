@@ -269,10 +269,12 @@ static void sync_persisted_from_state()
                 g_slot_keys[id_a] = ka;
                 if (g_state.chronicle.totals[id_a] != 0 || g_persisted.chronicle_by_key.count(ka))
                     g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id_a];
-                if (g_state.chronicle.stage_wins[id_a] > 0 || g_persisted.stage_wins_by_key.count(ka))
-                    g_persisted.stage_wins_by_key[ka] = g_state.chronicle.stage_wins[id_a];
-                if (g_state.chronicle.core_finisher[id_a] || g_persisted.core_finisher_by_key.count(ka))
-                    g_persisted.core_finisher_by_key[ka] = g_state.chronicle.core_finisher[id_a];
+                const int32_t eff_wins = g_state.chronicle.effective_stage_wins(id_a);
+                const bool eff_core = g_state.chronicle.effective_core_finisher(id_a);
+                if (eff_wins > 0 || g_persisted.stage_wins_by_key.count(ka))
+                    g_persisted.stage_wins_by_key[ka] = eff_wins;
+                if (eff_core || g_persisted.core_finisher_by_key.count(ka))
+                    g_persisted.core_finisher_by_key[ka] = eff_core;
                 // GD-17: persist Influence balance & buys (with stage), protections, finish rank, and draft payout.
                 if (g_state.inf.balance[id_a] != 0 || g_state.inf.buys[id_a] != 0)
                     g_persisted.inf_by_key[ka] = {g_state.inf.balance[id_a], g_state.inf.buys[id_a], cur_st};
@@ -323,10 +325,35 @@ static void sync_persisted_from_state()
             }
         }
     }
+    if (valid_stage(g_state.race.stage)) {
+        if (g_state.race.stage_finished) {
+            g_persisted.race_catchup = {g_state.race.stage, 0.0, true, true};
+        } else if (g_state.race.catchup_active) {
+            double rem = g_state.race.catchup_ends_at > now ? (g_state.race.catchup_ends_at - now)
+                                                            : g_state.race.catchup_remaining_secs;
+            if (rem > 0.0)
+                g_persisted.race_catchup = {g_state.race.stage, rem, false, true};
+            else
+                g_persisted.race_catchup = {g_state.race.stage, 0.0, true, true};
+        } else if (g_persisted.race_catchup.valid && g_persisted.race_catchup.stage == g_state.race.stage &&
+                   g_state.race.finished_count == 0) {
+            bool any_saved_rank = false;
+            for (const auto& [k, fr] : g_persisted.finish_rank_by_key) {
+                (void)k;
+                if (fr.stage == g_state.race.stage) {
+                    any_saved_rank = true;
+                    break;
+                }
+            }
+            if (!any_saved_rank)
+                g_persisted.race_catchup = {};
+        }
+    }
     g_persisted.history = g_state.chronicle.history;
 }
 
 #ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 static void erase_persisted_payout_for_slot(uint8_t player_id)
 {
     if (!valid_player(player_id))
@@ -354,10 +381,12 @@ static void persist_slot_before_leave(uint8_t id)
         }
         if (g_state.chronicle.totals[id] != 0 || g_persisted.chronicle_by_key.count(ka))
             g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id];
-        if (g_state.chronicle.stage_wins[id] > 0 || g_persisted.stage_wins_by_key.count(ka))
-            g_persisted.stage_wins_by_key[ka] = g_state.chronicle.stage_wins[id];
-        if (g_state.chronicle.core_finisher[id] || g_persisted.core_finisher_by_key.count(ka))
-            g_persisted.core_finisher_by_key[ka] = g_state.chronicle.core_finisher[id];
+        const int32_t eff_wins = g_state.chronicle.effective_stage_wins(id);
+        const bool eff_core = g_state.chronicle.effective_core_finisher(id);
+        if (eff_wins > 0 || g_persisted.stage_wins_by_key.count(ka))
+            g_persisted.stage_wins_by_key[ka] = eff_wins;
+        if (eff_core || g_persisted.core_finisher_by_key.count(ka))
+            g_persisted.core_finisher_by_key[ka] = eff_core;
         if (g_state.inf.balance[id] != 0 || g_state.inf.buys[id] != 0)
             g_persisted.inf_by_key[ka] = {g_state.inf.balance[id], g_state.inf.buys[id], cur_st};
         else
@@ -414,9 +443,8 @@ static void persist_slot_before_leave(uint8_t id)
     }
     g_slot_keys[id].clear();
 }
-#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 
-static void apply_persisted_for_present_players()
+static void apply_persisted_for_present_players(int only_protection_owner = -1)
 {
     if (!is_host() || !C.sess)
         return;
@@ -432,6 +460,8 @@ static void apply_persisted_for_present_players()
     std::map<std::string, uint8_t> key_to_id;
     for (size_t i = 0; i < ps.size(); i++) {
         uint8_t id_a = ps[i].id;
+        if (valid_player(id_a))
+            g_state.race.players[id_a].present = true;
         std::string ka = store::key_of(id_a);
         if (!ka.empty() && valid_player(id_a)) {
             key_to_id[ka] = id_a;
@@ -461,20 +491,22 @@ static void apply_persisted_for_present_players()
                 g_state.inf.balance[id_a] = bal;
                 g_state.inf.buys[id_a] = buys;
             }
-            // GD-17: restore active NPC protections owned by this player.
-            for (const auto& pr : g_persisted.protections_by_key) {
-                if (pr.owner_key == ka && pr.remaining_secs > 0.0) {
-                    bool exists = false;
-                    for (auto& lp : g_state.inf.protections) {
-                        if (lp.owner == id_a && lp.npc_id == pr.npc_id) {
-                            lp.expires_at = std::max(lp.expires_at, now + pr.remaining_secs);
-                            lp.remaining_secs = lp.expires_at - now;
-                            exists = true;
-                            break;
+            // GD-17 / BUG-2187: restore missing active NPC protections only for the relevant owner,
+            // preserving live deadlines on already-online players without extending or resurrecting them.
+            if (only_protection_owner < 0 || id_a == (uint8_t)only_protection_owner) {
+                for (const auto& pr : g_persisted.protections_by_key) {
+                    if (pr.owner_key == ka && pr.remaining_secs > 0.0) {
+                        bool exists = false;
+                        for (const auto& lp : g_state.inf.protections) {
+                            if (lp.owner == id_a && lp.npc_id == pr.npc_id) {
+                                exists = true;
+                                break;
+                            }
                         }
+                        if (!exists && (int)g_state.inf.protections.size() < kMaxProtections)
+                            g_state.inf.protections.push_back(
+                                {id_a, pr.npc_id, now + pr.remaining_secs, pr.remaining_secs});
                     }
-                    if (!exists && (int)g_state.inf.protections.size() < kMaxProtections)
-                        g_state.inf.protections.push_back({id_a, pr.npc_id, now + pr.remaining_secs, pr.remaining_secs});
                 }
             }
             // GD-17: restore finished race rank for this stage without duplicating #1 or stealing winner from a live promoted finisher.
@@ -520,6 +552,8 @@ static void apply_persisted_for_present_players()
                     g_state.draft.pending_payout_stage[id_a] = pit->second.stage;
                 }
             }
+            if (g_state.draft.pending_payout[id_a] <= 0)
+                g_state.draft.pending_payout_stage[id_a] = Stage::None;
         }
         for (size_t j = i + 1; j < ps.size(); j++) {
             uint8_t id_b = ps[j].id;
@@ -565,14 +599,41 @@ static void apply_persisted_for_present_players()
                     g_state.chronicle.core_finisher[id_a] = true;
         }
     }
-    // CC-26: reconcile stage_finished / catchup_active AFTER all present players' persisted finish_ranks are restored.
-    // Never re-award Chronicle points or re-start completed drafts on reload.
+    // CC-26 / BUG-2211: reconcile stage_finished / catchup_active AFTER all present players' persisted finish_ranks
+    // are restored, using persisted effective remaining catch-up time when available and applying the Civ majority
+    // wrap-up cap when city totals are known. Never re-award Chronicle points or re-start completed drafts on reload.
     {
         double cu = (g_fast_timers && g_fast_catchup_secs > 0.0) ? g_fast_catchup_secs
                                                                 : (double)g_state.config.catchup_secs;
-        reconcile_persisted_race_state(g_state.race, active_player_count(), cu, now);
+        bool saved_finished = false;
+        if (g_persisted.race_catchup.valid && valid_stage(g_state.race.stage) &&
+            g_persisted.race_catchup.stage == g_state.race.stage) {
+            if (g_persisted.race_catchup.stage_finished)
+                saved_finished = true;
+            else if (g_persisted.race_catchup.remaining_secs > 0.0)
+                cu = std::min(cu, g_persisted.race_catchup.remaining_secs);
+        }
+        reconcile_persisted_race_state(g_state.race, active_player_count(), cu, now, saved_finished);
+        cap_civ_majority_catchup(g_state.race, now, kCivCatchupWrapupSecs);
     }
     g_host_persisted_applied = true;
+}
+static void sanitize_snapshot_for_peer(const State& st, wire::rivals::Snapshot& peer_sn, uint8_t peer_id,
+                                       bool race_rivals)
+{
+    if (!valid_player(peer_id))
+        return;
+    for (int i = 0; i < kMaxPlayers; i++) {
+        // GD-35: break-notice pending immediately cuts allied economy/protection intel.
+        Relation eff_rel = st.rel.effective_allied_intel(peer_id, (uint8_t)i) ? Relation::Ally : Relation::Neutral;
+        peer_sn.progress[i].secondary =
+            mask_rival_progress_secondary(race_rivals, peer_id, (uint8_t)i, eff_rel, peer_sn.progress[i].secondary);
+    }
+    for (auto& pr : peer_sn.protections) {
+        Relation eff_rel = st.rel.effective_allied_intel(peer_id, pr.owner) ? Relation::Ally : Relation::Neutral;
+        if (!should_show_protection_timer(peer_id, pr.owner, eff_rel))
+            pr.remaining_tenths = 100; // constant 10.0 s sentinel (> 5 s broadcast cadence)
+    }
 }
 #ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
@@ -596,19 +657,7 @@ static void host_broadcast(bool bump_rev = true, int only_peer = -1)
         // BUG-1798 (DESIGN-07 / CIV-12): sanitize per-peer Snapshot so non-allied rivals never receive
         // enemy exact economy ($wealth / food / DNA) or exact NPC protection countdown seconds over the wire.
         wire::rivals::Snapshot peer_sn = base_sn;
-        if (valid_player(p.id)) {
-            for (int i = 0; i < kMaxPlayers; i++) {
-                // GD-35: break-notice pending immediately cuts allied economy/protection intel.
-                Relation eff_rel = g_state.rel.effective_allied_intel(p.id, (uint8_t)i) ? Relation::Ally : Relation::Neutral;
-                peer_sn.progress[i].secondary = mask_rival_progress_secondary(
-                    race_rivals, p.id, (uint8_t)i, eff_rel, peer_sn.progress[i].secondary);
-            }
-            for (auto& pr : peer_sn.protections) {
-                Relation eff_rel = g_state.rel.effective_allied_intel(p.id, pr.owner) ? Relation::Ally : Relation::Neutral;
-                if (!should_show_protection_timer(p.id, pr.owner, eff_rel))
-                    pr.remaining_tenths = 100; // constant 10.0 s sentinel (> 5 s broadcast cadence)
-            }
-        }
+        sanitize_snapshot_for_peer(g_state, peer_sn, p.id, race_rivals);
         net::Writer w;
         w.u8(wire::rivals::K_SNAPSHOT);
         peer_sn.write(w);
@@ -656,6 +705,12 @@ static void apply_handoff_to_open_store(pstore::Store* w, PersistedWorld pw, con
         g_state.rel.reset();
         g_state.chronicle.reset();
         g_stage_rewarded_keys.clear();
+    } else if (g_state.race.stage == Stage::None && valid_stage(current_stage())) {
+        bool pres[kMaxPlayers];
+        fill_present(pres);
+        g_state.race.reset(current_stage());
+        for (int i = 0; i < kMaxPlayers; i++)
+            g_state.race.players[i].present = pres[i];
     }
     g_state.config = g_persisted.config;
     if (g_lobby_dist_edited) {
@@ -813,6 +868,12 @@ static void disk_load_if_opened()
             g_state.chronicle.reset();
             g_stage_rewarded_keys.clear();
             g_race_world = modes::current_world();
+        } else if (g_state.race.stage == Stage::None && valid_stage(current_stage())) {
+            bool pres[kMaxPlayers];
+            fill_present(pres);
+            g_state.race.reset(current_stage());
+            for (int i = 0; i < kMaxPlayers; i++)
+                g_state.race.players[i].present = pres[i];
         }
         g_store_reads++;
         g_state.config = g_persisted.config;
@@ -1378,6 +1439,7 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
 }
 
 // CC-25: Re-check unanimous catch-up skips whenever a player skips, finishes, or disconnects.
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 static bool host_maybe_end_catchup_from_skips()
 {
     if (!g_rivals_core_fix || !is_host())
@@ -1402,6 +1464,7 @@ static bool host_maybe_end_catchup_from_skips()
     }
     return true;
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static std::string host_apply_catchup_skip(uint8_t actor)
 {
@@ -1696,6 +1759,7 @@ void on_message(uint8_t from, net::Reader& r)
     }
 }
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 void on_player_join(uint8_t id)
 {
     if (!g_rivals_core_fix || !is_host())
@@ -1706,7 +1770,11 @@ void on_player_join(uint8_t id)
         g_state.race.players[id].player_id = id;
         g_state.race.players[id].present = true;
     }
-    apply_persisted_for_present_players();
+    const bool apply_all_on_host_start = should_apply_persisted_on_host_start(
+        true, g_was_host, store::serial(), g_store_serial, g_together_save_suppressed, g_host_persisted_applied);
+    if (apply_all_on_host_start)
+        g_was_host = true;
+    apply_persisted_for_present_players((!apply_all_on_host_start && valid_player(id)) ? (int)id : -1);
     host_broadcast(true);
     sync_space_rivalry();
 }
@@ -1775,6 +1843,7 @@ void on_player_leave(uint8_t id)
         send_event_to_guests(wire::rivals::E_DRAFT, draft_winner, 252, draft_payout, msg);
     }
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 LIFECYCLE_HOOK("rivals.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, 0,
                [](const lifecycle::Ctx& c) {
@@ -1809,6 +1878,7 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
             g_persisted.break_notices_by_key.clear();
             g_persisted.finish_rank_by_key.clear();
             g_persisted.protections_by_key.clear();
+            g_persisted.race_catchup = {};
             g_stage_rewarded_keys.clear();
         }
         if (cur_world != 0)
@@ -1818,16 +1888,22 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
         if (is_host()) {
             bool pres[kMaxPlayers];
             fill_present(pres);
+            const Stage prev_race_stage = g_state.race.stage;
             if (g_state.on_stage_enter(to_s, pres, world_changed)) {
                 for (int i = 0; i < kMaxPlayers; i++)
                     g_catchup_skipped[i] = false;
-                g_persisted.finish_rank_by_key.clear();
-                g_persisted.protections_by_key.clear();
-                for (auto& [k, si] : g_persisted.inf_by_key) {
-                    if (si.balance > kMaxInfluenceCarryover)
-                        si.balance = kMaxInfluenceCarryover;
-                    si.buys = 0;
-                    si.stage = to_s;
+                if (world_changed || valid_stage(prev_race_stage)) {
+                    g_persisted.finish_rank_by_key.clear();
+                    g_persisted.protections_by_key.clear();
+                    g_persisted.race_catchup = {};
+                    for (auto& [k, si] : g_persisted.inf_by_key) {
+                        if (si.balance > kMaxInfluenceCarryover)
+                            si.balance = kMaxInfluenceCarryover;
+                        si.buys = 0;
+                        si.stage = to_s;
+                    }
+                } else if (!g_together_save_suppressed && g_store_serial != 0) {
+                    apply_persisted_for_present_players();
                 }
                 host_broadcast(true);
             }
@@ -2016,6 +2092,7 @@ std::string request_relation(uint8_t target, RelAction action)
     return "not connected";
 }
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 void set_player_progress(uint8_t player_id, const PlayerProgress& p)
 {
     if (!g_rivals_core_fix || !valid_player(player_id))
@@ -2025,6 +2102,9 @@ void set_player_progress(uint8_t player_id, const PlayerProgress& p)
     if (g_state.race.stage == Stage::None)
         g_state.race.stage = current_stage();
     g_state.race.set_progress(player_id, p);
+    // BUG-2211: on legacy saves without a persisted catch-up timer, reapply the Civ majority wrap-up cap
+    // once live city counts become known without awarding placement points or triggering a second draft.
+    cap_civ_majority_catchup(g_state.race, now_s(), kCivCatchupWrapupSecs);
     if (is_host())
         host_broadcast(true);
 }
@@ -2038,8 +2118,11 @@ uint8_t report_stage_complete(uint8_t player_id)
     if (g_state.race.stage == Stage::None)
         g_state.race.stage = current_stage();
     // Idempotent: never re-award Chronicle points or re-emit stage win notices for a player already ranked.
-    if (g_state.race.players[player_id].finish_rank != 0)
+    if (g_state.race.players[player_id].finish_rank != 0) {
+        if (cap_civ_majority_catchup(g_state.race, now_s(), kCivCatchupWrapupSecs) && is_host())
+            host_broadcast(true);
         return g_state.race.players[player_id].finish_rank;
+    }
     bool pres[kMaxPlayers];
     fill_present(pres);
     for (int i = 0; i < kMaxPlayers; i++)
@@ -2047,12 +2130,9 @@ uint8_t report_stage_complete(uint8_t player_id)
     double cu = (g_fast_timers && g_fast_catchup_secs > 0.0) ? g_fast_catchup_secs : (double)g_state.config.catchup_secs;
     // BUG-2021: once a Civ winner holds >= need (>50% of all contestable cities), remaining non-winner cities are
     // strictly < need so no other player can mathematically claim majority; wrap up cleanly in 20 s instead of 180-300 s.
-    if (g_state.race.stage == Stage::Civ && g_state.race.winner == 255 && cu > kCivCatchupWrapupSecs) {
-        const auto& wp = g_state.race.players[player_id];
-        int need = (int)std::lround(wp.extra);
-        int wcap = (int)std::lround(wp.primary);
-        if (need >= 1 && wcap >= need)
-            cu = kCivCatchupWrapupSecs;
+    if (g_state.race.stage == Stage::Civ && g_state.race.winner == 255 && cu > kCivCatchupWrapupSecs &&
+        civ_player_has_majority(g_state.race.players[player_id])) {
+        cu = kCivCatchupWrapupSecs;
     }
     uint8_t rank = g_state.race.report_complete(player_id, active_player_count(), cu, now_s());
     if (rank > 0) {
@@ -2089,6 +2169,7 @@ uint8_t report_stage_complete(uint8_t player_id)
     }
     return rank;
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 bool is_catchup_active() { return g_rivals_core_fix && g_state.race.catchup_active; }
 double catchup_remaining() { return g_rivals_core_fix && g_state.race.catchup_active ? g_state.race.catchup_remaining_secs : 0.0; }
@@ -2314,6 +2395,7 @@ int32_t take_pending_draft_payout(uint8_t player_id)
     return v;
 }
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 int32_t take_pending_draft_payout_for(Stage expected_stage, uint8_t player_id)
 {
     if (!g_rivals_core_fix)
@@ -2325,6 +2407,7 @@ int32_t take_pending_draft_payout_for(Stage expected_stage, uint8_t player_id)
     }
     return v;
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 const Draft& draft_state() { return g_state.draft; }
 
@@ -2352,6 +2435,7 @@ std::string draft_payout_label(Stage draft_stage, int32_t raw_payout)
 
 uint32_t handoff_rev() { return g_state.rev; }
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 std::vector<uint8_t> export_handoff_blob()
 {
     if (!g_rivals_core_fix)
@@ -2380,9 +2464,10 @@ std::vector<uint8_t> export_handoff_blob()
             std::string ka = key_for(id_a);
             if (g_state.chronicle.totals[id_a] != 0)
                 pw.chronicle_by_key[ka] = g_state.chronicle.totals[id_a];
-            if (g_state.chronicle.stage_wins[id_a] > 0)
-                pw.stage_wins_by_key[ka] = g_state.chronicle.stage_wins[id_a];
-            if (g_state.chronicle.core_finisher[id_a])
+            const int32_t eff_wins = g_state.chronicle.effective_stage_wins(id_a);
+            if (eff_wins > 0)
+                pw.stage_wins_by_key[ka] = eff_wins;
+            if (g_state.chronicle.effective_core_finisher(id_a))
                 pw.core_finisher_by_key[ka] = true;
             if (g_state.inf.balance[id_a] != 0 || g_state.inf.buys[id_a] != 0)
                 pw.inf_by_key[ka] = {g_state.inf.balance[id_a], g_state.inf.buys[id_a], cur_st};
@@ -2417,6 +2502,18 @@ std::vector<uint8_t> export_handoff_blob()
             }
         }
     }
+    if (valid_stage(g_state.race.stage)) {
+        if (g_state.race.stage_finished) {
+            pw.race_catchup = {g_state.race.stage, 0.0, true, true};
+        } else if (g_state.race.catchup_active) {
+            double rem = g_state.race.catchup_ends_at > now ? (g_state.race.catchup_ends_at - now)
+                                                            : g_state.race.catchup_remaining_secs;
+            if (rem > 0.0)
+                pw.race_catchup = {g_state.race.stage, rem, false, true};
+            else
+                pw.race_catchup = {g_state.race.stage, 0.0, true, true};
+        }
+    }
     pw.history = g_state.chronicle.history;
     for (auto& e : pw.history) {
         if (e.player_key.empty() && valid_player(e.player_id))
@@ -2424,6 +2521,7 @@ std::vector<uint8_t> export_handoff_blob()
     }
     return pw.encode();
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 bool import_handoff_blob(const std::vector<uint8_t>& blob)
 {

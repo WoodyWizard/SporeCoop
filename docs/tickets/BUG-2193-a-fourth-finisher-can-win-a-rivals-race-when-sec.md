@@ -1,17 +1,17 @@
 ---
 id: BUG-2193
 title: A fourth finisher can win a Rivals race when second place leaves before first
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-29
 source: Local campaign review, review/main-c4c41e0d
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l6-race
+commits: 85be21f8
+tests: tests/rivals_tests.cpp (test_bug2193_race_departure_order_rank1), tests/rivals_equivalence_tests.cpp (test_shared_race_catchup_2p_3p_4p)
 signature:
 docs:
 related: BUG-1694, BUG-1798, BUG-2056
@@ -29,15 +29,19 @@ once, leaving guest 3 at rank 2 as winner with rank1_claimed false. report_compl
 first place and replaces the winner. rivals.cpp:2015-2041 scores and dispatches that result.
 
 ## Fix
-Open. Maintain the invariant that the best remaining finisher owns rank 1 when the winner disconnects, including
-gaps from earlier departures. Test every departure order and ensure finish order still decides the winner and
-points. Preserve the case with no finishers.
+Updated `Race::clear_player()` in `mods/coop/rivals_logic.h` to compact remaining finishers into dense `1..N` ranks preserving finish order whenever any finished player departs:
+
+- Collects all remaining slots with `finish_rank > 0`, sorts them by `(finish_rank, slot)`, and when `cleared_rank > 0` renumbers them `1..count` with `winner = order[0]` and `rank1_claimed = true`.
+- Eliminates rank holes created when 2nd place leaves before 1st (or while 1st remains), ensuring the earliest remaining finisher always owns rank 1 and later finishers receive the exact next placement and Chronicle points (60 for 2nd, 35 for 3rd, never stealing 1st / 100).
+- Preserves the empty finish list reset (`winner = 255`, `rank1_claimed = false`, catch-up cleared) when all finishers depart.
 
 ## Verification
-Compiled the actual host report_stage_complete and on_player_leave functions with real Race and Chronicle state.
-A mock four-player roster and clock replaced the session and engine. No live transport, draft callbacks or game.
-With departures 1 then 2, guest 3 retained first and the host earned 60 for second. With 2 then 1, guest 3
-became rank 2, rank1_claimed was false and the last finisher took first and 100. Both races finished.
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan compiling production `mods/coop/rivals_logic.h` and `mods/coop/rivals.cpp` (`on_player_leave`, `report_stage_complete`) in `tests/rivals_tests.cpp` and `tests/rivals_equivalence_tests.cpp`; live Wine lab (`rivals_core`) deferred to integration pass.
+switch: rivals.core (existing master Rivals switch governs race rank accounting; no separate rank-compaction switch needed)
+- Pre-fix FAIL (`build/host/asan-ubsan/rivals_tests` `test_bug2193_race_departure_order_rank1`): 20 failed (`1544 passed, 20 failed`): dropping 2nd then 1st left original 3rd at rank 2 with `rank1_claimed = false` so 4th finisher took rank 1, winner slot, and 100 points instead of 60; dropping 2nd while 1st remained also let 4th finisher jump into rank 2 ahead of 3rd.
+- Post-fix PASS (`85be21f8`, ASan+UBSan): `rivals_tests: 1564 passed, 0 failed` (final gate `1697 passed, 0 failed`), `rivals_equivalence_tests: 910 passed, 0 failed`, `wire_golden_tests`, `wire_tests`, and `validate_tests` all pass, covering drop 2nd->1st, 1st->2nd, drop 2nd while 1st stays, exhaustive enumeration of all 15 one/two/three-player departure orders from `{1,2,3}`, and empty finish list reset.
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `msg_manifest.py check` + `--self-test`, `refactor_oracle.py --verify`, `ratchet_lint.py`, `re_lint.py`, `docs_lint.py`, `labimpact.py --check`, and `dep_cycles.py` (`net_out_edges=0`).
 
 ## History
 - 2026-12-29: Opened during the campaign review of main at c4c41e0d.
+- 2026-12-30: Fixed in `85be21f8` on `fix/l6-race`; verified pre-fix FAIL (20 failed) -> post-fix PASS in `tests/rivals_tests.cpp` and `tests/rivals_equivalence_tests.cpp` (ASan+UBSan) and Windows cross-build.

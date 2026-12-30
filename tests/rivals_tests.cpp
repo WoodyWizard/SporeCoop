@@ -453,11 +453,23 @@ static void test_wire_roundtrip_and_fuzz_rejection()
           "Snapshot preserves draft state");
     CHECK(st2.chronicle.totals[0] == 100 && st2.chronicle.history.size() == 1, "Snapshot preserves chronicle");
 
-    // Reject truncated prefixes of Snapshot
+    // Reject truncated prefixes of Snapshot (while verifying the exact v1 boundary without trailer remains valid)
+    auto sn_v1_only = sn;
+    sn_v1_only.has_chronicle_tiebreak = false;
+    sn_v1_only.has_pending_payout_stage = false;
+    net::Writer w_v1;
+    sn_v1_only.write(w_v1);
+    const size_t v1_len = w_v1.data.size();
+    CHECK(v1_len < w.data.size() && std::memcmp(w.data.data(), w_v1.data.data(), v1_len) == 0,
+          "Snapshot v1 prefix is byte-identical before optional trailer");
     for (size_t cut = 0; cut < w.data.size(); cut++) {
         net::Reader rc(w.data.data(), cut);
         wire::rivals::Snapshot bad;
-        CHECK(!bad.read(rc), "truncated Snapshot rejected");
+        if (cut == v1_len)
+            CHECK(bad.read(rc) && !bad.has_chronicle_tiebreak && !bad.has_pending_payout_stage,
+                  "exact v1 Snapshot without trailer accepted");
+        else
+            CHECK(!bad.read(rc), "truncated Snapshot rejected");
     }
 
     // Reject wrong version
@@ -2037,7 +2049,7 @@ static void test_handoff_names_and_unconfirmed_legacy_history()
 // Exercise production mods/coop/rivals.cpp campaign-switch persistence, relations, Influence, and draft paths.
 namespace rivals_world_switch_harness {
 namespace modes {
-constexpr uint32_t kCreature = 0x1654C01, kTribe = 0x1654C02, kEdit = 0x1654C06, kLoad = 0x1654C08,
+constexpr uint32_t kCreature = 0x1654C01, kTribe = 0x1654C02, kCiv = 0x1654C04, kEdit = 0x1654C06, kLoad = 0x1654C08,
                    kScenario = 0x1654C10, kEditor = 0x00DBDBA1, kMenu = 0x2CCD1D2;
 static uint32_t g_world_crc = 1;
 static uint32_t current_world() { return g_world_crc; }
@@ -2051,25 +2063,33 @@ namespace store {
 static pstore::Store g_mem;
 static bool g_open = true;
 static uint32_t g_serial = 1;
+static bool g_key_of_enabled = true;
 static pstore::Store* world() { return g_open ? &g_mem : nullptr; }
 static uint32_t serial() { return g_serial; }
 static std::string key_of(uint8_t id)
 {
+    if (!g_key_of_enabled)
+        return "";
     if (id == 0)
         return "host";
     if (id == 1)
         return "s:0000000000000001";
     if (id == 2)
         return "s:0000000000000002";
+    if (id == 3)
+        return "s:0000000000000003";
     return "";
 }
 static void mark_owners(pstore::Store&, const char*, const std::vector<std::string>&, int64_t) {}
 } // namespace store
 
 namespace rivals {
+using ::rivals::all_remaining_catchup_skipped;
 using ::rivals::BaseDistance;
 using ::rivals::BreakNotice;
+using ::rivals::cap_civ_majority_catchup;
 using ::rivals::Chronicle;
+using ::rivals::civ_player_has_majority;
 using ::rivals::classify_handoff_import;
 using ::rivals::classify_world_open;
 using ::rivals::Config;
@@ -2080,6 +2100,10 @@ using ::rivals::kMaxBreakNotices;
 using ::rivals::kMaxInfluenceCarryover;
 using ::rivals::kMaxPlayers;
 using ::rivals::kMaxProtections;
+using ::rivals::kPtsSecond;
+using ::rivals::kPtsStageWin;
+using ::rivals::kPtsThird;
+using ::rivals::mask_rival_progress_secondary;
 using ::rivals::PersistedWorld;
 using ::rivals::PlayerProgress;
 using ::rivals::Preset;
@@ -2090,6 +2114,7 @@ using ::rivals::RelAction;
 using ::rivals::Relation;
 using ::rivals::Relations;
 using ::rivals::should_apply_persisted_on_host_start;
+using ::rivals::should_show_protection_timer;
 using ::rivals::Stage;
 using ::rivals::stage_from_mode;
 using ::rivals::State;
@@ -2125,11 +2150,38 @@ static double g_clock_now = 100.0;
 static Stage g_cur_stage = Stage::Tribe;
 
 static bool is_host() { return g_is_host; }
+static bool connected() { return true; }
 static double now_s() { return g_clock_now; }
 static uint8_t my_id() { return 0; }
+static std::string name_of(uint8_t id)
+{
+    for (const auto& p : g_sess.roster)
+        if (p.id == id && !p.name.empty())
+            return p.name;
+    return "P" + std::to_string(id);
+}
 static Stage current_stage() { return g_cur_stage; }
 static void sync_space_rivalry() {}
+static int g_race_end_calls = 0;
+static uint8_t g_last_race_end_winner = 255;
+struct FakeStageHooks {
+    void (*on_stage_race_end)(uint8_t) = nullptr;
+};
+static FakeStageHooks g_stage_hook_stub{[](uint8_t w) {
+    g_race_end_calls++;
+    g_last_race_end_winner = w;
+}};
+static FakeStageHooks* active_stage_hooks(Stage) { return &g_stage_hook_stub; }
+static std::string render_rivals_event(uint8_t, uint8_t, uint8_t, uint8_t, int32_t, const std::string&) { return ""; }
+static void emit_notice(const std::string&) {}
+static void send_event_to_guests(uint8_t, uint8_t, uint8_t, int32_t, const std::string&) {}
 static void host_broadcast(bool bump_rev = true, int only_peer = -1);
+
+namespace wire::rivals {
+using ::wire::rivals::E_DRAFT;
+using ::wire::rivals::E_RACE;
+using ::wire::rivals::Snapshot;
+} // namespace wire::rivals
 
 #define RIVALS_WORLD_SWITCH_TEST_ONLY
 #include "rivals.cpp"
@@ -2178,6 +2230,9 @@ static void reset_harness()
     store::g_mem = pstore::Store{};
     store::g_open = true;
     store::g_serial = 1;
+    store::g_key_of_enabled = true;
+    g_race_end_calls = 0;
+    g_last_race_end_winner = 255;
 }
 } // namespace rivals
 } // namespace rivals_world_switch_harness
@@ -2448,6 +2503,975 @@ static void test_bug2190_campaign_switch_relations_and_breakup()
           "BUG-2190 control: A's original 60 s timer expires properly at t=161");
 }
 
+static void test_bug2187_npc_protection_unrelated_joins()
+{
+    printf("rivals: BUG-2187 unrelated joins never extend active NPC protection; rejoin and renewal preserved\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto tick_seconds = [&](int secs) {
+        for (int s = 0; s < secs; s++) {
+            g_clock_now += 1.0;
+            std::map<std::string, uint8_t> online;
+            for (const auto& p : g_sess.roster)
+                online[store::key_of(p.id)] = p.id;
+            g_persisted.tick_offline_timers(1.0, online);
+            g_state.inf.tick(g_clock_now);
+        }
+    };
+
+    // 1. Regression: Repeated unrelated joins between broadcasts never extend P1's active NPC protection deadline.
+    reset_harness();
+    g_clock_now = 100.0;
+    g_race_store_world = g_persisted_world = "game1/alpha.spo";
+    g_store_serial = 1;
+    g_state.race.reset(Stage::Tribe);
+    g_state.race.players[0].present = g_state.race.players[1].present = true;
+    g_state.inf.earn(1, ::rivals::kCostProtect);
+    CHECK(g_state.inf.spend_protect(1, 77u, g_clock_now).empty(), "BUG-2187: P1 buys NPC 77 protection at t=100");
+    host_broadcast(true);
+    CHECK(g_persisted.protections_by_key.size() == 1 &&
+              std::fabs(g_persisted.protections_by_key[0].remaining_secs - 600.0) < 1e-6,
+          "BUG-2187: snapshot starts at 600 s");
+
+    tick_seconds(4); // t=104, live rem=596, snapshot still 600
+    const Influence control = g_state.inf;
+    CHECK(std::fabs(control.protections[0].remaining_secs - 596.0) < 1e-6 &&
+              std::fabs(control.protections[0].expires_at - 700.0) < 1e-6,
+          "BUG-2187: control live deadline is 700.0 at t=104");
+
+    g_sess.roster.push_back({2, "P2"});
+    on_player_join(2);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 700.0) < 1e-6,
+          "BUG-2187: P2 join at t=104 keeps P1 deadline at 700.0 (not 704.0)");
+
+    tick_seconds(3); // t=107, between broadcasts again
+    g_sess.roster.push_back({3, "P3"});
+    on_player_join(3);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 700.0) < 1e-6,
+          "BUG-2187: repeated P3 join at t=107 still keeps P1 deadline at 700.0");
+    CHECK(g_state.inf.is_protected(1, 77u, 699.5) && control.is_protected(1, 77u, 699.5),
+          "BUG-2187: both protected at t=699.5");
+    CHECK(!g_state.inf.is_protected(1, 77u, 700.0) && !g_state.inf.is_protected(1, 77u, 701.0) &&
+              !control.is_protected(1, 77u, 701.0),
+          "BUG-2187: both expired at t=700..701");
+
+    // 2. Regression: Unrelated join right after live protection expires (before next broadcast) must not resurrect it.
+    reset_harness();
+    g_clock_now = 100.0;
+    g_race_store_world = g_persisted_world = "game1/alpha.spo";
+    g_store_serial = 1;
+    g_state.race.reset(Stage::Tribe);
+    g_state.race.players[0].present = g_state.race.players[1].present = true;
+    g_state.inf.earn(1, ::rivals::kCostProtect);
+    CHECK(g_state.inf.spend_protect(1, 77u, g_clock_now).empty(), "BUG-2187 expiry: P1 protects NPC 77");
+    g_clock_now = 696.0;
+    host_broadcast(true); // persisted remaining = 4.0 s
+    tick_seconds(4);      // t=700, live inf.tick prunes it before any broadcast updates g_persisted
+    CHECK(g_state.inf.protections.empty(), "BUG-2187 expiry: live protection pruned at t=700");
+    g_clock_now = 701.0;
+    g_sess.roster.push_back({2, "P2"});
+    on_player_join(2);
+    CHECK(g_state.inf.protections.empty() && !g_state.inf.is_protected(1, 77u, 701.0),
+          "BUG-2187 expiry: unrelated join does not resurrect expired protection from stale snapshot");
+
+    // 3. Control: Owner disconnect ticks offline countdown and rejoin restores exact remaining time.
+    reset_harness();
+    g_clock_now = 100.0;
+    g_race_store_world = g_persisted_world = "game1/alpha.spo";
+    g_store_serial = 1;
+    g_state.race.reset(Stage::Tribe);
+    g_state.race.players[0].present = g_state.race.players[1].present = true;
+    g_state.inf.earn(1, ::rivals::kCostProtect);
+    CHECK(g_state.inf.spend_protect(1, 77u, g_clock_now).empty(), "BUG-2187 rejoin: P1 protects NPC 77 at t=100");
+    host_broadcast(true);
+    tick_seconds(50); // t=150, remaining=550
+    persist_slot_before_leave(1);
+    g_state.clear_player_slot(1);
+    g_sess.roster.erase(g_sess.roster.begin() + 1);
+    CHECK(g_state.inf.protections.empty(), "BUG-2187 rejoin: live protection cleared on leave");
+    tick_seconds(50); // t=200, offline remaining ticks 550 -> 500
+    g_sess.roster.push_back({1, "Guest"});
+    on_player_join(1);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 700.0) < 1e-6 &&
+              std::fabs(g_state.inf.protections[0].remaining_secs - 500.0) < 1e-6,
+          "BUG-2187 rejoin: returning owner restores exact 500 s remaining to original t=700 deadline");
+
+    // Staying offline past deadline expires persisted protection cleanly.
+    persist_slot_before_leave(1);
+    g_state.clear_player_slot(1);
+    g_sess.roster.erase(g_sess.roster.begin() + 1);
+    tick_seconds(505); // t=705, offline protection expired
+    g_sess.roster.push_back({1, "Guest"});
+    on_player_join(1);
+    CHECK(g_state.inf.protections.empty() && !g_state.inf.is_protected(1, 77u, 705.0),
+          "BUG-2187 rejoin: protection that expired while owner was offline does not return");
+
+    // 4. Control: Deliberate renewal by the owner still extends the deadline cleanly, and later joins preserve it.
+    reset_harness();
+    g_clock_now = 100.0;
+    g_race_store_world = g_persisted_world = "game1/alpha.spo";
+    g_store_serial = 1;
+    g_state.race.reset(Stage::Tribe);
+    g_state.race.players[0].present = g_state.race.players[1].present = true;
+    g_state.inf.earn(1, ::rivals::kCostProtect * 2);
+    CHECK(g_state.inf.spend_protect(1, 77u, g_clock_now).empty(), "BUG-2187 renew: initial protect at t=100");
+    host_broadcast(true);
+    tick_seconds(100); // t=200
+    CHECK(g_state.inf.spend_protect(1, 77u, g_clock_now).empty(), "BUG-2187 renew: deliberate renewal at t=200");
+    host_broadcast(true);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 800.0) < 1e-6,
+          "BUG-2187 renew: deliberate renewal extends deadline to 800.0");
+    tick_seconds(4); // t=204
+    g_sess.roster.push_back({2, "P2"});
+    on_player_join(2);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 800.0) < 1e-6,
+          "BUG-2187 renew: unrelated join after renewal preserves 800.0 deadline");
+
+    // 5. Control: Offline save loaded with host protection -> start hosting -> guest joins before first host tick.
+    reset_harness();
+    g_clock_now = 100.0;
+    g_is_host = false;
+    g_was_host = false;
+    g_sess.roster = {{0, "Host"}};
+    PersistedWorld saved_host_prot;
+    saved_host_prot.config = g_lobby_config;
+    saved_host_prot.protections_by_key.push_back({"host", 99u, 300.0});
+    store::g_mem.reset("game1/saved_prot.spo");
+    CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer, saved_host_prot.encode()), "BUG-2187 host-start: seed store");
+    store::g_serial = 2;
+    disk_load_if_opened();
+    CHECK(g_state.inf.protections.empty(), "BUG-2187 host-start: offline load does not populate live host slot yet");
+    g_is_host = true;
+    g_sess.roster.push_back({1, "Guest"});
+    on_player_join(1);
+    CHECK(g_state.inf.protections.size() == 1 && g_state.inf.protections[0].owner == 0 &&
+              g_state.inf.protections[0].npc_id == 99u &&
+              std::fabs(g_state.inf.protections[0].expires_at - 400.0) < 1e-6,
+          "BUG-2187 host-start: host protection restored on first join after offline->host transition");
+    tick_seconds(4); // t=104
+    g_sess.roster.push_back({2, "P2"});
+    on_player_join(2);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 400.0) < 1e-6,
+          "BUG-2187 host-start: subsequent join at t=104 does not extend host protection past 400.0");
+}
+
+static void test_bug2193_race_departure_order_rank1()
+{
+    printf("rivals: BUG-2193 departure orders preserve finish order, rank-1 ownership, and points\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto setup_4p_with_3_finishers = [&] {
+        reset_harness();
+        g_mode = modes::kCreature;
+        g_cur_stage = Stage::Creature;
+        g_race_store_world = g_persisted_world = "game1/alpha.spo";
+        g_store_serial = 1;
+        g_sess.roster = {{0, "P0"}, {1, "P1"}, {2, "P2"}, {3, "P3"}};
+        g_state.race.reset(Stage::Creature);
+        for (int i = 0; i < 4; i++)
+            g_state.race.players[i].present = true;
+        for (uint8_t id = 1; id <= 3; id++) {
+            g_clock_now += 1.0;
+            CHECK(report_stage_complete(id) == id, "BUG-2193: initial 1..3 finish order");
+        }
+    };
+    auto leave_player = [&](uint8_t id) {
+        g_sess.roster.erase(
+            std::remove_if(g_sess.roster.begin(), g_sess.roster.end(), [&](const FakePlayer& p) { return p.id == id; }),
+            g_sess.roster.end());
+        on_player_leave(id);
+    };
+
+    // 1. Regression & reverse control: drop 2nd then 1st, and drop 1st then 2nd -> P3 leads at #1, P0 gets #2 & 60 pts.
+    for (int first_drop : {2, 1}) {
+        int second_drop = 3 - first_drop;
+        setup_4p_with_3_finishers();
+        leave_player((uint8_t)first_drop);
+        leave_player((uint8_t)second_drop);
+        CHECK(g_state.race.winner == 3 && g_state.race.players[3].finish_rank == 1 && g_state.race.rank1_claimed &&
+                  g_state.race.finished_count == 1,
+              "BUG-2193: P3 owns rank 1 after both earlier finishers depart in either order");
+        g_clock_now += 1.0;
+        uint8_t p0_rank = report_stage_complete(0);
+        CHECK(p0_rank == 2, "BUG-2193: last finisher P0 gets rank 2, never rank 1");
+        CHECK(g_state.race.stage_finished && g_state.race.winner == 3,
+              "BUG-2193: race ends with original 3rd finisher P3 as winner");
+        CHECK(g_state.chronicle.totals[0] == kPtsSecond && g_state.chronicle.stage_wins[0] == 0,
+              "BUG-2193: P0 earns 60 points (2nd place), not 100 (stage win)");
+        CHECK(g_race_end_calls == 1 && g_last_race_end_winner == 3,
+              "BUG-2193: on_stage_race_end dispatched with winner P3");
+    }
+
+    // 2. Regression: drop 2nd while 1st stays, then P0 finishes -> P3 keeps ahead of P0 (P0 gets 3rd/35, not 2nd/60).
+    setup_4p_with_3_finishers();
+    leave_player(2);
+    CHECK(g_state.race.winner == 1 && g_state.race.players[1].finish_rank == 1 &&
+              g_state.race.players[3].finish_rank == 2 && g_state.race.rank1_claimed,
+          "BUG-2193: dropping 2nd compacts 3rd to rank 2 while 1st stays rank 1");
+    g_clock_now += 1.0;
+    CHECK(report_stage_complete(0) == 3 && g_state.race.winner == 1 && g_state.race.stage_finished &&
+              g_state.chronicle.totals[0] == kPtsThird,
+          "BUG-2193: P0 finishing after P2 leaves gets 3rd (35 pts) behind P3");
+
+    // 3. Exhaustive enumeration of all 1-player, 2-player, and 3-player departure orders from {1, 2, 3}.
+    const std::vector<std::vector<uint8_t>> drop_orders = {
+        {1},       {2},       {3},
+        {1, 2},    {1, 3},    {2, 1},    {2, 3},    {3, 1},    {3, 2},
+        {1, 2, 3}, {1, 3, 2}, {2, 1, 3}, {2, 3, 1}, {3, 1, 2}, {3, 2, 1},
+    };
+    for (const auto& drops : drop_orders) {
+        setup_4p_with_3_finishers();
+        std::vector<uint8_t> remaining = {1, 2, 3};
+        for (uint8_t d : drops) {
+            leave_player(d);
+            remaining.erase(std::remove(remaining.begin(), remaining.end(), d), remaining.end());
+            CHECK(g_state.race.finished_count == remaining.size(),
+                  "BUG-2193 enum: finished_count matches remaining finishers");
+            if (remaining.empty()) {
+                CHECK(g_state.race.winner == 255 && !g_state.race.rank1_claimed && !g_state.race.catchup_active &&
+                          !g_state.race.stage_finished,
+                      "BUG-2193 enum: empty finish list resets winner, rank1_claimed, and catch-up");
+            } else {
+                CHECK(g_state.race.winner == remaining[0] && g_state.race.rank1_claimed,
+                      "BUG-2193 enum: earliest remaining finisher is winner with rank1_claimed");
+                for (size_t idx = 0; idx < remaining.size(); idx++) {
+                    CHECK(g_state.race.players[remaining[idx]].finish_rank == (uint8_t)(idx + 1),
+                          "BUG-2193 enum: remaining finishers compacted to dense 1..N ranks in finish order");
+                }
+            }
+        }
+        g_clock_now += 1.0;
+        const uint8_t expect_rank = (uint8_t)(remaining.size() + 1);
+        const int32_t expect_pts = expect_rank == 1 ? kPtsStageWin : (expect_rank == 2 ? kPtsSecond : kPtsThird);
+        const uint8_t expect_winner = remaining.empty() ? 0 : remaining[0];
+        CHECK(report_stage_complete(0) == expect_rank, "BUG-2193 enum: P0 receives exact next rank");
+        CHECK(g_state.race.winner == expect_winner && g_state.race.stage_finished &&
+                  g_state.chronicle.totals[0] == expect_pts && g_last_race_end_winner == expect_winner,
+              "BUG-2193 enum: winner, points, and stage_end callback agree for every departure order");
+    }
+}
+
+static void test_bug2211_civ_majority_reload_catchup()
+{
+    printf("rivals: BUG-2211 Civ majority reload preserves remaining catch-up, legacy cap, absent players, no dup rewards\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto init_civ_store = [&](const char* world_name, uint32_t ser) {
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_race_world = 0xC100u + ser;
+        modes::g_world_crc = g_race_world;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        store::g_mem.reset(world_name);
+        store::g_open = true;
+        store::g_serial = ser;
+        g_store_serial = ser;
+        g_persisted_world = world_name;
+        g_race_store_world = world_name;
+        g_state.race.reset(Stage::Civ);
+        g_state.race.players[0].present = g_state.race.players[1].present = true;
+    };
+
+    // 1. Regression: Save 19 s into the 20 s Civ majority wrap-up -> reload resumes with ~1 s remaining, never 300 s.
+    init_civ_store("game1/civ_wrap.spo", 1);
+    g_clock_now = 100.0;
+    {
+        PlayerProgress p0{};
+        p0.player_id = 0;
+        p0.present = true;
+        p0.primary = 5.0f;
+        p0.extra = 5.0f;
+        set_player_progress(0, p0);
+    }
+    CHECK(report_stage_complete(0) == 1, "BUG-2211: P0 reaches Civ majority rank 1");
+    CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 20.0) < 1e-6,
+          "BUG-2211: live Civ majority starts 20 s wrap-up");
+    CHECK(g_state.chronicle.totals[0] == kPtsStageWin, "BUG-2211: P0 awarded 100 pts once");
+
+    // Advance 19 s -> 1 s remaining, save to store
+    g_clock_now = 119.0;
+    CHECK(!g_state.race.tick(g_clock_now) && std::fabs(g_state.race.catchup_remaining_secs - 1.0) < 1e-6,
+          "BUG-2211: 1 s remaining at t=119");
+    disk_save(store::g_mem, 119);
+    const std::string saved_19s_text = store::g_mem.text();
+
+    // Reload from disk into clean runtime with both players present at t=200
+    reset_harness();
+    g_mode = modes::kCiv;
+    g_cur_stage = Stage::Civ;
+    g_clock_now = 200.0;
+    g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+    CHECK(store::g_mem.parse(saved_19s_text, "game1/civ_wrap.spo") == pstore::Parsed::Ok,
+          "BUG-2211: 19 s Civ store parses cleanly");
+    store::g_serial = 2;
+    disk_load_if_opened();
+    CHECK(g_state.race.players[0].finish_rank == 1 && g_state.race.winner == 0,
+          "BUG-2211: reload restores P0 rank 1 winner");
+    CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 1.0) < 0.15,
+          "BUG-2211: reload resumes with ~1 s remaining, never 300 s or 20 s");
+    // Re-reporting city progress and stage complete neither extends timer nor duplicates Chronicle points
+    {
+        PlayerProgress p0{};
+        p0.player_id = 0;
+        p0.present = true;
+        p0.primary = 5.0f;
+        p0.extra = 5.0f;
+        set_player_progress(0, p0);
+    }
+    CHECK(report_stage_complete(0) == 1 && g_state.chronicle.totals[0] == kPtsStageWin,
+          "BUG-2211: duplicate report awards no second points");
+    CHECK(std::fabs(g_state.race.catchup_remaining_secs - 1.0) < 0.15,
+          "BUG-2211: progress refresh does not reset remaining 1 s back to 20 s");
+    CHECK(g_state.race.tick(201.1) && !g_state.race.catchup_active && g_state.race.stage_finished,
+          "BUG-2211: resumed 1 s wrap-up expires cleanly at t=201.1");
+
+    // 2. Regression: Saving AFTER wrap-up finished (with P1 still unranked) reloads finished -> no new catch-up or second draft!
+    g_clock_now = 202.0;
+    disk_save(store::g_mem, 202);
+    const std::string saved_done_text = store::g_mem.text();
+    reset_harness();
+    g_mode = modes::kCiv;
+    g_cur_stage = Stage::Civ;
+    g_clock_now = 300.0;
+    g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+    CHECK(store::g_mem.parse(saved_done_text, "game1/civ_wrap.spo") == pstore::Parsed::Ok,
+          "BUG-2211 finished: store parses cleanly");
+    store::g_serial = 3;
+    disk_load_if_opened();
+    CHECK(g_state.race.stage_finished && !g_state.race.catchup_active && g_state.race.winner == 0,
+          "BUG-2211 finished: reload keeps stage_finished without reopening catch-up");
+    CHECK(!g_state.race.tick(350.0) && g_race_end_calls == 0 && g_state.chronicle.totals[0] == kPtsStageWin,
+          "BUG-2211 finished: no second race end, draft trigger, or duplicate Chronicle points");
+
+    // 3. Regression: Legacy save (no cu line) reapplies Civ 20 s majority cap when city totals arrive via set_player_progress!
+    {
+        const std::string legacy_blob = "cfg 1 1 1 1 1 300 3 1\nchr host 100\nswin host 1\nrnk host 3 1\n";
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_clock_now = 200.0;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        store::g_mem.reset("game1/legacy_civ.spo");
+        CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer,
+                                     std::vector<uint8_t>(legacy_blob.begin(), legacy_blob.end())),
+              "BUG-2211 legacy: seed legacy blob");
+        store::g_serial = 4;
+        disk_load_if_opened();
+        CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 300.0) < 1e-6,
+              "BUG-2211 legacy: before city totals arrive, legacy save starts configured 300 s");
+        g_clock_now = 201.0;
+        PlayerProgress p0{};
+        p0.player_id = 0;
+        p0.present = true;
+        p0.primary = 5.0f;
+        p0.extra = 5.0f;
+        set_player_progress(0, p0);
+        CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 20.0) < 1e-6,
+              "BUG-2211 legacy: set_player_progress with 5/5 majority caps legacy catch-up to 20 s");
+        g_clock_now = 205.0;
+        CHECK(!g_state.race.tick(g_clock_now) && std::fabs(g_state.race.catchup_remaining_secs - 16.0) < 1e-6,
+              "BUG-2211 legacy: ticks down to 16 s");
+        set_player_progress(0, p0);
+        CHECK(std::fabs(g_state.race.catchup_remaining_secs - 16.0) < 1e-6,
+              "BUG-2211 legacy: repeated progress update does not reset 16 s back to 20 s");
+        CHECK(report_stage_complete(0) == 1 && g_state.chronicle.totals[0] == kPtsStageWin && g_race_end_calls == 0,
+              "BUG-2211 legacy: no duplicate points or early draft trigger");
+        CHECK(g_state.race.tick(221.1) && g_state.race.stage_finished && !g_state.race.catchup_active,
+              "BUG-2211 legacy: capped wrap-up finishes after 20 s");
+    }
+
+    // 4. Regression: Legacy save where progress is populated directly and report_stage_complete(0) is re-invoked.
+    {
+        const std::string legacy_blob = "cfg 1 1 1 1 1 300 3 1\nchr host 100\nswin host 1\nrnk host 3 1\n";
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_clock_now = 200.0;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        store::g_mem.reset("game1/legacy_civ2.spo");
+        CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer,
+                                     std::vector<uint8_t>(legacy_blob.begin(), legacy_blob.end())),
+              "BUG-2211 legacy2: seed legacy blob");
+        store::g_serial = 5;
+        disk_load_if_opened();
+        g_state.race.players[0].primary = 5.0f;
+        g_state.race.players[0].extra = 5.0f;
+        CHECK(report_stage_complete(0) == 1, "BUG-2211 legacy2: idempotent report returns rank 1");
+        CHECK(std::fabs(g_state.race.catchup_remaining_secs - 20.0) < 1e-6,
+              "BUG-2211 legacy2: report_stage_complete reapplies 20 s Civ majority cap");
+        CHECK(g_state.race.tick(221.0) && g_state.race.stage_finished && g_state.chronicle.totals[0] == kPtsStageWin,
+              "BUG-2211 legacy2: finishes in 20 s without duplicate points");
+    }
+
+    // 5. Control: No-majority Civ race on legacy save stays at configured 300 s; Tribe race preserves elapsed remaining.
+    {
+        const std::string legacy_blob = "cfg 1 1 1 1 1 300 3 1\nchr host 100\nrnk host 3 1\n";
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_clock_now = 200.0;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        store::g_mem.reset("game1/legacy_nomaj.spo");
+        CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer,
+                                     std::vector<uint8_t>(legacy_blob.begin(), legacy_blob.end())),
+              "BUG-2211 nomaj: seed legacy blob");
+        store::g_serial = 6;
+        disk_load_if_opened();
+        PlayerProgress p0{};
+        p0.player_id = 0;
+        p0.present = true;
+        p0.primary = 3.0f; // below threshold 5
+        p0.extra = 5.0f;
+        set_player_progress(0, p0);
+        CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 300.0) < 1e-6,
+              "BUG-2211 nomaj: non-majority Civ stays at full 300 s");
+
+        // Control: non-Civ (Tribe) race saved 100 s into 300 s catch-up resumes with 200 s (neither 300 nor 20).
+        reset_harness();
+        g_mode = modes::kTribe;
+        g_cur_stage = Stage::Tribe;
+        g_clock_now = 100.0;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        store::g_mem.reset("game1/tribe_cu.spo");
+        store::g_serial = 10;
+        g_store_serial = 10;
+        g_persisted_world = g_race_store_world = "game1/tribe_cu.spo";
+        g_state.race.reset(Stage::Tribe);
+        g_state.race.players[0].present = g_state.race.players[1].present = true;
+        CHECK(report_stage_complete(0) == 1 && std::fabs(g_state.race.catchup_remaining_secs - 300.0) < 1e-6,
+              "BUG-2211 tribe: starts 300 s catch-up");
+        g_clock_now = 200.0;
+        CHECK(!g_state.race.tick(g_clock_now) && std::fabs(g_state.race.catchup_remaining_secs - 200.0) < 1e-6,
+              "BUG-2211 tribe: 200 s left at t=200");
+        disk_save(store::g_mem, 200);
+        const std::string tribe_saved = store::g_mem.text();
+
+        reset_harness();
+        g_mode = modes::kTribe;
+        g_cur_stage = Stage::Tribe;
+        g_clock_now = 500.0;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        CHECK(store::g_mem.parse(tribe_saved, "game1/tribe_cu.spo") == pstore::Parsed::Ok,
+              "BUG-2211 tribe: parse saved store");
+        store::g_serial = 11;
+        disk_load_if_opened();
+        CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 200.0) < 0.15,
+              "BUG-2211 tribe: reloads with 200 s remaining, neither 300 s nor 20 s");
+    }
+
+    // 6. Control: Absent players on reload.
+    // 6a. Winner P0 reloads solo (trailing P1 absent) -> stage_finished immediately, no softlock.
+    {
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_clock_now = 200.0;
+        g_sess.roster = {{0, "Host"}};
+        CHECK(store::g_mem.parse(saved_19s_text, "game1/civ_wrap.spo") == pstore::Parsed::Ok,
+              "BUG-2211 solo winner: parse 19 s save");
+        store::g_serial = 7;
+        disk_load_if_opened();
+        CHECK(g_state.race.stage_finished && !g_state.race.catchup_active && g_state.race.winner == 0,
+              "BUG-2211 solo winner: reloading with trailing player absent finishes without 300 s stall");
+    }
+    // 6b. Winner P1 is absent on reload, trailing P0 loads first, then P1 joins -> resumes with 1 s remaining (never 300 s)!
+    {
+        init_civ_store("game1/civ_p1win.spo", 8);
+        g_clock_now = 100.0;
+        PlayerProgress p1{};
+        p1.player_id = 1;
+        p1.present = true;
+        p1.primary = 5.0f;
+        p1.extra = 5.0f;
+        set_player_progress(1, p1);
+        CHECK(report_stage_complete(1) == 1 && std::fabs(g_state.race.catchup_remaining_secs - 20.0) < 1e-6,
+              "BUG-2211 absent winner: P1 starts 20 s Civ wrap-up");
+        g_clock_now = 119.0;
+        CHECK(!g_state.race.tick(g_clock_now), "BUG-2211 absent winner: 1 s left at t=119");
+        disk_save(store::g_mem, 119);
+        const std::string p1_saved = store::g_mem.text();
+
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_clock_now = 200.0;
+        g_sess.roster = {{0, "Host"}}; // P1 absent on initial reload
+        CHECK(store::g_mem.parse(p1_saved, "game1/civ_p1win.spo") == pstore::Parsed::Ok,
+              "BUG-2211 absent winner: parse save");
+        store::g_serial = 9;
+        disk_load_if_opened();
+        CHECK(!g_state.race.catchup_active && !g_state.race.stage_finished && g_state.race.winner == 255,
+              "BUG-2211 absent winner: race stays open while P1 is absent");
+        g_clock_now = 210.0;
+        g_sess.roster.push_back({1, "Guest"});
+        on_player_join(1);
+        CHECK(g_state.race.catchup_active && g_state.race.winner == 1 &&
+                  std::fabs(g_state.race.catchup_remaining_secs - 1.0) < 0.15,
+              "BUG-2211 absent winner: when P1 rejoins, catch-up resumes with ~1 s remaining, never 300 s");
+        CHECK(g_state.race.tick(211.1) && g_state.race.stage_finished,
+              "BUG-2211 absent winner: resumed catch-up expires cleanly");
+    }
+}
+
+static void test_bug2197_chronicle_tiebreak_replication()
+{
+    printf("rivals: BUG-2197 authoritative Chronicle tie-break replication across >32 eviction, Continue, slot reuse, v1\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto roundtrip_snapshot = [&](const State& src, State& dst) {
+        auto sn = ::wire::rivals::Snapshot::from_state(src, g_clock_now);
+        net::Writer w;
+        sn.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        ::wire::rivals::Snapshot dec;
+        CHECK(dec.read(r) && r.left() == 0, "BUG-2197: Snapshot wire round-trip succeeds");
+        dec.apply_to(dst, g_clock_now);
+    };
+
+    // 1. Regression: 260 vs 260 after earlier stage win evicted past 32 rows -> Host, Guest, and promoted Guest all pick P0!
+    reset_harness();
+    g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+    g_state.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win"); // 100, 1 win
+    g_state.chronicle.add_points(1, Stage::Cell, kPtsSecond, "2nd place");   // 60
+    g_state.chronicle.add_points(1, Stage::Creature, ::rivals::kPtsWarWon, "war won"); // 100, 0 wins
+    {
+        State guest_before;
+        roundtrip_snapshot(g_state, guest_before);
+        CHECK(g_state.chronicle.leader() == 0 && guest_before.chronicle.leader() == 0,
+              "BUG-2197 control (3 rows): host and guest agree on P0 at 100:100");
+    }
+    // Check boundary row counts 31, 32, and 33 (eviction happens at 33rd row)
+    for (int i = 0; i < 16; i++) {
+        g_state.chronicle.add_points(0, Stage::Space, ::rivals::kPtsSpaceColony, "colony");
+        g_state.chronicle.add_points(1, Stage::Space, ::rivals::kPtsSpaceColony, "colony");
+        const int total_rows = 3 + (i + 1) * 2;
+        if (total_rows == 31 || total_rows == 33 || total_rows == 35) {
+            State g_cur;
+            roundtrip_snapshot(g_state, g_cur);
+            CHECK(g_state.chronicle.leader() == 0 && g_cur.chronicle.leader() == 0 &&
+                      g_cur.chronicle.stage_wins[0] == 1 && g_cur.chronicle.stage_wins[1] == 0,
+                  "BUG-2197: host and guest agree across 31/33/35 row eviction boundaries");
+        }
+    }
+    // Also test exact 31, 32, 33 row boundary step-by-step on a clean Chronicle
+    {
+        State host_b;
+        host_b.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");
+        host_b.chronicle.add_points(1, Stage::Cell, kPtsStageWin, "bonus");
+        for (int row = 3; row <= 34; row++) {
+            host_b.chronicle.add_points(2, Stage::Space, 1, "minor");
+            if (row == 31 || row == 32 || row == 33) {
+                State guest_b;
+                roundtrip_snapshot(host_b, guest_b);
+                CHECK(host_b.chronicle.leader() == 0 && guest_b.chronicle.leader() == 0 &&
+                          guest_b.chronicle.stage_wins[0] == 1,
+                      "BUG-2197 boundary: 31, 32, and 33 total rows keep guest leader == 0");
+            }
+        }
+    }
+    // Guest Continue handoff at 260:260 after eviction -> promoted Guest as Host still picks original Host (now slot 1)!
+    CHECK(g_state.chronicle.totals[0] == 260 && g_state.chronicle.totals[1] == 260,
+          "BUG-2197: both players at 260 points");
+    State guest_after;
+    roundtrip_snapshot(g_state, guest_after);
+    CHECK(guest_after.chronicle.leader() == 0 && guest_after.chronicle.stage_wins[0] == 1,
+          "BUG-2197: guest picks P0 at 260:260 after decisive win evicted");
+
+    g_is_host = false;
+    store::g_key_of_enabled = false;
+    g_state = guest_after;
+    auto handoff_blob = export_handoff_blob();
+    PersistedWorld decoded_handoff;
+    CHECK(decoded_handoff.decode(handoff_blob), "BUG-2197: guest Continue handoff decodes");
+    CHECK(decoded_handoff.stage_wins_by_key.count(PersistedWorld::handoff_name_key("Host")) == 1 &&
+              decoded_handoff.stage_wins_by_key.at(PersistedWorld::handoff_name_key("Host")) == 1,
+          "BUG-2197: guest Continue handoff preserves evicted stage_wins for Host");
+
+    // Promoted Guest becomes slot 0 ("Guest"), original Host joins as slot 1 ("Host")
+    reset_harness();
+    g_sess.roster = {{0, "Guest"}, {1, "Host"}};
+    store::g_mem.reset("game2/continued.spo");
+    store::g_serial = 2;
+    apply_handoff_to_open_store(&store::g_mem, decoded_handoff, "Continue");
+    CHECK(g_state.chronicle.totals[0] == 260 && g_state.chronicle.totals[1] == 260 &&
+              g_state.chronicle.stage_wins[1] == 1 && g_state.chronicle.stage_wins[0] == 0 &&
+              g_state.chronicle.leader() == 1,
+          "BUG-2197: promoted Guest as Host still picks original Host (slot 1) at 260:260");
+
+    // 2. Regression: Galaxy Core finisher tie-break survives >32-row eviction across wire and Continue!
+    {
+        State host_c;
+        host_c.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");
+        host_c.chronicle.add_points(0, Stage::Tribe, 50, "bonus");
+        host_c.chronicle.add_points(1, Stage::Space, ::rivals::kPtsGalaxyCore, "Galaxy Core");
+        for (int i = 0; i < 35; i++)
+            host_c.chronicle.add_points(2, Stage::Space, 1, "filler");
+        State guest_c;
+        roundtrip_snapshot(host_c, guest_c);
+        CHECK(host_c.chronicle.leader() == 1 && guest_c.chronicle.leader() == 1 &&
+                  guest_c.chronicle.core_finisher[1] && !guest_c.chronicle.core_finisher[0] &&
+                  guest_c.chronicle.stage_wins[0] == 1,
+              "BUG-2197 core: evicted Galaxy Core finisher replicated to guest");
+    }
+
+    // 3. Regression: Explicit zeros clear stale guest tie-break counters on slot leave & reuse!
+    {
+        State host_r, guest_r;
+        host_r.chronicle.add_points(1, Stage::Space, ::rivals::kPtsGalaxyCore, "Galaxy Core");
+        host_r.chronicle.add_points(1, Stage::Cell, kPtsStageWin, "stage win");
+        for (int i = 0; i < 35; i++)
+            host_r.chronicle.add_points(2, Stage::Space, 1, "filler");
+        roundtrip_snapshot(host_r, guest_r);
+        CHECK(guest_r.chronicle.core_finisher[1] && guest_r.chronicle.stage_wins[1] == 1,
+              "BUG-2197 reuse: guest has slot 1 tie-break before departure");
+
+        // Slot 1 departs and a newcomer joins slot 1 earning 100 plain points tied with P0
+        host_r.clear_player_slot(1);
+        host_r.chronicle.add_points(0, Stage::Civ, 100, "allies");
+        host_r.chronicle.add_points(1, Stage::Civ, 100, "allies");
+        roundtrip_snapshot(host_r, guest_r);
+        CHECK(!guest_r.chronicle.core_finisher[1] && guest_r.chronicle.stage_wins[1] == 0 &&
+                  guest_r.chronicle.leader() == 255,
+              "BUG-2197 reuse: explicit zeros clear departed slot tie-breaks on guest so newcomer cannot steal tie");
+    }
+
+    // 4. Control: Legacy v1 host (no trailer) decodes cleanly, clears stale tie-breaks, and uses v1 history fallback.
+    {
+        State host_v1;
+        host_v1.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");
+        host_v1.chronicle.add_points(1, Stage::Cell, 100, "bonus");
+        auto sn_full = ::wire::rivals::Snapshot::from_state(host_v1, g_clock_now);
+        auto sn_v1_only = sn_full;
+        sn_v1_only.has_chronicle_tiebreak = false;
+        sn_v1_only.has_pending_payout_stage = false;
+        net::Writer w_full, w_v1;
+        sn_full.write(w_full);
+        sn_v1_only.write(w_v1);
+        CHECK(w_full.data[0] == ::wire::rivals::kWireVersion && w_v1.data.size() < w_full.data.size() &&
+                  std::memcmp(w_full.data.data(), w_v1.data.data(), w_v1.data.size()) == 0,
+              "BUG-2197 v1: wire version remains 1 and v1 prefix is byte-identical for 0.8.15 readers");
+
+        // Decode true trailer-free v1 wire payload on a guest that had stale counters on slot 1
+        net::Reader rv1(w_v1.data.data(), w_v1.data.size());
+        ::wire::rivals::Snapshot dec_v1;
+        CHECK(dec_v1.read(rv1) && rv1.left() == 0 && !dec_v1.has_chronicle_tiebreak,
+              "BUG-2197 v1: legacy v1 snapshot without trailer decodes cleanly");
+        State guest_v1;
+        guest_v1.chronicle.stage_wins[1] = 5;
+        guest_v1.chronicle.core_finisher[1] = true;
+        dec_v1.apply_to(guest_v1, g_clock_now);
+        CHECK(guest_v1.chronicle.leader() == 0 && !guest_v1.chronicle.core_finisher[1] &&
+                  guest_v1.chronicle.stage_wins[1] == 0 && guest_v1.chronicle.stage_wins[0] == 1,
+              "BUG-2197 v1: legacy snapshot clears stale slot 1 counters and rebuilds tie-break from v1 history");
+
+        // Malformed trailer rejection (bad magic, ext_ver=0, ext_flags=0, invalid core_mask bit, extra byte)
+        const size_t t_off = w_v1.data.size();
+        auto bad_magic = w_full.data;
+        bad_magic[t_off] ^= 0xFFu;
+        {
+            net::Reader rb(bad_magic.data(), bad_magic.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2197: bad trailer magic rejected");
+        }
+        auto bad_ver = w_full.data;
+        bad_ver[t_off + 2] = 0;
+        {
+            net::Reader rb(bad_ver.data(), bad_ver.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2197: trailer ext_ver=0 rejected");
+        }
+        auto bad_flags = w_full.data;
+        bad_flags[t_off + 3] = 0;
+        {
+            net::Reader rb(bad_flags.data(), bad_flags.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2197: trailer ext_flags=0 rejected");
+        }
+        auto bad_core = w_full.data;
+        bad_core[t_off + 4 + 8] = 0x10u;
+        {
+            net::Reader rb(bad_core.data(), bad_core.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2197: trailer core_mask high bit rejected");
+        }
+        auto extra_garbage = w_full.data;
+        extra_garbage.push_back(0xAAu);
+        {
+            net::Reader rb(extra_garbage.data(), extra_garbage.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2197: trailer trailing garbage rejected");
+        }
+    }
+
+    // 5. Control: Per-recipient visibility preserved alongside tie-break trailer!
+    {
+        State host_vis;
+        host_vis.config.apply_preset(Preset::AllRivals);
+        host_vis.race.reset(Stage::Civ);
+        host_vis.race.players[0].present = host_vis.race.players[1].present = host_vis.race.players[2].present = true;
+        host_vis.race.players[0].secondary = 9500.0f;
+        host_vis.race.players[1].secondary = 4200.0f;
+        host_vis.rel.set(0, 2, Relation::Ally); // P2 allied with P0; P1 neutral to P0
+        host_vis.inf.earn(0, 100);
+        CHECK(host_vis.inf.spend_protect(0, 0xCAFEu, 100.0).empty(), "BUG-2197 vis: P0 protects NPC");
+        host_vis.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");
+        host_vis.chronicle.add_points(1, Stage::Cell, 100, "bonus");
+        for (int i = 0; i < 34; i++)
+            host_vis.chronicle.add_points(2, Stage::Space, 1, "minor");
+
+        auto base_sn = ::wire::rivals::Snapshot::from_state(host_vis, 110.0);
+        auto p1_sn = base_sn; // non-ally
+        sanitize_snapshot_for_peer(host_vis, p1_sn, 1, true);
+        auto p2_sn = base_sn; // ally of P0
+        sanitize_snapshot_for_peer(host_vis, p2_sn, 2, true);
+
+        State g1, g2;
+        {
+            net::Writer w1, w2;
+            p1_sn.write(w1);
+            p2_sn.write(w2);
+            net::Reader r1(w1.data.data(), w1.data.size()), r2(w2.data.data(), w2.data.size());
+            ::wire::rivals::Snapshot d1, d2;
+            CHECK(d1.read(r1) && r1.left() == 0 && d2.read(r2) && r2.left() == 0,
+                  "BUG-2197 vis: per-peer snapshots decode");
+            d1.apply_to(g1, 110.0);
+            d2.apply_to(g2, 110.0);
+        }
+        CHECK(g1.race.players[0].secondary == 0.0f && g1.inf.protections[0].remaining_secs == 10.0,
+              "BUG-2197 vis: non-ally P1 still has P0 economy and protection timer masked");
+        CHECK(std::fabs(g2.race.players[0].secondary - 9500.0f) < 1e-3f &&
+                  std::fabs(g2.inf.protections[0].remaining_secs - 590.0) < 0.2,
+              "BUG-2197 vis: ally P2 still receives P0 economy and protection timer");
+        CHECK(g1.chronicle.leader() == 0 && g2.chronicle.leader() == 0 &&
+                  g1.chronicle.stage_wins[0] == 1 && g2.chronicle.stage_wins[0] == 1,
+              "BUG-2197 vis: both non-ally and ally receive authoritative evicted tie-break");
+    }
+}
+
+static void test_bug2198_guest_continue_draft_payout_source_stage()
+{
+    printf("rivals: BUG-2198 pending draft payout source stage survives snapshots, Continue, save/rejoin, and zero reset\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto roundtrip_snapshot = [&](const State& src, State& dst) {
+        auto sn = ::wire::rivals::Snapshot::from_state(src, g_clock_now);
+        net::Writer w;
+        sn.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        ::wire::rivals::Snapshot dec;
+        CHECK(dec.read(r) && r.left() == 0, "BUG-2198: Snapshot wire round-trip succeeds");
+        dec.apply_to(dst, g_clock_now);
+    };
+
+    // 1. Regression: Tribe draft choice for guest P1 -> Snapshot -> Guest Continue as Host (slot 0) ->
+    // wrong Creature claim pays 0, correct Tribe claim pays 100 ONCE, never repeats across save/reload/rejoin.
+    reset_harness();
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    g_sess.roster = {{0, "HostA"}, {1, "GuestB"}};
+    g_state.race.reset(Stage::Tribe);
+    g_state.race.players[0].present = g_state.race.players[1].present = true;
+    {
+        const uint8_t ranks[kMaxPlayers] = {2, 1, 0, 0};
+        const bool present[kMaxPlayers] = {true, true, false, false};
+        CHECK(g_state.draft.start(Stage::Tribe, 1, {{1, 1, "Staff"}}, 1, ranks, present, g_clock_now),
+              "BUG-2198: Tribe draft starts with GuestB as winner");
+        CHECK(g_state.draft.pick(0, 1).empty(), "BUG-2198: HostA picks item, paying GuestB 100");
+        CHECK(g_state.draft.pending_payout[1] == 100 && g_state.draft.pending_payout_stage[1] == Stage::Tribe,
+              "BUG-2198: host holds 100 Tribe-sourced pending payout for P1");
+    }
+
+    // Replicate to GuestB over wire
+    State guest_state;
+    roundtrip_snapshot(g_state, guest_state);
+    CHECK(guest_state.draft.pending_payout[1] == 100 && guest_state.draft.pending_payout_stage[1] == Stage::Tribe,
+          "BUG-2198: guest snapshot preserves originating Stage::Tribe for P1 pending payout");
+
+    // GuestB exports Continue handoff blob
+    g_is_host = false;
+    store::g_key_of_enabled = false;
+    g_state = guest_state;
+    auto handoff_blob = export_handoff_blob();
+    PersistedWorld handed;
+    CHECK(handed.decode(handoff_blob), "BUG-2198: guest Continue handoff blob decodes");
+    const std::string key_b = PersistedWorld::handoff_name_key("GuestB");
+    CHECK(handed.payout_by_key.count(key_b) == 1 && handed.payout_by_key.at(key_b).amount == 100 &&
+              handed.payout_by_key.at(key_b).stage == Stage::Tribe,
+          "BUG-2198: Continue handoff encodes Stage::Tribe (not Stage::None) for GuestB");
+
+    // GuestB continues as Host (slot 0), HostA joins as slot 1
+    reset_harness();
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    g_sess.roster = {{0, "GuestB"}, {1, "HostA"}};
+    store::g_mem.reset("game2/continued_tribe.spo");
+    store::g_serial = 2;
+    apply_handoff_to_open_store(&store::g_mem, handed, "Continue");
+    CHECK(g_state.draft.pending_payout[0] == 100 && g_state.draft.pending_payout_stage[0] == Stage::Tribe,
+          "BUG-2198: promoted GuestB restores 100 pending payout with originating Stage::Tribe");
+
+    // Save and reload BEFORE claim: source stage MUST survive save/reload too!
+    disk_save(store::g_mem, 200);
+    const std::string saved_before_claim = store::g_mem.text();
+    reset_harness();
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    g_sess.roster = {{0, "GuestB"}, {1, "HostA"}};
+    CHECK(store::g_mem.parse(saved_before_claim, "game2/continued_tribe.spo") == pstore::Parsed::Ok,
+          "BUG-2198: saved continued campaign parses");
+    store::g_serial = 3;
+    disk_load_if_opened();
+
+    // Wrong-stage claims (Creature, Cell, Civ) MUST pay 0 and leave the Tribe payout intact!
+    CHECK(take_pending_draft_payout_for(Stage::Creature, 0) == 0,
+          "BUG-2198: wrong Creature claim pays 0 after guest Continue");
+    CHECK(take_pending_draft_payout_for(Stage::Cell, 0) == 0 && take_pending_draft_payout_for(Stage::Civ, 0) == 0,
+          "BUG-2198: other mismatched stages pay 0");
+    CHECK(g_state.draft.pending_payout[0] == 100 && g_state.draft.pending_payout_stage[0] == Stage::Tribe,
+          "BUG-2198: mismatched claims leave 100 Tribe payout untouched");
+
+    // Correct Tribe claim pays 100 ONCE and clears source stage to None
+    CHECK(take_pending_draft_payout_for(Stage::Tribe, 0) == 100,
+          "BUG-2198: matching Tribe claim pays 100 once");
+    CHECK(g_state.draft.pending_payout[0] == 0 && g_state.draft.pending_payout_stage[0] == Stage::None,
+          "BUG-2198: claim resets balance to 0 and source stage to None");
+    CHECK(take_pending_draft_payout_for(Stage::Tribe, 0) == 0,
+          "BUG-2198: second Tribe claim pays 0 (no repeated payout)");
+
+    // Save and reload AFTER claim -> still 0!
+    disk_save(store::g_mem, 210);
+    const std::string saved_after_claim = store::g_mem.text();
+    reset_harness();
+    g_mode = modes::kCiv;
+    g_cur_stage = Stage::Civ;
+    g_sess.roster = {{0, "GuestB"}, {1, "HostA"}};
+    CHECK(store::g_mem.parse(saved_after_claim, "game2/continued_tribe.spo") == pstore::Parsed::Ok,
+          "BUG-2198: post-claim save parses");
+    store::g_serial = 4;
+    disk_load_if_opened();
+    CHECK(take_pending_draft_payout_for(Stage::Tribe, 0) == 0 && g_state.draft.pending_payout[0] == 0 &&
+              g_state.draft.pending_payout_stage[0] == Stage::None,
+          "BUG-2198: reload after claim never replays payout");
+
+    // 2. Regression: Clearing to zero balance over Snapshot resets obsolete source stage on guest!
+    {
+        State host_z, guest_z;
+        const uint8_t ranks[kMaxPlayers] = {2, 1, 0, 0};
+        const bool present[kMaxPlayers] = {true, true, false, false};
+        CHECK(host_z.draft.start(Stage::Tribe, 1, {{1, 1, "Staff"}}, 1, ranks, present, 100.0),
+              "BUG-2198 zero: draft starts");
+        CHECK(host_z.draft.pick(0, 1).empty(), "BUG-2198 zero: pick credits P1");
+        roundtrip_snapshot(host_z, guest_z);
+        CHECK(guest_z.draft.pending_payout[1] == 100 && guest_z.draft.pending_payout_stage[1] == Stage::Tribe,
+              "BUG-2198 zero: guest receives Tribe source stage");
+
+        // Host consumes P1's payout -> balance becomes 0 -> next snapshot clears guest's obsolete source stage!
+        CHECK(host_z.draft.take_pending_payout_for(Stage::Tribe, 1) == 100, "BUG-2198 zero: host claims");
+        roundtrip_snapshot(host_z, guest_z);
+        CHECK(guest_z.draft.pending_payout[1] == 0 && guest_z.draft.pending_payout_stage[1] == Stage::None,
+              "BUG-2198 zero: zero balance snapshot clears obsolete source stage on guest");
+    }
+
+    // 3. Control: Guest leave and rejoin preserves source stage before claim and never repeats payout after claim.
+    {
+        reset_harness();
+        g_mode = modes::kTribe;
+        g_cur_stage = Stage::Tribe;
+        g_sess.roster = {{0, "HostA"}, {1, "GuestB"}};
+        g_state.race.reset(Stage::Tribe);
+        g_state.race.players[0].present = g_state.race.players[1].present = true;
+        const uint8_t ranks[kMaxPlayers] = {2, 1, 0, 0};
+        const bool present[kMaxPlayers] = {true, true, false, false};
+        CHECK(g_state.draft.start(Stage::Tribe, 1, {{1, 1, "Staff"}}, 1, ranks, present, 100.0),
+              "BUG-2198 rejoin: draft starts");
+        CHECK(g_state.draft.pick(0, 1).empty(), "BUG-2198 rejoin: pick credits P1");
+        host_broadcast(true);
+        // GuestB leaves and rejoins
+        g_sess.roster.pop_back();
+        on_player_leave(1);
+        CHECK(g_state.draft.pending_payout[1] == 0 && g_state.draft.pending_payout_stage[1] == Stage::None,
+              "BUG-2198 rejoin: leave clears live slot 1");
+        g_sess.roster.push_back({1, "GuestB"});
+        on_player_join(1);
+        CHECK(g_state.draft.pending_payout[1] == 100 && g_state.draft.pending_payout_stage[1] == Stage::Tribe,
+              "BUG-2198 rejoin: rejoin restores 100 Tribe payout");
+        CHECK(take_pending_draft_payout_for(Stage::Creature, 1) == 0,
+              "BUG-2198 rejoin: Creature claim pays 0");
+        CHECK(take_pending_draft_payout_for(Stage::Tribe, 1) == 100,
+              "BUG-2198 rejoin: Tribe claim pays 100 once");
+        // Leave and rejoin AGAIN after claim -> must remain 0!
+        g_sess.roster.pop_back();
+        on_player_leave(1);
+        g_sess.roster.push_back({1, "GuestB"});
+        on_player_join(1);
+        CHECK(g_state.draft.pending_payout[1] == 0 && take_pending_draft_payout_for(Stage::Tribe, 1) == 0,
+              "BUG-2198 rejoin: second rejoin after claim pays 0");
+    }
+
+    // 4. Control: Legacy v1 / 0.8.15 host without payout-stage trailer keeps legacy Stage::None explicit and clears stale stage.
+    {
+        State host_l;
+        const uint8_t ranks[kMaxPlayers] = {2, 1, 0, 0};
+        const bool present[kMaxPlayers] = {true, true, false, false};
+        CHECK(host_l.draft.start(Stage::Tribe, 1, {{1, 1, "Staff"}}, 1, ranks, present, 100.0),
+              "BUG-2198 legacy: draft starts");
+        CHECK(host_l.draft.pick(0, 1).empty(), "BUG-2198 legacy: pick credits P1");
+        auto sn_full = ::wire::rivals::Snapshot::from_state(host_l, 100.0);
+        auto sn_v1 = sn_full;
+        sn_v1.has_chronicle_tiebreak = false;
+        sn_v1.has_pending_payout_stage = false;
+        net::Writer w_full, w_v1;
+        sn_full.write(w_full);
+        sn_v1.write(w_v1);
+        // Existing v1 prefix stays byte-identical for 0.8.15 readers
+        CHECK(w_full.data[0] == ::wire::rivals::kWireVersion && w_v1.data.size() < w_full.data.size() &&
+                  std::memcmp(w_full.data.data(), w_v1.data.data(), w_v1.data.size()) == 0,
+              "BUG-2198 legacy: v1 prefix byte-identical for 0.8.15 readers");
+
+        // New guest decoding a legacy v1 snapshot explicitly clears stale source stages to Stage::None
+        net::Reader rv1(w_v1.data.data(), w_v1.data.size());
+        ::wire::rivals::Snapshot dec_v1;
+        CHECK(dec_v1.read(rv1) && rv1.left() == 0 && !dec_v1.has_pending_payout_stage,
+              "BUG-2198 legacy: legacy v1 packet decodes cleanly without payout-stage extension");
+        State guest_l;
+        guest_l.draft.pending_payout_stage[1] = Stage::Cell; // stale stage from prior session
+        dec_v1.apply_to(guest_l, 100.0);
+        CHECK(guest_l.draft.pending_payout[1] == 100 && guest_l.draft.pending_payout_stage[1] == Stage::None,
+              "BUG-2198 legacy: legacy v1 snapshot clears stale source stage to explicit Stage::None");
+
+        // Malformed stage byte (5) in payout-stage trailer is rejected
+        auto bad_st = w_full.data;
+        bad_st.back() = 5u;
+        {
+            net::Reader rb(bad_st.data(), bad_st.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2198: invalid pending_payout_stage byte rejected");
+        }
+        // Snapshot carrying stale stage on a zero-balance slot still clears guest source stage to Stage::None
+        ::wire::rivals::Snapshot zero_stale = sn_full;
+        zero_stale.pending_payout[1] = 0;
+        zero_stale.pending_payout_stage[1] = (uint8_t)Stage::Tribe;
+        State guest_zs;
+        guest_zs.draft.pending_payout[1] = 100;
+        guest_zs.draft.pending_payout_stage[1] = Stage::Tribe;
+        zero_stale.apply_to(guest_zs, 100.0);
+        CHECK(guest_zs.draft.pending_payout[1] == 0 && guest_zs.draft.pending_payout_stage[1] == Stage::None,
+              "BUG-2198: zero payout always resets source stage to Stage::None");
+    }
+}
+
 int main()
 {
     test_handoff_names_and_unconfirmed_legacy_history();
@@ -2479,6 +3503,11 @@ int main()
     test_legacy_space_rivals_reload_resume();
     test_bug2186_campaign_switch_influence_and_draft();
     test_bug2190_campaign_switch_relations_and_breakup();
+    test_bug2187_npc_protection_unrelated_joins();
+    test_bug2193_race_departure_order_rank1();
+    test_bug2211_civ_majority_reload_catchup();
+    test_bug2197_chronicle_tiebreak_replication();
+    test_bug2198_guest_continue_draft_payout_source_stage();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
