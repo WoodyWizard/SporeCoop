@@ -2148,11 +2148,12 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2174](BUG-2174-lab-reports-success-when-a-worker-exits-with-tes.md) | open | test | Tools | 2026-12-29 |  | Lab reports success when a worker exits with tests left unreported |
 | [BUG-2175](BUG-2175-lab-accepts-an-empty-lane-set-and-negative-count.md) | open | tooling | Tools | 2026-12-29 |  | Lab accepts an empty lane set and negative counts can exceed the configured cap |
 | [BUG-2176](BUG-2176-automatic-lab-lane-selection-can-include-the-own.md) | open | tooling | Tools | 2026-12-29 |  | Automatic lab lane selection can include the owner-reserved lane with valid options |
-| [BUG-2179](BUG-2179-setup-ignores-the-requested-offline-version-when.md) | open | bug | Tools | 2026-12-29 |  | Setup ignores the requested offline version when a newer local pack is present |
-| [BUG-2180](BUG-2180-setup-loses-an-explicit-version-choice-while-wai.md) | open | bug | Tools | 2026-12-29 |  | Setup loses an explicit version choice while waiting for the release list |
-| [BUG-2183](BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) | open | bug | Tools | 2026-12-29 |  | The downgrade confirmation can retry a different release after the setup list refreshes |
-| [BUG-2184](BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) | open | bug | Tools | 2026-12-29 |  | An unavailable latest redirect lets setup promote a preview from the fallback feed |
 | [BUG-2177](BUG-2177-space-armada-drops-a-delegated-wave-when-start-a.md) | open | bug | Space | 2026-12-29 |  | Space Armada drops a delegated wave when START and the matching state arrive before the game callback |
 | [BUG-2178](BUG-2178-an-elected-guest-run-leader-cannot-send-scenario.md) | open | desync | Adventure | 2026-12-29 |  | An elected guest Run Leader cannot send scenario NPC effects, sneak or sprint changes |
+| [BUG-2179](BUG-2179-setup-ignores-the-requested-offline-version-when.md) | open | bug | Tools | 2026-12-29 |  | Setup ignores the requested offline version when a newer local pack is present |
+| [BUG-2180](BUG-2180-setup-loses-an-explicit-version-choice-while-wai.md) | open | bug | Tools | 2026-12-29 |  | Setup loses an explicit version choice while waiting for the release list |
 | [BUG-2181](BUG-2181-a-guest-cell-card-from-a-previous-planet-blocks.md) | open | bug | Cell, Creature | 2026-12-29 |  | A guest Cell card from a previous planet blocks reporting or picking it in a new campaign |
 | [BUG-2182](BUG-2182-space-armada-carries-ship-progress-and-delegated.md) | open | bug | Space | 2026-12-29 |  | Space Armada carries ship progress and delegated leadership into the next contract |
+| [BUG-2183](BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) | open | bug | Tools | 2026-12-29 |  | The downgrade confirmation can retry a different release after the setup list refreshes |
+| [BUG-2184](BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) | open | bug | Tools | 2026-12-29 |  | An unavailable latest redirect lets setup promote a preview from the fallback feed |
+| [BUG-2192](BUG-2192-turning-borderless-off-cannot-restore-the-window.md) | open | bug | Tools | 2026-12-29 |  | Turning borderless off cannot restore the window after a failed placement snapshot |

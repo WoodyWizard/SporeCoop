@@ -661,3 +661,10 @@ See [BUG-2181](tickets/BUG-2181-a-guest-cell-card-from-a-previous-planet-blocks.
 Finish a local raid or cancel a delegated one. Start another Armada and have a third crew member
 accept before the first wave. The host can reject the request or keep the old guest leader and
 skip delegation. See [BUG-2182](tickets/BUG-2182-space-armada-carries-ship-progress-and-delegated.md) for controls.
+
+## Turning borderless off cannot restore the window after a failed placement snapshot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2192"></a>
+
+Fail the initial placement capture while applying borderless, then switch it off with working calls. The flag
+clears but window position and borders do not recover.
+See [BUG-2192](tickets/BUG-2192-turning-borderless-off-cannot-restore-the-window.md) for evidence and controls.
