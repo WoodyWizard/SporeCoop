@@ -751,7 +751,9 @@ struct StoreHost {
     Parsed parsed = Parsed::Empty;
     uint32_t reads = 0, writes = 0, write_fails = 0, bad_files = 0, saves = 0, opened_by_save = 0;
     uint32_t stale_writes_dropped = 0;
-    double saved_at = -1.0;
+    double saved_at = -1.0; // BUG-2145: last observed verified save time of the open slot (-1: none)
+    std::string saved_world;
+    std::map<std::string, double> saved_at_by_world;
     double unreadable_retry_at = -1.0;
     std::string unreadable_world;
     std::string last_error;
@@ -768,10 +770,48 @@ struct StoreHost {
         return !w.empty() && cur.world == w;
     }
 
+    // BUG-2145: bind observed save timestamps to the full normalized "<slot>/<planet>" identity.
+    void record_slot_save(const std::string& w, double now)
+    {
+        if (w.empty() || now < 0.0)
+            return;
+        if (!saved_at_by_world.count(w) && saved_at_by_world.size() >= 64) {
+            auto oldest = saved_at_by_world.begin();
+            for (auto it = saved_at_by_world.begin(); it != saved_at_by_world.end(); ++it)
+                if (it->second < oldest->second)
+                    oldest = it;
+            saved_at_by_world.erase(oldest);
+        }
+        saved_at_by_world[w] = now;
+        saved_world = w;
+        if (open && cur.world == w)
+            saved_at = now;
+    }
+
+    double saved_at_for(std::string_view slot) const
+    {
+        std::string w = world_of_game_key(slot);
+        if (w.empty())
+            return -1.0;
+        auto it = saved_at_by_world.find(w);
+        return it == saved_at_by_world.end() ? -1.0 : it->second;
+    }
+
+    double since_save(double now) const
+    {
+        if (!open || cur.world.empty())
+            return -1.0;
+        auto it = saved_at_by_world.find(cur.world);
+        if (it == saved_at_by_world.end() || it->second < 0.0)
+            return -1.0;
+        return std::max(0.0, now - it->second);
+    }
+
     void close_world(bool clear_unreadable = true)
     {
         open = false;
         cur.reset("");
+        saved_at = -1.0;
         if (pending.active) {
             pending = {};
             stale_writes_dropped++;
@@ -811,6 +851,7 @@ struct StoreHost {
             unreadable_retry_at = now + 1.0;
             open = false;
             cur.reset("");
+            saved_at = -1.0;
             if (pending.active) {
                 pending = {};
                 stale_writes_dropped++;
@@ -833,6 +874,8 @@ struct StoreHost {
             reads++;
         open = true;
         serial++;
+        auto saved_it = saved_at_by_world.find(w);
+        saved_at = saved_it == saved_at_by_world.end() ? -1.0 : saved_it->second;
         on_opened(w, has, parsed);
         return true;
     }
@@ -894,7 +937,6 @@ struct StoreHost {
                     OnOpenedBySaveFn&& on_opened_by_save, CollectFn&& collect_fn, WriteSyncFn&& write_sync_fn)
     {
         saves++;
-        saved_at = now;
         if (client || in_scenario)
             return false;
         std::string w = world_of_game_key(resolved_slot);
@@ -911,6 +953,7 @@ struct StoreHost {
             opened_by_save++;
             on_opened_by_save();
         }
+        record_slot_save(w, now);
         Store prev_snapshot = cur;
         collect_fn();
         if (!write_sync_fn()) {

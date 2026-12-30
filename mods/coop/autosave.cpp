@@ -1,3 +1,4 @@
+#ifndef AUTOSAVE_TEST_ONLY
 // E2 (BUG-0864): the host's autosave. autosave.h (the clock, unit tested), autosave_glue.h.
 #include "autosave.h"
 #include "autosave_glue.h"
@@ -14,9 +15,11 @@
 #include "store.h"
 #include "tribe.h"
 #include "world.h"
+#endif
 
 namespace autosave {
 
+#ifndef AUTOSAVE_TEST_ONLY
 static const SkHost* H;
 static SkMod* M;
 static net::Session* S;
@@ -26,6 +29,7 @@ static std::function<void(const std::string&)> g_feed;
 static bool g_fix = true;
 COOP_FIX("world.autosave", "BUG-0864", g_fix,
          "world: the host's game saves itself every N minutes (all.autosave) and after milestones while it hosts");
+#endif
 
 static Clock g_clock;
 static std::string g_world;     // the store world the clock runs for
@@ -98,7 +102,8 @@ void tick()
     double now = H->time_seconds();
     if (store::saves() != g_saves_seen) { // any save of the game (ours, the player's, a share's)
         g_saves_seen = store::saves();
-        g_clock.saved(now - std::max(0.0, store::since_save()));
+        if (double age = store::since_save(); age >= 0.0)
+            g_clock.saved(now - age);
     }
     g_clock.interval = g_fix ? interval() : 0;
     std::string w = store::world_name();
@@ -163,7 +168,7 @@ std::string saved_line()
 {
     if (!H || !S || S->role() != net::Role::Host)
         return "";
-    double s = store::since_save();
+    double s = store::world_name().empty() ? -1.0 : store::since_save();
     std::string t;
     if (s < 0)
         t = i18n::tr("not saved yet");
@@ -183,6 +188,7 @@ std::string saved_line()
     return t + i18n::tr(" (autosave on)");
 }
 
+#ifndef AUTOSAVE_TEST_ONLY
 static int command(void*, int argc, const char* const* argv, SkOut* out)
 {
     std::string sub = argc > 1 ? argv[1] : "";
@@ -218,5 +224,6 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess, std::function<void
                    "coop.autosave [interval <s> | milestone [<why>]] - the host's autosave (E2, BUG-0864): status, test seams",
                    command, nullptr, SK_CMD_MAIN_THREAD);
 }
+#endif
 
 } // namespace autosave

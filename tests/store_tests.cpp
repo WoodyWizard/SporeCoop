@@ -183,10 +183,12 @@ static void test_name_fallback()
 
 // Exercise the actual console command with an in-memory session and Rivals save/adopt hooks.
 namespace store {
+static double g_test_now = 1.0;
 struct SkOut {};
 static struct {
     void out_printf(SkOut*, const char*, ...) {}
     void log(int, int, const char*, ...) {}
+    double time_seconds() const { return g_test_now; }
 } host, *H = &host;
 constexpr int M = 0, SK_INFO = 1;
 static struct {
@@ -2645,6 +2647,292 @@ static void test_civ_wallet_save_slot_switch_bug2134()
     }
 }
 
+// Exercise the actual production autosave.cpp + store.cpp save-age queries and StoreHost.
+namespace autosave_test_harness {
+static double g_now = 0.0;
+static bool g_host_role = true;
+static bool g_connected = true;
+static uint32_t g_mode_id = 1;
+static int g_stage_idx = 0;
+static int g_autosave_minutes = 10;
+static bool g_save_game_ok = true;
+static std::string g_save_game_err = "busy";
+static int g_save_game_calls = 0;
+static bool g_defer_outside_frame = false;
+static std::vector<std::pair<void (*)(void*), void*>> g_outside_tasks;
+static std::vector<std::string> g_host_notices;
+static std::vector<std::string> g_peer_notices;
+static const char* g_pause_reason = nullptr;
+static const char* g_crisis_reason = nullptr;
+static bool g_cinematic = false;
+static bool g_save_busy = false;
+static bool g_saved_box = false;
+
+struct HostStub {
+    double time_seconds() const { return g_now; }
+    void log(int, int, const char*, ...) const {}
+    void run_outside_frame(void (*fn)(void*), void* p) const
+    {
+        if (g_defer_outside_frame)
+            g_outside_tasks.push_back({fn, p});
+        else
+            fn(p);
+    }
+};
+static HostStub g_host_stub;
+static const HostStub* H = &g_host_stub;
+static constexpr int M = 0, SK_INFO = 1;
+
+namespace net {
+using ::net::MSG_NOTICE;
+using ::net::Role;
+using ::net::Writer;
+struct Session {
+    Role role() const { return g_host_role ? Role::Host : Role::Client; }
+    bool connected() const { return g_connected; }
+    void broadcast_reliable(uint8_t type, const Writer& w)
+    {
+        if (type == MSG_NOTICE && !w.data.empty()) {
+            size_t len = w.data[0];
+            if (1 + len <= w.data.size())
+                g_peer_notices.emplace_back((const char*)w.data.data() + 1, len);
+        }
+    }
+};
+} // namespace net
+static net::Session g_sess_stub;
+static net::Session* S = &g_sess_stub;
+
+namespace i18n {
+static const char* tr(const char* s) { return s; }
+}
+namespace settings {
+static constexpr int kAutosave = 0;
+static int get(int) { return g_autosave_minutes; }
+static int autosave_minutes(int v) { return v; }
+}
+namespace stage_epoch {
+static int index_of(uint32_t) { return g_stage_idx; }
+}
+namespace game {
+static uint32_t mode_id() { return g_mode_id; }
+}
+namespace tribe {
+static const char* autosave_crisis_reason() { return g_crisis_reason; }
+}
+namespace world {
+static bool cinematic_playing() { return g_cinematic; }
+static bool save_busy() { return g_save_busy; }
+static bool saved_box_up() { return g_saved_box; }
+static const char* share_pause_block_reason() { return g_pause_reason; }
+static bool save_game(std::string& err)
+{
+    g_save_game_calls++;
+    if (!g_save_game_ok) {
+        err = g_save_game_err;
+        return false;
+    }
+    return true;
+}
+} // namespace world
+namespace store {
+static uint32_t saves()
+{
+    ::store::g_test_now = g_now;
+    return ::store::saves();
+}
+static double since_save()
+{
+    ::store::g_test_now = g_now;
+    return ::store::since_save();
+}
+static std::string world_name() { return ::store::world_name(); }
+} // namespace store
+
+namespace autosave {
+using ::autosave::Clock;
+using ::autosave::kConfirm;
+using ::autosave::kMilestoneDelay;
+using ::autosave::kRearm;
+using ::autosave::kRetry;
+static std::function<void(const std::string&)> g_feed = [](const std::string& s) { g_host_notices.push_back(s); };
+static bool g_fix = true;
+} // namespace autosave
+
+#define AUTOSAVE_TEST_ONLY
+#include "autosave.cpp"
+#undef AUTOSAVE_TEST_ONLY
+
+static void reset_all()
+{
+    g_now = 1.0;
+    ::store::g_test_now = 1.0;
+    ::store::g_host = {};
+    ::store::g_test_is_client = false;
+    ::store::g_test_in_scenario = false;
+    ::store::g_fail_disk_read = false;
+    ::store::g_fail_profile_lookup = false;
+    ::store::g_disk_files.clear();
+    g_host_role = true;
+    g_connected = true;
+    g_mode_id = 1;
+    g_stage_idx = 0;
+    g_autosave_minutes = 10;
+    g_save_game_ok = true;
+    g_save_game_err = "busy";
+    g_save_game_calls = 0;
+    g_defer_outside_frame = false;
+    g_outside_tasks.clear();
+    g_host_notices.clear();
+    g_peer_notices.clear();
+    g_pause_reason = nullptr;
+    g_crisis_reason = nullptr;
+    g_cinematic = false;
+    g_save_busy = false;
+    g_saved_box = false;
+    autosave::g_fix = true;
+    autosave::g_clock = {};
+    autosave::g_world.clear();
+    autosave::g_stage = -1;
+    autosave::g_saves_seen = 0;
+    autosave::g_test_interval = 0.0;
+    autosave::g_task = false;
+    autosave::g_last_why.clear();
+    autosave::g_by_why[0] = autosave::g_by_why[1] = autosave::g_by_why[2] = 0;
+    autosave::g_crisis_defer_until = 0.0;
+    autosave::g_crisis_reason.clear();
+}
+
+static void tick_world(std::string_view slot, std::string_view planet = "planet.spo")
+{
+    ::store::g_test_now = g_now;
+    auto noop = [](auto&&...) {};
+    ::store::g_host.tick(slot, planet, ::store::g_test_is_client, ::store::g_test_in_scenario, g_now, true,
+                         ::store::read_world_cb, noop, noop, noop, noop);
+    autosave::tick();
+}
+
+static bool save_world(std::string_view slot, std::string_view planet = "planet.spo", bool client = false,
+                       bool scenario = false)
+{
+    ::store::g_test_now = g_now;
+    auto noop = [](auto&&...) {};
+    bool ok = ::store::g_host.after_save(slot, planet, client, scenario, g_now, true, ::store::read_world_cb, noop,
+                                         noop, noop, noop, []() {}, []() {}, []() { return true; });
+    autosave::tick();
+    return ok;
+}
+} // namespace autosave_test_harness
+
+// BUG-2145: F9 displayed save age must bind to the full resolved slot, hide unverified times,
+// preserve same-slot reopen, and associate the first named save correctly.
+static void test_f9_save_time_slot_binding_bug2145()
+{
+    printf("f9 save age slot binding (BUG-2145)\n");
+    namespace ah = autosave_test_harness;
+
+    // 1. Save A at 2 s, close A at 4 s, open B (same planet name, different slot) at 6 s ->
+    //    F9 must NOT show A's timestamp while closed or in B.
+    ah::reset_all();
+    ah::g_now = 1.0;
+    ah::tick_world("game1/planet.spo");
+    CHECK(ah::store::since_save() < 0.0);
+    CHECK(ah::autosave::saved_line() == "not saved yet (autosave on)");
+
+    ah::g_now = 2.0;
+    CHECK(ah::save_world("game1/planet.spo"));
+    CHECK(ah::store::since_save() == 0.0);
+    CHECK(ah::autosave::saved_line() == "saved just now (autosave on)");
+
+    ah::g_now = 4.0;
+    ::store::g_host.close_world();
+    ah::autosave::tick();
+    CHECK(ah::store::since_save() < 0.0);
+    CHECK(ah::autosave::saved_line() == "not saved yet");
+
+    ah::g_now = 6.0;
+    ah::tick_world("game2/planet.spo");
+    CHECK(ah::store::world_name() == "game2/planet.spo");
+    CHECK(ah::store::since_save() < 0.0);
+    CHECK(ah::autosave::saved_line() == "not saved yet (autosave on)");
+
+    // 2. Direct slot switch (raw Windows paths, same planet name) without closing first -> no leak.
+    ah::g_now = 7.0;
+    CHECK(ah::save_world("C:\\Spore\\Games\\Game2\\Planet.spo"));
+    CHECK(ah::autosave::saved_line() == "saved just now (autosave on)");
+    ah::g_now = 8.0;
+    ah::tick_world("C:\\Spore\\Games\\Game3\\Planet.spo");
+    CHECK(ah::store::world_name() == "game3/planet.spo");
+    CHECK(ah::store::since_save() < 0.0);
+    CHECK(ah::autosave::saved_line() == "not saved yet (autosave on)");
+
+    // 3. Adjacent control: same-slot reopen retains A's legitimate timestamp (both via menu and via B).
+    ah::g_now = 70.0;
+    ah::tick_world("game1/planet.spo");
+    CHECK(ah::store::world_name() == "game1/planet.spo");
+    CHECK(ah::store::since_save() == 68.0);
+    CHECK(ah::autosave::saved_line() == "saved 1 min ago (autosave on)");
+
+    // 4. Adjacent control: first named save assigns the first full slot name and retains its timestamp.
+    ah::reset_all();
+    ah::g_now = 1.0;
+    ah::tick_world("", "");
+    CHECK(ah::store::world_name().empty() && ah::store::since_save() < 0.0);
+    CHECK(ah::autosave::saved_line() == "not saved yet");
+
+    ah::g_now = 5.0;
+    CHECK(ah::save_world("C:\\Spore\\Games\\Game4\\FirstPlanet.spo", "FirstPlanet.spo"));
+    CHECK(ah::store::world_name() == "game4/firstplanet.spo");
+    CHECK(ah::store::since_save() == 0.0);
+    CHECK(ah::autosave::saved_line() == "saved just now (autosave on)");
+
+    ah::g_now = 7.5;
+    ah::tick_world("game4/firstplanet.spo", "FirstPlanet.spo");
+    CHECK(ah::store::since_save() == 2.5);
+    CHECK(ah::autosave::saved_line() == "saved just now (autosave on)");
+
+    // 5. Unverified saves (unresolved slot, client, scenario, unreadable) never leak or fabricate save age.
+    ah::reset_all();
+    ah::g_now = 1.0;
+    ah::tick_world("game2/planet.spo");
+    CHECK(ah::store::since_save() < 0.0);
+    ah::g_now = 3.0;
+    CHECK(!ah::save_world("", "snapshot.spo"));
+    CHECK(!ah::save_world("planet.spo", "planet.spo"));
+    CHECK(!ah::save_world("game2/planet.spo", "planet.spo", true, false));
+    CHECK(!ah::save_world("game2/planet.spo", "planet.spo", false, true));
+    CHECK(ah::store::since_save() < 0.0);
+    CHECK(ah::autosave::saved_line() == "not saved yet (autosave on)");
+
+    // Scenario mode hides active campaign save age while in GA, and restores real campaign age on return.
+    ah::g_now = 4.0;
+    CHECK(ah::save_world("game2/planet.spo"));
+    CHECK(ah::store::since_save() == 0.0);
+    ::store::g_test_in_scenario = true;
+    ah::g_now = 9.0;
+    CHECK(ah::store::since_save() < 0.0);
+    CHECK(!ah::save_world("game2/planet.spo", "planet.spo", false, true));
+    ::store::g_test_in_scenario = false;
+    ah::g_now = 10.0;
+    CHECK(ah::store::since_save() == 6.0);
+
+    // Unreadable store during after_save keeps save age hidden while closed.
+    ah::reset_all();
+    ::store::g_fail_disk_read = true;
+    ah::g_now = 2.0;
+    CHECK(!ah::save_world("game5/locked.spo", "locked.spo"));
+    CHECK(ah::store::since_save() < 0.0);
+    CHECK(ah::autosave::saved_line() == "not saved yet");
+    ::store::g_fail_disk_read = false;
+
+    // Adjacent control: opening B without any prior save of A reports not saved yet.
+    ah::reset_all();
+    ah::g_now = 6.0;
+    ah::tick_world("game2/planet.spo");
+    CHECK(ah::store::since_save() < 0.0);
+    CHECK(ah::autosave::saved_line() == "not saved yet (autosave on)");
+}
+
 int main()
 {
     test_unreadable();
@@ -2671,6 +2959,7 @@ int main()
     test_rejoin_first_session_recovery_bug2135();
     test_command_slot_mismatch_bug2150();
     test_civ_wallet_save_slot_switch_bug2134();
+    test_f9_save_time_slot_binding_bug2145();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

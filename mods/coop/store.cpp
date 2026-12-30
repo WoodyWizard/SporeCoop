@@ -37,8 +37,6 @@ static uint64_t g_salt = 0;
 static uint32_t g_adopted, g_told;
 
 int64_t now_unix() { return (int64_t)time(nullptr); }
-uint32_t saves() { return g_host.saves; }
-double since_save() { return g_host.saved_at < 0 || !H ? -1 : H->time_seconds() - g_host.saved_at; }
 
 static std::wstring widen(const std::string& s)
 {
@@ -258,12 +256,20 @@ std::string key_of(uint8_t id)
 
 pstore::Store* world() { return (g_host.open && !in_scenario_mode()) ? &g_host.cur : nullptr; }
 uint32_t serial() { return g_host.serial; }
-std::string world_name() { return g_host.open ? g_host.cur.world : ""; }
 bool unreadable() { return g_host.is_unreadable(); }
 
 #else
 namespace store {
 #endif
+uint32_t saves() { return g_host.saves; }
+double since_save()
+{
+    if (!H || in_scenario_mode())
+        return -1.0;
+    return g_host.since_save(H->time_seconds());
+}
+std::string world_name() { return g_host.open ? g_host.cur.world : ""; }
+
 // BUG-2215: Keep path resolution failure distinct from confirmed file absence on disk.
 static pstore::Got read_world_cb(const std::string& w, std::string& text)
 {
