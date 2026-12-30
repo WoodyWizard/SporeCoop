@@ -2164,3 +2164,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2192](BUG-2192-turning-borderless-off-cannot-restore-the-window.md) | open | bug | Tools | 2026-12-29 |  | Turning borderless off cannot restore the window after a failed placement snapshot |
 | [BUG-2194](BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef.md) | open | bug | All | 2026-12-29 |  | Repeated co-op warnings can stay invisible indefinitely after their first card is evicted |
 | [BUG-2195](BUG-2195-a-covered-notification-expires-during-a-long-gap.md) | open | bug | All | 2026-12-29 |  | A covered notification expires during a long gap between frames |
+| [BUG-2191](BUG-2191-space-diplomacy-replays-an-older-host-snapshot-a.md) | open | bug | Space | 2026-12-29 |  | Space diplomacy replays an older host snapshot after newer war and peace updates in the same receive pass |

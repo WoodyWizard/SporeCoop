@@ -716,3 +716,9 @@ See [BUG-2194](tickets/BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef
 While a new info card is hidden by an overlay, skip animation callbacks for eight seconds. Resume under cover
 and then uncover. The card has already expired.
 See [BUG-2195](tickets/BUG-2195-a-covered-notification-expires-during-a-long-gap.md) for evidence and controls.
+## An older diplomacy table reverses newer host changes (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2191"></a>
+
+Deliver the host's periodic table and a later declaration of war or peace for the same NPC before
+the guest drains its inbox. The guest restores the earlier relationship. See
+[BUG-2191](tickets/BUG-2191-space-diplomacy-replays-an-older-host-snapshot-a.md) for both delivery orders.
