@@ -43,24 +43,17 @@ const char* phase_name(int p)
 
 // a world effect of ours and the mode / world it was made in: called (IsActive, Stop, Release) only while this game is
 // still there; after a change the game tore it down and the pointer is dropped (effects.cpp, BUG-0451 review item 7)
-struct Fx {
-    void* fx = nullptr;
-    uint32_t mode = 0, world = 0;
-    uint32_t id = 0;
-};
-bool fx_here(const Fx& f) { return f.fx && f.mode == game::mode_id() && f.world == modes::current_world(); }
+using Fx = FxHandle;
+bool fx_here(const Fx& f) { return fx_in_world(f, game::mode_id(), modes::current_world()); }
 void fx_end(Fx& f, bool stop)
 {
-    if (fx_here(f)) {
-        if (stop && game::effect_active(f.fx))
-            game::stop_world_effect(f.fx);
-        game::release_world_effect(f.fx);
-    }
-    f = {};
+    release_fx_handle(f, game::mode_id(), modes::current_world(), stop, game::effect_active, game::stop_world_effect,
+                      game::release_world_effect);
 }
 
 struct Cocoon {
     int phase = kNone;
+    uint32_t owner_serial = 0; // BUG-2223: slot incarnation (join_serial) that owns this cocoon
     double at = 0;       // when the phase began
     double played = 0;   // the last play of the hold animation
     double shell_at = -1e9, glow_at = -1e9;
@@ -79,6 +72,8 @@ struct Cocoon {
 std::map<uint8_t, Cocoon> g_c;
 std::map<uint8_t, Cocoon> g_last; // tests (coop.cocoon): each partner's last finished cocoon (no pointers used)
 std::vector<Fx> g_once; // shells and bursts: released once they ended
+FxDisposalQueue g_pending_fx; // BUG-2220: detached COM effects awaiting safe game-phase stop & release
+SlotTable g_slots;            // BUG-2223: per-slot occupant incarnation tracking
 uint32_t g_wraps, g_new_bodies, g_emerges, g_emerges_new, g_waited_out, g_shells, g_glows, g_dropped;
 // CORRECTION of the fork's note (lab lane 6, 2026-11-19, GOG 2024): cCreatureBase::PlayAnimation answers 0 for the three
 // cocoon animations on the Creature stage's avatar and puppets (a known one, 0265D18B, answers 259 and plays), so does
@@ -284,48 +279,73 @@ void release(uint8_t id, bool grow)
     g_c.erase(it);
 }
 
-void release_session_fx()
+void extract_session_fx()
 {
-    // BUG-1714 (CRE-19): on kSessionEnd in the same Creature world, stop and release live COM world effects
-    // (c.glow and g_once shell/hatch effects) before reset_all() clears the containers.
+    // BUG-2220: detach live COM effect handles from active cocoon state into g_pending_fx before reset_all()
+    // runs (including Disconnect with game_ok=false), so deferred teardown stops and releases them once.
     for (auto& [id, c] : g_c) {
-        fx_end(c.glow, true);
+        g_pending_fx.enqueue(c.glow);
         if (c.puppet)
             game::hold_pose(c.puppet, false);
     }
-    for (auto& f : g_once)
-        fx_end(f, true);
+    g_pending_fx.enqueue_all(g_once);
     g_dropped += (uint32_t)g_c.size();
     g_c.clear();
-    g_once.clear();
     g_last.clear();
 }
-void on_player_leave_hook(uint8_t id)
+void flush_pending_fx()
 {
-    // BUG-1714 (CRE-20): leaving player must never leave an orphaned cocoon entry behind for a slot-reusing newcomer
+    g_pending_fx.drain(game::mode_id(), modes::current_world(), game::effect_active, game::stop_world_effect,
+                       game::release_world_effect);
+}
+void release_session_fx()
+{
+    // BUG-1714 (CRE-19) / BUG-2220: extract any remaining live COM effects and stop/release them in a valid phase.
+    extract_session_fx();
+    flush_pending_fx();
+}
+void detach_partner(uint8_t id)
+{
     auto it = g_c.find(id);
     if (it == g_c.end())
         return;
-    fx_end(it->second.glow, true);
+    g_pending_fx.enqueue(it->second.glow);
     if (it->second.puppet)
         game::hold_pose(it->second.puppet, false);
     g_c.erase(it);
 }
+void on_player_detach(const lifecycle::Ctx& c)
+{
+    // BUG-1714 (CRE-20) / BUG-2223: detach departing or replaced slot synchronously before any
+    // replaceable needs_game hook so same-pass Leave+Join reuse never preserves an old cocoon.
+    if (c.event == lifecycle::kPlayerLeave) {
+        detach_partner(c.player);
+        g_slots.on_leave(c.player, c.join_serial);
+    } else if (c.event == lifecycle::kPlayerJoin) {
+        g_slots.on_join(c.player, c.join_serial);
+        auto it = g_c.find(c.player);
+        if (it != g_c.end() && !g_slots.matches(c.player, it->second.owner_serial))
+            detach_partner(c.player);
+    }
+}
 void reset_all()
 {
-    // lifecycle reset: mod state only (no game calls): the effects went with the world or the session's puppets
-    for (auto& [id, c] : g_c)
-        if (c.puppet)
-            game::hold_pose(c.puppet, false);
-    g_dropped += (uint32_t)g_c.size();
-    g_c.clear();
-    g_once.clear();
-    g_last.clear();
+    // lifecycle reset: mod state only (no game calls): extract live effect handles for deferred disposal
+    extract_session_fx();
 }
 size_t held_n() { return g_c.size() + g_once.size(); }
-LIFECYCLE_HOOK("cocoon.session_end_fx", lifecycle::kSessionEnd, -50, [](const lifecycle::Ctx&) { release_session_fx(); }, true);
-LIFECYCLE_HOOK("cocoon.world_change_fx", lifecycle::kWorldChange, -50, [](const lifecycle::Ctx&) { release_session_fx(); }, true); // BUG-1858
-LIFECYCLE_HOOK("cocoon.player_leave", lifecycle::kPlayerLeave, 0, [](const lifecycle::Ctx& c) { on_player_leave_hook(c.player); }, true);
+LIFECYCLE_HOOK("cocoon.session_extract", lifecycle::kSessionEnd | lifecycle::kWorldChange, -60,
+               [](const lifecycle::Ctx& c) {
+                   extract_session_fx();
+                   if (c.event == lifecycle::kSessionEnd)
+                       g_slots.reset();
+               },
+               false);
+LIFECYCLE_HOOK("cocoon.session_end_fx", lifecycle::kSessionEnd, -50, [](const lifecycle::Ctx&) { flush_pending_fx(); }, true);
+LIFECYCLE_HOOK("cocoon.world_change_fx", lifecycle::kWorldChange, -50, [](const lifecycle::Ctx&) { flush_pending_fx(); }, true); // BUG-1858
+LIFECYCLE_HOOK("cocoon.player_detach", lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, -40, on_player_detach, false);
+LIFECYCLE_HOOK("cocoon.player_fx", lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, 0,
+               [](const lifecycle::Ctx&) { flush_pending_fx(); }, true);
 LIFECYCLE_STATE("cocoon.partners", lifecycle::kSession | lifecycle::kWorld, nullptr, reset_all, held_n);
 
 } // namespace
@@ -337,7 +357,11 @@ void init(const SkHost* host, SkMod* mod)
 }
 
 bool on() { return g_on; }
-bool active(uint8_t id) { return g_c.count(id) != 0; }
+bool active(uint8_t id)
+{
+    auto it = g_c.find(id);
+    return it != g_c.end() && g_slots.matches(id, it->second.owner_serial);
+}
 
 bool editing(uint8_t id, void* p, double now)
 {
@@ -347,8 +371,14 @@ bool editing(uint8_t id, void* p, double now)
         return false;
     }
     auto it = g_c.find(id);
+    if (it != g_c.end() && !g_slots.matches(id, it->second.owner_serial)) {
+        detach_partner(id);
+        flush_pending_fx();
+        it = g_c.end();
+    }
     if (it == g_c.end()) {
         Cocoon& c = g_c[id];
+        c.owner_serial = g_slots.current_or_bind(id);
         wrap(id, p, c, now, true);
         return true;
     }
@@ -393,6 +423,11 @@ bool back(uint8_t id, void* p, uint32_t reported, double now)
     auto it = g_c.find(id);
     if (it == g_c.end())
         return false;
+    if (!g_slots.matches(id, it->second.owner_serial)) {
+        detach_partner(id);
+        flush_pending_fx();
+        return false;
+    }
     if (!g_on || !p) {
         release(id, true);
         return false;
@@ -469,9 +504,8 @@ void puppet_gone(uint8_t id, void* p, bool keep_state)
         game::hold_pose(p, false);
     if (it == g_c.end())
         return;
-    if (!keep_state) {
-        fx_end(it->second.glow, true);
-        g_c.erase(it);
+    if (!g_slots.can_preserve_relook(id, it->second.owner_serial, keep_state)) {
+        detach_partner(id);
         return;
     }
     fx_end(it->second.glow, true); // (the new body gets its own at once)
@@ -480,6 +514,7 @@ void puppet_gone(uint8_t id, void* p, bool keep_state)
 
 void tick(double)
 {
+    flush_pending_fx();
     // BUG-1858: release live cocoon shell/glow COM effects right as the stage starts leaving
     // (before mode/world change invalidates fx_here() or transitions into Tribe).
     if (game::leaving_stage() && (!g_c.empty() || !g_once.empty())) {
@@ -546,9 +581,10 @@ std::string status(uint8_t only)
     char b[400];
     snprintf(b, sizeof b,
              "cocoon: fix=%d wraps=%u new_bodies=%u emerges=%u emerges_new=%u waited_out=%u shells=%u glows=%u dropped=%u "
-             "effects=%zu held_poses=%zu anims=%s plays=%u\n",
+             "effects=%zu pending_fx=%zu held_poses=%zu anims=%s plays=%u\n",
              (int)g_on, g_wraps, g_new_bodies, g_emerges, g_emerges_new, g_waited_out, g_shells, g_glows, g_dropped,
-             g_once.size(), game::poses_held(), g_anims < 0 ? "unasked" : g_anims ? "played" : "none", g_anim_plays);
+             g_once.size(), g_pending_fx.size(), game::poses_held(),
+             g_anims < 0 ? "unasked" : g_anims ? "played" : "none", g_anim_plays);
     std::string out = b;
     for (auto& [id, c] : g_c) {
         if (only != 0xFF && id != only)

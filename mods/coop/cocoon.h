@@ -25,9 +25,13 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
+#ifndef COCOON_PORTABLE_ONLY
 #include "net/protocol.h"
 #include "sporekit.h"
+#endif
 
 namespace cocoon {
 
@@ -38,6 +42,146 @@ constexpr uint32_t kFxShell = 0x59A93586u;    // crg_cocoon_create
 constexpr uint32_t kFxGlow = 0x6F02369Du;     // crg_cocoon_hold
 constexpr uint32_t kFxHatch = 0xD033D3ACu;    // crg_cocoon_hatch
 
+// BUG-2220: World effect handle tagged with creation mode/world and a disposal queue detached from active
+// cocoon state before session/world reset so deferred Disconnect teardown stops and releases effects once.
+struct FxHandle {
+    void* fx = nullptr;
+    uint32_t mode = 0;
+    uint32_t world = 0;
+    uint32_t id = 0;
+};
+
+inline bool fx_in_world(const FxHandle& f, uint32_t cur_mode, uint32_t cur_world)
+{
+    return f.fx != nullptr && f.mode == cur_mode && f.world == cur_world;
+}
+
+template <class ActiveFn, class StopFn, class ReleaseFn>
+inline void release_fx_handle(FxHandle& f, uint32_t cur_mode, uint32_t cur_world, bool stop, ActiveFn&& is_active,
+                              StopFn&& stop_fx, ReleaseFn&& release_fx)
+{
+    if (fx_in_world(f, cur_mode, cur_world)) {
+        if (stop && is_active(f.fx))
+            stop_fx(f.fx);
+        release_fx(f.fx);
+    }
+    f = {};
+}
+
+struct FxDisposalQueue {
+    std::vector<FxHandle> pending;
+
+    void enqueue(FxHandle& f)
+    {
+        if (!f.fx)
+            return;
+        pending.push_back(f);
+        f = {};
+    }
+
+    template <class Container>
+    void enqueue_all(Container& fx_list)
+    {
+        for (auto& f : fx_list)
+            enqueue(f);
+        fx_list.clear();
+    }
+
+    template <class ActiveFn, class StopFn, class ReleaseFn>
+    size_t drain(uint32_t cur_mode, uint32_t cur_world, ActiveFn&& is_active, StopFn&& stop_fx,
+                 ReleaseFn&& release_fx)
+    {
+        if (pending.empty())
+            return 0;
+        auto batch = std::move(pending);
+        pending.clear();
+        size_t released = 0;
+        for (auto& f : batch) {
+            const bool here = fx_in_world(f, cur_mode, cur_world);
+            release_fx_handle(f, cur_mode, cur_world, true, is_active, stop_fx, release_fx);
+            if (here)
+                released++;
+        }
+        return released;
+    }
+
+    void clear() { pending.clear(); }
+    size_t size() const { return pending.size(); }
+    bool empty() const { return pending.empty(); }
+};
+
+// BUG-2223: Per-slot occupant incarnation tracking (`join_serial`, with a monotonic local fallback
+// when a caller passes join_serial == 0) so preserved relook cocoon state belongs strictly to one
+// occupant and cannot survive departure or same-pass slot reuse.
+struct SlotIncarnation {
+    uint32_t current = 0;
+    uint32_t next_fallback = 1;
+
+    uint32_t current_or_bind()
+    {
+        if (current == 0) {
+            current = next_fallback++;
+            if (current == 0)
+                current = next_fallback++;
+        }
+        return current;
+    }
+
+    void on_leave(uint32_t leave_serial)
+    {
+        if (leave_serial != 0 && next_fallback <= leave_serial)
+            next_fallback = leave_serial + 1;
+        current = 0;
+    }
+
+    uint32_t on_join(uint32_t join_serial)
+    {
+        if (join_serial != 0) {
+            current = join_serial;
+            if (next_fallback <= join_serial)
+                next_fallback = join_serial + 1;
+            return current;
+        }
+        uint32_t tok = next_fallback++;
+        if (tok == 0)
+            tok = next_fallback++;
+        current = tok;
+        return current;
+    }
+
+    bool matches(uint32_t owner_serial) const { return owner_serial != 0 && current == owner_serial; }
+};
+
+struct SlotTable {
+    static constexpr size_t kSlots = 8;
+    SlotIncarnation slots[kSlots]{};
+
+    uint32_t current_or_bind(uint8_t id) { return id < kSlots ? slots[id].current_or_bind() : 0u; }
+    void on_leave(uint8_t id, uint32_t leave_serial)
+    {
+        if (id < kSlots)
+            slots[id].on_leave(leave_serial);
+    }
+    uint32_t on_join(uint8_t id, uint32_t join_serial)
+    {
+        return id < kSlots ? slots[id].on_join(join_serial) : 0u;
+    }
+    bool matches(uint8_t id, uint32_t owner_serial) const
+    {
+        return id < kSlots && slots[id].matches(owner_serial);
+    }
+    bool can_preserve_relook(uint8_t id, uint32_t owner_serial, bool keep_state) const
+    {
+        return keep_state && matches(id, owner_serial);
+    }
+    void reset()
+    {
+        for (auto& s : slots)
+            s = {};
+    }
+};
+
+#ifndef COCOON_PORTABLE_ONLY
 void init(const SkHost* host, SkMod* mod);
 bool on(); // creature.cocoon
 
@@ -60,5 +204,6 @@ std::string status(uint8_t only = 0xFF);
 // tests: play / read an animation on the own creature (pid -1) or partner pid's body in the cocoon
 std::string probe_play(uint32_t anim, int how, int pid); // how 0 PlayAnimation, 1 CreaturePlayAnim
 std::string anim_of(int pid);
+#endif
 
 } // namespace cocoon

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace npc_logic {
 
@@ -356,5 +357,195 @@ inline bool should_push_kill_credit(bool hp_damage_type, bool target_dead, float
 {
     return hp_damage_type && !target_dead && target_hp > 0.f && target_hp <= damage && has_effective_avatar_attacker;
 }
+
+// BUG-2210: Shared live-serial record for host pending pack rebinds and transient Summon Flock members.
+struct OwnedPackRef {
+    uint32_t serial = 0;
+    uint8_t owner = 0xFF;
+};
+
+template <class ListedFn, class SerialFn, class DeadFn>
+inline bool owned_pack_ref_live(void* c, const OwnedPackRef& ref, ListedFn&& listed, SerialFn&& serial_of,
+                                DeadFn&& is_dead, bool allow_dead = false)
+{
+    if (!c || ref.serial == 0 || !listed(c))
+        return false;
+    if (serial_of(c) != ref.serial)
+        return false;
+    return allow_dead || !is_dead(c);
+}
+
+template <class Map, class ListedFn, class SerialFn, class DeadFn>
+inline uint8_t resolve_owned_pack_owner(const Map& entries, void* c, ListedFn&& listed, SerialFn&& serial_of,
+                                        DeadFn&& is_dead, uint8_t no_owner, bool allow_dead = false)
+{
+    if (!c || entries.empty())
+        return no_owner;
+    auto it = entries.find(c);
+    if (it == entries.end())
+        return no_owner;
+    if (!owned_pack_ref_live(c, it->second, listed, serial_of, is_dead, allow_dead))
+        return no_owner;
+    return it->second.owner;
+}
+
+template <class OwnerMap, class ResolveIdFn, class RebindMap, class FlockMap, class ListedFn, class SerialFn,
+          class DeadFn, class Fn>
+inline void for_each_guest_pack_target(uint8_t owner, const OwnerMap& pack_owners, ResolveIdFn&& resolve_id,
+                                       const RebindMap& pack_rebind, const FlockMap& flock_members,
+                                       ListedFn&& listed, SerialFn&& serial_of, DeadFn&& is_dead, Fn&& fn)
+{
+    std::vector<void*> seen;
+    auto emit = [&](void* c) {
+        if (!c || !listed(c) || is_dead(c))
+            return;
+        if (std::find(seen.begin(), seen.end(), c) != seen.end())
+            return;
+        seen.push_back(c);
+        fn(c);
+    };
+    for (const auto& [id, ow] : pack_owners) {
+        if (ow == owner)
+            emit(resolve_id(id));
+    }
+    for (const auto& [c, rb] : pack_rebind) {
+        if (rb.owner == owner && owned_pack_ref_live(c, rb, listed, serial_of, is_dead))
+            emit(c);
+    }
+    for (const auto& [c, fm] : flock_members) {
+        if (fm.owner == owner && owned_pack_ref_live(c, fm, listed, serial_of, is_dead))
+            emit(c);
+    }
+}
+
+enum class RebindResult : uint8_t { None = 0, Rebound = 1, StaleMismatch = 2, RemoveOriginal = 3 };
+
+template <class RebindMap, class AddFn>
+inline RebindResult try_rebind_pack_member(RebindMap& pack_rebind, void* c, uint32_t current_serial,
+                                           bool enabled, bool is_dead, bool is_pack_member, AddFn&& add_owner)
+{
+    auto it = pack_rebind.find(c);
+    if (it == pack_rebind.end())
+        return RebindResult::None;
+    const OwnedPackRef rb = it->second;
+    pack_rebind.erase(it);
+    const bool same_serial = (rb.serial != 0 && rb.serial == current_serial);
+    if (!enabled || !same_serial || is_dead || !is_pack_member)
+        return (same_serial && is_pack_member) ? RebindResult::RemoveOriginal : RebindResult::StaleMismatch;
+    return add_owner(rb.owner) ? RebindResult::Rebound : RebindResult::RemoveOriginal;
+}
+
+// BUG-2237: Synchronous pack detachment + deferred validated native removal queue.
+struct PendingPackRelease {
+    void* ptr = nullptr;
+    uint32_t serial = 0;
+    uint32_t noun = 0;
+    uint32_t world_serial = 0;
+    bool clear_sneak = false;
+    bool clear_sprint = false;
+    bool require_pack_member = false;
+};
+
+struct PackReleaseQueue {
+    std::vector<PendingPackRelease> pending;
+
+    void enqueue(void* ptr, uint32_t serial, uint32_t noun, uint32_t world_serial, bool clear_sneak,
+                 bool clear_sprint, bool require_pack_member)
+    {
+        if (!ptr || serial == 0)
+            return;
+        for (auto& e : pending) {
+            if (e.ptr == ptr && e.serial == serial && e.noun == noun && e.world_serial == world_serial) {
+                e.clear_sneak = e.clear_sneak || clear_sneak;
+                e.clear_sprint = e.clear_sprint || clear_sprint;
+                e.require_pack_member = e.require_pack_member && require_pack_member;
+                return;
+            }
+        }
+        pending.push_back({ptr, serial, noun, world_serial, clear_sneak, clear_sprint, require_pack_member});
+    }
+
+    template <class PackOwnersT, class LookupRefFn, class RebindMap, class FlockMap>
+    size_t detach_player(uint8_t player, uint8_t& stance_mask, uint32_t world_serial, uint32_t creature_noun,
+                         PackOwnersT& pack_owners, LookupRefFn&& lookup_id_ref, RebindMap& pack_rebind,
+                         FlockMap& flock_members)
+    {
+        const bool clear_sneak = (stance_mask & 1u) != 0;
+        const bool clear_sprint = (stance_mask & 2u) != 0;
+        stance_mask = 0;
+
+        size_t released = 0;
+        auto ids = pack_owners.release_player(player);
+        for (uint16_t id : ids) {
+            void* p = nullptr;
+            uint32_t ser = 0;
+            uint32_t noun = creature_noun;
+            if (lookup_id_ref(id, p, ser, noun))
+                enqueue(p, ser, noun, world_serial, clear_sneak, clear_sprint, false);
+            released++;
+        }
+        for (auto it = pack_rebind.begin(); it != pack_rebind.end();) {
+            if (it->second.owner == player) {
+                enqueue(it->first, it->second.serial, creature_noun, world_serial, clear_sneak, clear_sprint, false);
+                it = pack_rebind.erase(it);
+                released++;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = flock_members.begin(); it != flock_members.end();) {
+            if (it->second.owner == player) {
+                enqueue(it->first, it->second.serial, creature_noun, world_serial, clear_sneak, clear_sprint, true);
+                it = flock_members.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return released;
+    }
+
+    template <class ResolveLiveFn, class StillOwnedFn, class ClearStanceFn, class IsPackMemberFn, class RemoveFn>
+    size_t drain(bool in_creature_stage, uint32_t cur_world_serial, ResolveLiveFn&& resolve_live,
+                 StillOwnedFn&& still_owned, ClearStanceFn&& clear_stance, IsPackMemberFn&& is_pack_member,
+                 RemoveFn&& remove_creature, bool discard_outside_stage = false)
+    {
+        if (pending.empty())
+            return 0;
+        auto batch = std::move(pending);
+        pending.clear();
+        if (!in_creature_stage) {
+            if (!discard_outside_stage && cur_world_serial != 0) {
+                for (const auto& e : batch) {
+                    if (e.world_serial == cur_world_serial)
+                        pending.push_back(e);
+                }
+            }
+            return 0;
+        }
+        size_t removed = 0;
+        for (const auto& e : batch) {
+            if (e.world_serial != cur_world_serial)
+                continue;
+            void* c = resolve_live(e.ptr, e.serial, e.noun);
+            if (!c)
+                continue;
+            if (still_owned(c))
+                continue;
+            if (e.clear_sneak)
+                clear_stance(c, false);
+            if (e.clear_sprint)
+                clear_stance(c, true);
+            if (!e.require_pack_member || is_pack_member(c)) {
+                remove_creature(c);
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    void clear() { pending.clear(); }
+    size_t size() const { return pending.size(); }
+    bool empty() const { return pending.empty(); }
+};
 
 } // namespace npc_logic

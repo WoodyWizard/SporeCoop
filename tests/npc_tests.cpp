@@ -2015,6 +2015,285 @@ int main(int argc, char** argv)
         CHECK(player_rules::carry_auto_release_due(true, true, 9.5, 9.0, 0.5));
         CHECK(!player_rules::carry_auto_release_due(false, true, 10.0, 9.0, 0.5));
     }
+    // BUG-2210: pending pack rebind and flock entries validate live serial before stance, commands, and lookups
+    {
+        printf("pending pack rebind live serial (BUG-2210)\n");
+        int body_slot = 0, other_slot = 0;
+        uint32_t cur_serial = 11;
+        bool body_listed = true;
+        bool body_dead = false;
+        auto listed = [&](void* c) { return (c == &body_slot && body_listed) || c == &other_slot; };
+        auto serial_of = [&](void* c) -> uint32_t { return c == &body_slot ? cur_serial : (c == &other_slot ? 22u : 0u); };
+        auto is_dead = [&](void* c) { return c == &body_slot && body_dead; };
+
+        social_logic::PackOwners pack_owners;
+        std::unordered_map<void*, npc_logic::OwnedPackRef> rebind;
+        std::unordered_map<void*, npc_logic::OwnedPackRef> flock;
+
+        auto count_targets = [&](uint8_t owner) {
+            int calls = 0;
+            npc_logic::for_each_guest_pack_target(
+                owner, pack_owners.owners, [&](uint16_t) -> void* { return nullptr; }, rebind, flock, listed,
+                serial_of, is_dead, [&](void* c) {
+                    CHECK(c == &body_slot || c == &other_slot);
+                    calls++;
+                });
+            return calls;
+        };
+
+        // Control: same-serial pending rebind receives stance/command and owner query; wrong owner gets 0.
+        rebind[&body_slot] = {11u, 1u};
+        CHECK(count_targets(1u) == 1);
+        CHECK(count_targets(2u) == 0);
+        CHECK(npc_logic::resolve_owned_pack_owner(rebind, &body_slot, listed, serial_of, is_dead,
+                                                  social_logic::kNoOwner) == 1u);
+
+        // Control: same-serial flock receives stance/command and owner query; changed-serial flock gets 0.
+        rebind.clear();
+        flock[&body_slot] = {11u, 1u};
+        CHECK(count_targets(1u) == 1);
+        CHECK(npc_logic::resolve_owned_pack_owner(flock, &body_slot, listed, serial_of, is_dead,
+                                                  social_logic::kNoOwner) == 1u);
+        cur_serial = 12u;
+        CHECK(count_targets(1u) == 0);
+        CHECK(npc_logic::resolve_owned_pack_owner(flock, &body_slot, listed, serial_of, is_dead,
+                                                  social_logic::kNoOwner) == social_logic::kNoOwner);
+
+        // Regression (BUG-2210): recycled address with changed serial (11 -> 12) must receive NO stance,
+        // NO command, and NO guest owner attribution from pending rebind.
+        flock.clear();
+        rebind[&body_slot] = {11u, 1u};
+        cur_serial = 12u;
+        CHECK(count_targets(1u) == 0);
+        CHECK(npc_logic::resolve_owned_pack_owner(rebind, &body_slot, listed, serial_of, is_dead,
+                                                  social_logic::kNoOwner) == social_logic::kNoOwner);
+        CHECK(npc_logic::resolve_owned_pack_owner(rebind, &body_slot, listed, serial_of, is_dead,
+                                                  social_logic::kNoOwner, true) == social_logic::kNoOwner);
+
+        // Unlisted or dead creature with original serial is excluded from stance/commands; zero serial never matches.
+        cur_serial = 11u;
+        body_dead = true;
+        CHECK(count_targets(1u) == 0);
+        CHECK(npc_logic::resolve_owned_pack_owner(rebind, &body_slot, listed, serial_of, is_dead,
+                                                  social_logic::kNoOwner, false) == social_logic::kNoOwner);
+        CHECK(npc_logic::resolve_owned_pack_owner(rebind, &body_slot, listed, serial_of, is_dead,
+                                                  social_logic::kNoOwner, true) == 1u);
+        body_dead = false;
+        body_listed = false;
+        CHECK(count_targets(1u) == 0);
+        body_listed = true;
+        rebind[&body_slot] = {0u, 1u};
+        cur_serial = 0u;
+        CHECK(count_targets(1u) == 0);
+
+        // Rebind completion: changed serial returns StaleMismatch without removing replacement; same serial succeeds.
+        rebind[&body_slot] = {11u, 1u};
+        auto res_stale = npc_logic::try_rebind_pack_member(rebind, &body_slot, 12u, true, false, true, [&](uint8_t) {
+            CHECK(false);
+            return false;
+        });
+        CHECK(res_stale == npc_logic::RebindResult::StaleMismatch && rebind.empty());
+
+        rebind[&body_slot] = {11u, 1u};
+        uint8_t bound_owner = 0;
+        auto res_ok = npc_logic::try_rebind_pack_member(rebind, &body_slot, 11u, true, false, true, [&](uint8_t ow) {
+            bound_owner = ow;
+            return pack_owners.add(42u, ow, social_logic::kMaxPackSize);
+        });
+        CHECK(res_ok == npc_logic::RebindResult::Rebound && bound_owner == 1u && rebind.empty());
+        CHECK(pack_owners.owner_of(42u) == 1u);
+    }
+    // BUG-2237: guest pack leave cleanup detaches ownership synchronously and defers native removal
+    {
+        printf("deferred guest pack leave cleanup (BUG-2237)\n");
+        auto saved_fanout = lifecycle::fanout();
+        lifecycle::fanout() = {};
+
+        struct FakeCreature {
+            uint32_t serial = 0;
+            bool listed = true;
+            bool pack_member = true;
+            int removed_calls = 0;
+            int sneak_clears = 0;
+            int sprint_clears = 0;
+        };
+        static constexpr uint32_t kCreatureNoun = 0x18EB45Eu;
+        static FakeCreature c_perm, c_rebind, c_flock, c_new;
+        static std::unordered_map<uint16_t, std::pair<FakeCreature*, uint32_t>> hreg;
+        static social_logic::PackOwners owners;
+        static std::unordered_map<void*, npc_logic::OwnedPackRef> rebind;
+        static std::unordered_map<void*, npc_logic::OwnedPackRef> flock;
+        static uint8_t stance_mask[8];
+        static npc_logic::PackReleaseQueue release_q;
+        static bool in_creature = true;
+        static uint32_t world_serial = 17;
+        static int total_game_calls = 0;
+
+        auto reset_env = [&] {
+            c_perm = {101u, true, true, 0, 0, 0};
+            c_rebind = {102u, true, true, 0, 0, 0};
+            c_flock = {103u, true, true, 0, 0, 0};
+            c_new = {201u, true, true, 0, 0, 0};
+            hreg.clear();
+            hreg[37u] = {&c_perm, 101u};
+            hreg[38u] = {&c_new, 201u};
+            owners.clear();
+            rebind.clear();
+            flock.clear();
+            for (auto& m : stance_mask)
+                m = 0;
+            release_q.clear();
+            in_creature = true;
+            world_serial = 17;
+            total_game_calls = 0;
+            lifecycle::fanout().game_queue.clear();
+            lifecycle::fanout().pending.clear();
+        };
+
+        auto drain_fn = []() {
+            auto listed = [](void* p) { return p && static_cast<FakeCreature*>(p)->listed; };
+            auto serial_of = [](void* p) -> uint32_t { return p ? static_cast<FakeCreature*>(p)->serial : 0u; };
+            auto is_dead = [](void*) { return false; };
+            release_q.drain(
+                in_creature, world_serial,
+                [&](void* p, uint32_t ser, uint32_t noun) -> void* {
+                    if (!p || noun != kCreatureNoun)
+                        return nullptr;
+                    auto* fc = static_cast<FakeCreature*>(p);
+                    return (fc->listed && fc->serial == ser) ? p : nullptr;
+                },
+                [&](void* p) -> bool {
+                    if (npc_logic::resolve_owned_pack_owner(rebind, p, listed, serial_of, is_dead,
+                                                            social_logic::kNoOwner, true) != social_logic::kNoOwner)
+                        return true;
+                    if (npc_logic::resolve_owned_pack_owner(flock, p, listed, serial_of, is_dead,
+                                                            social_logic::kNoOwner, true) != social_logic::kNoOwner)
+                        return true;
+                    for (const auto& [id, ow] : owners.owners) {
+                        (void)ow;
+                        auto it = hreg.find(id);
+                        if (it != hreg.end() && it->second.first == p && it->second.second == serial_of(p))
+                            return true;
+                    }
+                    return false;
+                },
+                [&](void* p, bool sprint) {
+                    total_game_calls++;
+                    auto* fc = static_cast<FakeCreature*>(p);
+                    if (sprint)
+                        fc->sprint_clears++;
+                    else
+                        fc->sneak_clears++;
+                },
+                [&](void* p) { return static_cast<FakeCreature*>(p)->pack_member; },
+                [&](void* p) {
+                    total_game_calls++;
+                    auto* fc = static_cast<FakeCreature*>(p);
+                    fc->removed_calls++;
+                    fc->pack_member = false;
+                });
+        };
+
+        auto on_player_leave_fn = [&](uint8_t id) {
+            if (id >= 8)
+                return;
+            release_q.detach_player(
+                id, stance_mask[id], world_serial, kCreatureNoun, owners,
+                [&](uint16_t npc_id, void*& p, uint32_t& ser, uint32_t& noun) {
+                    auto it = hreg.find(npc_id);
+                    if (it == hreg.end())
+                        return false;
+                    p = it->second.first;
+                    ser = it->second.second;
+                    noun = kCreatureNoun;
+                    return true;
+                },
+                rebind, flock);
+        };
+
+        static std::function<void(uint8_t)> s_leave_cb;
+        static std::function<void()> s_drain_cb;
+        s_leave_cb = on_player_leave_fn;
+        s_drain_cb = drain_fn;
+        lifecycle::HookReg h_detach("npc.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -30,
+                                    [](const lifecycle::Ctx& c) { s_leave_cb(c.player); }, false);
+        lifecycle::HookReg h_game("npc.pack_release", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -25,
+                                  [](const lifecycle::Ctx&) { s_drain_cb(); }, true);
+
+        // 1. Registered dispatch: non-owner leave produces 0 detachments and 0 game calls.
+        reset_env();
+        CHECK(owners.add(37u, 2u, 3));
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1u, 1u));
+        CHECK(owners.count_of(2u) == 1 && total_game_calls == 0);
+        lifecycle::pump_game();
+        CHECK(owners.count_of(2u) == 1 && c_perm.removed_calls == 0 && total_game_calls == 0);
+
+        // 2. Registered dispatch: owner leave detaches ownership before pump, makes 0 game calls before pump,
+        //    and executes exactly 1 valid removal after pump (repeat pump is a no-op).
+        stance_mask[2] = 3u; // sneak + sprint
+        rebind[&c_rebind] = {102u, 2u};
+        flock[&c_flock] = {103u, 2u};
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2u, 2u));
+        CHECK(owners.count_of(2u) == 0 && rebind.empty() && flock.empty() && stance_mask[2] == 0);
+        CHECK(total_game_calls == 0 && c_perm.removed_calls == 0 && c_rebind.removed_calls == 0 &&
+              c_flock.removed_calls == 0);
+        lifecycle::pump_game();
+        CHECK(c_perm.removed_calls == 1 && c_rebind.removed_calls == 1 && c_flock.removed_calls == 1);
+        CHECK(c_perm.sneak_clears == 1 && c_perm.sprint_clears == 1);
+        lifecycle::pump_game();
+        CHECK(c_perm.removed_calls == 1 && c_rebind.removed_calls == 1 && c_flock.removed_calls == 1);
+
+        // 3. Same-pass slot reuse: Leave(2) -> Join(2) -> new occupant recruits #38 -> pump_game().
+        //    Old owner's #37 is detached before pump, removed once after pump, and new owner's #38 is untouched.
+        reset_env();
+        CHECK(owners.add(37u, 2u, 3));
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2u, 10u));
+        CHECK(owners.count_of(2u) == 0 && total_game_calls == 0);
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerJoin, 2u, 11u));
+        CHECK(owners.add(38u, 2u, 3));
+        CHECK(owners.owner_of(38u) == 2u && total_game_calls == 0);
+        lifecycle::pump_game();
+        CHECK(c_perm.removed_calls == 1 && c_new.removed_calls == 0 && owners.owner_of(38u) == 2u);
+
+        // 4. Same-pass slot reuse where new occupant legitimately re-recruits #37 before pump -> 0 removals.
+        reset_env();
+        CHECK(owners.add(37u, 2u, 3));
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2u, 20u));
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerJoin, 2u, 21u));
+        CHECK(owners.add(37u, 2u, 3));
+        lifecycle::pump_game();
+        CHECK(c_perm.removed_calls == 0 && owners.owner_of(37u) == 2u);
+
+        // 5. Recycled creature serial or world change before pump -> 0 removals.
+        reset_env();
+        CHECK(owners.add(37u, 2u, 3));
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2u, 30u));
+        c_perm.serial = 999u; // recycled address
+        lifecycle::pump_game();
+        CHECK(c_perm.removed_calls == 0);
+
+        reset_env();
+        CHECK(owners.add(37u, 2u, 3));
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2u, 31u));
+        world_serial = 18u; // world changed before pump
+        lifecycle::pump_game();
+        CHECK(c_perm.removed_calls == 0);
+
+        // 6. Legacy direct dispatch (core.player_events=off): direct on_player_leave detaches ownership
+        //    with 0 early game calls, then game-phase tick drain executes 1 valid removal.
+        reset_env();
+        CHECK(owners.add(37u, 2u, 3));
+        on_player_leave_fn(2u);
+        CHECK(owners.count_of(2u) == 0 && total_game_calls == 0 && c_perm.removed_calls == 0);
+        drain_fn(); // npc::tick game-phase drain
+        CHECK(c_perm.removed_calls == 1);
+        drain_fn();
+        CHECK(c_perm.removed_calls == 1);
+
+        s_leave_cb = {};
+        s_drain_cb = {};
+        lifecycle::fanout() = std::move(saved_fanout);
+    }
     printf(g_fail ? "npc tests: %d FAILED\n" : "npc tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

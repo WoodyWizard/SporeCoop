@@ -77,6 +77,7 @@ struct GuestPackAdd {
 #include "npc_proxy_rules.h"
 #include "own_world.h"
 #include "world.h"
+#include "world_id.h"
 #include "savestrip.h"
 #include "sporekit_game.hpp"
 #include "actor_scope.h"
@@ -623,10 +624,7 @@ static bool g_pack_editor_cap_fix = true;
 COOP_FIX("npc.pack_editor_cap", "BUG-1560", g_pack_editor_cap_fix,
          "creature: keep guest pack members out of saves and host UI after Creature Editor, rebind on species evolution, and reconcile cPosseSimulator temp count");
 
-struct PackRebind {
-    uint32_t serial = 0;
-    uint8_t owner = social_logic::kNoOwner;
-};
+using PackRebind = npc_logic::OwnedPackRef;
 struct PackSaveEntry {
     void* c = nullptr;
     uint32_t serial = 0;
@@ -638,11 +636,10 @@ struct GuestPackSaveEntry {
     uint32_t serial = 0;
 };
 static std::unordered_map<void*, PackRebind> g_pack_rebind; // host: live guest pack members awaiting re-ID after species evolution
-struct FlockMember {
-    uint32_t serial = 0;
-    uint8_t owner = 0;
-};
+using FlockMember = npc_logic::OwnedPackRef;
 static std::unordered_map<void*, FlockMember> g_flock_members; // BUG-1861: transient Summon Flock members (separate from g_pack_owners)
+static npc_logic::PackReleaseQueue g_pending_pack_releases;    // BUG-2237: validated old LiveRefs awaiting game-phase posse removal
+static void drain_pending_pack_releases(bool discard_outside_stage = false);
 static std::vector<PackSaveEntry> g_pack_save_suspended;       // host: guest pack members temporarily stripped during save
 static std::vector<PackSaveEntry> g_pack_save_restore_pending; // BUG-2024: deferred restore when save ends outside Creature Stage
 static std::vector<GuestPackSaveEntry> g_guest_pack_save_suspended; // guest: proxy packmates temporarily stripped during save
@@ -666,6 +663,8 @@ LIFECYCLE_STATE("npc.pack_rebind", lifecycle::kSession | lifecycle::kWorld, &g_p
                            g_pack_save_restore_pending.size() + g_guest_pack_save_suspended.size() +
                            g_guest_away_save_suspended.size();
                 });
+WORLD_STATE("npc.pending_pack_releases", nullptr, [] { g_pending_pack_releases.clear(); },
+            []() -> size_t { return g_pending_pack_releases.size(); });
 
 static uintptr_t a_PosseGet, a_PosseAdd, a_PosseRemove, a_PosseRelay, a_PosseCount, a_PosseMax;
 static uintptr_t a_CmdStim, a_CanDefend, a_SetSprint; // BUG-1650 / BUG-1657 / BUG-1659
@@ -907,6 +906,12 @@ static int* posse_temp_count_ptr(void* posse)
     return (int*)((uint8_t*)posse + 0x1C);
 }
 
+static uint8_t rebind_owner_of(void* c, bool allow_dead = false)
+{
+    return npc_logic::resolve_owned_pack_owner(g_pack_rebind, c, game::creature_listed, game::object_serial,
+                                               game::is_dead, social_logic::kNoOwner, allow_dead);
+}
+
 static uint8_t flock_owner_of(void* c)
 {
     if (!c || g_flock_members.empty())
@@ -914,7 +919,7 @@ static uint8_t flock_owner_of(void* c)
     auto it = g_flock_members.find(c);
     if (it == g_flock_members.end())
         return social_logic::kNoOwner;
-    if (!game::creature_listed(c) || game::object_serial(c) != it->second.serial || game::is_dead(c)) {
+    if (!npc_logic::owned_pack_ref_live(c, it->second, game::creature_listed, game::object_serial, game::is_dead)) {
         remove_from_guest_rings(c, true); // defer COM Release outside Present()
         g_flock_members.erase(it);
         return social_logic::kNoOwner;
@@ -926,11 +931,12 @@ static bool is_guest_pack_creature(void* c, bool include_dead_flock = false)
 {
     if (!c)
         return false;
-    if (g_pack_rebind.count(c))
+    // BUG-2210: validate saved serial on pending rebinds so a recycled address never inherits guest pack ownership.
+    if (rebind_owner_of(c, true) != social_logic::kNoOwner)
         return true;
     if (include_dead_flock && !g_flock_members.empty()) {
         auto fit = g_flock_members.find(c);
-        if (fit != g_flock_members.end() &&
+        if (fit != g_flock_members.end() && fit->second.serial != 0 &&
             (!game::creature_listed(c) || game::object_serial(c) == fit->second.serial))
             return true;
     } else if (flock_owner_of(c) != social_logic::kNoOwner) {
@@ -949,7 +955,7 @@ static void SK_THISCALL h_UiAddPosse(void* ui, void* c)
         }
         int hid = host_id(c);
         bool guest_owned = hid >= 0 && g_pack_owners.owner_of((uint16_t)hid) != social_logic::kNoOwner;
-        bool pending_rebind = g_pack_rebind.count(c) != 0;
+        bool pending_rebind = rebind_owner_of(c, true) != social_logic::kNoOwner;
         bool temp_flag = posse_is_temp_flag(c);
         if (social_logic::should_block_host_posse_card(g_pack_editor_cap_fix, true, guest_owned, pending_rebind,
                                                        temp_flag)) {
@@ -1330,12 +1336,17 @@ static void SK_THISCALL h_CreatureReturnSM(void* self, uint32_t a1)
                 }
             }
         };
-        for (auto& [id, ow] : g_pack_owners.owners)
-            clear_one(hn_obj(id));
-        for (auto& [c, rb] : g_pack_rebind)
-            clear_one(c);
-        for (auto& [c, fm] : g_flock_members)
-            clear_one(c);
+        for (auto& [id, ow] : g_pack_owners.owners) {
+            (void)ow;
+            if (auto* e = g_hreg.find(id); e && ref_alive(e->ref))
+                clear_one(e->ref.p);
+        }
+        for (const auto& [c, rb] : g_pack_rebind)
+            if (npc_logic::owned_pack_ref_live(c, rb, game::creature_listed, game::object_serial, game::is_dead))
+                clear_one(c);
+        for (const auto& [c, fm] : g_flock_members)
+            if (npc_logic::owned_pack_ref_live(c, fm, game::creature_listed, game::object_serial, game::is_dead))
+                clear_one(c);
         with_host_posse_only([&] { o_CreatureReturnSM(self, a1); });
         for (const game::LiveRef& ref : cleared) {
             void* c = game::live(ref);
@@ -1693,7 +1704,10 @@ bool register_guest_flock_member(void* c, uint8_t owner)
     // even after being detached from Host's native mPosseMembers.
     if (!is_host() || !c || owner == 0 || owner >= 8 || !game::creature_listed(c) || game::is_dead(c))
         return false;
-    g_flock_members[c] = {game::object_serial(c), owner};
+    uint32_t ser = game::object_serial(c);
+    if (!ser)
+        return false;
+    g_flock_members[c] = {ser, owner};
     return true;
 }
 
@@ -1702,27 +1716,14 @@ std::vector<void*> guest_pack_creatures(uint8_t owner)
     std::vector<void*> out;
     if (!is_host() || owner == 0 || owner >= 8 || !game::in_creature_stage())
         return out;
-    auto push_unique = [&](void* c) {
-        if (!c || !game::creature_listed(c) || game::is_dead(c))
-            return;
-        if (std::find(out.begin(), out.end(), c) == out.end())
-            out.push_back(c);
-    };
-    for (const auto& [id, ow] : g_pack_owners.owners) {
-        if (ow != owner)
-            continue;
-        auto* e = g_hreg.find(id);
-        if (e && ref_alive(e->ref))
-            push_unique(e->ref.p);
-    }
-    for (const auto& [c, rb] : g_pack_rebind) {
-        if (rb.owner == owner && c && game::creature_listed(c) && game::object_serial(c) == rb.serial)
-            push_unique(c);
-    }
-    for (const auto& [c, fm] : g_flock_members) {
-        if (fm.owner == owner && c && game::creature_listed(c) && game::object_serial(c) == fm.serial)
-            push_unique(c);
-    }
+    npc_logic::for_each_guest_pack_target(
+        owner, g_pack_owners.owners,
+        [](uint16_t id) -> void* {
+            auto* e = g_hreg.find(id);
+            return (e && ref_alive(e->ref)) ? e->ref.p : nullptr;
+        },
+        g_pack_rebind, g_flock_members, game::creature_listed, game::object_serial, game::is_dead,
+        [&](void* c) { out.push_back(c); });
     return out;
 }
 
@@ -1734,9 +1735,9 @@ uint8_t pack_owner_of_creature(void* c)
         uint8_t fo = flock_owner_of(c);
         if (fo != social_logic::kNoOwner)
             return fo;
-        auto rb = g_pack_rebind.find(c);
-        if (rb != g_pack_rebind.end())
-            return rb->second.owner;
+        uint8_t ro = rebind_owner_of(c);
+        if (ro != social_logic::kNoOwner)
+            return ro;
         int hid = host_id(c);
         if (hid >= 0) {
             uint8_t po = g_pack_owners.owner_of((uint16_t)hid);
@@ -1800,15 +1801,9 @@ void set_guest_pack_stance(uint8_t owner, bool sprint, bool on)
             skg::thiscall<void>(a_SetSprint, c, on);
         }
     };
-    for (auto& [id, ow] : g_pack_owners.owners)
-        if (ow == owner)
-            apply_one(host_npc(id));
-    for (auto& [c, rb] : g_pack_rebind)
-        if (rb.owner == owner)
-            apply_one(c);
-    for (auto& [c, fm] : g_flock_members)
-        if (fm.owner == owner && game::creature_listed(c) && game::object_serial(c) == fm.serial)
-            apply_one(c);
+    npc_logic::for_each_guest_pack_target(
+        owner, g_pack_owners.owners, [](uint16_t id) { return host_npc(id); }, g_pack_rebind, g_flock_members,
+        game::creature_listed, game::object_serial, game::is_dead, apply_one);
 }
 
 void on_player_state(const net::PlayerState& s)
@@ -1908,15 +1903,9 @@ void relay_guest_pack_cmd(uint8_t owner, uint32_t lo, uint32_t hi, uint16_t targ
                                  (void*)nullptr, 0u);
         }
     };
-    for (auto& [id, ow] : g_pack_owners.owners)
-        if (ow == owner)
-            apply_one(host_npc(id));
-    for (auto& [c, rb] : g_pack_rebind)
-        if (rb.owner == owner)
-            apply_one(c);
-    for (auto& [c, fm] : g_flock_members)
-        if (fm.owner == owner && game::creature_listed(c) && game::object_serial(c) == fm.serial)
-            apply_one(c);
+    npc_logic::for_each_guest_pack_target(
+        owner, g_pack_owners.owners, [](uint16_t id) { return host_npc(id); }, g_pack_rebind, g_flock_members,
+        game::creature_listed, game::object_serial, game::is_dead, apply_one);
 }
 
 static void SK_STDCALL h_PosseRelay(uint32_t lo, uint32_t hi)
@@ -1998,6 +1987,26 @@ static void host_pack_remove_creature(void* c)
         *(uint8_t*)((uint8_t*)c + 0xE68) = 0;
 }
 
+static void drain_pending_pack_releases(bool discard_outside_stage)
+{
+    g_pending_pack_releases.drain(
+        game::in_creature_stage(), world_id::tracker().cur.serial,
+        [](void* p, uint32_t ser, uint32_t noun) -> void* { return game::live({p, ser, noun}); },
+        [](void* c) -> bool { return is_guest_pack_creature(c, true); },
+        [](void* c, bool sprint) {
+            if (game::is_dead(c))
+                return;
+            if (!sprint) {
+                if (game::sneaking(c))
+                    game::set_sneaking(c, false);
+            } else if (a_SetSprint) {
+                skg::thiscall<void>(a_SetSprint, c, false);
+            }
+        },
+        [](void* c) -> bool { return game::pack_member(c); },
+        [](void* c) { host_pack_remove_creature(c); }, discard_outside_stage);
+}
+
 static void host_pack_prune()
 {
     if (!is_host() || !g_pack_save_suspended.empty() || !g_pack_save_restore_pending.empty() ||
@@ -2050,27 +2059,21 @@ static void host_pack_prune()
 
 static void host_pack_try_rebind(void* c, uint16_t new_id, uint32_t serial)
 {
-    auto it = g_pack_rebind.find(c);
-    if (it == g_pack_rebind.end())
-        return;
-    PackRebind rb = it->second;
-    g_pack_rebind.erase(it);
-    if (!g_pack_editor_cap_fix || !is_host() || !social::g_guest_recruit_fix ||
-        rb.serial != serial || game::is_dead(c) || !game::pack_member(c)) {
-        if (rb.serial == serial && game::pack_member(c)) {
-            host_pack_remove_creature(c);
-            g_guest_pack_released++;
-        }
-        return;
-    }
-    if (!IsBadWritePtr((uint8_t*)c + 0xE68, 1))
-        *(uint8_t*)((uint8_t*)c + 0xE68) = 0;
-    if (g_pack_owners.add(new_id, rb.owner, social_logic::kMaxPackSize)) {
+    uint8_t bound_owner = social_logic::kNoOwner;
+    auto res = npc_logic::try_rebind_pack_member(
+        g_pack_rebind, c, serial, g_pack_editor_cap_fix && is_host() && social::g_guest_recruit_fix,
+        game::is_dead(c), game::pack_member(c), [&](uint8_t ow) {
+            bound_owner = ow;
+            if (!IsBadWritePtr((uint8_t*)c + 0xE68, 1))
+                *(uint8_t*)((uint8_t*)c + 0xE68) = 0;
+            return g_pack_owners.add(new_id, ow, social_logic::kMaxPackSize);
+        });
+    if (res == npc_logic::RebindResult::Rebound) {
         g_pack_dirty = true;
         g_pack_rebound++;
         H->log(M, SK_INFO, "npc: rebound guest %u pack member %p to new NPC #%u (BUG-1560)",
-               (unsigned)rb.owner, c, (unsigned)new_id);
-    } else {
+               (unsigned)bound_owner, c, (unsigned)new_id);
+    } else if (res == npc_logic::RebindResult::RemoveOriginal) {
         host_pack_remove_creature(c);
         g_guest_pack_released++;
     }
@@ -2326,7 +2329,7 @@ static void posse_reconcile()
             continue;
         int hid = is_host() ? host_id(c) : -1;
         bool guest_owned = is_host() && hid >= 0 && g_pack_owners.owner_of((uint16_t)hid) != social_logic::kNoOwner;
-        bool pending_rebind = is_host() && g_pack_rebind.count(c) != 0;
+        bool pending_rebind = is_host() && rebind_owner_of(c, true) != social_logic::kNoOwner;
         bool summoned = posse_is_summoned(c);
         bool temp_flag = posse_is_temp_flag(c);
         uint32_t temp_timer = posse_temp_timer(c);
@@ -2574,11 +2577,8 @@ static void* ai_target(void* c)
     if (is_host() && game::in_creature_stage() && game::pack_member(c)) {
         int hid = host_id(c);
         uint8_t owner = hid >= 0 ? g_pack_owners.owner_of((uint16_t)hid) : social_logic::kNoOwner;
-        if (owner == social_logic::kNoOwner && g_pack_editor_cap_fix) {
-            auto it = g_pack_rebind.find(c);
-            if (it != g_pack_rebind.end())
-                owner = it->second.owner;
-        }
+        if (owner == social_logic::kNoOwner && g_pack_editor_cap_fix)
+            owner = rebind_owner_of(c);
         if (social::g_guest_recruit_fix && owner >= 1 && owner < 8) {
             const auto& ps = g_ai_partners[owner];
             void* cur = C.puppet_live ? C.puppet_live(owner) : (C.puppet_of ? C.puppet_of(owner) : nullptr);
@@ -3421,7 +3421,7 @@ static void retire_pooled()
             // cPosseSimulator::AddMember detaches recruited pack members from their herd (herd == nullptr),
             // so never retire a live pack member just because it has no herd.
             bool in_pack = game::pack_member(c) || g_pack_owners.owner_of(e.id) != social_logic::kNoOwner ||
-                           g_pack_rebind.count(c) != 0 || flock_owner_of(c) != social_logic::kNoOwner;
+                           rebind_owner_of(c, true) != social_logic::kNoOwner || flock_owner_of(c) != social_logic::kNoOwner;
             net::Vec3 p = game::position(c);
             g = (!in_pack && !game::herd_of(c)) || (p.x == 0.f && p.y == 0.f && p.z == 0.f);
         }
@@ -3773,9 +3773,9 @@ static uint8_t rivals_creature_owner_host(void* c, uint16_t net_id_hint = 0xFFFF
     uint8_t fo = flock_owner_of(c);
     if (fo >= 1 && fo < rivals::kMaxPlayers)
         return fo;
-    auto rb = g_pack_rebind.find(c);
-    if (rb != g_pack_rebind.end() && rb->second.owner >= 1 && rb->second.owner < rivals::kMaxPlayers)
-        return rb->second.owner;
+    uint8_t ro = rebind_owner_of(c);
+    if (ro >= 1 && ro < rivals::kMaxPlayers)
+        return ro;
     uint16_t nid = net_id_hint;
     if (nid == 0xFFFF) {
         int hid = host_id(c);
@@ -5876,6 +5876,7 @@ static void puppet_tuning_tick(double now)
 // reuse_tick() declared in npc_internal.h.
 void tick(double now)
 {
+    drain_pending_pack_releases(); // BUG-2237: also drain releases queued via legacy direct on_player_leave dispatch
     reuse_tick();
     // BUG-1871: also refresh partner puppet snapshots on a Guest Run Leader in Galactic Adventures
     if (is_host() || (game::mode_id() == modes::kScenario && adventure::host_ai_targets_partners()))
@@ -6041,6 +6042,7 @@ void on_world_change()
     g_pack_owners.clear(); // BUG-1256: old world's creatures are already unloaded
     g_pack_rebind.clear();
     g_flock_members.clear();
+    g_pending_pack_releases.clear();
     g_pack_save_suspended.clear();
     g_guest_pack_save_suspended.clear();
     g_guest_away_save_suspended.clear();
@@ -6075,28 +6077,28 @@ void on_player_leave(uint8_t id)
     g_civ_sent.erase(id); // BUG-0973
     if (g_known_fix)
         g_known.erase(id);
-    if (id < 8 && g_guest_stance_mask[id]) {
-        set_guest_pack_stance(id, false, false);
-        set_guest_pack_stance(id, true, false);
-    }
     if (id < 8) {
         g_ai_partner_has_pos[id] = false;
         g_ai_partner_last_live[id] = 0.0;
     }
-    release_player_pack(id); // BUG-1256: release this player's recruited pack members
+    // BUG-1256 / BUG-2237: detach pack ownership and stance state synchronously without game calls;
+    // validated native posse removal runs in the game phase via npc.pack_release / npc::tick.
+    release_player_pack(id);
 }
 LIFECYCLE_HOOK("npc.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -30,
                [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
+LIFECYCLE_HOOK("npc.pack_release", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -25,
+               [](const lifecycle::Ctx&) { drain_pending_pack_releases(); }, true);
 
 void on_session_end()
 {
-    // BUG-1256 / H7-a2: release every guest's recruited pack members on the host before clearing host NPCs.
-    // g_sess.leave() has already reset role() to Role::None before kSessionEnd fires, so do not gate on is_host()
-    // (g_pack_owners and g_pack_rebind are populated on the host only).
+    // BUG-1256 / H7-a2 / BUG-2237: detach every guest's recruited pack members and flush pending
+    // native removals while g_hreg still holds their LiveRefs (npc.session runs with needs_game=true).
     if (!g_pack_owners.owners.empty() || !g_pack_rebind.empty() || !g_flock_members.empty()) {
         for (uint8_t p = 1; p < 8; p++)
             release_player_pack(p);
     }
+    drain_pending_pack_releases(true);
     g_pack_owners.clear();
     g_pack_rebind.clear();
     g_flock_members.clear();
@@ -7348,56 +7350,35 @@ bool dismiss_for_player(uint16_t id, uint8_t player)
 
 void release_player_pack(uint8_t player)
 {
-    if (player >= 1 && player < 8 && g_guest_stance_mask[player]) {
-        set_guest_pack_stance(player, false, false);
-        set_guest_pack_stance(player, true, false);
-    }
-    auto ids = g_pack_owners.release_player(player);
-    size_t released = 0;
-    for (uint16_t id : ids) {
-        if (game::in_creature_stage()) {
-            if (void* c = hn_obj(id))
-                host_pack_remove_creature(c);
-        }
-        g_guest_pack_released++;
-        released++;
-    }
-    for (auto it = g_pack_rebind.begin(); it != g_pack_rebind.end();) {
-        if (it->second.owner == player) {
-            void* c = it->first;
-            uint32_t ser = it->second.serial;
-            it = g_pack_rebind.erase(it);
-            if (game::in_creature_stage() && c && game::creature_listed(c) && game::object_serial(c) == ser)
-                host_pack_remove_creature(c);
-            g_guest_pack_released++;
-            released++;
-        } else {
-            ++it;
-        }
-    }
-    for (auto it = g_flock_members.begin(); it != g_flock_members.end();) {
-        if (it->second.owner == player) {
-            void* c = it->first;
-            uint32_t ser = it->second.serial;
-            it = g_flock_members.erase(it);
-            if (game::in_creature_stage() && c && game::creature_listed(c) && game::object_serial(c) == ser &&
-                game::pack_member(c))
-                host_pack_remove_creature(c);
-        } else {
-            ++it;
-        }
-    }
+    // BUG-2237: pure mod-memory detachment only; capture validated old LiveRefs for game-phase removal.
+    uint8_t dummy_stance = 0;
+    uint8_t& stance_mask = (player >= 1 && player < 8) ? g_guest_stance_mask[player] : dummy_stance;
+    const size_t released = g_pending_pack_releases.detach_player(
+        player, stance_mask, world_id::tracker().cur.serial, kCreatureNoun, g_pack_owners,
+        [](uint16_t id, void*& p, uint32_t& ser, uint32_t& noun) {
+            auto* e = g_hreg.find(id);
+            if (!e || !e->ref.p || e->ref.serial == 0)
+                return false;
+            p = e->ref.p;
+            ser = e->ref.serial;
+            noun = e->ref.noun ? e->ref.noun : kCreatureNoun;
+            return true;
+        },
+        g_pack_rebind, g_flock_members);
     if (!released)
         return;
+    g_guest_pack_released += (uint32_t)released;
     g_pack_dirty = true;
-    H->log(M, SK_INFO, "npc: released %zu pack member(s) of player %u (BUG-1256)", released, (unsigned)player);
+    H->log(M, SK_INFO, "npc: detached %zu pack member(s) of player %u for deferred removal (BUG-1256/BUG-2237)",
+           released, (unsigned)player);
 }
 
 int pack_count_of(uint8_t player)
 {
     int n = g_pack_owners.count_of(player);
-    for (auto& [c, rb] : g_pack_rebind)
-        if (rb.owner == player)
+    for (const auto& [c, rb] : g_pack_rebind)
+        if (rb.owner == player &&
+            npc_logic::owned_pack_ref_live(c, rb, game::creature_listed, game::object_serial, game::is_dead))
             n++;
     return n;
 }
@@ -7447,9 +7428,9 @@ std::vector<uint32_t> pack_species_of(uint8_t player)
         push_species(host_npc(id));
     }
     for (const auto& [c, rb] : g_pack_rebind) {
-        if (rb.owner != player || !c)
+        if (rb.owner != player)
             continue;
-        if (game::creature_listed(c) && game::object_serial(c) == rb.serial)
+        if (npc_logic::owned_pack_ref_live(c, rb, game::creature_listed, game::object_serial, game::is_dead))
             push_species(c);
     }
     return out;
