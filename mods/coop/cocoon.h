@@ -110,6 +110,77 @@ struct FxDisposalQueue {
     bool empty() const { return pending.empty(); }
 };
 
+// BUG-2223: Per-slot occupant incarnation tracking (`join_serial`, with a monotonic local fallback
+// when a caller passes join_serial == 0) so preserved relook cocoon state belongs strictly to one
+// occupant and cannot survive departure or same-pass slot reuse.
+struct SlotIncarnation {
+    uint32_t current = 0;
+    uint32_t next_fallback = 1;
+
+    uint32_t current_or_bind()
+    {
+        if (current == 0) {
+            current = next_fallback++;
+            if (current == 0)
+                current = next_fallback++;
+        }
+        return current;
+    }
+
+    void on_leave(uint32_t leave_serial)
+    {
+        if (leave_serial != 0 && next_fallback <= leave_serial)
+            next_fallback = leave_serial + 1;
+        current = 0;
+    }
+
+    uint32_t on_join(uint32_t join_serial)
+    {
+        if (join_serial != 0) {
+            current = join_serial;
+            if (next_fallback <= join_serial)
+                next_fallback = join_serial + 1;
+            return current;
+        }
+        uint32_t tok = next_fallback++;
+        if (tok == 0)
+            tok = next_fallback++;
+        current = tok;
+        return current;
+    }
+
+    bool matches(uint32_t owner_serial) const { return owner_serial != 0 && current == owner_serial; }
+};
+
+struct SlotTable {
+    static constexpr size_t kSlots = 8;
+    SlotIncarnation slots[kSlots]{};
+
+    uint32_t current_or_bind(uint8_t id) { return id < kSlots ? slots[id].current_or_bind() : 0u; }
+    void on_leave(uint8_t id, uint32_t leave_serial)
+    {
+        if (id < kSlots)
+            slots[id].on_leave(leave_serial);
+    }
+    uint32_t on_join(uint8_t id, uint32_t join_serial)
+    {
+        return id < kSlots ? slots[id].on_join(join_serial) : 0u;
+    }
+    bool matches(uint8_t id, uint32_t owner_serial) const
+    {
+        return id < kSlots && slots[id].matches(owner_serial);
+    }
+    bool can_preserve_relook(uint8_t id, uint32_t owner_serial, bool keep_state) const
+    {
+        return keep_state && matches(id, owner_serial);
+    }
+    void reset()
+    {
+        for (auto& s : slots)
+            s = {};
+    }
+};
+
 #ifndef COCOON_PORTABLE_ONLY
 void init(const SkHost* host, SkMod* mod);
 bool on(); // creature.cocoon

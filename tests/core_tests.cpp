@@ -4054,6 +4054,205 @@ int main()
             lifecycle::fanout() = std::move(saved_fanout);
             lifecycle::state() = std::move(saved_state);
         }
+        // BUG-2223: same-pass slot reuse clears departed Creature cocoon state synchronously and limits
+        // relook preservation to the same slot incarnation (join_serial)
+        {
+            auto saved_fanout = lifecycle::fanout();
+            auto saved_state = lifecycle::state();
+            lifecycle::fanout() = {};
+            lifecycle::state() = {};
+
+            struct FakeFx {
+                bool active = true;
+                int stops = 0;
+                int releases = 0;
+            };
+            struct FakeCocoon {
+                void* puppet = nullptr;
+                uint32_t owner_serial = 0;
+                cocoon::FxHandle glow;
+            };
+            static FakeFx fx_glow;
+            static int body_a = 0, body_a_rebuilt = 0, body_b = 0;
+            static std::map<uint8_t, FakeCocoon> active_c;
+            static cocoon::FxDisposalQueue pending_fx;
+            static cocoon::SlotTable slots;
+            static int wraps = 0;
+
+            auto detach_slot = [](uint8_t id) {
+                auto it = active_c.find(id);
+                if (it == active_c.end())
+                    return;
+                pending_fx.enqueue(it->second.glow);
+                active_c.erase(it);
+            };
+            auto flush_fx = []() {
+                pending_fx.drain(
+                    7u, 17u,
+                    [](void* p) { return static_cast<FakeFx*>(p)->active; },
+                    [](void* p) {
+                        auto* f = static_cast<FakeFx*>(p);
+                        f->stops++;
+                        f->active = false;
+                    },
+                    [](void* p) { static_cast<FakeFx*>(p)->releases++; });
+            };
+            auto is_active = [](uint8_t id) {
+                auto it = active_c.find(id);
+                return it != active_c.end() && slots.matches(id, it->second.owner_serial);
+            };
+            auto puppet_gone = [&](uint8_t id, void* p, bool keep_state) {
+                (void)p;
+                auto it = active_c.find(id);
+                if (it == active_c.end())
+                    return;
+                if (!slots.can_preserve_relook(id, it->second.owner_serial, keep_state)) {
+                    pending_fx.enqueue(it->second.glow);
+                    active_c.erase(it);
+                    return;
+                }
+                // Preserve for same-incarnation visual rebuild; stop old glow so new body creates fresh one.
+                cocoon::release_fx_handle(
+                    it->second.glow, 7u, 17u, true,
+                    [](void* ptr) { return static_cast<FakeFx*>(ptr)->active; },
+                    [](void* ptr) {
+                        auto* f = static_cast<FakeFx*>(ptr);
+                        f->stops++;
+                        f->active = false;
+                    },
+                    [](void* ptr) { static_cast<FakeFx*>(ptr)->releases++; });
+                it->second.puppet = nullptr;
+            };
+            auto back_wrap = [&](uint8_t id, void* p) -> bool {
+                auto it = active_c.find(id);
+                if (it == active_c.end())
+                    return false;
+                if (!slots.matches(id, it->second.owner_serial)) {
+                    detach_slot(id);
+                    flush_fx();
+                    return false;
+                }
+                if (it->second.puppet != p) {
+                    it->second.puppet = p;
+                    wraps++;
+                }
+                return true;
+            };
+
+            lifecycle::HookReg h_det("cocoon.player_detach",
+                                     lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, -40,
+                                     [](const lifecycle::Ctx& c) {
+                                         if (c.event == lifecycle::kPlayerLeave) {
+                                             auto it = active_c.find(c.player);
+                                             if (it != active_c.end()) {
+                                                 pending_fx.enqueue(it->second.glow);
+                                                 active_c.erase(it);
+                                             }
+                                             slots.on_leave(c.player, c.join_serial);
+                                         } else if (c.event == lifecycle::kPlayerJoin) {
+                                             slots.on_join(c.player, c.join_serial);
+                                             auto it = active_c.find(c.player);
+                                             if (it != active_c.end() &&
+                                                 !slots.matches(c.player, it->second.owner_serial)) {
+                                                 pending_fx.enqueue(it->second.glow);
+                                                 active_c.erase(it);
+                                             }
+                                         }
+                                     },
+                                     false);
+            lifecycle::HookReg h_fx("cocoon.player_fx",
+                                    lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, 0,
+                                    [](const lifecycle::Ctx&) {
+                                        pending_fx.drain(
+                                            7u, 17u,
+                                            [](void* p) { return static_cast<FakeFx*>(p)->active; },
+                                            [](void* p) {
+                                                auto* f = static_cast<FakeFx*>(p);
+                                                f->stops++;
+                                                f->active = false;
+                                            },
+                                            [](void* p) { static_cast<FakeFx*>(p)->releases++; });
+                                    },
+                                    true);
+
+            auto seed_partner = [&](uint32_t join_serial) {
+                fx_glow = {true, 0, 0};
+                active_c.clear();
+                pending_fx.clear();
+                slots.reset();
+                wraps = 0;
+                lifecycle::fanout().game_queue.clear();
+                lifecycle::fanout().pending.clear();
+                uint32_t tok = join_serial ? slots.on_join(1u, join_serial) : slots.current_or_bind(1u);
+                active_c[1] = {&body_a, tok, {&fx_glow, 7u, 17u, cocoon::kFxGlow}};
+            };
+
+            // 1. Regression (BUG-2223): Same-pass Leave(1) + Join(1) with relook=true before pump
+            //    must clear cocoon state immediately, release old glow at pump, and create 0 wraps on replacement.
+            seed_partner(10u);
+            puppet_gone(1u, &body_a, true); // partner A's body was already being rebuilt
+            CHECK(is_active(1u));
+            fx_glow = {true, 0, 0};
+            active_c[1].glow = {&fx_glow, 7u, 17u, cocoon::kFxGlow};
+            lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1u, 10u);
+            puppet_gone(1u, nullptr, true); // despawn forwards r.relook == true
+            CHECK(!is_active(1u) && fx_glow.stops == 0 && fx_glow.releases == 0);
+            lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1u, 11u);
+            lifecycle::pump_game();
+            CHECK(!is_active(1u));
+            CHECK(fx_glow.stops == 1 && fx_glow.releases == 1 && !fx_glow.active);
+            if (is_active(1u))
+                back_wrap(1u, &body_b);
+            CHECK(wraps == 0 && !back_wrap(1u, &body_b));
+
+            // 2. Regression with fallback serial 0 (tests / callers passing join_serial == 0): still no wrap!
+            seed_partner(0u);
+            lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1u, 0u);
+            puppet_gone(1u, &body_a, true);
+            lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1u, 0u);
+            lifecycle::pump_game();
+            CHECK(!is_active(1u) && !back_wrap(1u, &body_b) && wraps == 0);
+            CHECK(fx_glow.stops == 1 && fx_glow.releases == 1);
+
+            // 3. Control: Intermediate pump between Leave(1) and Join(1) with relook=true -> 0 wraps, 1 release.
+            seed_partner(10u);
+            lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1u, 10u);
+            puppet_gone(1u, &body_a, true);
+            lifecycle::pump_game();
+            lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1u, 11u);
+            lifecycle::pump_game();
+            CHECK(!is_active(1u) && !back_wrap(1u, &body_b) && wraps == 0);
+            CHECK(fx_glow.stops == 1 && fx_glow.releases == 1);
+
+            // 4. Control: Same-pass Leave(1) + Join(1) with relook=false -> 0 wraps, 1 release.
+            seed_partner(10u);
+            lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1u, 10u);
+            puppet_gone(1u, &body_a, false);
+            lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1u, 11u);
+            lifecycle::pump_game();
+            CHECK(!is_active(1u) && !back_wrap(1u, &body_b) && wraps == 0);
+            CHECK(fx_glow.stops == 1 && fx_glow.releases == 1);
+
+            // 5. Control: Real same-player visual rebuild (same incarnation, no departure) retains cocoon & wraps new body.
+            seed_partner(10u);
+            puppet_gone(1u, &body_a, true);
+            CHECK(is_active(1u));
+            CHECK(back_wrap(1u, &body_a_rebuilt));
+            CHECK(wraps == 1 && active_c[1].puppet == &body_a_rebuilt);
+
+            // 6. Control: Ghost-replacement Join(1, serial=11) without prior Leave(1) still clears old cocoon & releases fx.
+            seed_partner(10u);
+            puppet_gone(1u, &body_a, true);
+            fx_glow = {true, 0, 0};
+            active_c[1].glow = {&fx_glow, 7u, 17u, cocoon::kFxGlow};
+            lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1u, 11u);
+            lifecycle::pump_game();
+            CHECK(!is_active(1u) && !back_wrap(1u, &body_b) && wraps == 0);
+            CHECK(fx_glow.stops == 1 && fx_glow.releases == 1);
+
+            lifecycle::fanout() = std::move(saved_fanout);
+            lifecycle::state() = std::move(saved_state);
+        }
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);
