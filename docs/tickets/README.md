@@ -2154,3 +2154,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2184](BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) | open | bug | Tools | 2026-12-29 |  | An unavailable latest redirect lets setup promote a preview from the fallback feed |
 | [BUG-2177](BUG-2177-space-armada-drops-a-delegated-wave-when-start-a.md) | open | bug | Space | 2026-12-29 |  | Space Armada drops a delegated wave when START and the matching state arrive before the game callback |
 | [BUG-2178](BUG-2178-an-elected-guest-run-leader-cannot-send-scenario.md) | open | desync | Adventure | 2026-12-29 |  | An elected guest Run Leader cannot send scenario NPC effects, sneak or sprint changes |
+| [BUG-2181](BUG-2181-a-guest-cell-card-from-a-previous-planet-blocks.md) | open | bug | Cell, Creature | 2026-12-29 |  | A guest Cell card from a previous planet blocks reporting or picking it in a new campaign |

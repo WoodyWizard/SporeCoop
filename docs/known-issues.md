@@ -648,3 +648,9 @@ minutes. See [BUG-2177](tickets/BUG-2177-space-armada-drops-a-delegated-wave-whe
 Start a mission on guests 1 and 2 with host 0 outside. Trigger a sneak or sprint on
 the elected leader's NPC. None of the participants sends that change to the follower.
 See [BUG-2178](tickets/BUG-2178-an-elected-guest-run-leader-cannot-send-scenario.md) for evidence and controls.
+## A guest Cell card from a previous planet blocks reporting or picking it in a new campaign (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2181"></a>
+
+Report a Cell diet, then switch planets while connected. With no prior history on the second planet the guest
+can lose the Cell choice or suppress a matching diet report.
+See [BUG-2181](tickets/BUG-2181-a-guest-cell-card-from-a-previous-planet-blocks.md) for evidence and controls.
