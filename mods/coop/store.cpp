@@ -487,10 +487,19 @@ static bool rivals_has_owner(const std::string& key)
     return rec && rec->ver == 1 && saved.decode(rec->data) && saved.has_owner(key);
 }
 
-static int adopt_command(int argc, const char* const* argv, SkOut* out)
+static int adopt_command(int argc, const char* const* argv, SkOut* out, std::string_view resolved_slot)
 {
     if (!is_host() || !world() || argc < 3) {
         H->out_printf(out, "usage (host, a world open): coop.store adopt <player name> [<stored name> | name:<legacy name>]\n");
+        return 1;
+    }
+    // BUG-2150: console commands pump before frame ticks; refuse adoption before any feature callback
+    // unless the live resolved slot matches the verified open store.
+    const std::string resolved = pstore::world_of_game_key(resolved_slot);
+    if (!g_host.matches_open(resolved)) {
+        H->out_printf(out, "store: open world '%s' does not match current slot '%s': retry after the world refreshes\n",
+                      g_host.cur.world.empty() ? "-" : g_host.cur.world.c_str(),
+                      resolved.empty() ? "(unresolved)" : resolved.c_str());
         return 1;
     }
     int id = -1;
@@ -568,8 +577,6 @@ static int adopt_command(int argc, const char* const* argv, SkOut* out)
     return 0;
 }
 
-#ifndef STORE_ADOPT_ONLY
-
 int command(int argc, const char* const* argv, SkOut* out, std::string_view resolved_slot)
 {
     std::string sub = argc > 1 ? argv[1] : "";
@@ -586,28 +593,34 @@ int command(int argc, const char* const* argv, SkOut* out, std::string_view reso
             H->out_printf(out, "store: skipped in Galactic Adventures / Adventure Editor\n");
             return 1;
         }
-        g_host.set_hold(false);
         std::string w = pstore::world_of_game_key(resolved_slot);
-        if (!w.empty() && (!g_host.open || g_host.cur.world != w)) {
+        if (w.empty()) {
+            H->out_printf(out, "store: current world slot is unresolved (save skipped)\n");
+            return 1;
+        }
+        g_host.set_hold(false);
+        if (!g_host.open || g_host.cur.world != w) {
             if (open_world(w)) {
                 g_host.opened_by_save++;
                 opened_by_save();
             }
         }
-        if (g_host.open) {
-            pstore::Store prev = g_host.cur;
-            collect();
-            if (!write_now(true)) {
-                g_host.cur = std::move(prev);
-                H->out_printf(out, "store: %s NOT written (%s; previous snapshot kept)\n", g_host.cur.world.c_str(),
-                              g_host.last_error.c_str());
-                return 1;
-            }
+        if (!g_host.matches_open(w)) {
+            H->out_printf(out, "store: %s could not be opened (save skipped)\n", w.c_str());
+            return 1;
         }
-        H->out_printf(out, "store: %s queued for writing\n", g_host.open ? g_host.cur.world.c_str() : "(no world)");
-        return g_host.open ? 0 : 1;
+        pstore::Store prev = g_host.cur;
+        collect();
+        if (!write_now(true)) {
+            g_host.cur = std::move(prev);
+            H->out_printf(out, "store: %s NOT written (%s; previous snapshot kept)\n", g_host.cur.world.c_str(),
+                          g_host.last_error.c_str());
+            return 1;
+        }
+        H->out_printf(out, "store: %s queued for writing\n", g_host.cur.world.c_str());
+        return 0;
     }
-    if (sub == "hold") { // tests (BUG-1499): close the store until the next save opens it (a world without a name yet)
+    if (sub == "hold") { // tests (BUG-1499): close the store until the next save (a world without a name yet)
         if (is_client()) {
             H->out_printf(out, "a guest keeps no store\n");
             return 1;
@@ -617,7 +630,8 @@ int command(int argc, const char* const* argv, SkOut* out, std::string_view reso
         return 0;
     }
     if (sub == "adopt")
-        return adopt_command(argc, argv, out);
+        return adopt_command(argc, argv, out, resolved_slot);
+#ifndef STORE_ADOPT_ONLY
     if (sub == "saltprobe") { // tests (BUG-1424): another program holds salt.txt open for writing while the salt is read
         if (!is_host()) {
             H->out_printf(out, "saltprobe: host only\n");
@@ -662,6 +676,7 @@ int command(int argc, const char* const* argv, SkOut* out, std::string_view reso
         g_salt = before;
         return 0;
     }
+#endif
     if (sub == "reload") { // tests: read the open world's file again
         std::string w = g_host.cur.world;
         if (w.empty()) {
@@ -676,6 +691,7 @@ int command(int argc, const char* const* argv, SkOut* out, std::string_view reso
     return 1;
 }
 
+#ifndef STORE_ADOPT_ONLY
 void init(const SkHost* host, SkMod* mod, Ctx ctx)
 {
     H = host;

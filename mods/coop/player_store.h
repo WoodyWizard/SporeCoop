@@ -759,6 +759,15 @@ struct StoreHost {
 
     bool is_unreadable() const { return !open && !unreadable_world.empty(); }
 
+    // BUG-2150: verify that a live resolved slot matches the currently open store before commands mutate it.
+    bool matches_open(std::string_view resolved_slot) const
+    {
+        if (!open || !serial || cur.world.empty())
+            return false;
+        std::string w = world_of_game_key(resolved_slot);
+        return !w.empty() && cur.world == w;
+    }
+
     void close_world(bool clear_unreadable = true)
     {
         open = false;
