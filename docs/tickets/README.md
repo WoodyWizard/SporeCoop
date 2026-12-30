@@ -2138,10 +2138,10 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2164](BUG-2164-a-returning-economic-governor-cannot-reclaim-the.md) | open | bug | Civ | 2026-12-29 |  | A returning economic governor cannot reclaim the role one F9 click at a time |
 | [BUG-2165](BUG-2165-paced-creation-relays-survive-the-departure-of-t.md) | open | desync | All | 2026-12-29 |  | Paced creation relays survive the departure of their owner |
 | [BUG-2166](BUG-2166-tribe-together-can-charge-twice-for-a-birth-when.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Together can charge twice for a birth when food arrives in the same frame |
-| [BUG-2170](BUG-2170-saving-offline-progress-can-evict-the-current-pl.md) | open | bug | All | 2026-12-29 |  | Saving offline progress can evict the current player at the world record limit |
-| [BUG-2171](BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) | open | bug | Creature | 2026-12-29 |  | Expired revive cooldowns accumulate for departed guests until the world or host session changes |
 | [BUG-2167](BUG-2167-adventure-vehicle-streaming-can-permanently-skip.md) | open | desync | Adventure | 2026-12-29 |  | Adventure vehicle streaming can permanently skip every vehicle after the first sixteen |
 | [BUG-2168](BUG-2168-tribe-rivals-adoption-overwrites-the-old-village.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals adoption overwrites the old village with the temporary assignment |
 | [BUG-2169](BUG-2169-repeated-unconfirmed-share-saves-can-send-an-unc.md) | open | desync | All | 2026-12-29 |  | Repeated unconfirmed share saves can send an unchanged older world after retries |
+| [BUG-2170](BUG-2170-saving-offline-progress-can-evict-the-current-pl.md) | open | bug | All | 2026-12-29 |  | Saving offline progress can evict the current player at the world record limit |
+| [BUG-2171](BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) | open | bug | Creature | 2026-12-29 |  | Expired revive cooldowns accumulate for departed guests until the world or host session changes |
 | [BUG-2172](BUG-2172-two-unchanged-adventure-invitations-repeatedly-r.md) | open | bug | Adventure | 2026-12-29 |  | Two unchanged Adventure invitations repeatedly replace each other in the F9 lobby |
 | [BUG-2173](BUG-2173-tribe-rivals-can-assign-an-offline-village-twice.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals can assign an offline village twice after six automatic spawns |

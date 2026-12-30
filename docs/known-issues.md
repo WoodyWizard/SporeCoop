@@ -449,26 +449,34 @@ unresolved slot. The legacy transfer can change the previous slot, and an asynch
 after success.
 See [BUG-2150](tickets/BUG-2150-console-adoption-can-write-the-previous-slot-bef.md) for evidence and controls.
 
+## A delayed player pose can attach to the replacement before its first fresh pose (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2151"></a>
+
+In a three-player session, delay one departing guest's last position until after another guest takes its slot but before the replacement moves. The observer can keep the old position when the departing clock was ahead. See [BUG-2151](tickets/BUG-2151-a-delayed-player-pose-can-attach-to-the-replacem.md) for the controls and limits.
+
+## Tribe Rivals credits the host for guest conquests after a session restart (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2152"></a>
+
+Rehost a planet with five NPC villages, one conquered by the host and two by a guest. In the isolated check the new host scan counted all three for the host and selected a winner, even though the guest assignment survived. See [BUG-2152](tickets/BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) for the reproduction and controls.
+
 ## A temporary settings read failure can replace a saved world preset with defaults (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2153"></a>
 
 Open a saved world with all.max_players=2 and all.late_join=0. Simulate one failed or interrupted settings read
 followed by a successful replacement. Reopening the file shows 4 and 1.
 See [BUG-2153](tickets/BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) for evidence and controls.
-## Tribe Rivals credits the host for guest conquests after a session restart (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2152"></a>
 
-Rehost a planet with five NPC villages, one conquered by the host and two by a guest. In the isolated check the new host scan counted all three for the host and selected a winner, even though the guest assignment survived. See [BUG-2152](tickets/BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) for the reproduction and controls.
-## A delayed player pose can attach to the replacement before its first fresh pose (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2151"></a>
-
-In a three-player session, delay one departing guest's last position until after another guest takes its slot but before the replacement moves. The observer can keep the old position when the departing clock was ahead. See [BUG-2151](tickets/BUG-2151-a-delayed-player-pose-can-attach-to-the-replacem.md) for the controls and limits.
 ## A departed Adventure captain can revive the leader through a lingering puppet (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2154"></a>
 
 Down the leader with one teammate nearby and another far away. Let the nearby teammate leave the adventure
 without disconnecting. A lingering puppet can revive the leader for free after the departure is processed.
 See [BUG-2154](tickets/BUG-2154-adventure-a-departed-captain-can-revive-the-lead.md) for the controls and isolated reproduction.
+
+## Tribe Rivals drops earned guest totem segments during a pending save (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2155"></a>
+
+Complete a new guest alliance while a host save is pending. If the totem task runs before the save clears, the recorded alliance can outlive its missing segment. See [BUG-2155](tickets/BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) for the reproduction and controls.
 
 ## Party difficulty tooltips advertise the wrong auto scaling in Adventures (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2156"></a>
@@ -484,10 +492,36 @@ Use a non-English host and a guest with another language for Cell to Creature. C
 before and after the host changes it. The stage resolver returned no stage in 16 of 25 locale pairs.
 See [BUG-2157](tickets/BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) for evidence and controls.
 
-## Tribe Rivals drops earned guest totem segments during a pending save (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2155"></a>
+## Adventure leader handoff drops confirmed Collect credit while the new leader is paused (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2158"></a>
 
-Complete a new guest alliance while a host save is pending. If the totem task runs before the save clears, the recorded alliance can outlive its missing segment. See [BUG-2155](tickets/BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) for the reproduction and controls.
+Open Esc while another captain collects the first of two items. Promote the paused follower before its queued
+credit runs. The second pickup can leave the shared count at one.
+See [BUG-2158](tickets/BUG-2158-adventure-leader-handoff-drops-confirmed-collect.md) for the controls and isolated reproduction.
+
+## Adventure late joins cannot replay Collect progress seeded after a leader change (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2159"></a>
+
+Switch leaders after applying one of two Collect pickups, then bring a new captain into the mission. The counter
+is retained on the leader, but the newcomer gets an empty replay.
+See [BUG-2159](tickets/BUG-2159-adventure-late-joins-cannot-replay-collect-progr.md) for the controls and isolated reproduction.
+
+## Tribe Together can give a pending birth to the next player in the same slot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2160"></a>
+
+In Together, let a guest leave with a pending birth and no matched hut effect. Have someone else join in the same slot within four seconds. The host can give the original player's child to the newcomer. See [BUG-2160](tickets/BUG-2160-tribe-together-can-give-a-pending-birth-to-the-n.md) for the reproduction and controls.
+
+## Unrelated reliable traffic can keep a completed world share in flight (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2161"></a>
+
+During a world transfer keep later reliable messages overlapping the guest's menu and load. The host can miss the transition even though all world messages were acknowledged. See [BUG-2161](tickets/BUG-2161-unrelated-reliable-traffic-can-keep-a-completed.md) for the controls and limits.
+
+## Adventure leadership changes let captains count the same Move To landmark twice (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2162"></a>
+
+Credit a landmark in a two-target Move To goal, change adventure leaders and have another captain visit the same
+landmark. The journal can reach two credits from one distinct landmark.
+See [BUG-2162](tickets/BUG-2162-adventure-leadership-changes-let-captains-count.md) for the controls and isolated reproduction.
 
 ## Reclaiming a governor role on reconnect restarts the cooldown only on the guest (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2163"></a>
@@ -502,43 +536,33 @@ See [BUG-2163](tickets/BUG-2163-reclaiming-a-governor-role-on-reconnect-restarts
 Rejoin as a former economic governor during cooldown. Let each F9 click finish. Either arrow returns to none,
 while a direct request for the old economic role succeeds.
 See [BUG-2164](tickets/BUG-2164-a-returning-economic-governor-cannot-reclaim-the.md) for evidence and controls.
-## Adventure leader handoff drops confirmed Collect credit while the new leader is paused (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2158"></a>
 
-Open Esc while another captain collects the first of two items. Promote the paused follower before its queued
-credit runs. The second pickup can leave the shared count at one.
-See [BUG-2158](tickets/BUG-2158-adventure-leader-handoff-drops-confirmed-collect.md) for the controls and isolated reproduction.
-## Tribe Together can give a pending birth to the next player in the same slot (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2160"></a>
-
-In Together, let a guest leave with a pending birth and no matched hut effect. Have someone else join in the same slot within four seconds. The host can give the original player's child to the newcomer. See [BUG-2160](tickets/BUG-2160-tribe-together-can-give-a-pending-birth-to-the-n.md) for the reproduction and controls.
-
-## Unrelated reliable traffic can keep a completed world share in flight (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2161"></a>
-
-During a world transfer keep later reliable messages overlapping the guest's menu and load. The host can miss the transition even though all world messages were acknowledged. See [BUG-2161](tickets/BUG-2161-unrelated-reliable-traffic-can-keep-a-completed.md) for the controls and limits.
-
-## Adventure late joins cannot replay Collect progress seeded after a leader change (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2159"></a>
-
-Switch leaders after applying one of two Collect pickups, then bring a new captain into the mission. The counter
-is retained on the leader, but the newcomer gets an empty replay.
-See [BUG-2159](tickets/BUG-2159-adventure-late-joins-cannot-replay-collect-progr.md) for the controls and isolated reproduction.
-
-## Adventure leadership changes let captains count the same Move To landmark twice (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2162"></a>
-
-Credit a landmark in a two-target Move To goal, change adventure leaders and have another captain visit the same
-landmark. The journal can reach two credits from one distinct landmark.
-See [BUG-2162](tickets/BUG-2162-adventure-leadership-changes-let-captains-count.md) for the controls and isolated reproduction.
-## Tribe Together can charge twice for a birth when food arrives in the same frame (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2166"></a>
-
-Have a guest pay 10 food for a baby and deliver a second guest's +1 before the next host food sample. Starting at 60, the isolated host model produced one child but ended at 41 instead of 51. See [BUG-2166](tickets/BUG-2166-tribe-together-can-charge-twice-for-a-birth-when.md) for the reproduction and controls.
 ## Paced creation relays survive the departure of their owner (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2165"></a>
 
 Queue a creature selection for an observer whose outgoing window is full. Let the sender leave and its slot be reused before the observer queue drains. The old selection still reaches the player apply callback. See [BUG-2165](tickets/BUG-2165-paced-creation-relays-survive-the-departure-of-t.md) for the controls and limits.
+
+## Tribe Together can charge twice for a birth when food arrives in the same frame (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2166"></a>
+
+Have a guest pay 10 food for a baby and deliver a second guest's +1 before the next host food sample. Starting at 60, the isolated host model produced one child but ended at 41 instead of 51. See [BUG-2166](tickets/BUG-2166-tribe-together-can-charge-twice-for-a-birth-when.md) for the reproduction and controls.
+
+## Adventure vehicle streaming can permanently skip every vehicle after the first sixteen (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2167"></a>
+
+Keep 17 moving scenario vehicles in a stable enumeration order. The last vehicle can get no movement samples as
+the first 16 are sent every time.
+See [BUG-2167](tickets/BUG-2167-adventure-vehicle-streaming-can-permanently-skip.md) for the controls and isolated reproduction.
+
+## Tribe Rivals adoption overwrites the old village with the temporary assignment (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2168"></a>
+
+Rejoin with a new identity, wait for a temporary village, then adopt the old player. A successful save can contain the temporary village twice. Reconnecting selects that village instead of the original. See [BUG-2168](tickets/BUG-2168-tribe-rivals-adoption-overwrites-the-old-village.md) for the reproduction and controls.
+
+## Repeated unconfirmed share saves can send an unchanged older world after retries (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2169"></a>
+
+Keep an existing planet file unchanged while four share saves are posted but never confirmed. After three retries the pending loop can select the old file, mark the guest as shared and request a Tribe host reload. See [BUG-2169](tickets/BUG-2169-repeated-unconfirmed-share-saves-can-send-an-unc.md) for the controls and limits.
 
 ## Saving offline progress can evict the current player at the world record limit (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2170"></a>
@@ -555,21 +579,6 @@ In Creature, let distinct guests leave while downed in the same world. Inspect t
 last deadline. Expired entries remain even though none can still affect a revive.
 See [BUG-2171](tickets/BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) for evidence and controls.
 
-## Adventure vehicle streaming can permanently skip every vehicle after the first sixteen (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2167"></a>
-
-Keep 17 moving scenario vehicles in a stable enumeration order. The last vehicle can get no movement samples as
-the first 16 are sent every time.
-See [BUG-2167](tickets/BUG-2167-adventure-vehicle-streaming-can-permanently-skip.md) for the controls and isolated reproduction.
-
-## Tribe Rivals adoption overwrites the old village with the temporary assignment (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2168"></a>
-
-Rejoin with a new identity, wait for a temporary village, then adopt the old player. A successful save can contain the temporary village twice. Reconnecting selects that village instead of the original. See [BUG-2168](tickets/BUG-2168-tribe-rivals-adoption-overwrites-the-old-village.md) for the reproduction and controls.
-## Repeated unconfirmed share saves can send an unchanged older world after retries (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2169"></a>
-
-Keep an existing planet file unchanged while four share saves are posted but never confirmed. After three retries the pending loop can select the old file, mark the guest as shared and request a Tribe host reload. See [BUG-2169](tickets/BUG-2169-repeated-unconfirmed-share-saves-can-send-an-unc.md) for the controls and limits.
 ## Two unchanged Adventure invitations repeatedly replace each other in the F9 lobby (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2172"></a>
 
