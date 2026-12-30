@@ -524,3 +524,10 @@ During a world transfer keep later reliable messages overlapping the guest's men
 Switch leaders after applying one of two Collect pickups, then bring a new captain into the mission. The counter
 is retained on the leader, but the newcomer gets an empty replay.
 See [BUG-2159](tickets/BUG-2159-adventure-late-joins-cannot-replay-collect-progr.md) for the controls and isolated reproduction.
+
+## Adventure leadership changes let captains count the same Move To landmark twice (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2162"></a>
+
+Credit a landmark in a two-target Move To goal, change adventure leaders and have another captain visit the same
+landmark. The journal can reach two credits from one distinct landmark.
+See [BUG-2162](tickets/BUG-2162-adventure-leadership-changes-let-captains-count.md) for the controls and isolated reproduction.
