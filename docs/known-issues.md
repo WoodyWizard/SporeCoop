@@ -761,3 +761,10 @@ See [BUG-2198](tickets/BUG-2198-guest-continue-loses-the-originating-stage-of-a.
 Queue five planet records or names for a guest. Change the remaining item after the first four
 are sent. The older queued value arrives after the live update. See
 [BUG-2199](tickets/BUG-2199-queued-space-terraforming-replays-can-overwrite.md) for delivery controls.
+
+## A guest still editing 25 seconds after host return loses queued solo hunt and social events (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2196"></a>
+
+Record a guest kill with the host away. Keep the guest editing until a minute after
+the host returns. Its submission is discarded on both ends.
+See [BUG-2196](tickets/BUG-2196-a-guest-still-editing-25-seconds-after-host-retu.md) for evidence and controls.
