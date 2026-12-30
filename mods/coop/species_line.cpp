@@ -527,6 +527,13 @@ static bool may_set()
     }
     return true;
 }
+static uint32_t effective_own_creature()
+{
+    // BUG-2204: preserve a deferred host-stored creature identity while in Space so publishing
+    // Space design updates never clobbers it with an unrelated local creature or 0.
+    return g_stored_creature ? g_stored_creature : own_creature();
+}
+
 static bool own_ref(const Key& k, Ref& out, bool civ)
 {
     if (!k.instance) {
@@ -539,7 +546,7 @@ static bool own_ref(const Key& k, Ref& out, bool civ)
         H->log(M, SK_WARN, "species: %08X/%08X has no model on this game: not taken", k.instance, k.type);
         return false;
     }
-    g_own.creature = own_creature();
+    g_own.creature = effective_own_creature();
     out = civ ? civ_ref(g_own, k.instance, k.type, k.group, shared) : tribe_ref(g_own, k.instance, k.type, k.group, shared);
     return true;
 }
@@ -780,13 +787,17 @@ static void own_tick(double now)
     if (!is_guest() || !g_stored_seen || now < g_own_next)
         return;
     if (g_stored_creature != 0) {
-        if (!in_host_planet_stage())
+        if (in_host_planet_stage()) {
+            creations::restore_world_creature(g_stored_creature);
+            g_stored_creature = 0;
+        } else if (game::mode_id() != modes::kSpace) {
             return; // BUG-1848 / BUG-1867: wait until Host's planet loads before restoring stored creature and sending g_own
-        creations::restore_world_creature(g_stored_creature);
-        g_stored_creature = 0;
+        }
+        // BUG-2204: in Space, keep stored Creature restoration deferred to a matching planet while
+        // allowing independent design publication to advance.
     }
     g_own_next = now + 1.0;
-    g_own.creature = own_creature();
+    g_own.creature = effective_own_creature();
     // CORE-10: if any stored row ref lacks a packed local bundle, defer own_pack() (line_pack + line_register)
     // outside Present() before queueing bundles and row so bundle->row send ordering stays intact.
     bool need_pack = (g_own.tribe.set() && !g_own_bundles.count(g_own.tribe.shared)) ||

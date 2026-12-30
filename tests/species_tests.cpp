@@ -1121,6 +1121,101 @@ static void test_bug2203_campaign_switch_species_line()
     CHECK(rec && decode(rec->data, got_stage) && got_stage.tribe.own == 505 && got_stage.designs.at(99).own == 303);
 }
 
+static void test_bug2204_space_design_publication_with_stored_creature()
+{
+    printf("BUG-2204: Space guest design publication with/without stored creature and planet-gated restore\n");
+    using namespace species_line_harness;
+    using namespace species_line_harness::species;
+    auto& restored = species_line_harness::creations::g_restored_creatures;
+
+    for (uint32_t stored_creature : {42u, 0u}) {
+        reset_harness();
+        g_host_role = false;
+        species_line_harness::game::g_mode = modes::kSpace;
+        modes::g_world_name = "alpha.spo";
+        g_live_creature = stored_creature ? 77u : 0u; // distinct local Space creature must not overwrite stored 42
+
+        Row stored;
+        stored.creature = stored_creature;
+        stored.designs[99] = {202, 1, 1, shared_instance(202), 0};
+        deliver_row(kStored, 0, 1, encode(stored));
+
+        CHECK(own_ready());
+        CHECK(restored.empty());
+        CHECK(g_stored_creature == stored_creature);
+
+        // Edit design 99 -> 101 in Space and tick 60 times: design bundle + row MUST reach host in BOTH cases!
+        CHECK(set_design(99, {101, 1, 1}));
+        for (int i = 1; i <= 60; ++i)
+            own_tick((double)i);
+
+        CHECK(g_sent_bundles.size() == 1);
+        CHECK(g_sent_rows.size() == 1);
+        CHECK(restored.empty()); // NEVER restore creature while in Space
+        if (!g_sent_rows.empty()) {
+            Row sent;
+            CHECK(decode(g_sent_rows.back().bytes, sent));
+            CHECK(sent.designs.count(99) && sent.designs.at(99).own == 101);
+            // Pending stored creature identity 42 must be preserved in the published row while deferred in Space!
+            CHECK(sent.creature == stored_creature);
+        }
+
+        if (stored_creature != 0) {
+            // Entering Civ on an UNRELATED planet (elsewhere) or while host_left MUST NOT restore creature 42.
+            species_line_harness::game::g_mode = modes::kCiv;
+            own_world::g_elsewhere = true;
+            own_tick(61.0);
+            CHECK(restored.empty() && g_stored_creature == stored_creature);
+
+            own_world::g_elsewhere = false;
+            own_world::g_host_left = true;
+            own_tick(62.0);
+            CHECK(restored.empty() && g_stored_creature == stored_creature);
+
+            // Returning to the MATCHING host planet in Civ restores creature 42 exactly once.
+            own_world::g_host_left = false;
+            own_tick(63.0);
+            CHECK(restored.size() == 1 && restored.back() == 42u);
+            CHECK(g_stored_creature == 0);
+
+            // Repeat tick does not restore a second time.
+            own_tick(65.0);
+            CHECK(restored.size() == 1);
+        }
+    }
+
+    // Control: Hot-join on Guest's own Planet B (non-Space elsewhere, BUG-1867) STILL holds restoration and row send.
+    reset_harness();
+    g_host_role = false;
+    species_line_harness::game::g_mode = modes::kCiv;
+    modes::g_world_name = "other_planet.spo";
+    own_world::g_elsewhere = true;
+    Row stored;
+    stored.creature = 42u;
+    stored.designs[99] = {202, 1, 1, shared_instance(202), 0};
+    deliver_row(kStored, 0, 1, encode(stored));
+    CHECK(set_design(99, {101, 1, 1}));
+    own_tick(1.0);
+    own_tick(2.0);
+    CHECK(restored.empty());
+    CHECK(g_sent_bundles.empty() && g_sent_rows.empty());
+
+    // Control: Switching from Space on alpha.spo to Civ on a DIFFERENT planet beta.spo never restores alpha's creature 42.
+    reset_harness();
+    g_host_role = false;
+    species_line_harness::game::g_mode = modes::kSpace;
+    modes::g_world_name = "alpha.spo";
+    deliver_row(kStored, 0, 1, encode(stored));
+    CHECK(g_stored_creature == 42u);
+    species_line_harness::game::g_mode = modes::kCiv;
+    modes::g_world_name = "beta.spo";
+    lifecycle::Ctx wc;
+    wc.event = lifecycle::kWorldChange;
+    lifecycle::fire(wc, true);
+    own_tick(10.0);
+    CHECK(restored.empty() && g_stored_creature == 0);
+}
+
 int main()
 {
     test_picker_name();
@@ -1139,6 +1234,7 @@ int main()
     test_net03_bundle_and_apply_queue_caps();
     test_e1_save_line_keys_and_own_line_snapshot();
     test_bug2203_campaign_switch_species_line();
+    test_bug2204_space_design_publication_with_stored_creature();
     if (g_fail) {
         printf("species_tests: %d FAILED\n", g_fail);
         return 1;
