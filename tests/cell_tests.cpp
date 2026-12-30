@@ -1445,12 +1445,24 @@ int main(int argc, char** argv)
         CHECK(!cell_ko_msg_valid(false, false, 0, 4, 1, 4)); // out-of-range id on Guest
         CHECK(!cell_ko_msg_valid(false, false, 0, 1, 4, 4)); // invalid state > KO_RESPAWNED
     }
-    // BUG-1707 (CELL-06): RefusedTiles reset across worlds
+    // BUG-1707 (CELL-06) / BUG-2244: RefusedTiles pool binding prevents ABA across worlds without wiping fresh Cell entry
     {
         RefusedTiles rt;
+        CHECK(rt.bind_pool(0x1000u));
         rt.on_populated(0x00010005u, true);
         CHECK(rt.has(0x00010005u));
-        rt.idx.clear();
+        // Same cCellGame* pool stays intact (e.g. RebuildLevel followed by solo_refill_start in the same world)
+        CHECK(!rt.bind_pool(0x1000u));
+        CHECK(rt.has(0x00010005u));
+        // Switching to a different cCellGame* clears stale generation-1 indices (BUG-1707)
+        CHECK(rt.bind_pool(0x2000u));
+        CHECK(!rt.has(0x00010005u));
+        rt.on_populated(0x00010005u, true);
+        CHECK(rt.has(0x00010005u));
+        // Leaving Cell (0) clears pool_id and indices so re-entering at a reused address starts clean
+        CHECK(rt.bind_pool(0u));
+        CHECK(!rt.has(0x00010005u));
+        CHECK(rt.bind_pool(0x2000u));
         CHECK(!rt.has(0x00010005u));
     }
     // BUG-1771 (EARLY-02, EARLY-03, EARLY-04): scale_diff_levels for diverged Guest Cell level,

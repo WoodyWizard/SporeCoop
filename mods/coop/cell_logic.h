@@ -729,7 +729,19 @@ inline bool plant_level_decreased(int local, int host)
 // population was refused are noted; the guest's own pool populates them again when it starts with none of the host's
 // cells (no mirror released, or another world), a few per tile pass.
 struct RefusedTiles {
+    uintptr_t pool_id = 0;            // BUG-2244: active cCellGame* owning these tile pool indices
     std::unordered_set<uint32_t> idx; // tile objects (pool G+0x38 indices) made while the population was refused
+
+    // BUG-2244 / BUG-1707: clear refused tile indices whenever the Cell game instance changes (or 0 on exit)
+    // to prevent generation-1 tile-pool ABA across worlds without wiping fresh tiles recorded during RebuildLevel.
+    bool bind_pool(uintptr_t cur_pool)
+    {
+        if (cur_pool == pool_id)
+            return false;
+        idx.clear();
+        pool_id = cur_pool;
+        return true;
+    }
 
     // one PopulateTile call ended: `refused` when a gameplay marker of it was refused, else the tile has its own cells
     void on_populated(uint32_t tile, bool refused)

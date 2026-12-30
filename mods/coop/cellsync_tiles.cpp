@@ -42,11 +42,14 @@ static int g_tile_depth;                   // inside PopulateTile (h_PopTile)
 CALL_GUARD_DEPTH("cellsync.tile_depth", g_tile_depth);
 static bool g_tile_refused;                // a gameplay marker of the tile being populated was refused
 static bool g_refill_due;                  // guest: the own pool started without the host's cells: refill g_refused
-// BUG-1707 (CELL-06): clear refused tiles across worlds/sessions to avoid generation-1 tile-pool ABA double population
+// BUG-1707 (CELL-06) / BUG-2244: clear refused tiles on session end, on leaving Cell (partner_tiles_reset), and
+// whenever cCellGame* G() changes (RefusedTiles::bind_pool), without letting lifecycle::kWorld on world open
+// (none -> Cell) wipe tiles that RebuildLevel's PopulateTiles just recorded 10 ms earlier (BUG-1408).
 LIFECYCLE_STATE(
-    "cell.refused_tiles", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    "cell.refused_tiles", lifecycle::kSession, nullptr,
     [] {
         g_refused.idx.clear();
+        g_refused.pool_id = 0;
         g_refill_due = false;
     },
     []() -> size_t { return g_refused.idx.size() + (g_refill_due ? 1 : 0); });
@@ -308,6 +311,8 @@ void SK_CDECL h_PopTile(uint32_t* t, int all)
     }
     if (outer) {
         if (t[1] == 0) {
+            if (g_refused.bind_pool((uintptr_t)G()))
+                g_refill_due = false;
             g_refused.on_populated(t[0], g_tile_refused);
             if (g_refused.idx.size() > 1024)
                 g_refused.prune(tile_alive);
@@ -328,6 +333,8 @@ static uint32_t* tile_obj(uint32_t idx)
 
 void solo_refill_start_ex(uint32_t released, uint32_t released_food, bool elsewhere)
 {
+    if (g_refused.bind_pool((uintptr_t)G()))
+        g_refill_due = false;
     g_refill_due = cell_logic::solo_refill_due(g_fix_solo_refill, released, elsewhere, released_food) && !g_refused.idx.empty();
     if (g_refill_due)
         g_refill_starts++;
@@ -347,6 +354,10 @@ static void solo_refill(TileList* list)
 {
     if (!g_refill_due || !g_solo || !is_guest() || !list || scale_moving())
         return;
+    if (g_refused.bind_pool((uintptr_t)G())) {
+        g_refill_due = false;
+        return;
+    }
     g_refused.prune(tile_alive);
     std::vector<uint32_t> todo;
     for (int32_t* e = list->begin; e < list->end; e += 2)
@@ -761,7 +772,8 @@ void partner_tiles_reset(bool drain)
     g_views.clear();
     g_view_boxes.clear();
     g_union = false;
-    g_refused.idx.clear(); // BUG-1707 (CELL-06)
+    g_refused.idx.clear(); // BUG-1707 (CELL-06) / BUG-2244
+    g_refused.pool_id = 0;
     g_refill_due = false;
 }
 
