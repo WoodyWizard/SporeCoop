@@ -1,17 +1,17 @@
 ---
 id: BUG-2154
 title: A departed Adventure captain can revive the leader through a lingering puppet
-status: open
+status: fixed
 kind: bug
 stage: Adventure
 reported: 2026-12-29
 source: Local gameplay review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l4b-run
+commits: fc9a8bd9
+tests: tests/adventure_tests.cpp
 signature:
 docs:
 related: BUG-1816, BUG-2050
@@ -30,18 +30,21 @@ update. The callback in coop.cpp:3834-3837 uses puppet_now, which checks object 
 puppets.cpp:590-599. Neither of those checks implies mission membership.
 
 ## Fix
-Open. Filter candidates by the refreshed party mask and departure status before measuring distance. Keep genuine
-teammate rescues and re-entry through a new welcome working. Use the same filter for selecting the respawn
-destination.
+Added `PartyLivesState::is_active()` and `adventure::is_rescue_candidate(party, visitors, self_pid, candidate_pid)`
+in `mods/coop/adventure_logic.h` requiring `candidate_pid != self_pid`, `party.is_active(candidate_pid)`,
+`!party.is_downed(candidate_pid)`, and `visitors.departed.count(candidate_pid) == 0`. Wired
+`is_rescue_candidate()` into `tick_captain_respawn()` in `mods/coop/adventure.cpp` before measuring rescue
+distance or choosing `nearest_pup` for respawn relocation. Also excluded departed peers from the host election
+loop in `refresh_party_active_members()` and from guest-leader `is_leader_of()`. Re-entry restores rescue
+eligibility once a valid `K_HELLO` welcome clears `departed` and refreshes `active_mask`.
 
 ## Verification
-An isolated C++ check ran RunVisitors::presence, the active-bit removal, refresh_party_active_members and
-tick_captain_respawn with simulated avatars and session. Captain 0 started downed at 1 of 100 HP with four
-lives. Captain 1 stood 1 m away, captain 2 stood 30 m away. After 1 left the mission, the mask was 5 (only 0 and
-2). Leaving the old puppet listed for just the recovery tick at 0.55 s restored 50 HP and kept four lives.
-Removing it before the tick or moving it to 15 m left the leader downed until the automatic recovery at 5.1 s
-with three lives. Keeping 1 in the party correctly revived the leader at 0.55 s. The test does not measure how
-often the stale puppet spans the recovery tick in a game.
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan (`tests/adventure_tests.cpp`) and an isolated production `adventure.cpp` probe compiling `refresh_party_active_members` and `tick_captain_respawn`; live Wine lab (`adventure_duo`, `adventure_shared`) queued for integration pass.
+switch: none (membership invariant fix filtering departed and inactive candidates before rescue distance and respawn destination selection)
+- Pre-fix FAIL (production `mods/coop/adventure.cpp` probe under ASan+UBSan): with captain 0 downed at x=10, departed captain 1 lingering 1 m away (active_mask=5), and present captain 2 at x=40, `tick_captain_respawn(10.55, 3)` falsely revived captain 0 to 50 HP with 4 lives (`downed=0`); with departed captain 1 lingering 15 m away and present captain 2 at x=50, auto-respawn at 5.1 s relocated to departed captain 1 (`x=26.5`) instead of captain 2 (`g_fail=6`). Present teammate control at 1 m passed.
+- Post-fix PASS (`fc9a8bd9`, ASan+UBSan `build/host/asan-ubsan/adventure_tests` `test_bug2154_departed_captain_rescue_filter` and production `adventure.cpp` probe): departed lingering puppet at 1 m leaves leader downed (`active=5 hp=1 downed=1 lives=4`) until auto-respawn at 5.1 s (`lives=3 x=41.5` near present captain 2); departed puppet at 15 m relocates to present captain 2 (`x=51.5`); inactive and downed peers are excluded; present teammate revives at 0.55 s (`hp=50 lives=4`); re-entry via valid `welcome()` restores eligibility (`g_fail=0`, `adventure_tests: ALL OK`).
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `wire_tests`, `wire_golden_tests`, `validate_tests`, `npc_tests`, `msg_manifest.py check/--self-test`, `ratchet_lint.py`, `re_lint.py`, `docs_lint.py`, `labimpact.py --check`, and `dep_cycles.py` (`net_out_edges=0`).
 
 ## History
 - 2026-12-29: Opened from the local review of c4c41e0d. No live game test yet.
+- 2026-12-30: Fixed in fc9a8bd9 on fix/l4b-run; verified with ASan+UBSan unit tests, production adventure.cpp probe, Windows cross-build, and repo lints.

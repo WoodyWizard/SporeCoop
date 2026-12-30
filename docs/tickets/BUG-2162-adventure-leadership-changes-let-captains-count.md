@@ -1,17 +1,17 @@
 ---
 id: BUG-2162
 title: Adventure leadership changes let captains count the same Move To landmark twice
-status: open
+status: fixed
 kind: desync
 stage: Adventure
 reported: 2026-12-29
 source: Local gameplay review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l4b-run
+commits: 61fd998d
+tests: tests/adventure_tests.cpp
 signature:
 docs:
 related: BUG-2100, BUG-1789
@@ -31,17 +31,23 @@ delta from a different captain. The distinct-object rule is documented in advent
 tests/adventure_tests.cpp:2233-2245.
 
 ## Fix
-Open. Preserve the set of credited landmark identities during a same-mission leadership change, including the
-visitor replay needed to reconstruct it. Scope the set to the original act and goal. A fresh run must permit
-visits again.
+Moved authoritative visited-object tracking into `HostJournal::visited` and `GuestJournal::visited_objects` in
+`mods/coop/adventure_logic.h` so `HostJournal::commit_goal()` and `HostJournal::commit_goal_delta()` enforce
+MoveTo/Give distinct-object uniqueness directly, preserve credited object IDs across journal compaction past
+`kMaxEntries` (4096), clear automatically on fresh runs, and transfer scoped to the current act via
+`GuestJournal::take_handoff_visited()` and `HostJournal::adopt_visited()` on same-mission promotion. Added an
+optional backward-compatible `GoalVisitedTracker::write_tail()` / `read_tail()` suffix on `K_WELCOME` (writing
+zero bytes when empty so 0.8.15 readers stay compatible) so surviving followers and late-joining visitors
+reconstruct credited object IDs across multiple handoffs and compacted journals. Also guarded live-play leader
+`h_CreditGoal` in `mods/coop/adventure.cpp` against already-visited objects before calling `o_CreditGoal`.
 
 ## Verification
-Used the production K_PROPOSE_DELTA, K_COMMIT and promotion handlers with an in-memory session model. A Move To
-goal required two landmarks. The old leader accepted landmark 1234 and the follower applied count 1 before
-promotion. A proposal for 1234 by a second captain raised the new leader to 2. Without promotion it stayed at 1.
-A different landmark 2345 after promotion correctly produced 2. No pending credit or paused state was needed.
-The fixture supplied stable nonzero landmark IDs and simulated native goal counters. Verify the native trigger
-and completion screen on two distinct authored landmarks.
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan (`tests/adventure_tests.cpp`) and an isolated production `adventure.cpp` handoff probe compiling `apply_leader_info`, `K_HELLO`/`K_WELCOME`, and `K_PROPOSE_DELTA`; live Wine lab (`adventure_duo`, `adventure_shared`) queued for integration pass.
+switch: none (per-run, per-act, per-goal distinct-object uniqueness invariant across compaction and handoff)
+- Pre-fix FAIL (`c66edcba`, ASan+UBSan `build/host/asan-ubsan/adventure_tests` `test_bug2162_move_to_visited_handoff_and_compaction` and production `adventure.cpp` probe): 2 FAILED (`leader0.commit_goal_delta(move_a, 1) == nullptr`, `goal_counts == 1u`); production probe reported `kind=1 pause=0 handoff=1 second_obj=1234 after_second=2` (revisited landmark 1234 counted twice after handoff).
+- Post-fix PASS (`61fd998d`, ASan+UBSan `build/host/asan-ubsan/adventure_tests` and production `adventure.cpp` probe): production probe reports `kind=1 pause=0 handoff=1 late_vis1234=1 second_obj=1234 after_second=1` and `second_obj=2345 after_second=2`; unit suite passes double handoff (`0 -> 1 -> 2`), compaction beyond `kMaxEntries` (4096) with late-joiner reconstruction and subsequent promotion, act/slot/Give scoping, fresh-run reset letting A count again, legacy 0.8.15 `K_WELCOME` compatibility, and strict tail truncation/tag rejection (`adventure_tests: ALL OK`).
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `wire_tests`, `wire_golden_tests`, `validate_tests`, `npc_tests`, `msg_manifest.py check/--self-test`, `ratchet_lint.py`, `re_lint.py`, `docs_lint.py`, `labimpact.py --check`, and `dep_cycles.py` (`net_out_edges=0`).
 
 ## History
 - 2026-12-29: Opened from the local review of c4c41e0d. No live game test yet.
+- 2026-12-30: Fixed in 61fd998d on fix/l4b-run; verified with ASan+UBSan unit tests, production adventure.cpp probe, Windows cross-build, and repo lints.

@@ -14,6 +14,12 @@
 #include "adventure_logic.h"
 #include "wire/adventure.h"
 
+#define MIRROR_FX_RULES_ONLY
+#include "mirror_fx.cpp"
+
+static bool g_test_fx_is_leader = false;
+bool adventure::fx_is_leader() { return g_test_fx_is_leader; }
+
 static int g_fail = 0;
 #define CHECK(c)                                                         \
     do {                                                                 \
@@ -3099,8 +3105,710 @@ static void test_evicted_run_prefix()
     CHECK(guest.next_action(0, 3).seq == 5);
 }
 
+static void test_bug2154_departed_captain_rescue_filter()
+{
+    printf("adventure: BUG-2154 departed and inactive captains excluded from rescue and respawn targeting\n");
+    using namespace adventure;
+    const wire::Key3 mission{{2, 3, 4}};
+
+    PeerElection election;
+    RunVisitors visitors;
+    PartyLivesState party;
+    GuestRespawnState respawn;
+
+    for (uint8_t id : {uint8_t(0), uint8_t(1), uint8_t(2)}) {
+        election.join_mission(id, mission);
+        if (id != 0)
+            visitors.welcome(id, id);
+        party.set_active(id, true);
+    }
+    const float anchor[3] = {10.f, 0.f, 0.f};
+    CHECK(respawn.on_lethal_hit(10.0, anchor));
+    party.set_downed(0, true);
+
+    // Control: both standing teammates are eligible; self is excluded.
+    CHECK(!is_rescue_candidate(party, visitors, 0, 0));
+    CHECK(is_rescue_candidate(party, visitors, 0, 1));
+    CHECK(is_rescue_candidate(party, visitors, 0, 2));
+    // Downed teammate is excluded.
+    party.set_downed(2, true);
+    CHECK(!is_rescue_candidate(party, visitors, 0, 2));
+    party.set_downed(2, false);
+    CHECK(is_rescue_candidate(party, visitors, 0, 2));
+    // Inactive (never joined) session peer is excluded even if not in departed.
+    CHECK(!is_rescue_candidate(party, visitors, 0, 3));
+    CHECK(!is_rescue_candidate(party, visitors, 0, PartyLivesState::kMaxPlayers));
+
+    // Captain 1 leaves mission while staying in session: active bit cleared and marked departed.
+    auto change = visitors.presence(election, 1, {}, mission);
+    CHECK(change.left_run);
+    party.set_active(1, false);
+    CHECK(!party.is_active(1) && visitors.departed.count(1) == 1u);
+    CHECK(!is_rescue_candidate(party, visitors, 0, 1));
+    CHECK(is_rescue_candidate(party, visitors, 0, 2));
+
+    // Even if active_mask were stale, departed status still blocks captain 1.
+    PartyLivesState stale_party = party;
+    stale_party.set_active(1, true);
+    CHECK(!is_rescue_candidate(stale_party, visitors, 0, 1));
+
+    // Simulate rescue/respawn selection with lingering puppet for captain 1 at 1 m and present captain 2 at 30 m.
+    struct Cand { uint8_t id; float x; };
+    const Cand cands[] = {{0, 10.f}, {1, 11.f}, {2, 40.f}};
+    auto pick_nearest = [&](uint8_t& out_id) -> float {
+        float best = 1e9f;
+        out_id = kNoLeader;
+        for (const auto& c : cands) {
+            if (!is_rescue_candidate(party, visitors, 0, c.id))
+                continue;
+            float d = std::fabs(c.x - anchor[0]);
+            if (d < best) {
+                best = d;
+                out_id = c.id;
+            }
+        }
+        return best;
+    };
+    uint8_t picked = kNoLeader;
+    float d = pick_nearest(picked);
+    CHECK(picked == 2u && std::fabs(d - 30.f) < 1e-4f);
+    CHECK(respawn.tick(10.55, d) == GuestRespawnState::Event::None);
+    CHECK(respawn.downed && respawn.lives_remaining == 4u);
+    // At 5.1 s, auto-respawn consumes 1 life and selects present teammate 2 (not departed 1) for relocation.
+    CHECK(respawn.tick(15.1, d) == GuestRespawnState::Event::RespawnAtSpawn);
+    CHECK(!respawn.downed && respawn.lives_remaining == 3u && picked == 2u);
+
+    // Guest-leader departure via LeaderInfo: departed peer remains ineligible until valid re-entry welcome.
+    RunVisitors guest_leader_visitors;
+    guest_leader_visitors.welcome(2, 10);
+    PartyLivesState gl_party;
+    gl_party.set_active(1, true);
+    gl_party.set_active(2, true);
+    ext::LeaderInfo dep{mission, 1, 1, 2};
+    CHECK(dep.apply_departure(1, mission, guest_leader_visitors));
+    gl_party.set_active(2, false);
+    CHECK(!is_rescue_candidate(gl_party, guest_leader_visitors, 1, 2));
+    // Re-entry through valid welcome restores eligibility once active bit is refreshed.
+    CHECK(guest_leader_visitors.welcome(2, 11));
+    CHECK(!guest_leader_visitors.departed.count(2));
+    gl_party.set_active(2, true);
+    CHECK(is_rescue_candidate(gl_party, guest_leader_visitors, 1, 2));
+}
+
+static void test_bug2158_paused_collect_handoff()
+{
+    printf("adventure: BUG-2158 paused Collect leader handoff reconciles confirmed and queued progress\n");
+    using namespace adventure;
+    using namespace wire::adventure;
+    enum class JobKind { CreditGoal, UncreditGoal, RestoreGoal };
+    struct Job {
+        JobKind kind;
+        uint32_t run_id;
+        GoalData goal;
+    };
+    const wire::Key3 mission{{11, 22, 33}};
+    const GoalData collect_goal{0, 0, kGoalKindCollect, 10, 0, 2, 0, 0};
+
+    // 1. Regression: paused future leader (state 4) receives committed Collect 1/2, gets promoted,
+    // resumes (4 -> 3) restoring native 0 -> 1 once, then collects 2nd item -> finishes at 2/2.
+    {
+        HostJournal old_leader;
+        old_leader.start_run(mission, 71, 0);
+        const auto* c1 = old_leader.commit_goal_delta(collect_goal, 1);
+        CHECK(c1 && c1->seq == 1 && c1->goal.count == 1);
+
+        GuestJournal follower;
+        CHECK(follower.on_welcome(mission, 71, 0, 3, 0));
+        CHECK(follower.enqueue(*c1));
+        CHECK(follower.next_action(0, 4).kind == GuestJournal::ActionKind::None);
+        CHECK(follower.pending.size() == 1u);
+
+        uint32_t native = 0;
+        std::deque<Job> jobs;
+        auto saved_collect = follower.take_handoff_collect(mission, true);
+        merge_queued_collect_jobs(saved_collect, jobs, follower.run_id);
+        follower.reset();
+        jobs.clear();
+
+        HostJournal next_leader;
+        next_leader.start_run(mission, 72, 0);
+        next_leader.seed_goal_count(0, 0, native);
+        next_leader.adopt_collect(
+            saved_collect, [&](uint32_t act, uint32_t slot) { return (act == 0 && slot == 0) ? native : 0u; },
+            [](const JournalEntry&) {},
+            [&](const GoalData& g) { jobs.push_back({JobKind::RestoreGoal, next_leader.run_id, g}); });
+
+        CHECK(next_leader.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+        CHECK(jobs.size() == 1u && jobs.front().kind == JobKind::RestoreGoal && jobs.front().goal.count == 1u);
+
+        // Held while Esc remains open (state 4), then restored exactly once on resume (4 -> 3).
+        CHECK(should_hold_adv_jobs_queue(4, true));
+        CHECK(native == 0u);
+        CHECK(!should_hold_adv_jobs_queue(3, true));
+        unsigned native_credits = 0;
+        while (!jobs.empty()) {
+            auto job = jobs.front();
+            jobs.pop_front();
+            drain_goal_job(jobs, job, job.kind == JobKind::RestoreGoal, native, [&](bool credit) {
+                if (credit) {
+                    int s = credit_goal_steps(0, (int32_t)native, job.goal.count);
+                    native += (uint32_t)s;
+                    native_credits += (unsigned)s;
+                } else {
+                    native -= (uint32_t)uncredit_goal_steps((int32_t)native, job.goal.count);
+                }
+                return native;
+            });
+        }
+        CHECK(native == 1u && native_credits == 1u && jobs.empty());
+
+        // Second item collected -> reaches 2/2 with no duplicate.
+        const auto* c2 = next_leader.commit_goal_delta(collect_goal, 1);
+        CHECK(c2 && c2->goal.count == 2u);
+        native += (uint32_t)credit_goal_steps(0, (int32_t)native, c2->goal.count);
+        CHECK(native == 2u);
+        CHECK(next_leader.commit_goal_delta(collect_goal, 1) == nullptr);
+    }
+
+    // 2. Queued native job case: commit popped in state 3 into g_adv_jobs, then Esc opened before drain.
+    {
+        std::deque<Job> queued;
+        GoalData g = collect_goal;
+        g.count = 1;
+        queued.push_back({JobKind::CreditGoal, 88u, g});
+        queued.push_back({JobKind::CreditGoal, 99u, GoalData{0, 0, kGoalKindCollect, 10, 0, 2, 0, 2}}); // wrong run_id ignored
+        std::map<uint64_t, ConfirmedGoal> saved;
+        merge_queued_collect_jobs(saved, queued, 88u);
+        CHECK(saved.size() == 1u && saved.at(HostJournal::goal_key(0, 0)).goal.count == 1u);
+
+        HostJournal next_leader;
+        next_leader.start_run(mission, 89u, 0);
+        uint32_t native = 0;
+        std::deque<Job> restored;
+        next_leader.adopt_collect(
+            saved, [&](uint32_t, uint32_t) { return native; }, [](const JournalEntry&) {},
+            [&](const GoalData& gd) { restored.push_back({JobKind::RestoreGoal, next_leader.run_id, gd}); });
+        CHECK(next_leader.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+        CHECK(restored.size() == 1u && restored.front().goal.count == 1u);
+    }
+
+    // 3. Control: non-paused follower already at native 1/2 needs no redundant restore job, reaches 2/2.
+    {
+        GuestJournal follower;
+        CHECK(follower.on_welcome(mission, 71, 0, 3, 0));
+        GoalData g = collect_goal;
+        g.count = 1;
+        CHECK(follower.enqueue({1, EntryKind::Goal, g}));
+        auto a = follower.next_action(0, 3);
+        CHECK(a.kind == GuestJournal::ActionKind::ApplyGoal && a.entry.goal.count == 1u);
+        uint32_t native = a.entry.goal.count;
+
+        auto saved = follower.take_handoff_collect(mission, true);
+        HostJournal next_leader;
+        next_leader.start_run(mission, 72, 0);
+        next_leader.seed_goal_count(0, 0, native);
+        size_t restore_jobs = 0;
+        next_leader.adopt_collect(
+            saved, [&](uint32_t, uint32_t) { return native; }, [](const JournalEntry&) {},
+            [&](const GoalData&) { ++restore_jobs; });
+        CHECK(restore_jobs == 0u);
+        CHECK(next_leader.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+        const auto* c2 = next_leader.commit_goal_delta(collect_goal, 1);
+        CHECK(c2 && c2->goal.count == 2u);
+    }
+
+    // 4. Isolation controls: genuine restart (continuing=false), wrong mission, wrong act, and reset clear state.
+    {
+        GuestJournal follower;
+        CHECK(follower.on_welcome(mission, 71, 0, 3, 0));
+        GoalData g = collect_goal;
+        g.count = 1;
+        CHECK(follower.enqueue({1, EntryKind::Goal, g}));
+        CHECK(follower.take_handoff_collect(mission, false).empty());
+        CHECK(follower.take_handoff_collect(wire::Key3{{99, 88, 77}}, true).empty());
+        auto saved = follower.take_handoff_collect(mission, true);
+        CHECK(saved.size() == 1u);
+
+        // Act mismatch (new run already in Act 1) must ignore Act 0 Collect state.
+        HostJournal act1_leader;
+        act1_leader.start_run(mission, 73, 1);
+        size_t jobs = 0;
+        act1_leader.adopt_collect(saved, [](uint32_t, uint32_t) { return 0u; }, [](const JournalEntry&) {},
+                                  [&](const GoalData&) { ++jobs; });
+        CHECK(jobs == 0u && act1_leader.goal_counts.empty());
+
+        // Genuine restart via reset() leaves confirmed_collect empty.
+        CHECK(follower.enqueue({2, EntryKind::Goal, g}));
+        CHECK(!follower.confirmed_collect.empty());
+        follower.reset();
+        CHECK(follower.confirmed_collect.empty());
+    }
+}
+
+static void test_bug2159_collect_handoff_late_join_replay()
+{
+    printf("adventure: BUG-2159 Collect progress after leader handoff replays to late joins without double credit\n");
+    using namespace adventure;
+    using namespace wire::adventure;
+    const wire::Key3 mission{{11, 22, 33}};
+    const GoalData collect_goal{0, 0, kGoalKindCollect, 0x1234u, 0x5678u, 2, 0, 0};
+
+    // Old leader 0 commits 1/2 Collect. Follower 1 and Follower 2 both apply 1/2 natively (no pause).
+    HostJournal leader0;
+    leader0.start_run(mission, 71, 0);
+    const auto* c1 = leader0.commit_goal_delta(collect_goal, 1);
+    CHECK(c1 && c1->seq == 1 && c1->goal.count == 1);
+
+    GuestJournal f1, f2;
+    CHECK(f1.on_welcome(mission, 71, 0, 3, 0));
+    CHECK(f2.on_welcome(mission, 71, 0, 3, 0));
+    CHECK(f1.enqueue(*c1) && f2.enqueue(*c1));
+    auto a1 = f1.next_action(0, 3);
+    auto a2 = f2.next_action(0, 3);
+    CHECK(a1.kind == GuestJournal::ActionKind::ApplyGoal && a1.entry.goal.count == 1);
+    CHECK(a2.kind == GuestJournal::ActionKind::ApplyGoal && a2.entry.goal.count == 1);
+    uint32_t f1_native = (uint32_t)credit_goal_steps(0, 0, a1.entry.goal.count);
+    uint32_t f2_native = (uint32_t)credit_goal_steps(0, 0, a2.entry.goal.count);
+    CHECK(f1_native == 1u && f2_native == 1u);
+
+    // Promote Follower 1 -> Leader 1 (run_id 72). No further Collect updates occur.
+    auto saved1 = f1.take_handoff_collect(mission, true);
+    f1.reset();
+    HostJournal leader1;
+    leader1.start_run(mission, 72, 0);
+    leader1.seed_goal_count(0, 0, f1_native);
+    size_t restore1 = 0;
+    std::vector<JournalEntry> broadcast1;
+    leader1.adopt_collect(
+        saved1, [&](uint32_t, uint32_t) { return f1_native; },
+        [&](const JournalEntry& e) { broadcast1.push_back(e); },
+        [&](const GoalData&) { ++restore1; });
+    CHECK(restore1 == 0u && broadcast1.size() == 1u);
+    CHECK(leader1.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+
+    // Regression: Leader 1 must have a replayable journal entry with preserved metadata for late-joining Visitor 3.
+    CHECK(leader1.next_seq >= 1u);
+    auto replay_for_v3 = leader1.entries_after(0);
+    CHECK(replay_for_v3.size() == 1u);
+    if (!replay_for_v3.empty()) {
+        CHECK(replay_for_v3[0].kind == EntryKind::Goal);
+        CHECK(replay_for_v3[0].goal.kind == kGoalKindCollect);
+        CHECK(replay_for_v3[0].goal.target == 0x1234u && replay_for_v3[0].goal.secondary == 0x5678u);
+        CHECK(replay_for_v3[0].goal.required == 2u && replay_for_v3[0].goal.count == 1u);
+    }
+
+    // Late-joining Visitor 3 connects to Leader 1 with no further goal updates -> sees 1/2.
+    GuestJournal v3;
+    CHECK(v3.on_welcome(mission, leader1.run_id, 0, 3, leader1.next_seq));
+    for (const auto& e : replay_for_v3)
+        CHECK(v3.enqueue(e));
+    auto av3 = v3.next_action(0, 3);
+    CHECK(av3.kind == GuestJournal::ActionKind::ApplyGoal && av3.entry.goal.count == 1u);
+    uint32_t v3_native = av3.kind == GuestJournal::ActionKind::ApplyGoal
+                             ? (uint32_t)credit_goal_steps(0, 0, av3.entry.goal.count)
+                             : 0u;
+    CHECK(v3_native == 1u);
+
+    // Existing Follower 2 switches to Leader 1, replays Leader 1's journal -> stays 1/2 (zero double credit!).
+    CHECK(f2.on_welcome(mission, leader1.run_id, 0, 3, leader1.next_seq));
+    for (const auto& e : leader1.entries_after(0))
+        CHECK(f2.enqueue(e));
+    auto af2 = f2.next_action(0, 3);
+    if (af2.kind == GuestJournal::ActionKind::ApplyGoal)
+        f2_native += (uint32_t)credit_goal_steps(0, (int32_t)f2_native, af2.entry.goal.count);
+    CHECK(f2_native == 1u && v3_native == 1u);
+
+    // Repeated promotion: Leader 1 -> Follower 2 (Leader 2, run_id 73) without further goal updates.
+    auto saved2 = f2.take_handoff_collect(mission, true);
+    f2.reset();
+    HostJournal leader2;
+    leader2.start_run(mission, 73, 0);
+    leader2.seed_goal_count(0, 0, f2_native);
+    size_t restore2 = 0;
+    std::vector<JournalEntry> broadcast2;
+    leader2.adopt_collect(
+        saved2, [&](uint32_t, uint32_t) { return f2_native; },
+        [&](const JournalEntry& e) { broadcast2.push_back(e); },
+        [&](const GoalData&) { ++restore2; });
+    CHECK(restore2 == 0u && broadcast2.size() == 1u && leader2.next_seq == 1u);
+    // Visitor 3 switches to Leader 2 -> stays 1/2 (no double credit); Visitor 4 joins late -> reaches 1/2.
+    CHECK(v3.on_welcome(mission, leader2.run_id, 0, 3, leader2.next_seq));
+    for (const auto& e : leader2.entries_after(0))
+        CHECK(v3.enqueue(e));
+    auto av3_again = v3.next_action(0, 3);
+    if (av3_again.kind == GuestJournal::ActionKind::ApplyGoal)
+        v3_native += (uint32_t)credit_goal_steps(0, (int32_t)v3_native, av3_again.entry.goal.count);
+    CHECK(v3_native == 1u);
+    GuestJournal v4;
+    CHECK(v4.on_welcome(mission, leader2.run_id, 0, 3, leader2.next_seq));
+    for (const auto& e : leader2.entries_after(0))
+        CHECK(v4.enqueue(e));
+    auto av4 = v4.next_action(0, 3);
+    CHECK(av4.kind == GuestJournal::ActionKind::ApplyGoal && av4.entry.goal.count == 1u);
+    CHECK(av4.entry.goal.target == 0x1234u && av4.entry.goal.secondary == 0x5678u && av4.entry.goal.required == 2u);
+
+    // Control: native-seeded fallback (e.g. legacy prior leader) merges nonzero native Collect metadata,
+    // while zero-count native rows emit nothing.
+    std::map<uint64_t, ConfirmedGoal> native_only;
+    merge_native_collect_goal(native_only, GoalData{0, 1, kGoalKindCollect, 0xAAAAu, 0, 3, 0, 0}); // count 0 ignored
+    merge_native_collect_goal(native_only, GoalData{0, 0, kGoalKindCollect, 0xBBBBu, 0xCCCCu, 3, 0, 2});
+    CHECK(native_only.size() == 1u);
+    HostJournal leader3;
+    leader3.start_run(mission, 74, 0);
+    size_t pub3 = 0, rest3 = 0;
+    leader3.adopt_collect(
+        native_only, [](uint32_t, uint32_t) { return 2u; }, [&](const JournalEntry&) { ++pub3; },
+        [&](const GoalData&) { ++rest3; });
+    CHECK(pub3 == 1u && rest3 == 0u && leader3.entries_after(0).size() == 1u);
+    CHECK(leader3.entries_after(0)[0].goal.target == 0xBBBBu && leader3.entries_after(0)[0].goal.count == 2u);
+}
+
+static void test_bug2162_move_to_visited_handoff_and_compaction()
+{
+    printf("adventure: BUG-2162 credited MoveTo/Give object IDs preserved across double handoff, compaction, and reset\n");
+    using namespace adventure;
+    using namespace wire::adventure;
+    const wire::Key3 mission{{11, 22, 33}};
+    const uint32_t kLandmarkA = 1234u;
+    const uint32_t kLandmarkB = 2345u;
+    const uint32_t kLandmarkC = 3456u;
+    const GoalData move_a{0, 0, kGoalKindMoveTo, 10, 0, 2, kLandmarkA, 1};
+    const GoalData move_b{0, 0, kGoalKindMoveTo, 10, 0, 2, kLandmarkB, 1};
+
+    // 1. Regression: visit landmark A under Leader 0, change leader TWICE (0 -> 1 -> 2), revisit A then B.
+    // Count must stay 1 on revisiting A and advance to 2 only on B.
+    {
+        HostJournal leader0;
+        leader0.start_run(mission, 71, 0);
+        Kind6HoldTracker holds0;
+        const auto* e1 = leader0.commit_goal_delta(move_a, 1);
+        CHECK(e1 && e1->seq == 1 && e1->goal.count == 1 && e1->goal.object_id == kLandmarkA);
+        CHECK(leader0.commit_goal_delta(move_a, 1) == nullptr); // duplicate on same leader rejected
+
+        GuestJournal f1, f2;
+        CHECK(f1.on_welcome(mission, 71, 0, 3, 0));
+        CHECK(f2.on_welcome(mission, 71, 0, 3, 0));
+        CHECK(f1.enqueue(*e1) && f2.enqueue(*e1));
+        CHECK(f1.visited_objects.is_visited(0, 0, kLandmarkA));
+        CHECK(f2.visited_objects.is_visited(0, 0, kLandmarkA));
+
+        // First handoff: Leader 0 -> Follower 1 (Leader 1, run_id 72).
+        auto vis1 = f1.take_handoff_visited(mission, true);
+        f1.reset();
+        HostJournal leader1;
+        leader1.start_run(mission, 72, 0);
+        leader1.seed_goal_count(0, 0, 1);
+        leader1.adopt_visited(vis1);
+        CHECK(leader1.commit_goal_delta(move_a, 1) == nullptr); // Leader 1 rejects revisiting A!
+        CHECK(leader1.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+
+        // Follower 2 resets for Leader 1 and receives Leader 1's K_WELCOME (carrying visited tail).
+        std::vector<uint8_t> welcome_bytes;
+        leader1.broadcast_welcome(holds0, 3, true, [&](const auto& msg) { welcome_bytes = encode_msg(msg); });
+        CHECK(!welcome_bytes.empty());
+        f2.reset();
+        {
+            net::Reader r(welcome_bytes.data(), welcome_bytes.size());
+            Welcome w;
+            CHECK(w.read(r));
+            CHECK(f2.on_welcome(w.hdr.mission, w.hdr.run_id, w.act, w.state, w.seq, false));
+            CHECK(f2.shared_holds.read_tail(r));
+            CHECK(f2.visited_objects.read_tail(r) && r.left() == 0);
+        }
+        CHECK(f2.visited_objects.is_visited(0, 0, kLandmarkA));
+
+        // Second handoff: Leader 1 -> Follower 2 (Leader 2, run_id 73) with no intermediate MoveTo updates.
+        auto vis2 = f2.take_handoff_visited(mission, true);
+        f2.reset();
+        HostJournal leader2;
+        leader2.start_run(mission, 73, 0);
+        leader2.seed_goal_count(0, 0, 1);
+        leader2.adopt_visited(vis2);
+
+        // Revisit A -> stays 1; visit B -> advances to 2!
+        CHECK(leader2.commit_goal_delta(move_a, 1) == nullptr);
+        CHECK(leader2.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+        const auto* e2 = leader2.commit_goal_delta(move_b, 1);
+        CHECK(e2 && e2->goal.count == 2u && e2->goal.object_id == kLandmarkB);
+        CHECK(leader2.goal_counts[HostJournal::goal_key(0, 0)] == 2u);
+    }
+
+    // 2. Compaction beyond journal capacity (kMaxEntries = 4096):
+    // Visit A and B on a 3-landmark MoveTo goal, churn > kMaxEntries entries so A is evicted from baseline,
+    // admit late-joining Visitor 3, promote Visitor 3 -> both A and B remain rejected, only C reaches 3/3.
+    {
+        HostJournal leader;
+        leader.start_run(mission, 81, 0);
+        Kind6HoldTracker holds;
+        GoalData m3_a{0, 0, kGoalKindMoveTo, 10, 0, 3, kLandmarkA, 1};
+        GoalData m3_b{0, 0, kGoalKindMoveTo, 10, 0, 3, kLandmarkB, 1};
+        GoalData m3_c{0, 0, kGoalKindMoveTo, 10, 0, 3, kLandmarkC, 1};
+        CHECK(leader.commit_goal_delta(m3_a, 1) != nullptr);
+        CHECK(leader.commit_goal_delta(m3_b, 1) != nullptr);
+        GoalData churn{0, 2, kGoalKindBring, 99, 0, 2, 0, 0};
+        for (size_t i = 0; i < HostJournal::kMaxEntries + 64; ++i)
+            CHECK(leader.commit_goal_delta(churn, (i % 2 == 0) ? 1 : -1) != nullptr);
+        CHECK(leader.entries.size() == HostJournal::kMaxEntries);
+        // Baseline only keeps the last entry for slot 0 (landmark B), yet HostJournal::visited keeps both A and B!
+        CHECK(leader.visited.is_visited(0, 0, kLandmarkA) && leader.visited.is_visited(0, 0, kLandmarkB));
+
+        // Late-joining Visitor 3 receives K_WELCOME (with visited tail) + compacted replay.
+        Welcome w{{mission, leader.run_id}, 55, leader.current_act, 3, leader.next_seq};
+        auto wbytes = encode_msg(WithBringHolds{w, holds, leader.current_act, &leader.visited});
+        GuestJournal visitor;
+        {
+            net::Reader r(wbytes.data(), wbytes.size());
+            Welcome dec;
+            CHECK(dec.read(r));
+            CHECK(visitor.on_welcome(dec.hdr.mission, dec.hdr.run_id, dec.act, dec.state, dec.seq));
+            CHECK(visitor.shared_holds.read_tail(r));
+            CHECK(visitor.visited_objects.read_tail(r) && r.left() == 0);
+        }
+        for (const auto& e : leader.entries_after(0, GuestJournal::kMaxPending))
+            visitor.enqueue(e);
+        CHECK(visitor.visited_objects.is_visited(0, 0, kLandmarkA));
+        CHECK(visitor.visited_objects.is_visited(0, 0, kLandmarkB));
+
+        // Promote late-joining Visitor 3 -> A and B still rejected; C advances 2 -> 3.
+        auto vis = visitor.take_handoff_visited(mission, true);
+        HostJournal promoted;
+        promoted.start_run(mission, 82, 0);
+        promoted.seed_goal_count(0, 0, 2);
+        promoted.adopt_visited(vis);
+        CHECK(promoted.commit_goal_delta(m3_a, 1) == nullptr);
+        CHECK(promoted.commit_goal_delta(m3_b, 1) == nullptr);
+        CHECK(promoted.goal_counts[HostJournal::goal_key(0, 0)] == 2u);
+        const auto* ec = promoted.commit_goal_delta(m3_c, 1);
+        CHECK(ec && ec->goal.count == 3u && promoted.goal_counts[HostJournal::goal_key(0, 0)] == 3u);
+    }
+
+    // 3. Scoping & fresh-run controls: act/slot scoping, Give/Deliver, restart isolation, and new run lets A count again.
+    {
+        HostJournal hj;
+        hj.start_run(mission, 90, 0);
+        CHECK(hj.commit_goal_delta(move_a, 1) != nullptr);
+        // Same object_id in different slot is allowed.
+        GoalData slot1{0, 1, kGoalKindMoveTo, 10, 0, 2, kLandmarkA, 1};
+        CHECK(hj.commit_goal_delta(slot1, 1) != nullptr);
+        // Give/Deliver also deduplicates by object_id.
+        GoalData give_a{0, 2, kGoalKindGive, 10, 0, 2, kLandmarkA, 1};
+        CHECK(hj.commit_goal_delta(give_a, 1) != nullptr);
+        CHECK(hj.commit_goal_delta(give_a, 1) == nullptr);
+        // Act scoping: advancing to Act 1 allows kLandmarkA in Act 1, and adopt_visited in Act 1 drops Act 0 entries.
+        CHECK(hj.commit_act(1) == HostJournal::ActResult::Committed);
+        GoalData act1_a{1, 0, kGoalKindMoveTo, 10, 0, 2, kLandmarkA, 1};
+        CHECK(hj.commit_goal_delta(act1_a, 1) != nullptr);
+        CHECK(hj.commit_goal_delta(act1_a, 1) == nullptr);
+
+        GuestJournal gj;
+        CHECK(gj.on_welcome(mission, 90, 0, 3, 0));
+        CHECK(gj.enqueue({1, EntryKind::Goal, move_a}));
+        CHECK(gj.take_handoff_visited(mission, false).visited.empty());
+        CHECK(gj.take_handoff_visited(wire::Key3{{9, 9, 9}}, true).visited.empty());
+        auto act0_vis = gj.take_handoff_visited(mission, true);
+        HostJournal act1_new;
+        act1_new.start_run(mission, 91, 1);
+        act1_new.adopt_visited(act0_vis);
+        CHECK(!act1_new.visited.is_visited(0, 0, kLandmarkA));
+        CHECK(!act1_new.visited.is_visited(1, 0, kLandmarkA));
+
+        // Fresh run on Act 0 allows landmark A to count again!
+        hj.start_run(mission, 92, 0);
+        const auto* ef = hj.commit_goal_delta(move_a, 1);
+        CHECK(ef && ef->goal.count == 1u);
+        CHECK(hj.commit_goal_delta(move_b, 1) != nullptr);
+        CHECK(hj.goal_counts[HostJournal::goal_key(0, 0)] == 2u);
+    }
+
+    // 4. Wire compatibility and truncation rejection for GoalVisitedTracker tail on K_WELCOME.
+    {
+        Kind6HoldTracker holds;
+        GoalVisitedTracker empty_vis, non_empty;
+        non_empty.mark_visited(0, 0, kLandmarkA);
+        non_empty.mark_visited(0, 0, kLandmarkB);
+        Welcome w{{mission, 95}, 7, 0, 3, 2};
+
+        // Empty visited set adds zero trailing bytes (100% legacy identical).
+        auto legacy_bytes = encode_msg(WithBringHolds{w, holds, 0u});
+        auto empty_bytes = encode_msg(WithBringHolds{w, holds, 0u, &empty_vis});
+        CHECK(legacy_bytes == empty_bytes);
+
+        // Non-empty visited tail: legacy 0.8.15 reader still reads Welcome + Kind6HoldTracker cleanly.
+        auto with_vis = encode_msg(WithBringHolds{w, holds, 0u, &non_empty});
+        CHECK(with_vis.size() > legacy_bytes.size());
+        {
+            net::Reader old_r(with_vis.data(), with_vis.size());
+            Welcome dec;
+            Kind6HoldTracker dec_holds;
+            CHECK(dec.read(old_r) && dec_holds.read_tail(old_r));
+        }
+
+        // New reader reading legacy K_WELCOME (no visited tail) succeeds and keeps existing visited entries.
+        {
+            GoalVisitedTracker keep = non_empty;
+            net::Reader r(legacy_bytes.data(), legacy_bytes.size());
+            Welcome dec;
+            Kind6HoldTracker dec_holds;
+            CHECK(dec.read(r) && dec_holds.read_tail(r) && keep.read_tail(r));
+            CHECK(keep.is_visited(0, 0, kLandmarkA) && keep.is_visited(0, 0, kLandmarkB));
+        }
+
+        // Every strict prefix of the visited tail is rejected without mutating existing state.
+        const size_t tail_off = legacy_bytes.size();
+        for (size_t cut = tail_off + 1; cut < with_vis.size(); ++cut) {
+            GoalVisitedTracker probe;
+            probe.mark_visited(0, 1, 9999u);
+            net::Reader r(with_vis.data(), cut);
+            Welcome dec;
+            Kind6HoldTracker dec_holds;
+            CHECK(dec.read(r) && dec_holds.read_tail(r) && !probe.read_tail(r));
+            CHECK(probe.is_visited(0, 1, 9999u) && !probe.is_visited(0, 0, kLandmarkA));
+        }
+
+        // Malformed tag / zero object_id rejected.
+        auto bad_tag = with_vis;
+        bad_tag[tail_off] = 0xFFu;
+        {
+            GoalVisitedTracker probe;
+            net::Reader r(bad_tag.data(), bad_tag.size());
+            Welcome dec;
+            Kind6HoldTracker dec_holds;
+            CHECK(dec.read(r) && dec_holds.read_tail(r) && !probe.read_tail(r));
+        }
+    }
+}
+
+static void test_bug2178_guest_leader_scenario_mirror_fx()
+{
+    printf("adventure: BUG-2178 elected guest Run Leader relays scenario NPC effects, sneak, and sprint\n");
+    using namespace adventure;
+    using namespace mirror_fx;
+    const wire::Key3 mission{{11, 22, 33}};
+
+    // 1. ext::ScenarioMirrorFx wire roundtrip, strict prefix rejection, and bounds validation.
+    {
+        net::Writer body_fx, body_voice, body_sprint;
+        body_fx.u8(0); body_fx.u8(S_ADV); body_fx.u16(42); body_fx.u8(0); body_fx.u8(1); body_fx.u32(11); body_fx.u32(22);
+        body_voice.u8(1); body_voice.u8(S_ADV); body_voice.u16(42); body_voice.u8(1);
+        body_sprint.u8(2); body_sprint.u8(S_ADV); body_sprint.u16(42); body_sprint.u8(1);
+
+        for (const auto& body : {body_fx.data, body_voice.data, body_sprint.data}) {
+            ext::ScenarioMirrorFx msg{{mission, 71u}, body};
+            check_roundtrip_and_prefixes(msg);
+        }
+
+        // Reject run_id == 0, body shorter than 5 B, and oversized body.
+        ext::ScenarioMirrorFx bad_run{{mission, 0u}, body_voice.data};
+        {
+            auto b = encode_msg(bad_run);
+            net::Reader r(b.data(), b.size());
+            ext::ScenarioMirrorFx out;
+            CHECK(!out.read(r));
+        }
+        ext::ScenarioMirrorFx bad_short{{mission, 71u}, {0, S_ADV, 1, 0}};
+        {
+            auto b = encode_msg(bad_short);
+            net::Reader r(b.data(), b.size());
+            ext::ScenarioMirrorFx out;
+            CHECK(!out.read(r));
+        }
+        {
+            net::Writer w;
+            wire::adventure::RunHeader{mission, 71u}.write(w);
+            w.u16(ext::ScenarioMirrorFx::kMaxBody + 1u);
+            for (size_t i = 0; i < ext::ScenarioMirrorFx::kMaxBody + 1u; ++i)
+                w.u8(0);
+            net::Reader r(w.data.data(), w.data.size());
+            ext::ScenarioMirrorFx out;
+            CHECK(!out.read(r));
+        }
+    }
+
+    // 2. Role predicates: Guest Run Leader sends S_ADV; Host/Guest followers apply S_ADV;
+    // ordinary Creature/Tribe (S_NPC, S_MEMBER) stay strictly Host-only on MSG_MIRROR_FX.
+    {
+        // Guest 1 is elected Run Leader in scenario (is_host = false, fx_is_leader = true):
+        g_test_fx_is_leader = true;
+        CHECK(can_send_in_mode(/*scenario=*/true, /*is_host=*/false));
+        CHECK(can_send(S_ADV));
+        CHECK(!can_apply(S_ADV)); // self-echo guard: leader never applies scenario mirror events
+        CHECK(!can_receive_scenario_relay(S_ADV, true, true));
+        // Guest cannot send ordinary Creature or Tribe mirror events!
+        CHECK(!can_send_in_mode(/*scenario=*/false, /*is_host=*/false));
+
+        // Host outside or in Creature/Tribe: Host owns S_NPC / S_MEMBER exclusively.
+        g_test_fx_is_leader = false;
+        CHECK(can_send_in_mode(/*scenario=*/false, /*is_host=*/true));
+        CHECK(can_receive_legacy_mirror_fx(0, /*is_guest=*/true, S_NPC, false));
+        CHECK(can_receive_legacy_mirror_fx(0, /*is_guest=*/true, S_MEMBER, false));
+        CHECK(!can_receive_legacy_mirror_fx(1, /*is_guest=*/true, S_NPC, false));  // guest cannot send MSG_MIRROR_FX
+        CHECK(!can_receive_legacy_mirror_fx(0, /*is_guest=*/false, S_NPC, false)); // host never receives MSG_MIRROR_FX
+
+        // Follower (either Guest 2 OR Host 0 after entering Guest 1's run) receives S_ADV via scenario relay!
+        CHECK(!can_send_in_mode(/*scenario=*/true, /*is_host=*/false));
+        CHECK(!can_send_in_mode(/*scenario=*/true, /*is_host=*/true));
+        CHECK(can_receive_scenario_relay(S_ADV, /*connected=*/true, /*sender_ok=*/true));
+        CHECK(!can_receive_scenario_relay(S_ADV, /*connected=*/true, /*sender_ok=*/false)); // non-leader/departed
+        CHECK(!can_receive_scenario_relay(S_NPC, /*connected=*/true, /*sender_ok=*/true));  // Creature blocked from GA relay
+        CHECK(!can_receive_scenario_relay(S_MEMBER, /*connected=*/true, /*sender_ok=*/true)); // Tribe blocked from GA relay
+
+        // Legacy 0.8.15 host-leader S_ADV over MSG_MIRROR_FX stays accepted only when host 0 is our active leader.
+        CHECK(can_receive_legacy_mirror_fx(0, true, S_ADV, true));
+        CHECK(!can_receive_legacy_mirror_fx(0, true, S_ADV, false));
+        CHECK(!can_receive_legacy_mirror_fx(1, true, S_ADV, true));
+    }
+
+    // 3. Mission-scoped relay topology: Host outside, Guests 1 & 2 inside -> Guest 1 leads ->
+    // relays to Guest 2 (no self-echo, not to outside Host) -> Host enters -> relays to Guest 2 AND Host ->
+    // Guest 1 leaves -> handoff to Host 0 (or Guest 2) blocks stale Guest 1 events.
+    {
+        PeerElection election;
+        RunVisitors host_visitors;
+        host_visitors.presence(election, 1, mission, {});
+        host_visitors.presence(election, 2, mission, {});
+        CHECK(election.leader_of(mission) == 1u);
+        CHECK(!election.has_member(mission, 0u));
+
+        auto relay_recipients = [&](uint8_t from) {
+            std::vector<uint8_t> dst;
+            wire::Key3 m;
+            if (!election.group_of(from, m) || election.leader_of(m) != from)
+                return dst;
+            for (uint8_t pid : election.members_of(m)) {
+                if (pid != from)
+                    dst.push_back(pid);
+            }
+            return dst;
+        };
+
+        // Host outside: Guest 1 relays ONLY to Guest 2 (no self-echo, no outside Host); non-leader Guest 2 blocked.
+        auto r1 = relay_recipients(1u);
+        CHECK(r1.size() == 1u && r1[0] == 2u);
+        CHECK(relay_recipients(2u).empty());
+        CHECK(relay_recipients(0u).empty());
+
+        // Host 0 enters Guest 1's run: Guest 1 remains incumbent leader; relay now reaches both Host 0 and Guest 2!
+        host_visitors.presence(election, 0, mission, {});
+        CHECK(election.leader_of(mission) == 1u);
+        auto r2 = relay_recipients(1u);
+        CHECK(r2.size() == 2u && r2[0] == 0u && r2[1] == 2u);
+
+        // Guest 1 departs: Host 0 (lowest remaining ID) takes over; departed Guest 1 can no longer relay!
+        host_visitors.presence(election, 1, {}, mission);
+        CHECK(election.leader_of(mission) == 0u);
+        CHECK(relay_recipients(1u).empty());
+        auto r3 = relay_recipients(0u);
+        CHECK(r3.size() == 1u && r3[0] == 2u);
+    }
+}
+
 int main()
 {
+    test_bug2154_departed_captain_rescue_filter();
+    test_bug2158_paused_collect_handoff();
+    test_bug2159_collect_handoff_late_join_replay();
+    test_bug2162_move_to_visited_handoff_and_compaction();
+    test_bug2178_guest_leader_scenario_mirror_fx();
     test_paused_bring_handoff();
     test_large_bring_departure();
     test_bring_local_delta_between_ticks();
