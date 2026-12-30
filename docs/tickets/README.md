@@ -2211,3 +2211,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2237](BUG-2237-guest-pack-cleanup-calls-the-game-during-player.md) | fixed | bug | Creature | 2026-12-29 | 0.8.15 | Guest pack cleanup calls the game during player event dispatch before the game phase |
 | [BUG-2238](BUG-2238-at-the-nation-record-limit-civ-persists-an-owner.md) | fixed | bug | Civ | 2026-12-29 | 0.8.15 | At the nation record limit Civ persists an owner marker without the matching claim |
 | [BUG-2239](BUG-2239-civ-guest-editors-leaks-stale-g-own-open-across.md) | fixed | bug | Civ | 2026-12-29 | 0.8.15 | Civ guest_editors leaks stale g_own_open across session end after editor return |
+| [BUG-2240](BUG-2240-click-through-ignoremouse-caption-modal-blocks-f.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Click-through IgnoreMouse caption modal blocks F9 locked clicks and typing |
