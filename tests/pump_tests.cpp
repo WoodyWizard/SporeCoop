@@ -3,6 +3,7 @@
 #include "../sdk/include/sporekit.h"
 #include "../sporekit/task_queue_logic.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 static int g_fail = 0;
@@ -446,12 +448,354 @@ static void test_bug2225_main_queue_frame_only()
     }
 }
 
+// BUG-2219: coalesced outside-frame wakeups, shared 8 ms per-frame budget, reentrancy guard,
+// enqueue-during-drain / empty-to-nonempty transitions, SEH unwind recovery, and unfocused/resumed recovery.
+static void test_bug2219_outside_frame_budget()
+{
+    printf("BUG-2219: coalesced outside-frame wakeups and shared 8 ms frame budget\n");
+    struct Sim {
+        ProbeMutex mu;
+        std::deque<sk::Task> q;
+        sk::OutPumpState state;
+        std::deque<int> msgs;
+        double now_ms = 0.0;
+        bool in_present = false;
+        bool window_ready = true;
+        int post_attempts = 0;
+
+        bool post_wake()
+        {
+            post_attempts++;
+            if (!window_ready)
+                return false;
+            msgs.push_back(1);
+            return true;
+        }
+
+        void enqueue(std::function<void()> fn, bool outpump_fix = true)
+        {
+            sk::enqueue_outside_task(mu, q, state, sk::Task(std::move(fn), nullptr, false), outpump_fix,
+                                     [this] { return post_wake(); });
+        }
+
+        size_t dispatch_one(uintptr_t sp = 0x2000, bool outpump_fix = true)
+        {
+            if (msgs.empty())
+                return 0;
+            msgs.pop_front();
+            return sk::pump_outside_tasks_step(
+                mu, q, state, in_present, outpump_fix, sp, [this] { return now_ms; }, [this] { return post_wake(); });
+        }
+
+        void resume(uintptr_t sp = 0x4000)
+        {
+            sk::resume_outside_tasks(mu, q, state, sp, [this] { return post_wake(); });
+        }
+    };
+
+    // 1. 24 jobs of 2 simulated ms: coalesced into 1 wake; first 8 ms window runs at most 4 jobs,
+    // even if extra stray WM_SK_PUMP_OUT messages arrive before the next frame boundary; then
+    // subsequent frame boundaries resume and drain all 24 jobs.
+    {
+        Sim s;
+        int count = 0;
+        for (int i = 0; i < 24; i++)
+            s.enqueue([&] { s.now_ms += 2.0; count++; });
+        CHECK(s.msgs.size() == 1);
+        CHECK(s.post_attempts == 1);
+
+        // Inject 5 extra stray WM_SK_PUMP_OUT messages to verify budget_exhausted alone also caps work.
+        for (int i = 0; i < 5; i++)
+            s.msgs.push_back(1);
+
+        int dispatches = 0;
+        while (!s.msgs.empty()) {
+            s.dispatch_one();
+            dispatches++;
+        }
+        CHECK(dispatches == 6);
+        CHECK(count == 4);
+        CHECK(s.now_ms == 8.0);
+        CHECK(s.q.size() == 20);
+        CHECK(s.state.budget_exhausted);
+        CHECK(s.state.deferred);
+
+        // Enqueueing yet another job before the next frame boundary must NOT bypass the exhausted budget.
+        s.enqueue([&] { s.now_ms += 2.0; count++; });
+        CHECK(s.msgs.empty());
+        CHECK(s.q.size() == 21);
+
+        // Drain across subsequent frame boundaries: 4 jobs (8 ms) per frame until empty.
+        int frames = 0;
+        while (!s.q.empty() && frames < 20) {
+            double before_ms = s.now_ms;
+            int before_count = count;
+            s.resume();
+            frames++;
+            CHECK(s.msgs.size() == 1);
+            while (!s.msgs.empty())
+                s.dispatch_one();
+            CHECK(count - before_count <= 4);
+            CHECK(s.now_ms - before_ms <= 8.0);
+        }
+        CHECK(count == 25);
+        CHECK(s.q.empty());
+        CHECK(s.msgs.empty());
+        CHECK(s.mu.self_locks == 0);
+    }
+
+    // 2. Multiple separate small bursts within the same frame interval share one 8 ms budget.
+    {
+        Sim s;
+        int count = 0;
+        // Burst 1: 3 jobs x 2 ms = 6 ms (queue empties).
+        for (int i = 0; i < 3; i++)
+            s.enqueue([&] { s.now_ms += 2.0; count++; });
+        CHECK(s.msgs.size() == 1);
+        s.dispatch_one();
+        CHECK(count == 3 && s.now_ms == 6.0 && s.q.empty() && !s.state.budget_exhausted);
+
+        // Burst 2 before next frame boundary: 5 jobs x 2 ms; only 2 ms budget remains -> runs 1 job (total 8 ms),
+        // defers remaining 4 to next frame.
+        for (int i = 0; i < 5; i++)
+            s.enqueue([&] { s.now_ms += 2.0; count++; });
+        CHECK(s.msgs.size() == 1);
+        s.dispatch_one();
+        CHECK(count == 4 && s.now_ms == 8.0 && s.q.size() == 4 && s.state.budget_exhausted);
+
+        // Burst 3 before next frame boundary: 0 jobs run, 0 messages posted.
+        s.enqueue([&] { s.now_ms += 2.0; count++; });
+        CHECK(s.msgs.empty() && s.q.size() == 5);
+
+        // Resume across next frames drains all 9 jobs.
+        for (int f = 0; f < 5 && !s.q.empty(); f++) {
+            s.resume();
+            while (!s.msgs.empty())
+                s.dispatch_one();
+        }
+        CHECK(count == 9 && s.q.empty());
+    }
+
+    // 3. Single long job (>8 ms) still makes forward progress (ran == 0 always runs 1 task),
+    // and subsequent jobs wait for the next frame boundary.
+    {
+        Sim s;
+        int long_ran = 0, next_ran = 0;
+        s.enqueue([&] { s.now_ms += 25.0; long_ran++; });
+        s.enqueue([&] { s.now_ms += 2.0; next_ran++; });
+        CHECK(s.msgs.size() == 1);
+        s.dispatch_one();
+        CHECK(long_ran == 1 && next_ran == 0 && s.q.size() == 1 && s.state.budget_exhausted);
+        s.resume();
+        s.dispatch_one();
+        CHECK(next_ran == 1 && s.q.empty());
+    }
+
+    // 4. Enqueue during drain (empty-to-nonempty transition) and self-requeueing never lose a wakeup.
+    {
+        Sim s;
+        int order = 0, t1 = 0, t2 = 0, t3 = 0;
+        s.enqueue([&] {
+            t1 = ++order;
+            s.now_ms += 1.0;
+            // Queue is empty right now while pumping; enqueue T2 during drain.
+            CHECK(s.q.empty());
+            s.enqueue([&] {
+                t2 = ++order;
+                s.now_ms += 1.0;
+            });
+            CHECK(s.msgs.empty()); // coalesced into active pump's exit check
+        });
+        CHECK(s.msgs.size() == 1);
+        s.dispatch_one();
+        CHECK(t1 == 1 && t2 == 0 && s.q.size() == 1 && s.state.deferred);
+        // Next frame resumes and runs T2 (no lost wakeup!).
+        s.resume();
+        CHECK(s.msgs.size() == 1);
+        s.dispatch_one();
+        CHECK(t2 == 2 && s.q.empty() && !s.state.deferred);
+
+        // Immediately after queue emptied (empty-to-nonempty outside pump), new T3 gets its own wake.
+        s.enqueue([&] {
+            t3 = ++order;
+            s.now_ms += 1.0;
+        });
+        CHECK(s.msgs.size() == 1);
+        s.dispatch_one();
+        CHECK(t3 == 3 && s.q.empty());
+    }
+
+    // 5. Nested reentrancy inside a callback does not re-enter pump or lose pending tasks.
+    {
+        Sim s;
+        int outer_ran = 0, inner_ran = 0, nested_pump_ran = 0;
+        s.enqueue([&] {
+            outer_ran++;
+            s.enqueue([&] { inner_ran++; });
+            // Simulate modal/nested WM_SK_PUMP_OUT dispatched at a deeper stack pointer (0x1800 < 0x2000).
+            s.msgs.push_back(1);
+            nested_pump_ran += (int)s.dispatch_one(0x1800);
+            CHECK(inner_ran == 0); // must NOT re-enter!
+        });
+        s.dispatch_one(0x2000);
+        CHECK(outer_ran == 1 && nested_pump_ran == 0 && inner_ran == 0 && s.q.size() == 1 && s.state.deferred);
+        s.resume(0x4000);
+        s.dispatch_one(0x2000);
+        CHECK(inner_ran == 1 && s.q.empty());
+    }
+
+    // 6. SEH cut-off recovery: if a task unwinds past pump_outside_tasks via SEH (leaving pumping=true
+    // at deep sp=0x2000), the next game-loop outside_tasks_resume at shallower sp=0x4000 clears pumping
+    // and drains remaining tasks cleanly.
+    {
+        Sim s;
+        int ran = 0;
+        s.state.pumping = true;
+        s.state.pump_sp = 0x2000;
+        s.enqueue([&] { ran++; });
+        // Nested resume (0x1800 < 0x2000) keeps pumping guard intact.
+        s.resume(0x1800);
+        CHECK(s.state.pumping && s.msgs.empty() && ran == 0);
+        // Top-level game-loop resume (0x4000 >= 0x2000) detects SEH unwind, clears pumping, posts wake.
+        s.resume(0x4000);
+        CHECK(!s.state.pumping && s.msgs.size() == 1);
+        s.dispatch_one(0x2000);
+        CHECK(ran == 1 && s.q.empty());
+    }
+
+    // 7. Inside Present (in_frame() == true) defers without burning budget; resumed window &
+    // minimized/unfocused game-loop ticks both recover and drain cleanly.
+    {
+        Sim s;
+        int ran = 0;
+        s.in_present = true;
+        for (int i = 0; i < 6; i++)
+            s.enqueue([&] { s.now_ms += 2.0; ran++; });
+        CHECK(s.msgs.size() == 1);
+        // Message dispatched while inside Present: deferred with 0 work, 0 budget burned.
+        s.dispatch_one();
+        CHECK(ran == 0 && s.now_ms == 0.0 && !s.state.budget_exhausted && s.state.deferred);
+
+        // Window becomes minimized/unfocused: Present ends, App::Canvas::Tick -> frame_from_game_loop
+        // calls outside_tasks_resume() without Present -> drains 4 jobs (8 ms).
+        s.in_present = false;
+        s.resume();
+        CHECK(s.msgs.size() == 1);
+        s.dispatch_one();
+        CHECK(ran == 4 && s.now_ms == 8.0 && s.q.size() == 2);
+
+        // Window resumes normal Present -> Present end calls outside_tasks_resume() -> drains last 2.
+        s.resume();
+        s.dispatch_one();
+        CHECK(ran == 6 && s.q.empty());
+    }
+
+    // 8. Window unavailable at enqueue time (PostMessageW fails / HWND null): marks deferred and
+    // recovers cleanly once window becomes ready and outside_tasks_resume() runs.
+    {
+        Sim s;
+        int ran = 0;
+        s.window_ready = false;
+        s.enqueue([&] { ran++; });
+        CHECK(s.msgs.empty() && !s.state.wake_posted && s.state.deferred);
+        s.window_ready = true;
+        s.resume();
+        CHECK(s.msgs.size() == 1);
+        s.dispatch_one();
+        CHECK(ran == 1 && s.q.empty());
+    }
+
+    // 9. C++ exception from a task still resets pumping and preserves remaining tasks for resume.
+    {
+        Sim s;
+        int second_ran = 0;
+        s.enqueue([] { throw std::runtime_error("task boom"); });
+        s.enqueue([&] { second_ran++; });
+        bool caught = false;
+        try {
+            s.dispatch_one();
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        CHECK(caught && !s.state.pumping && s.state.deferred && s.q.size() == 1);
+        s.resume();
+        s.dispatch_one();
+        CHECK(second_ran == 1 && s.q.empty());
+    }
+
+    // 10. Multi-threaded producers enqueueing concurrently while main thread pumps and resumes
+    // never lose a wakeup or drop a task.
+    {
+        std::mutex mu;
+        std::deque<sk::Task> q;
+        sk::OutPumpState state;
+        std::mutex msg_mu;
+        std::deque<int> msgs;
+        std::atomic<int> executed{0};
+        constexpr int kPerThread = 200;
+        constexpr int kTotal = kPerThread * 2;
+        double fake_ms = 0.0;
+
+        auto post_wake = [&]() -> bool {
+            std::lock_guard<std::mutex> lk(msg_mu);
+            msgs.push_back(1);
+            return true;
+        };
+        auto pop_wake = [&]() -> bool {
+            std::lock_guard<std::mutex> lk(msg_mu);
+            if (msgs.empty())
+                return false;
+            msgs.pop_front();
+            return true;
+        };
+
+        std::atomic<int> done_producers{0};
+        std::thread p1([&] {
+            for (int i = 0; i < kPerThread; i++)
+                sk::enqueue_outside_task(mu, q, state, sk::Task([&] { executed.fetch_add(1, std::memory_order_relaxed); }),
+                                         true, post_wake);
+            done_producers.fetch_add(1, std::memory_order_release);
+        });
+        std::thread p2([&] {
+            for (int i = 0; i < kPerThread; i++)
+                sk::enqueue_outside_task(mu, q, state, sk::Task([&] { executed.fetch_add(1, std::memory_order_relaxed); }),
+                                         true, post_wake);
+            done_producers.fetch_add(1, std::memory_order_release);
+        });
+
+        int frames = 0;
+        while ((done_producers.load(std::memory_order_acquire) < 2 || executed.load(std::memory_order_relaxed) < kTotal) &&
+               frames < 5000) {
+            bool worked = false;
+            while (pop_wake()) {
+                worked = true;
+                sk::pump_outside_tasks_step(
+                    mu, q, state, false, true, 0x2000, [&] { fake_ms += 0.5; return fake_ms; }, post_wake);
+            }
+            if (!worked)
+                std::this_thread::yield();
+            sk::resume_outside_tasks(mu, q, state, 0x4000, post_wake);
+            frames++;
+        }
+        p1.join();
+        p2.join();
+        // Final drain after producers joined (must not need extra synthetic wakes beyond resume).
+        while (pop_wake()) {
+            sk::pump_outside_tasks_step(
+                mu, q, state, false, true, 0x2000, [&] { fake_ms += 0.5; return fake_ms; }, post_wake);
+        }
+        CHECK(executed.load() == kTotal);
+        CHECK(q.empty());
+    }
+}
+
 } // namespace
 
 int main()
 {
     test_bug2221_owned_outside_tasks();
     test_bug2225_main_queue_frame_only();
+    test_bug2219_outside_frame_budget();
     printf("pump_tests: %s (%d failure(s))\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

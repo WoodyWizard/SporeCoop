@@ -109,7 +109,7 @@ void run_outside_frame_from(const void* code, std::function<void()> fn);
 void run_outside_frame_owned_from(SkTaskFn fn, SkTaskDestroyFn destroy, void* user);
 size_t drop_tasks_in(uintptr_t lo, uintptr_t hi); // queued mod tasks whose code is in [lo, hi)
 void pump_outside_tasks();
-void outside_tasks_resume(); // BUG-0672: a frame ended (or was cut off): post the outside tasks it held back
+void outside_tasks_resume(uintptr_t sp = 0); // BUG-0672 / BUG-2219: frame/loop boundary resets budget and posts coalesced wake
 bool in_frame(); // inside the Present hook
 DWORD main_thread_id();
 void set_main_thread();
