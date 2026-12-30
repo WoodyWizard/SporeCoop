@@ -1138,4 +1138,3 @@ structural boundaries are now enforced in code and automated build gates:
   `Connection::unrel_out_` uses `std::deque` with a bounded 64-entry buffer recycle pool (`kUnrelPoolCap`), cutting
   hot-path packet-flush heap allocations by 96.4% and doubling throughput (2.14x on 100,000-packet bursts) with
   identical wire bytes.
-
