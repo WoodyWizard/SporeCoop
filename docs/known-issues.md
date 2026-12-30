@@ -894,3 +894,9 @@ See [BUG-2229](tickets/BUG-2229-a-replacement-player-can-inherit-a-previous-slot
 
 Reversing two valid world state packets can temporarily roll the guest target back until the host refreshes it.
 See [BUG-2230](tickets/BUG-2230-an-earlier-world-state-row-can-replace-a-newer-g.md) for evidence and controls.
+
+## The world state marker row repeats the same twelve spots and never reaches later markers (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2231"></a>
+
+A stable table of thirteen eligible Tribe markers omits the last one on every refresh, even without packet loss.
+See [BUG-2231](tickets/BUG-2231-the-world-state-marker-row-repeats-the-same-twel.md) for evidence and controls.
