@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -2836,20 +2837,85 @@ inline bool city_catchup_stalled(int founded, size_t have, size_t host_total, do
     return founded >= 0 && (size_t)founded >= host_total && have < host_total && short_elapsed_s >= 15.0;
 }
 
-// Persisted store codec for NationMemory (world record "civ.rivals_nations" v1, BUG-1581 / GD-37 / BUG-2031)
+// Persisted store codec for NationMemory (world record "civ.rivals_nations" v1, BUG-1581 / GD-37 / BUG-2031 / BUG-2238)
 // Backward-compatible optional 5-byte tails:
 //   0x53 + u32 bitmask: starting_specialty_picked flags (GD-37)
 //   0x4C + u32 bitmask: spec_pick_locked flags (BUG-2031)
-inline void write_saved_nations(net::Writer& w, const NationMemory& mem)
+constexpr size_t kMaxSavedNations = 32;
+
+struct SavedNationRow {
+    std::string key;
+    SavedNation nation;
+};
+
+// BUG-2238: Select one canonical bounded ordered set (<= kMaxSavedNations) shared by nation encoding,
+// specialty bitmasks, and civ.rivals_nation owner markers.
+// Priority: live assignments (`live_keys` and "host") first, then historical entries ordered by most
+// recent store activity (`seen_by_key` descending), tie-broken deterministically by key ascending.
+// The final vector is sorted by key ascending so v1 bitmasks align 1-to-1 with read_saved_nations.
+inline std::vector<SavedNationRow> select_saved_nations_for_store(
+    const NationMemory& mem, const std::set<std::string>& live_keys = {},
+    const std::map<std::string, int64_t>& seen_by_key = {}, size_t max_rows = kMaxSavedNations)
 {
-    uint8_t n = (uint8_t)std::min<size_t>(mem.by_key.size(), 32);
+    const size_t cap = std::min<size_t>(max_rows, kMaxSavedNations);
+    std::vector<SavedNationRow> active;
+    struct HistCand {
+        std::string key;
+        int64_t seen = 0;
+        SavedNation nation;
+    };
+    std::vector<HistCand> historical;
+    for (const auto& [k, sv] : mem.by_key) {
+        if (k.empty() || !sv.pol_id || !finite_vec3(sv.cap_pos))
+            continue;
+        if (k == "host" || live_keys.count(k)) {
+            active.push_back({k, sv});
+        } else {
+            auto sit = seen_by_key.find(k);
+            int64_t seen = (sit == seen_by_key.end()) ? 0 : sit->second;
+            historical.push_back({k, seen, sv});
+        }
+    }
+    std::sort(historical.begin(), historical.end(), [](const HistCand& a, const HistCand& b) {
+        if (a.seen != b.seen)
+            return a.seen > b.seen;
+        return a.key < b.key;
+    });
+
+    std::vector<SavedNationRow> out;
+    out.reserve(std::min<size_t>(cap, active.size() + historical.size()));
+    for (auto& row : active) {
+        if (out.size() >= cap)
+            break;
+        out.push_back(std::move(row));
+    }
+    for (auto& cand : historical) {
+        if (out.size() >= cap)
+            break;
+        out.push_back({std::move(cand.key), cand.nation});
+    }
+    std::sort(out.begin(), out.end(), [](const SavedNationRow& a, const SavedNationRow& b) {
+        return a.key < b.key;
+    });
+    return out;
+}
+
+inline void write_saved_nations(net::Writer& w, const std::vector<SavedNationRow>& rows)
+{
+    // Defensively deduplicate and order by key ascending to match read_saved_nations's std::map bitmask order.
+    std::map<std::string, SavedNation> ordered;
+    for (const auto& row : rows) {
+        if (ordered.size() >= kMaxSavedNations)
+            break;
+        if (!row.key.empty() && row.nation.pol_id && finite_vec3(row.nation.cap_pos))
+            ordered[row.key] = row.nation;
+    }
+    uint8_t n = (uint8_t)ordered.size();
     w.u8(n);
     uint8_t written = 0;
     uint32_t spec_picked_mask = 0;
     uint32_t spec_locked_mask = 0;
-    for (const auto& [k, sv] : mem.by_key) {
-        if (written >= n)
-            break;
+    for (const auto& [k, sv] : ordered) {
         w.str8(k);
         w.u32(sv.pol_id);
         w.f32(sv.cap_pos.x);
@@ -2870,6 +2936,11 @@ inline void write_saved_nations(net::Writer& w, const NationMemory& mem)
         w.u8(0x4Cu);
         w.u32(spec_locked_mask);
     }
+}
+
+inline void write_saved_nations(net::Writer& w, const NationMemory& mem)
+{
+    write_saved_nations(w, select_saved_nations_for_store(mem));
 }
 
 inline bool read_saved_nations(net::Reader& r, NationMemory& out)
