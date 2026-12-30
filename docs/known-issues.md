@@ -577,3 +577,8 @@ Keep two guests in different active Adventures while the host waits at the Galax
 refreshes alternate the F9 invitation and can displace earlier feed entries even when neither guest changes
 missions.
 See [BUG-2172](tickets/BUG-2172-two-unchanged-adventure-invitations-repeatedly-r.md) for the controls and isolated reproduction.
+
+## Tribe Rivals can assign an offline village twice after six automatic spawns (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2173"></a>
+
+After six successful automatic formations, let a newcomer join when the only eligible village belongs to an offline player. The host can assign it twice and reset its food and tier. See [BUG-2173](tickets/BUG-2173-tribe-rivals-can-assign-an-offline-village-twice.md) for the reproduction and controls.

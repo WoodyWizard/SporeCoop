@@ -2144,3 +2144,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2168](BUG-2168-tribe-rivals-adoption-overwrites-the-old-village.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals adoption overwrites the old village with the temporary assignment |
 | [BUG-2169](BUG-2169-repeated-unconfirmed-share-saves-can-send-an-unc.md) | open | desync | All | 2026-12-29 |  | Repeated unconfirmed share saves can send an unchanged older world after retries |
 | [BUG-2172](BUG-2172-two-unchanged-adventure-invitations-repeatedly-r.md) | open | bug | Adventure | 2026-12-29 |  | Two unchanged Adventure invitations repeatedly replace each other in the F9 lobby |
+| [BUG-2173](BUG-2173-tribe-rivals-can-assign-an-offline-village-twice.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals can assign an offline village twice after six automatic spawns |
