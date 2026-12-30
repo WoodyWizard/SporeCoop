@@ -934,3 +934,10 @@ See [BUG-2218](tickets/BUG-2218-the-session-lifecycle-log-gate-loses-residual-ow
 Disconnect with active cocoon effects while remaining in the Creature world. Pump the deferred teardown and
 compare stop and release calls with an ordinary Leave.
 See [BUG-2220](tickets/BUG-2220-a-disconnect-clears-creature-cocoon-effects-befo.md) for reproduction details.
+
+## Same-pass Civ slot reuse cancels the leave cleanup that returns reserved gifts and clears prompts (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2222"></a>
+
+Reserve an away gift for slot 2, then process leave and reuse of slot 2 before the lifecycle pump. The
+reservation and prompt survive even though the recipient departed.
+See [BUG-2222](tickets/BUG-2222-same-pass-civ-slot-reuse-cancels-the-leave-clean.md) for reproduction details.
