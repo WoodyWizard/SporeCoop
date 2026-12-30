@@ -2103,8 +2103,8 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2129](BUG-2129-cell-continuous-snapshots-can-stall-chat-and-rel.md) | fixed | desync | Cell | 2026-12-27 | 0.8.15 | Cell: continuous snapshots can stall chat and reliable game updates |
 | [BUG-2130](BUG-2130-net-first-player-pose-can-be-sent-ahead-of-the-w.md) | fixed | bug | All | 2026-12-27 | 0.8.15 | Net: first player pose can be sent ahead of the welcome message |
 | [BUG-2131](BUG-2131-build-installer-can-stay-stale-after-an-included.md) | fixed | tooling | Tools | 2026-12-27 | 0.8.15 | Build: installer can stay stale after an included updater header changes |
-| [BUG-2132](BUG-2132-space-splitting-one-star-between-restore-batches.md) | open | desync | Space | 2026-12-29 |  | Space: splitting one star between restore batches can drop both colonies |
-| [BUG-2133](BUG-2133-space-a-late-restore-reply-leaves-subsequent-col.md) | open | desync | Space | 2026-12-29 |  | Space: a late restore reply leaves subsequent colony progress blocked |
+| [BUG-2132](BUG-2132-space-splitting-one-star-between-restore-batches.md) | fixed | desync | Space | 2026-12-29 | 0.8.15 | Space: splitting one star between restore batches can drop both colonies |
+| [BUG-2133](BUG-2133-space-a-late-restore-reply-leaves-subsequent-col.md) | fixed | desync | Space | 2026-12-29 | 0.8.15 | Space: a late restore reply leaves subsequent colony progress blocked |
 | [BUG-2134](BUG-2134-civ-wallet-records-can-cross-slots-when-a-save-o.md) | fixed | bug | Civ | 2026-12-29 | 0.8.15 | Civ: wallet records can cross slots when a save opens the next store before the wallet tick |
 | [BUG-2135](BUG-2135-rejoin-a-first-session-can-lose-its-progress-lin.md) | fixed | bug | All | 2026-12-29 | unreleased | Rejoin: a first session can lose its progress link on a recovery slot or exit read failure |
 | [BUG-2136](BUG-2136-space-partner-ship-flags-may-apply-twice-or-stay.md) | open | desync | Space | 2026-12-29 |  | Space: partner ship flags may apply twice or stay stale after a replacement |
@@ -2112,15 +2112,15 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2138](BUG-2138-release-documentation-still-identifies-0-8-14-as.md) | fixed | tooling | Tools | 2026-12-29 | unreleased | Release documentation still identifies 0.8.14 as current after 0.8.15 |
 | [BUG-2139](BUG-2139-lab-suite-omits-the-wallet-adoption-and-first-sp.md) | fixed | test | Civ, Space | 2026-12-29 | unreleased | Lab suite omits the wallet adoption and first spice pickup regression cases |
 | [BUG-2140](BUG-2140-store-adoption-reports-success-or-consumes-the-s.md) | open | bug | All | 2026-12-29 |  | Store adoption reports success or consumes the source when persistence fails |
-| [BUG-2141](BUG-2141-space-collecting-spice-in-one-city-can-erase-fre.md) | open | desync | Space | 2026-12-29 |  | Space: collecting spice in one city can erase fresh production in another |
+| [BUG-2141](BUG-2141-space-collecting-spice-in-one-city-can-erase-fre.md) | fixed | desync | Space | 2026-12-29 | 0.8.15 | Space: collecting spice in one city can erase fresh production in another |
 | [BUG-2142](BUG-2142-creature-a-deferred-together-nest-migration-can.md) | open | desync | Creature | 2026-12-29 |  | Creature: a deferred Together nest migration can use the next occupant of a guest slot |
-| [BUG-2143](BUG-2143-space-a-joining-guest-can-replay-an-older-shared.md) | open | desync | Space | 2026-12-29 |  | Space: a joining guest can replay an older shared city layout after the current one |
+| [BUG-2143](BUG-2143-space-a-joining-guest-can-replay-an-older-shared.md) | fixed | desync | Space | 2026-12-29 | 0.8.15 | Space: a joining guest can replay an older shared city layout after the current one |
 | [BUG-2144](BUG-2144-autosave-announces-completion-before-the-queued.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Autosave announces completion before the queued save has been confirmed |
 | [BUG-2145](BUG-2145-f9-shows-the-previous-save-time-after-the-host-s.md) | fixed | bug | UI | 2026-12-29 | 0.8.15 | F9 shows the previous save time after the host switches to another slot |
 | [BUG-2146](BUG-2146-civ-newcomer-funding-creates-money-after-unrepor.md) | open | bug | Civ | 2026-12-29 |  | Civ newcomer funding creates money after unreported local planner spending |
 | [BUG-2147](BUG-2147-cell-a-world-reload-reuses-guest-meal-ids-and-si.md) | fixed | desync | Cell | 2026-12-29 | 0.8.15 | Cell: a world reload reuses guest meal IDs and silently drops fresh food or editor spends |
 | [BUG-2148](BUG-2148-civ-planner-updates-can-replay-in-reverse-order.md) | open | bug | Civ | 2026-12-29 |  | Civ planner updates can replay in reverse order as the host closes a shared city |
-| [BUG-2149](BUG-2149-undoing-the-first-act-deletion-puts-new-guest-ma.md) | open | bug | Adventure | 2026-12-29 |  | Undoing the first act deletion puts new guest markers in the restored act |
+| [BUG-2149](BUG-2149-undoing-the-first-act-deletion-puts-new-guest-ma.md) | fixed | bug | Adventure | 2026-12-29 | 0.8.15 | Undoing the first act deletion puts new guest markers in the restored act |
 | [BUG-2150](BUG-2150-console-adoption-can-write-the-previous-slot-bef.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Console adoption can write the previous slot before the next store tick |
 | [BUG-2151](BUG-2151-a-delayed-player-pose-can-attach-to-the-replacem.md) | fixed | desync | All | 2026-12-29 | 0.8.15 | A delayed player pose can attach to the replacement before its first fresh pose |
 | [BUG-2152](BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals credits the host for guest conquests after a session restart |
@@ -2128,7 +2128,7 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2154](BUG-2154-adventure-a-departed-captain-can-revive-the-lead.md) | fixed | bug | Adventure | 2026-12-29 | 0.8.15 | A departed Adventure captain can revive the leader through a lingering puppet |
 | [BUG-2155](BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) | open | desync | Tribe | 2026-12-29 |  | Tribe Rivals drops earned guest totem segments during a pending save |
 | [BUG-2156](BUG-2156-party-difficulty-tooltips-advertise-the-wrong-au.md) | open | bug | UI | 2026-12-29 |  | Party difficulty tooltips advertise the wrong auto scaling in Adventures |
-| [BUG-2157](BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) | open | bug | UI | 2026-12-29 |  | Guests can lose the next mode from the vote banner across different languages |
+| [BUG-2157](BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) | fixed | bug | UI | 2026-12-29 | 0.8.15 | Guests can lose the next mode from the vote banner across different languages |
 | [BUG-2158](BUG-2158-adventure-leader-handoff-drops-confirmed-collect.md) | fixed | desync | Adventure | 2026-12-29 | 0.8.15 | Adventure leader handoff drops confirmed Collect credit while the new leader is paused |
 | [BUG-2159](BUG-2159-adventure-late-joins-cannot-replay-collect-progr.md) | fixed | desync | Adventure | 2026-12-29 | 0.8.15 | Adventure late joins cannot replay Collect progress seeded after a leader change |
 | [BUG-2160](BUG-2160-tribe-together-can-give-a-pending-birth-to-the-n.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Together can give a pending birth to the next player in the same slot |
@@ -2138,10 +2138,10 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2164](BUG-2164-a-returning-economic-governor-cannot-reclaim-the.md) | open | bug | Civ | 2026-12-29 |  | A returning economic governor cannot reclaim the role one F9 click at a time |
 | [BUG-2165](BUG-2165-paced-creation-relays-survive-the-departure-of-t.md) | open | desync | All | 2026-12-29 |  | Paced creation relays survive the departure of their owner |
 | [BUG-2166](BUG-2166-tribe-together-can-charge-twice-for-a-birth-when.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Together can charge twice for a birth when food arrives in the same frame |
-| [BUG-2167](BUG-2167-adventure-vehicle-streaming-can-permanently-skip.md) | open | desync | Adventure | 2026-12-29 |  | Adventure vehicle streaming can permanently skip every vehicle after the first sixteen |
+| [BUG-2167](BUG-2167-adventure-vehicle-streaming-can-permanently-skip.md) | fixed | desync | Adventure | 2026-12-29 | 0.8.15 | Adventure vehicle streaming can permanently skip every vehicle after the first sixteen |
 | [BUG-2168](BUG-2168-tribe-rivals-adoption-overwrites-the-old-village.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals adoption overwrites the old village with the temporary assignment |
 | [BUG-2169](BUG-2169-repeated-unconfirmed-share-saves-can-send-an-unc.md) | fixed | desync | All | 2026-12-29 | 0.8.15 | Repeated unconfirmed share saves can send an unchanged older world after retries |
-| [BUG-2170](BUG-2170-saving-offline-progress-can-evict-the-current-pl.md) | open | bug | All | 2026-12-29 |  | Saving offline progress can evict the current player at the world record limit |
+| [BUG-2170](BUG-2170-saving-offline-progress-can-evict-the-current-pl.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Saving offline progress can evict the current player at the world record limit |
 | [BUG-2171](BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) | fixed | bug | Creature | 2026-12-29 | 0.8.15 | Expired revive cooldowns accumulate for departed guests until the world or host session changes |
 | [BUG-2172](BUG-2172-two-unchanged-adventure-invitations-repeatedly-r.md) | open | bug | Adventure | 2026-12-29 |  | Two unchanged Adventure invitations repeatedly replace each other in the F9 lobby |
 | [BUG-2173](BUG-2173-tribe-rivals-can-assign-an-offline-village-twice.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals can assign an offline village twice after six automatic spawns |
@@ -2160,7 +2160,7 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2186](BUG-2186-rivals-carries-influence-and-pending-draft-rewar.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Rivals carries Influence and pending draft rewards into an unrelated campaign |
 | [BUG-2187](BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) | open | bug | All | 2026-12-29 |  | Rivals extends active NPC protection whenever another player joins |
 | [BUG-2188](BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) | open | desync | Creature | 2026-12-29 |  | A replacement guest can inherit the departed reporter exception on a delayed DNA goal |
-| [BUG-2189](BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u.md) | open | desync | Creature | 2026-12-29 |  | Guest pack sync treats an unperformed posse or UI addition as complete |
+| [BUG-2189](BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u.md) | fixed | desync | Creature | 2026-12-29 | 0.8.15 | Guest pack sync treats an unperformed posse or UI addition as complete |
 | [BUG-2190](BUG-2190-rivals-loads-an-old-alliance-breakup-into-a-diff.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Rivals loads an old alliance breakup into a different saved campaign |
 | [BUG-2191](BUG-2191-space-diplomacy-replays-an-older-host-snapshot-a.md) | open | bug | Space | 2026-12-29 |  | Space diplomacy replays an older host snapshot after newer war and peace updates in the same receive pass |
 | [BUG-2192](BUG-2192-turning-borderless-off-cannot-restore-the-window.md) | fixed | bug | Tools | 2026-12-29 | 0.8.15 | Turning borderless off cannot restore the window after a failed placement snapshot |
@@ -2171,14 +2171,14 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2197](BUG-2197-guests-can-report-a-chronicle-tie-after-a-decisi.md) | open | desync | All | 2026-12-29 |  | Guests can report a Chronicle tie after a decisive stage win leaves the 32-row history |
 | [BUG-2198](BUG-2198-guest-continue-loses-the-originating-stage-of-a.md) | open | desync | All | 2026-12-29 |  | Guest Continue loses the originating stage of a pending Rivals draft payout |
 | [BUG-2199](BUG-2199-queued-space-terraforming-replays-can-overwrite.md) | open | desync | Space | 2026-12-29 |  | Paced Space replay can overwrite newer terraforming records and star or planet names |
-| [BUG-2200](BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) | open | bug | Cell | 2026-12-29 |  | Together scales partner poison clouds as NPC damage when friendly fire is enabled |
+| [BUG-2200](BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) | fixed | bug | Cell | 2026-12-29 | 0.8.15 | Together scales partner poison clouds as NPC damage when friendly fire is enabled |
 | [BUG-2201](BUG-2201-shared-spending-notices-charge-the-previous-occu.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Shared notices attribute prior spending to the next player in the same slot |
 | [BUG-2202](BUG-2202-a-full-species-snapshot-silently-loses-a-record.md) | open | desync | Creature | 2026-12-29 |  | A full species snapshot silently loses a record when the host adds its missing home species |
 | [BUG-2203](BUG-2203-a-species-line-from-the-previous-campaign-can-ov.md) | fixed | bug | Tribe, Civ | 2026-12-29 | 0.8.15 | A species line from the previous campaign can overwrite the next save after kStored |
 | [BUG-2204](BUG-2204-a-stored-creature-can-block-all-guest-design-upd.md) | fixed | desync | Space | 2026-12-29 | 0.8.15 | A stored creature can block all guest design updates in Space |
-| [BUG-2205](BUG-2205-avatar-fx-sends-a-keyed-start-without-its-matchi.md) | open | desync | Creature, Adventure | 2026-12-29 |  | Avatar FX sends a keyed start without its matching stop once 64 keys are tracked |
+| [BUG-2205](BUG-2205-avatar-fx-sends-a-keyed-start-without-its-matchi.md) | fixed | desync | Creature, Adventure | 2026-12-29 | 0.8.15 | Avatar FX sends a keyed start without its matching stop once 64 keys are tracked |
 | [BUG-2206](BUG-2206-space-finale-loses-the-pending-staff-of-life-if.md) | fixed | bug | Space | 2026-12-29 | 0.8.15 | Space finale loses the pending Staff of Life if the only Core visitor leaves before reward processing |
-| [BUG-2207](BUG-2207-a-burst-of-queued-one-shot-effects-can-discard-a.md) | open | desync | Creature, Adventure | 2026-12-29 |  | A burst of queued one-shot effects can discard an avatar stop before relay |
+| [BUG-2207](BUG-2207-a-burst-of-queued-one-shot-effects-can-discard-a.md) | fixed | desync | Creature, Adventure | 2026-12-29 | 0.8.15 | A burst of queued one-shot effects can discard an avatar stop before relay |
 | [BUG-2208](BUG-2208-two-food-totals-before-guest-bundle-creation-can.md) | fixed | desync | Tribe | 2026-12-29 | 0.8.15 | Two food totals before guest bundle creation can report a purchase that never happened |
 | [BUG-2209](BUG-2209-host-can-acknowledge-a-food-contribution-then-di.md) | fixed | bug | Tribe | 2026-12-29 | 0.8.15 | Host can acknowledge a food contribution then discard it during an editor visit |
 | [BUG-2210](BUG-2210-pending-pack-rebinds-can-apply-guest-stance-chan.md) | fixed | desync | Creature | 2026-12-29 | 0.8.15 | Pending pack rebinds can apply guest stance changes to a recycled creature |
@@ -2201,13 +2201,13 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2227](BUG-2227-the-first-named-store-can-discard-progress-colle.md) | fixed | bug | Creature | 2026-12-29 | 0.8.15 | The first named store can discard progress collected before the first campaign save |
 | [BUG-2228](BUG-2228-the-protocol-check-cannot-detect-field-layout-ch.md) | fixed | test | Tools | 2026-12-29 | unreleased | The protocol check cannot detect field layout changes in Cell or Civ messages |
 | [BUG-2229](BUG-2229-a-replacement-player-can-inherit-a-previous-slot.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | A replacement player can inherit a previous slot warning and miss the stage compatibility notice |
-| [BUG-2230](BUG-2230-an-earlier-world-state-row-can-replace-a-newer-g.md) | open | desync | All | 2026-12-29 |  | An earlier world state row can replace a newer guest target after delivery reordering |
-| [BUG-2231](BUG-2231-the-world-state-marker-row-repeats-the-same-twel.md) | open | desync | Tribe | 2026-12-29 |  | The world state marker row repeats the same twelve spots and never reaches later markers |
+| [BUG-2230](BUG-2230-an-earlier-world-state-row-can-replace-a-newer-g.md) | fixed | desync | All | 2026-12-29 | 0.8.15 | An earlier world state row can replace a newer guest target after delivery reordering |
+| [BUG-2231](BUG-2231-the-world-state-marker-row-repeats-the-same-twel.md) | fixed | desync | Tribe | 2026-12-29 | 0.8.15 | The world state marker row repeats the same twelve spots and never reaches later markers |
 | [BUG-2232](BUG-2232-saving-a-civ-campaign-outside-a-host-session-era.md) | fixed | bug | Civ | 2026-12-29 | 0.8.15 | Saving a Civ campaign outside a host session erases persisted rival nation claims |
-| [BUG-2233](BUG-2233-creature-rivals-can-silently-omit-a-live-guest-at.md) | open | bug | Creature | 2026-12-29 |  | Creature Rivals can silently omit a live guest at the world record limits |
+| [BUG-2233](BUG-2233-creature-rivals-can-silently-omit-a-live-guest-at.md) | fixed | bug | Creature | 2026-12-29 | 0.8.15 | Creature Rivals can silently omit a live guest at the world record limits |
 | [BUG-2234](BUG-2234-an-f9-fallback-click-follows-a-reassigned-row-du.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | An F9 fallback click follows a reassigned row during the half-second input lock wait |
 | [BUG-2235](BUG-2235-two-queued-f9-fallback-clicks-can-execute-the-la.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Two queued F9 fallback clicks can execute the later button twice |
 | [BUG-2236](BUG-2236-queued-f9-typing-moves-to-the-newly-focused-line.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Queued F9 typing moves to the newly focused line when edit callbacks are delayed |
 | [BUG-2237](BUG-2237-guest-pack-cleanup-calls-the-game-during-player.md) | fixed | bug | Creature | 2026-12-29 | 0.8.15 | Guest pack cleanup calls the game during player event dispatch before the game phase |
-| [BUG-2238](BUG-2238-at-the-nation-record-limit-civ-persists-an-owner.md) | open | bug | Civ | 2026-12-29 |  | At the nation record limit Civ persists an owner marker without the matching claim |
+| [BUG-2238](BUG-2238-at-the-nation-record-limit-civ-persists-an-owner.md) | fixed | bug | Civ | 2026-12-29 | 0.8.15 | At the nation record limit Civ persists an owner marker without the matching claim |
 | [BUG-2239](BUG-2239-civ-guest-editors-leaks-stale-g-own-open-across.md) | fixed | bug | Civ | 2026-12-29 | 0.8.15 | Civ guest_editors leaks stale g_own_open across session end after editor return |
