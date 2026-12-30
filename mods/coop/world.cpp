@@ -2185,34 +2185,31 @@ static void via_menu_tick()
             return;
         }
         // switching the save folder and starting the load reads files and builds UI: outside the
-        // frame (this tick runs inside Present). Heap-own the payload so a second queued load
-        // never overwrites an in-flight static ViaMenu (BUG-1744).
-        auto* vp = new ViaMenu(g_via_menu);
+        // frame (this tick runs inside Present). Own the payload inside the posted task so a second
+        // queued load never overwrites an in-flight ViaMenu (BUG-1744) and unload drops cleanly (BUG-2221).
+        ViaMenu v_copy = g_via_menu;
         if (g_load_dispatch_fix)
-            vp->dispatch = g_dispatched_load.post(vp->share);
+            v_copy.dispatch = g_dispatched_load.post(v_copy.share);
         g_via_menu = ViaMenu{};
         g_menu_since = 0; // a newer request settles again (the mode switches to the load later)
         H->log(M, SK_INFO, "world: loading from %s %.1f s after the request", other ? modes::mode_name(mode) : "the galaxy menu",
-               now - vp->since);
-        H->run_outside_frame(
-            [](void* ctx) {
-                std::unique_ptr<ViaMenu> v(static_cast<ViaMenu*>(ctx));
-                if (v->dispatch && !g_dispatched_load.take(v->dispatch))
-                    return; // Leave or a newer request won while this callback waited
-                // The mode can change between Present and this callback. Recheck before
-                // switching the save database and keep any newer request ahead of this one.
-                if (g_editor_load_fix && defer_campaign_load(game::mode_id())) {
-                    if (!g_deferred.on && !g_via_menu.on) {
-                        g_deferred = Deferred{true, v->slot, v->planet, v->host, 0};
-                        g_loads_held++;
-                    }
-                    return;
+               now - v_copy.since);
+        sk_post_outside_frame(H, [v = std::move(v_copy)]() {
+            if (v.dispatch && !g_dispatched_load.take(v.dispatch))
+                return; // Leave or a newer request won while this callback waited
+            // The mode can change between Present and this callback. Recheck before
+            // switching the save database and keep any newer request ahead of this one.
+            if (g_editor_load_fix && defer_campaign_load(game::mode_id())) {
+                if (!g_deferred.on && !g_via_menu.on) {
+                    g_deferred = Deferred{true, v.slot, v.planet, v.host, 0};
+                    g_loads_held++;
                 }
-                std::string err;
-                if (!load_now(v->slot, v->planet, err))
-                    g_feed(std::string(i18n::tr("the world could not be loaded: ")) + err);
-            },
-            vp);
+                return;
+            }
+            std::string err;
+            if (!load_now(v.slot, v.planet, err))
+                g_feed(std::string(i18n::tr("the world could not be loaded: ")) + err);
+        });
         return;
     }
     if (in_stage(mode) && !g_via_menu.posted) {

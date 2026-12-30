@@ -2771,20 +2771,15 @@ static void deflect_host_walkup_on_guest_npc(void* c, uint8_t guest_id, double n
     game::LiveRef ref = game::live_ref(c, 0x18EB45Eu);
     if (!ref)
         return;
-    if (H && H->run_outside_frame) {
-        H->run_outside_frame(
-            [](void* ud) {
-                auto* r = (game::LiveRef*)ud;
-                void* hc = game::live(*r);
-                delete r;
-                if (hc && host_walking_up_social_with(hc) && is_guest_social_npc(hc)) {
-                    if (void* av = game::avatar())
-                        set_creature_target(av, nullptr);
-                }
-            },
-            new game::LiveRef(ref));
-    } else if (void* av = game::avatar()) {
-        set_creature_target(av, nullptr);
+    if (!sk_post_outside_frame(H, [ref]() {
+            void* hc = game::live(ref);
+            if (hc && host_walking_up_social_with(hc) && is_guest_social_npc(hc)) {
+                if (void* av = game::avatar())
+                    set_creature_target(av, nullptr);
+            }
+        })) {
+        if (void* av = game::avatar())
+            set_creature_target(av, nullptr);
     }
 }
 

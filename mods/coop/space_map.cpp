@@ -1948,14 +1948,12 @@ static std::string go_to_partner(uint8_t id)
     return spacecoop::travel(s);
 }
 
-static void click_task(void* p)
+static void click_task(const Tag& t)
 {
-    Tag* t = (Tag*)p;
-    std::string e = t->colony ? fly_to(t->star, true, t->id)
-                              : (t->event_beacon && t->star ? fly_to(t->star, false, t->id) : go_to_partner(t->id));
+    std::string e = t.colony ? fly_to(t.star, true, t.id)
+                             : (t.event_beacon && t.star ? fly_to(t.star, false, t.id) : go_to_partner(t.id));
     if (!e.empty())
         spaceext::notice(spaceext::tr("can't fly there: ") + e);
-    delete t;
 }
 
 // a primary click on a tag (the virtual cursor of the tests too: input.click posts the window's
@@ -2007,7 +2005,7 @@ static void click_tick()
     for (auto it = g_tags.rbegin(); it != g_tags.rend(); ++it)
         if (x >= it->x0 && x <= it->x1 && y >= it->y0 && y <= it->y1) {
             g_tag_clicks++;
-            H->run_outside_frame(click_task, new Tag(*it));
+            sk_post_outside_frame(H, [t = *it]() { click_task(t); });
             return;
         }
 }

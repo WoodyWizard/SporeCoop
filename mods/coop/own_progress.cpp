@@ -805,22 +805,8 @@ static void apply_brain_refresh(int level, uint32_t expected_world)
 
 static void schedule_brain_refresh(int level, uint32_t expected_world)
 {
-    if (H && H->run_outside_frame) {
-        struct Req {
-            int level;
-            uint32_t world;
-        };
-        auto* req = new Req{level, expected_world};
-        H->run_outside_frame(
-            [](void* ud) {
-                auto* r = (Req*)ud;
-                apply_brain_refresh(r->level, r->world);
-                delete r;
-            },
-            req);
-    } else {
+    if (!sk_post_outside_frame(H, [level, expected_world]() { apply_brain_refresh(level, expected_world); }))
         apply_brain_refresh(level, expected_world);
-    }
 }
 
 // ---- guest: our values back after a copy of the host's world opened, then the reports

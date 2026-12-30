@@ -433,7 +433,29 @@ static void start_write()
         }
         g_workers_active.fetch_sub(1);
     }
-    H->run_outside_frame(write_main, j);
+    struct WriteJobBox {
+        WriteJob* j = nullptr;
+    };
+    auto* box = new WriteJobBox{j};
+    if (!sk_run_outside_frame_owned(
+            H,
+            [](void* p) {
+                auto* b = static_cast<WriteJobBox*>(p);
+                WriteJob* job = b->j;
+                b->j = nullptr; // write_main -> finish_write owns/deletes job
+                if (job)
+                    write_main(job);
+            },
+            [](void* p) {
+                auto* b = static_cast<WriteJobBox*>(p);
+                delete b->j; // non-null only if dropped before running (BUG-2221)
+                delete b;
+            },
+            box)) {
+        delete box->j;
+        delete box;
+        g_writing = false;
+    }
 }
 
 static void take_written()

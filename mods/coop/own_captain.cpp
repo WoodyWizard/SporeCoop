@@ -123,12 +123,8 @@ static uint32_t persistable_captain_inst(const K3& k)
 static bool guest() { return S && S->role() == net::Role::Client && S->connected() && !own_world::space_other(); }
 
 // CORE-10: run creations::line_pack + creations::line_register outside Present() with generation guard.
-static void resolve_saved_captain_task(void* ud)
+static void resolve_saved_captain_task(uint32_t note, uint32_t gen)
 {
-    auto* req = (std::pair<uint32_t, uint32_t>*)ud;
-    const uint32_t note = req->first;
-    const uint32_t gen = req->second;
-    delete req;
     g_note_remap_queued = false;
     if (gen != g_note_remap_gen || !g_fix || !guest() || game::mode_id() != modes::kSpace || !note ||
         note != g_note_remap_pending)
@@ -172,8 +168,9 @@ static creations::Key resolve_saved_captain(uint32_t note)
     if (!g_note_remap_queued && H && H->run_outside_frame) {
         g_note_remap_pending = note;
         g_note_remap_queued = true;
-        auto* req = new std::pair<uint32_t, uint32_t>(note, g_note_remap_gen);
-        H->run_outside_frame(resolve_saved_captain_task, req);
+        const uint32_t gen = g_note_remap_gen;
+        if (!sk_post_outside_frame(H, [note, gen]() { resolve_saved_captain_task(note, gen); }))
+            g_note_remap_queued = false;
     }
     return {};
 }

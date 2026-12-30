@@ -1117,16 +1117,26 @@ void submit_tick(double now)
         LOG("the editor opens (held %.1f s: a world save or the avatar's new body)", now - g_submit_held_at);
     g_submit_queued = true; // no save from here until the game has the request (save_blocker)
     g_submit_end_cine = end_cine;
-    H->run_outside_frame(
-        [](void* r) {
-            if (g_submit_end_cine && world::end_cinematic("before the held editor opens (BUG-0404)"))
-                g_vote_stats.submit_cines_ended++;
-            g_submit_end_cine = false;
-            submit_now(r);
-            g_submit_queued = false;
-            skg::vcall<int>(r, 2); // Release
-        },
-        req);
+    if (!sk_run_outside_frame_owned(
+            H,
+            [](void* r) {
+                if (g_submit_end_cine && world::end_cinematic("before the held editor opens (BUG-0404)"))
+                    g_vote_stats.submit_cines_ended++;
+                g_submit_end_cine = false;
+                submit_now(r);
+                g_submit_queued = false;
+            },
+            [](void* r) {
+                g_submit_end_cine = false;
+                g_submit_queued = false;
+                if (r)
+                    skg::vcall<int>(r, 2); // Release once on completion or unload drop (BUG-2221)
+            },
+            req)) {
+        g_submit_end_cine = false;
+        g_submit_queued = false;
+        skg::vcall<int>(req, 2);
+    }
 }
 
 // BUG-0849: the end of Tribe (the City Hall editor done, the vehicle editor to come, then Civ). The game takes
@@ -1965,26 +1975,23 @@ void vote_action_tick(double now)
         }
         return;
     }
-    auto* qa = new QueuedVoteAction{g_vote_action_gen, g_vote_action_mode, g_vote_action_stage_epoch,
-                                    g_vote_action_world_serial, std::move(g_vote_action_due)};
+    QueuedVoteAction qa{g_vote_action_gen, g_vote_action_mode, g_vote_action_stage_epoch,
+                        g_vote_action_world_serial, std::move(g_vote_action_due)};
     g_vote_action_due = nullptr;
     g_vote_action_wait = {};
     g_vote_action_told = false;
     g_vote_action_mode = 0;
     g_vote_action_stage_epoch = 0;
     g_vote_action_world_serial = 0;
-    H->run_outside_frame(
-        [](void* arg) {
-            std::unique_ptr<QueuedVoteAction> act(static_cast<QueuedVoteAction*>(arg));
-            if (!act || act->gen != g_vote_action_gen || !g_sess.connected() ||
-                (act->world_serial && world_id::tracker().cur.serial != act->world_serial) ||
-                (act->stage_epoch && game::stage_epoch(act->mode) != act->stage_epoch))
-                return;
-            g_vote_stats.vote_actions_run++;
-            if (act->fn)
-                act->fn();
-        },
-        qa);
+    sk_post_outside_frame(H, [act = std::move(qa)]() {
+        if (act.gen != g_vote_action_gen || !g_sess.connected() ||
+            (act.world_serial && world_id::tracker().cur.serial != act.world_serial) ||
+            (act.stage_epoch && game::stage_epoch(act.mode) != act.stage_epoch))
+            return;
+        g_vote_stats.vote_actions_run++;
+        if (act.fn)
+            act.fn();
+    });
 }
 
 void finish_vote(const char* why)
