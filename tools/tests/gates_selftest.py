@@ -135,6 +135,29 @@ def loggates_cases():
     check(len(lr_f) == 2 and 'game.combat_music' in lr_f[0]['kinds'] and 'tribe.world_map' in lr_f[1]['kinds']
           and bool(loggates.verdict(lr_f, [])[0]),
           f'loggates: lifecycle-residual catches real residuals and ignores sole test.planted_leftover ({len(lr_f)})')
+    # BUG-2218: per-owner lines and legacy multiline continuation lines in both owner orders
+    lr_per_owner = loggates.timed([
+        '12:00:04.000 [WRN] coop: lifecycle: residual session state after reset (leave): test.planted_leftover 1 (BUG-1998)',
+        '12:00:04.001 [WRN] coop: lifecycle: residual session state after reset (leave): real.owner 3 (BUG-1998)',
+        '12:00:05.000 [WRN] coop: lifecycle: residual session state after reset (leave): first.owner 1 (BUG-1998)',
+        '12:00:05.001 [WRN] coop: lifecycle: residual session state after reset (leave): second.owner 2 (BUG-1998)',
+    ], 1e9)
+    lr_po_f = [x for x in loggates.scan(lr_per_owner, 'guest') if x['gate'] == 'lifecycle-residual']
+    lr_po_names = [k for f in lr_po_f for k in f['kinds'] if k != 'lifecycle-residual']
+    check(lr_po_names == ['real.owner', 'first.owner', 'second.owner'],
+          f'loggates: per-owner residual lines catch real owners after planted and both ordinary owners ({lr_po_names}) (BUG-2218)')
+    lr_multi = loggates.timed([
+        '12:00:06.000 [WRN] coop: lifecycle: residual session state after reset (leave): test.planted_leftover 1',
+        'second.owner 4',
+        ' (BUG-1998)',
+        '12:00:07.000 [WRN] coop: lifecycle: residual session state after reset (leave): alpha.owner 1',
+        'beta.owner 2',
+        ' (BUG-1998)',
+    ], 1e9)
+    lr_m_f = [x for x in loggates.scan(lr_multi, 'guest') if x['gate'] == 'lifecycle-residual']
+    check(len(lr_m_f) == 2 and lr_m_f[0]['kinds'] == ['lifecycle-residual', 'second.owner']
+          and lr_m_f[1]['kinds'] == ['lifecycle-residual', 'alpha.owner', 'beta.owner'],
+          f'loggates: multiline residual continuations preserve all owners regardless of planted first ({[f["kinds"] for f in lr_m_f]}) (BUG-2218)')
 
 
 # ---------------------------------------------------------------- monitor
@@ -772,6 +795,21 @@ def suite_cases():
           and all('full' not in t['suites'] for t in pl if t.get('variant_of')),
           f'suite: {len(pl)} players variants, cold, outside full; no name twice')
     check(not bad, f'suite: every allow names an existing ticket, a reason and a gate; gates= keys known ({bad[:5]})')
+    # BUG-2139: verify adopt_editor and reload_pickup are registered in full with exact --case args and impact coverage
+    import labimpact
+    by_name = {t['name']: t for t in suite.T}
+    ae = by_name.get('civ_own_money_adopt_editor')
+    rp = by_name.get('space_spice_reload_pickup')
+    check(ae is not None and 'coop_civ_own_money.py --case adopt_editor' in ae['cmd'] and ae.get('fixture') == 'civ'
+          and 'full' in ae['suites'] and 'civ_own_money_old' in by_name,
+          f'suite: civ_own_money_adopt_editor registered with civ fixture alongside old control ({ae}) (BUG-2139)')
+    check(rp is not None and 'coop_space_colony_spice.py --case reload_pickup' in rp['cmd'] and rp.get('fixture') == 'space'
+          and 'full' in rp['suites'] and 'space_spice_away' in by_name,
+          f'suite: space_spice_reload_pickup registered with space fixture alongside away control ({rp}) (BUG-2139)')
+    civ_sel = {t['name'] for t, _ in labimpact.select(suite.T, {'mods/coop/civ_wallet.cpp': ['int x = 1;']}, ROOT)}
+    sp_sel = {t['name'] for t, _ in labimpact.select(suite.T, {'mods/coop/space_planets.cpp': ['int x = 1;']}, ROOT)}
+    check('civ_own_money_adopt_editor' in civ_sel and 'space_spice_reload_pickup' in sp_sel,
+          'suite: labimpact includes adopt_editor for civ_wallet.cpp and reload_pickup for space_planets.cpp (BUG-2139)')
 
 
 def main():

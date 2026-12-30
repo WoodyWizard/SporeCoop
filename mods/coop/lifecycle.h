@@ -88,6 +88,29 @@ inline void reset(Scope s, bool on)
 
 inline const std::string& left(Scope s) { return state().left[slot(s)]; }
 
+// BUG-2218: split post-reset residual state into one "<name> <n>" entry per owner so each owner gets
+// its own prefixed warning line (never lost to multiline splitting or single-line log truncation).
+inline std::vector<std::string> left_entries(Scope s)
+{
+    std::vector<std::string> out;
+    const std::string& raw = left(s);
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? raw.size() : nl;
+        while (end > pos && (raw[end - 1] == '\r' || raw[end - 1] == ' ' || raw[end - 1] == '\t'))
+            end--;
+        while (pos < end && (raw[pos] == ' ' || raw[pos] == '\t'))
+            pos++;
+        if (end > pos)
+            out.push_back(raw.substr(pos, end - pos));
+        if (nl == std::string::npos)
+            break;
+        pos = nl + 1;
+    }
+    return out;
+}
+
 // BUG-1998: structured post-reset residual state inspection so callers and tests can verify every registered
 // state owner released its entries cleanly after kSession / kWorld reset.
 struct Residual {

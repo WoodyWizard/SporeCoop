@@ -437,15 +437,9 @@ static void world_id_tick()
     lifecycle::fanout().state_resets = g_lifecycle_fix;
     lifecycle::fire(c, true); // (on_frame, outside g_sess.update(): game calls allowed)
     if (g_lifecycle_fix) {
-        const std::string& rem = lifecycle::left(lifecycle::kWorld);
-        if (!rem.empty()) {
-            std::string one = rem;
-            for (char& ch : one)
-                if (ch == '\n')
-                    ch = ' ';
+        for (const std::string& entry : lifecycle::left_entries(lifecycle::kWorld))
             H->log(M, SK_WARN, "lifecycle: residual world state after %s: %s (BUG-1998)", world_id::why_name(why),
-                   one.c_str());
-        }
+                   entry.c_str());
     }
 }
 std::string world_id_status()

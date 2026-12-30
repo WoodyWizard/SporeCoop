@@ -1082,10 +1082,9 @@ void end_session(EndPath path, bool cell)
     // Disconnect fires inside g_sess.update(): defer needs_game teardown hooks to lifecycle::pump_game().
     lifecycle::fire(c, path != EndPath::Disconnect);
     if (g_lifecycle_fix) {
-        const std::string& rem = lifecycle::left(lifecycle::kSession);
-        if (!rem.empty())
+        for (const std::string& entry : lifecycle::left_entries(lifecycle::kSession))
             H->log(M, SK_WARN, "lifecycle: residual session state after reset (%s): %s (BUG-1998)", end_why(c.path),
-                   rem.c_str());
+                   entry.c_str());
     }
 }
 

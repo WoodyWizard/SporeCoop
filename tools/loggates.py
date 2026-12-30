@@ -72,6 +72,7 @@ UNREL_BIG_CNT = re.compile(r'\bunreliable_too_big=(\d+)')
 SWAP_GUARD = re.compile(r'coop:\s+swap guard:\s*(.*?)\s*$')
 SWAP_GUARD_LAST = re.compile(r'\(last:\s*([^)]+)\)')
 LIFECYCLE_RESIDUAL = re.compile(r'coop:\s+lifecycle:\s+residual\s+(.*?)\s*$')
+LIFECYCLE_RESIDUAL_CONT = re.compile(r'^\s*(?:[A-Za-z_][\w.-]*\s+\d+(?:\s*\(BUG-\d+\))?|\(BUG-\d+\))\s*$')
 PLANTED_LEFTOVER_ONLY = re.compile(r'^test\.planted_leftover\s+\d+$')
 SETTLE = re.compile(r'coop: stage: |coop: world: loading|SporeKit [\d.]+ booting|world: the game saved box')
 PRESENT_LOST = 'frames: Present has not reached SporeKit'
@@ -198,7 +199,7 @@ def scan(lines, who, cfg=None, forced=(), forced_swap=()):
     # the frame that switches the mode (an editor opening) is logged as a hitch of the stage it leaves,
     # just before the `stage:` line (vote_net_4p 20261101-223011: 2522 ms 29 ms before Creature -> Editor)
     switches = [ln.t for ln in lines if ln.t is not None and 'coop: stage: ' in ln.text]
-    for ln in lines:
+    for idx, ln in enumerate(lines):
         s = ln.text
         if SETTLE.search(s) and ln.t is not None:
             settle_until = ln.t + c['hitch_settle_s']
@@ -240,6 +241,11 @@ def scan(lines, who, cfg=None, forced=(), forced_swap=()):
         m = LIFECYCLE_RESIDUAL.search(s)
         if m:
             detail = m.group(1)
+            # BUG-2218: preserve unprefixed continuation lines from older multiline session residual logs.
+            j = idx + 1
+            while j < len(lines) and TOD.match(lines[j].text) is None and LIFECYCLE_RESIDUAL_CONT.match(lines[j].text):
+                detail = (detail + ' ' + lines[j].text.strip()).strip()
+                j += 1
             entries = lifecycle_residual_entries(detail)
             if PLANTED_LEFTOVER_ONLY.match(entries):
                 continue

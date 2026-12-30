@@ -575,6 +575,26 @@ static void lifecycle_hooks()
     CHECK((g_log == std::vector<std::string>{"a", "game:w"}));
     CHECK(hooks_status(kSessionEnd).find("-10 t.a SW calls=") == 0);
     CHECK(hooks_status().find("t.game SW game calls=") != std::string::npos);
+    // BUG-2218: left_entries splits each residual owner onto its own entry in both orders
+    {
+        auto saved_t = table();
+        table().clear();
+        table().push_back({"test.planted_leftover", kSession, nullptr, [] {}, []() -> size_t { return 7; }});
+        table().push_back({"real.owner", kSession, nullptr, [] {}, []() -> size_t { return 3; }});
+        reset(kSession, true);
+        auto e1 = left_entries(kSession);
+        CHECK((e1 == std::vector<std::string>{"test.planted_leftover 7", "real.owner 3"}));
+        table().clear();
+        table().push_back({"first.owner", kWorld, nullptr, [] {}, []() -> size_t { return 1; }});
+        table().push_back({"second.owner", kWorld, nullptr, [] {}, []() -> size_t { return 2; }});
+        reset(kWorld, true);
+        auto e2 = left_entries(kWorld);
+        CHECK((e2 == std::vector<std::string>{"first.owner 1", "second.owner 2"}));
+        table().clear();
+        reset(kSession, true);
+        CHECK(left_entries(kSession).empty());
+        table() = saved_t;
+    }
     fanout() = saved;
     table() = saved_table;
 }
