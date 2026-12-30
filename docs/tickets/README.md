@@ -2186,3 +2186,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2212](BUG-2212-a-deferred-space-give-action-can-send-tool-charg.md) | open | bug | Space | 2026-12-29 |  | A deferred Space Give action can send tool charges to a different player in the same slot |
 | [BUG-2213](BUG-2213-out-of-order-guest-poses-change-pack-stance-and.md) | open | desync | Creature, Space | 2026-12-29 |  | Out-of-order guest poses change pack stance and reset Space emigration before rejection |
 | [BUG-2224](BUG-2224-the-stage-compatibility-table-omits-active-world.md) | open | bug | All | 2026-12-29 |  | The stage compatibility table omits active world state and voting messages |
+| [BUG-2228](BUG-2228-the-protocol-check-cannot-detect-field-layout-ch.md) | open | test | Tools | 2026-12-29 |  | The protocol check cannot detect field layout changes in Cell or Civ messages |

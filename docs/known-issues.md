@@ -874,3 +874,10 @@ See [BUG-2213](tickets/BUG-2213-out-of-order-guest-poses-change-pack-stance-and.
 Change just the advertised npc major revision in a compatibility fixture. WSTATE is active in Cell, Space and
 Civ, but only Civ detects the disagreement among these three.
 See [BUG-2224](tickets/BUG-2224-the-stage-compatibility-table-omits-active-world.md) for evidence and controls.
+
+## The protocol check cannot detect field layout changes in Cell or Civ messages (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2228"></a>
+
+In a scratch tree, change one serialized field width in the Civ wallet sender or Cell food sender. The manifest
+check reports success. The equivalent edit to a registered shared codec fails.
+See [BUG-2228](tickets/BUG-2228-the-protocol-check-cannot-detect-field-layout-ch.md) for evidence and controls.
