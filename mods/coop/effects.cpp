@@ -468,73 +468,15 @@ static const char* who(void* c)
 
 // The game calls the effect hooks also from its UI skinner render pipeline (Tribe/Civ): nothing
 // there may allocate, call game code other than the hook itself, or send on the network. The hooks
-// only copy the event into this fixed ring; effects::tick (main thread) decides and sends.
-struct Pending {
-    game::LiveRef creature_ref;
-    game::EffectEvent ev;
-    bool world = false;
-    bool fx_ref = false; // true when on_world_effect AddRef'd `fx` across OnIdle()
-    uint32_t id = 0;
-    void* fx = nullptr;
-    bool hit = false; // BUG-0603: an attack's per-target hit impact at `pos`
-    bool in_cinematic = false; // BUG-2026: pool-5 effect created while world::cinematic_playing()
-    net::Vec3 pos;
-};
-static Pending g_q[256];
-static uint32_t g_qh, g_qt;
-static std::atomic_flag g_qlock = ATOMIC_FLAG_INIT;
-static std::atomic<uint32_t> g_qdropped{0};
+// only copy the event into this fixed-capacity queue; effects::tick (main thread) decides and sends.
+static PendingQueue g_q;
 
-static bool q_push(const Pending& p)
-{
-    while (g_qlock.test_and_set(std::memory_order_acquire)) {
-    }
-    uint32_t h = g_qh;
-    bool ok = ((h + 1) & 255) != g_qt;
-    if (ok) {
-        g_q[h] = p;
-        g_qh = (h + 1) & 255;
-    }
-    g_qlock.clear(std::memory_order_release);
-    if (!ok)
-        g_qdropped++;
-    return ok;
-}
+static bool q_push(const Pending& p) { return g_q.push(p); }
+static bool q_pop(Pending& p) { return g_q.pop(p); }
 
-static bool q_pop(Pending& p)
-{
-    while (g_qlock.test_and_set(std::memory_order_acquire)) {
-    }
-    bool ok = g_qt != g_qh;
-    if (ok) {
-        p = g_q[g_qt];
-        g_qt = (g_qt + 1) & 255;
-    }
-    g_qlock.clear(std::memory_order_release);
-    return ok;
-}
-
-// BUG-1761: discard queued fx/creature entries across session end or mode/world teardown.
-// Release AddRef'd world effects outside g_qlock only when the effect world is still live (same_world).
-static void q_clear(bool release_fx = false)
-{
-    void* to_release[256];
-    size_t rel_n = 0;
-    while (g_qlock.test_and_set(std::memory_order_acquire)) {
-    }
-    if (release_fx) {
-        while (g_qt != g_qh) {
-            const Pending& p = g_q[g_qt];
-            if (p.world && p.fx_ref && p.fx && rel_n < 256)
-                to_release[rel_n++] = p.fx;
-            g_qt = (g_qt + 1) & 255;
-        }
-    }
-    g_qh = g_qt = 0;
-    g_qlock.clear(std::memory_order_release);
-    for (size_t i = 0; i < rel_n; i++)
-        game::release_world_effect(to_release[i]);
-}
+// BUG-1761 / BUG-2207: discard queued fx/creature entries across session end or mode/world teardown.
+// Release AddRef'd world effects outside g_q's lock only when the effect world is still live (same_world).
+static void q_clear(bool release_fx = false) { g_q.clear(release_fx, game::release_world_effect); }
 
 static void on_local_effect(void* creature, const game::EffectEvent& ev)
 {
@@ -543,7 +485,7 @@ static void on_local_effect(void* creature, const game::EffectEvent& ev)
     Pending p;
     // Capture serial immediately so tick() validates liveness via game::alive() after OnIdle() EraseNouns.
     p.creature_ref = {creature, game::object_serial(creature), 0u};
-    p.ev = ev;
+    p.ev = {ev.id, ev.key, ev.pool, ev.stop, ev.extra};
     q_push(p);
 }
 
@@ -973,7 +915,9 @@ static void on_hit_effect(uint32_t id, const net::Vec3& pos)
     Pending p;
     p.hit = true;
     p.id = id;
-    p.pos = pos;
+    p.pos[0] = pos.x;
+    p.pos[1] = pos.y;
+    p.pos[2] = pos.z;
     q_push(p);
 }
 static void process_hit(uint32_t id, const net::Vec3& p)
@@ -1662,13 +1606,13 @@ void tick(double)
     while (q_pop(p)) {
         rx++;
         if (p.hit) {
-            process_hit(p.id, p.pos);
+            process_hit(p.id, net::Vec3{p.pos[0], p.pos[1], p.pos[2]});
         } else if (p.world) {
             process_world(p.fx, p.id, p.in_cinematic);
             if (p.fx_ref && p.fx)
                 game::release_world_effect(p.fx);
-        } else if (game::alive(p.creature_ref)) {
-            process_local(p.creature_ref.p, p.ev);
+        } else if (game::alive({p.creature_ref.p, p.creature_ref.serial, p.creature_ref.noun})) {
+            process_local(p.creature_ref.p, {p.ev.id, p.ev.key, p.ev.pool, p.ev.stop, p.ev.extra});
         }
     }
     double t2 = H ? H->time_seconds() : 0;

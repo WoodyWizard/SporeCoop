@@ -11,16 +11,176 @@
 // `coop.fix creature.effects_relay off`: the old behaviour (nothing sent or played).
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#ifndef EFFECTS_PORTABLE_ONLY
 #include "net/session.h"
 #include "sporekit.h"
+#endif
 
 namespace effects {
+
+// Portable callback queue types shared by effects.cpp and native unit tests (BUG-2207).
+struct LocalFxEvent {
+    uint32_t id = 0;
+    uint32_t key = 0;
+    uint8_t pool = 0;
+    bool stop = false;
+    uint32_t extra = 0;
+};
+
+struct CreatureRef {
+    void* p = nullptr;
+    uint32_t serial = 0;
+    uint32_t noun = 0;
+};
+
+struct Pending {
+    CreatureRef creature_ref{};
+    LocalFxEvent ev{};
+    bool world = false;
+    bool fx_ref = false; // true when on_world_effect AddRef'd `fx` across OnIdle()
+    uint32_t id = 0;
+    void* fx = nullptr;
+    bool hit = false;          // BUG-0603: an attack's per-target hit impact at `pos`
+    bool in_cinematic = false; // BUG-2026: pool-5 effect created while world::cinematic_playing()
+    float pos[3] = {0.f, 0.f, 0.f};
+};
+
+inline uint8_t stop_pool_ns(uint8_t pool) { return pool == 3u ? 3u : 0u; }
+
+// BUG-2207: Fixed-capacity callback queue with zero dynamic allocation.
+// Keyed stops admit into a dedicated bounded table coalesced by (creature_ref.p, creature_ref.serial, pool_ns, key)
+// so hit/world bursts cannot discard stops; non-local hits/world refs are capped at kNonLocalCap out of kRingSlots
+// so local starts keep reserved headroom; monotonic seq preserves exact causal order across stop and restart.
+struct PendingQueue {
+    static constexpr size_t kRingSlots = 512; // power of two; usable = 511
+    static constexpr size_t kNonLocalCap = 255;
+    static constexpr size_t kStopCap = 256;
+
+    struct Slot {
+        uint64_t seq = 0;
+        Pending p{};
+    };
+
+    Slot ring_[kRingSlots]{};
+    uint32_t ring_h_ = 0;
+    uint32_t ring_t_ = 0;
+    uint32_t ring_n_ = 0;
+    uint32_t non_local_n_ = 0;
+    Slot stops_[kStopCap]{};
+    uint32_t stop_n_ = 0;
+    uint64_t seq_ = 0;
+    std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+    std::atomic<uint32_t> qdropped{0};
+    std::atomic<uint32_t> stop_coalesced{0};
+
+    static bool is_keyed_stop(const Pending& p) { return !p.hit && !p.world && p.ev.stop && p.ev.key != 0; }
+
+    bool push(const Pending& p)
+    {
+        if (!p.hit && !p.world && p.ev.stop && p.ev.key == 0)
+            return true;
+
+        while (lock_.test_and_set(std::memory_order_acquire)) {
+        }
+        bool ok = false;
+        if (is_keyed_stop(p)) {
+            const uint8_t ns = stop_pool_ns(p.ev.pool);
+            uint32_t found = stop_n_;
+            for (uint32_t i = 0; i < stop_n_; ++i) {
+                const Pending& cur = stops_[i].p;
+                if (cur.creature_ref.p == p.creature_ref.p && cur.creature_ref.serial == p.creature_ref.serial &&
+                    stop_pool_ns(cur.ev.pool) == ns && cur.ev.key == p.ev.key) {
+                    found = i;
+                    break;
+                }
+            }
+            const uint64_t s = ++seq_;
+            if (found < stop_n_) {
+                for (uint32_t i = found; i + 1 < stop_n_; ++i)
+                    stops_[i] = stops_[i + 1];
+                stops_[stop_n_ - 1] = {s, p};
+                ok = true;
+                stop_coalesced.fetch_add(1, std::memory_order_relaxed);
+            } else if (stop_n_ < kStopCap) {
+                stops_[stop_n_++] = {s, p};
+                ok = true;
+            }
+        } else {
+            const bool non_local = p.hit || p.world;
+            if (ring_n_ < kRingSlots - 1 && (!non_local || non_local_n_ < kNonLocalCap)) {
+                const uint64_t s = ++seq_;
+                ring_[ring_h_] = {s, p};
+                ring_h_ = (ring_h_ + 1) & (kRingSlots - 1);
+                ring_n_++;
+                if (non_local)
+                    non_local_n_++;
+                ok = true;
+            }
+        }
+        lock_.clear(std::memory_order_release);
+        if (!ok)
+            qdropped.fetch_add(1, std::memory_order_relaxed);
+        return ok;
+    }
+
+    bool pop(Pending& out)
+    {
+        while (lock_.test_and_set(std::memory_order_acquire)) {
+        }
+        bool ok = false;
+        const bool has_ring = ring_n_ > 0;
+        const bool has_stop = stop_n_ > 0;
+        if (has_ring && (!has_stop || ring_[ring_t_].seq < stops_[0].seq)) {
+            out = ring_[ring_t_].p;
+            ring_t_ = (ring_t_ + 1) & (kRingSlots - 1);
+            ring_n_--;
+            if (out.hit || out.world)
+                non_local_n_--;
+            ok = true;
+        } else if (has_stop) {
+            out = stops_[0].p;
+            for (uint32_t i = 0; i + 1 < stop_n_; ++i)
+                stops_[i] = stops_[i + 1];
+            stop_n_--;
+            ok = true;
+        }
+        lock_.clear(std::memory_order_release);
+        return ok;
+    }
+
+    template <class ReleaseFn>
+    void clear(bool release_fx, ReleaseFn&& release_fn)
+    {
+        void* to_release[kNonLocalCap];
+        size_t rel_n = 0;
+        while (lock_.test_and_set(std::memory_order_acquire)) {
+        }
+        if (release_fx) {
+            while (ring_n_ > 0) {
+                const Pending& p = ring_[ring_t_].p;
+                if (p.world && p.fx_ref && p.fx && rel_n < kNonLocalCap)
+                    to_release[rel_n++] = p.fx;
+                ring_t_ = (ring_t_ + 1) & (kRingSlots - 1);
+                ring_n_--;
+            }
+        }
+        ring_h_ = ring_t_ = ring_n_ = non_local_n_ = 0;
+        stop_n_ = 0;
+        lock_.clear(std::memory_order_release);
+        for (size_t i = 0; i < rel_n; ++i)
+            release_fn(to_release[i]);
+    }
+};
+
+#ifndef EFFECTS_PORTABLE_ONLY
 
 struct Ctx {
     net::Session* sess = nullptr;
@@ -69,5 +229,6 @@ std::string map_dump(); // tests: the effect pool maps of the avatar and the pup
 // validation checks: the transport cannot make a guest claim another player)
 void inject(uint8_t from, uint8_t player, uint8_t stop, uint8_t pool, uint32_t id, uint32_t key,
             const net::Vec3& pos, float agl = net::kNoAgl);
+#endif // EFFECTS_PORTABLE_ONLY
 
 } // namespace effects
