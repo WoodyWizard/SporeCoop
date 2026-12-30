@@ -514,7 +514,7 @@ class Campaign:
                 self.finding('desync', f'{hst}:{k}', f'{name}: {"too few of the host objects" if k.endswith("coverage") else "objects of kind " + k.split(":")[1] + " out of sync"} '
                              f'in {hst} ({", ".join(detail)})', [host, self.byname(name)])
             # shared food / money (Together mode only: in --rivals every player has its own food/money/DNA)
-            if not self.a.rivals:
+            if not getattr(self.a, 'rivals', False):
                 hr = cl.res_of(host.call('coop.res'))
                 # BUG-1468: with civ.own_money every player's Civ money is its own (coop.wallet), not one shared total
                 own_money = hst == 'civ' and 'setting=on' in (host.call('coop.wallet') or '')
@@ -531,7 +531,7 @@ class Campaign:
             else:
                 self.check_rivals_stage(hst, alive, tog)
             # the game's objects (Creature and Civ; skip Civ census in --rivals because R1 swaps guest player ownership)
-            if hst in ('creature', 'civ') and not (self.a.rivals and hst == 'civ'):
+            if hst in ('creature', 'civ') and not (getattr(self.a, 'rivals', False) and hst == 'civ'):
                 hc = census.dump(host.con)
                 probs = []
                 for g in self.guests:
@@ -1264,7 +1264,7 @@ class Campaign:
                 # 20 s of "together" below could end before them, and the play phase then met them)
                 arr = {g.name: arrival_phase(g.con) for g in self.guests} if nxt == 'civ' else {}
                 # Space Rivals (R5): guests emigrate to their own homeworld stars, so same_place=0 is expected.
-                rivals_space_ok = (self.a.rivals and nxt == 'space' and all(v == 'space' for v in st.values())
+                rivals_space_ok = (getattr(self.a, 'rivals', False) and nxt == 'space' and all(v == 'space' for v in st.values())
                                    and all('emigrated=1' in (g.call('coop.space rivals') or '') for g in self.guests))
                 if any(v in ARRIVAL_BUSY for v in arr.values()):
                     good = None
@@ -1449,7 +1449,7 @@ class Campaign:
             if m and m.group(2) == '1':
                 huts.append((m.group(1), tuple(float(m.group(i)) for i in (3, 4, 5))))
         rival_pos = []
-        if self.a.rivals:
+        if getattr(self.a, 'rivals', False):
             tr_st = self.host.call('coop.tribe rivals') or ''
             rival_ptrs = {m.group(1).lower().lstrip('0x') for m in re.finditer(r'assign pid=[1-3]\s+pol=[0-9A-Fa-f]+\s+ptr=(?:0x)?([0-9A-Fa-f]+)', tr_st)}
             if rival_ptrs:
@@ -1964,7 +1964,7 @@ class Campaign:
             return
         pol = mine.group(2)
         rival_pols = set()
-        if self.a.rivals:
+        if getattr(self.a, 'rivals', False):
             cr = h.call('coop.civ rivals') or ''
             if 'transition_ready=1' in cr:
                 self.note('civ rivals: transition_ready=1 -> clicking History to advance to Space')
@@ -2143,7 +2143,7 @@ class Campaign:
                 break
         f = fz.fin(h.con)
         ck(f.get('waiting') == '1' or f.get('entered') == '1', f'the host waits at the core ({f["line"]})')
-        if self.a.rivals:
+        if getattr(self.a, 'rivals', False):
             # Space Rivals (11.7): first player entering the Galactic Core immediately wins Chronicle Finale (+250)
             # without partner-wait or "Fly to Alice"; verify finale_awarded=1 synced across host and guests.
             awarded = fz.wait(
