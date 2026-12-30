@@ -4,12 +4,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "history_logic.h"
+#include "lifecycle.h"
 #include "wire/history.h"
+#include "world_name.h"
 
 static int g_fails = 0;
 
@@ -740,6 +743,248 @@ static void test_space_passives_and_disposition_bias()
     CHECK(creature_card_from_progress(0.f, 0.f, kCellHerbivore) == kCreatureSocial);
 }
 
+// Exercise production mods/coop/history.cpp guest Cell diet reporting, lifecycle resets, and stage_pick_locked.
+namespace history_guest_cell_harness {
+namespace net {
+using ::net::Reader;
+using ::net::Writer;
+enum { MSG_PLAYER_HISTORY = 75 };
+} // namespace net
+namespace modes {
+constexpr uint32_t kCell = 0x1654C00, kCreature = 0x1654C01, kTribe = 0x1654C02, kCiv = 0x1654C04,
+                   kSpace = 0x1654C05, kLoad = 0x1654C08, kEditor = 0x00DBDBA1, kMenu = 0x2CCD1D2;
+static std::string g_world_name = "PlanetA.spo";
+static std::string current_world_name() { return g_world_name; }
+static uint32_t current_world()
+{
+    if (g_world_name.empty())
+        return 0u;
+    uint32_t h = 2166136261u;
+    for (unsigned char c : g_world_name)
+        h = (h ^ c) * 16777619u;
+    return h ? h : 1u;
+}
+} // namespace modes
+namespace game {
+static uint32_t g_mode = modes::kCell;
+static uint32_t mode_id() { return g_mode; }
+} // namespace game
+
+namespace history {
+using ::history::guest_pick_locks;
+using ::history::has_own_stage;
+using ::history::kCell;
+using ::history::kCellCarnivore;
+using ::history::kCellHerbivore;
+using ::history::kCellOmnivore;
+using ::history::kCiv;
+using ::history::kCreature;
+using ::history::kSpace;
+using ::history::kStages;
+using ::history::kTribe;
+using ::history::Record;
+using ::history::stage_pickable;
+
+struct MockSession {
+    std::vector<uint32_t> cell_cards_sent;
+    bool fail_send = false;
+    bool send_reliable_to(int, int, const net::Writer& w)
+    {
+        if (fail_send)
+            return false;
+        net::Reader r(w.data.data(), w.data.size());
+        if (r.u8() == wire::history::K_CELL) {
+            wire::history::Cell c;
+            if (c.read(r))
+                cell_cards_sent.push_back(c.card);
+        }
+        return true;
+    }
+};
+static MockSession g_sess;
+static MockSession* S = &g_sess;
+static std::map<uint8_t, wire::history::Record> g_sent;
+static std::map<uint8_t, double> g_sent_at;
+static bool g_is_guest = true, g_own_on = true, g_host_reads = true, g_guest_here = true;
+static uint32_t g_live_cell_card = kCellHerbivore;
+
+static bool is_guest() { return g_is_guest; }
+static bool own_on() { return g_own_on; }
+static bool host_reads_history() { return g_host_reads; }
+static bool guest_here(uint32_t) { return g_guest_here; }
+static uint32_t own_cell_card() { return game::mode_id() == modes::kCell ? g_live_cell_card : 0u; }
+static int stage_index_of(uint32_t m)
+{
+    if (m == modes::kCell)
+        return kCell;
+    if (m == modes::kCreature)
+        return kCreature;
+    if (m == modes::kTribe)
+        return kTribe;
+    if (m == modes::kCiv)
+        return kCiv;
+    if (m == modes::kSpace)
+        return kSpace;
+    return -1;
+}
+#define LOG(...) ((void)0)
+#define HISTORY_GUEST_CELL_ONLY
+#include "history.cpp"
+#undef HISTORY_GUEST_CELL_ONLY
+#undef LOG
+} // namespace history
+} // namespace history_guest_cell_harness
+
+static void test_bug2181_guest_cell_card_campaign_scope()
+{
+    printf("BUG-2181: guest Cell diet report campaign scope, Cell->Creature continuity, and duplicate suppression\n");
+    using namespace history_guest_cell_harness;
+    using namespace history_guest_cell_harness::history;
+
+    auto reset_all = [&] {
+        lifecycle::reset_all(true);
+        g_sess = {};
+        g_is_guest = g_own_on = g_host_reads = g_guest_here = true;
+        g_live_cell_card = kCellHerbivore;
+        modes::g_world_name = "PlanetA.spo";
+        game::g_mode = modes::kCell;
+    };
+
+    auto fire_world_change = [&](int8_t from_stage, int8_t to_stage, uint32_t new_mode, const char* new_world) {
+        game::g_mode = new_mode;
+        modes::g_world_name = new_world;
+        lifecycle::Ctx c;
+        c.event = lifecycle::kWorldChange;
+        c.from_stage = from_stage;
+        c.to_stage = to_stage;
+        lifecycle::fire(c, true);
+    };
+
+    // 1. Control: duplicate report inside A (including across Cell Editor) stays suppressed; diet change sends once.
+    reset_all();
+    send_cell_card_if_changed(kCellHerbivore);
+    send_cell_card_if_changed(kCellHerbivore);
+    CHECK(g_sess.cell_cards_sent.size() == 1 && g_sess.cell_cards_sent.back() == kCellHerbivore);
+    // Editor visit does NOT fire kWorldChange -> still suppressed.
+    game::g_mode = modes::kEditor;
+    game::g_mode = modes::kCell;
+    send_cell_card_if_changed(kCellHerbivore);
+    CHECK(g_sess.cell_cards_sent.size() == 1);
+    send_cell_card_if_changed(kCellCarnivore);
+    CHECK(g_sess.cell_cards_sent.size() == 2 && g_sess.cell_cards_sent.back() == kCellCarnivore);
+
+    // 2. Regression (different planet B, Creature start + Cell start with identical diet, unchanged connection).
+    reset_all();
+    uint32_t empty_cards[kStages] = {};
+    Record r_empty{};
+    wire::history::Record rec_empty{};
+    rec_empty.flags = record_flags(r_empty);
+    apply_guest_record(rec_empty);
+    send_cell_card_if_changed(kCellHerbivore);
+    CHECK(g_sess.cell_cards_sent.size() == 1);
+
+    // Switch A -> B (PlanetB.spo, Creature start, empty guest history on host).
+    fire_world_change(kCell, kCreature, modes::kCreature, "PlanetB.spo");
+    CHECK(lifecycle::left_entries(lifecycle::kWorld).empty());
+    apply_guest_record(rec_empty);
+    CHECK(stage_pickable(r_empty, empty_cards, kCell, kCreature));
+    CHECK(!stage_pick_locked(kCell));
+
+    // Switch to Cell on PlanetB.spo with the IDENTICAL diet Herbivore -> must emit 1 new report, then suppress dup.
+    fire_world_change(kCreature, kCell, modes::kCell, "PlanetB.spo");
+    send_cell_card_if_changed(kCellHerbivore);
+    CHECK(g_sess.cell_cards_sent.size() == 2 && g_sess.cell_cards_sent.back() == kCellHerbivore);
+    send_cell_card_if_changed(kCellHerbivore);
+    CHECK(g_sess.cell_cards_sent.size() == 2);
+
+    // 3. Regression (direct lifecycle::reset(kWorld, true) with unchanged planet name / fresh empty record).
+    reset_all();
+    game::g_mode = modes::kCreature;
+    apply_guest_record(rec_empty);
+    send_cell_card_if_changed(kCellHerbivore);
+    CHECK(g_sess.cell_cards_sent.size() == 1);
+    lifecycle::reset(lifecycle::kWorld, true);
+    CHECK(lifecycle::left_entries(lifecycle::kWorld).empty());
+    g_mine = {};
+    g_mine.flags = record_flags(r_empty);
+    g_have = true;
+    CHECK(!stage_pick_locked(kCell));
+    game::g_mode = modes::kCell;
+    send_cell_card_if_changed(kCellHerbivore);
+    CHECK(g_sess.cell_cards_sent.size() == 2);
+
+    // 4. Regression (A -> B with the SAME planet name "PlanetA.spo" in another slot, via kLoad + fresh K_RECORD).
+    reset_all();
+    send_cell_card_if_changed(kCellHerbivore);
+    CHECK(g_sess.cell_cards_sent.size() == 1);
+    fire_world_change(kCell, -1, modes::kLoad, "PlanetA.spo");
+    fire_world_change(-1, kCreature, modes::kCreature, "PlanetA.spo");
+    apply_guest_record(rec_empty); // host of B sends fresh empty record (no earned Cell flag)
+    CHECK(!stage_pick_locked(kCell));
+
+    // 5. Control: legitimate same-campaign Cell -> Creature transition in A preserves the Cell report and lock.
+    // 5a: direct Cell -> Creature BEFORE updated K_RECORD arrives (still PlanetA.spo).
+    reset_all();
+    apply_guest_record(rec_empty);
+    send_cell_card_if_changed(kCellHerbivore);
+    CHECK(g_sess.cell_cards_sent.size() == 1);
+    fire_world_change(kCell, kCreature, modes::kCreature, "PlanetA.spo");
+    CHECK(lifecycle::left_entries(lifecycle::kWorld).empty());
+    CHECK(stage_pick_locked(kCell)); // locked across normal Cell->Creature transition on same planet
+    // Once host K_RECORD arrives with kEarnedFlags[kCell] and card=Herbivore, lock stays and card is retained.
+    Record r_earned{};
+    r_earned.cell_own = kCellHerbivore;
+    r_earned.cards[kCell] = kCellHerbivore;
+    wire::history::Record rec_earned{};
+    rec_earned.flags = record_flags(r_earned);
+    rec_earned.cards[kCell] = kCellHerbivore;
+    apply_guest_record(rec_earned);
+    CHECK(stage_pick_locked(kCell));
+    CHECK(g_mine.cards[kCell] == kCellHerbivore);
+
+    // 5b: same-campaign Cell -> kLoad -> Creature on PlanetA.spo also preserves lock before K_RECORD arrives.
+    reset_all();
+    apply_guest_record(rec_empty);
+    send_cell_card_if_changed(kCellHerbivore);
+    fire_world_change(kCell, -1, modes::kLoad, "PlanetA.spo");
+    fire_world_change(-1, kCreature, modes::kCreature, "PlanetA.spo");
+    CHECK(stage_pick_locked(kCell));
+
+    // 5c: same-campaign Cell -> kEditor -> Creature exit flushes final unsent diet card, while A -> Menu / B does NOT leak it.
+    reset_all();
+    g_live_cell_card = kCellOmnivore;
+    g_sess.fail_send = true;
+    guest_cell_tick(modes::kCell, 1.0); // observes Omnivore, send fails -> g_last_cell_card = Omnivore, g_cell_sent = 0
+    CHECK(g_sess.cell_cards_sent.empty());
+    g_sess.fail_send = false;
+    game::g_mode = modes::kEditor;
+    guest_cell_tick(modes::kEditor, 1.1); // normal Cell->Editor exit flushes final Omnivore card
+    CHECK(g_sess.cell_cards_sent.size() == 1 && g_sess.cell_cards_sent.back() == kCellOmnivore);
+
+    // Now test A -> Menu / B does NOT leak A's unsent Cell card into B.
+    reset_all();
+    g_live_cell_card = kCellOmnivore;
+    g_sess.fail_send = true;
+    guest_cell_tick(modes::kCell, 2.0);
+    CHECK(g_last_cell_card == kCellOmnivore && g_sess.cell_cards_sent.empty());
+    g_sess.fail_send = false;
+    fire_world_change(kCell, -1, modes::kMenu, "SaveGame");
+    guest_cell_tick(modes::kMenu, 2.1);
+    CHECK(g_sess.cell_cards_sent.empty());
+
+    // 6. Control: session reset restores fresh reporting and picking cleanly.
+    reset_all();
+    send_cell_card_if_changed(kCellCarnivore);
+    CHECK(g_sess.cell_cards_sent.size() == 1);
+    lifecycle::reset(lifecycle::kSession, true);
+    apply_guest_record(rec_empty);
+    game::g_mode = modes::kCreature;
+    CHECK(!stage_pick_locked(kCell));
+    game::g_mode = modes::kCell;
+    send_cell_card_if_changed(kCellCarnivore);
+    CHECK(g_sess.cell_cards_sent.size() == 2);
+}
+
 int main()
 {
     test_tribe_card_for();
@@ -756,6 +1001,7 @@ int main()
     test_midgame_persistence_and_wire();
     test_book_world_isolation();
     test_space_passives_and_disposition_bias();
+    test_bug2181_guest_cell_card_campaign_scope();
     if (g_fails) {
         fprintf(stderr, "history_rivals_tests: %d FAILED\n", g_fails);
         return 1;
