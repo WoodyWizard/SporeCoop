@@ -881,3 +881,10 @@ See [BUG-2224](tickets/BUG-2224-the-stage-compatibility-table-omits-active-world
 In a scratch tree, change one serialized field width in the Civ wallet sender or Cell food sender. The manifest
 check reports success. The equivalent edit to a registered shared codec fails.
 See [BUG-2228](tickets/BUG-2228-the-protocol-check-cannot-detect-field-layout-ch.md) for evidence and controls.
+
+## A replacement player can inherit a previous slot warning and miss the stage compatibility notice (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2229"></a>
+
+Warn slot 1 in Space, return to Creature, replace the player occupying slot 1, then return to Space. Compare the
+host callbacks and outgoing notices with a second player joining a different slot.
+See [BUG-2229](tickets/BUG-2229-a-replacement-player-can-inherit-a-previous-slot.md) for evidence and controls.
