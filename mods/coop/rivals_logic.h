@@ -1130,48 +1130,49 @@ struct Race {
         return check_all_finished(remaining_active_players);
     }
 
-    // CORE-03 / BUG-1798 (DESIGN-11): clear a departed slot's progress/rank so a newcomer reusing that slot never
-    // inherits them; if the #1 winner disconnects during catch-up, promote remaining finishers (#2 -> #1, #3 -> #2)
-    // or reset rank1_claimed = false when no finished players remain so the next winner is never demoted to #2.
+    // CORE-03 / BUG-1798 (DESIGN-11) / BUG-2193: clear a departed slot's progress/rank so a newcomer reusing that
+    // slot never inherits them; when any finisher departs, compact remaining finishers into dense 1..N ranks in
+    // finish order so rank 1 ownership stays coherent even after earlier gaps, or reset rank1_claimed = false when
+    // no finished players remain so the next winner is never demoted to #2.
     void clear_player(uint8_t id)
     {
         if (!valid_player(id))
             return;
-        uint8_t cleared_rank = players[id].finish_rank;
+        const uint8_t cleared_rank = players[id].finish_rank;
         players[id] = PlayerProgress{};
         players[id].player_id = id;
-        if (cleared_rank == 1) {
-            for (int i = 0; i < kMaxPlayers; i++) {
-                if (players[i].finish_rank > 1)
-                    players[i].finish_rank--;
-            }
-        }
+        uint8_t order[kMaxPlayers] = {};
         uint8_t count = 0;
-        uint8_t best_id = 255;
-        uint8_t best_rank = 255;
-        bool has_rank1 = false;
         for (int i = 0; i < kMaxPlayers; i++) {
-            if (players[i].finish_rank > 0) {
-                count++;
-                if (players[i].finish_rank == 1)
-                    has_rank1 = true;
-                if (players[i].finish_rank < best_rank) {
-                    best_rank = players[i].finish_rank;
-                    best_id = (uint8_t)i;
-                }
-            }
+            if (players[i].finish_rank > 0)
+                order[count++] = (uint8_t)i;
+        }
+        std::sort(order, order + count, [&](uint8_t a, uint8_t b) {
+            if (players[a].finish_rank != players[b].finish_rank)
+                return players[a].finish_rank < players[b].finish_rank;
+            return a < b;
+        });
+        if (cleared_rank > 0) {
+            for (uint8_t i = 0; i < count; i++)
+                players[order[i]].finish_rank = (uint8_t)(i + 1);
         }
         finished_count = count;
+        bool has_rank1 = false;
+        for (uint8_t i = 0; i < count; i++) {
+            if (players[order[i]].finish_rank == 1)
+                has_rank1 = true;
+        }
         rank1_claimed = has_rank1;
-        if (winner == id)
-            winner = best_id;
-        if (finished_count == 0) {
+        if (count == 0) {
             winner = 255;
             rank1_claimed = false;
             catchup_active = false;
             catchup_ends_at = 0.0;
             catchup_remaining_secs = 0.0;
             stage_finished = false;
+        } else if (cleared_rank > 0 || winner == id || !valid_player(winner) ||
+                   players[winner].finish_rank == 0) {
+            winner = order[0];
         }
     }
 

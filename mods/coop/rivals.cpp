@@ -1380,6 +1380,7 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
 }
 
 // CC-25: Re-check unanimous catch-up skips whenever a player skips, finishes, or disconnects.
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 static bool host_maybe_end_catchup_from_skips()
 {
     if (!g_rivals_core_fix || !is_host())
@@ -1404,6 +1405,7 @@ static bool host_maybe_end_catchup_from_skips()
     }
     return true;
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static std::string host_apply_catchup_skip(uint8_t actor)
 {
@@ -1717,7 +1719,6 @@ void on_player_join(uint8_t id)
     host_broadcast(true);
     sync_space_rivalry();
 }
-#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 void on_player_leave(uint8_t id)
 {
@@ -1783,6 +1784,7 @@ void on_player_leave(uint8_t id)
         send_event_to_guests(wire::rivals::E_DRAFT, draft_winner, 252, draft_payout, msg);
     }
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 LIFECYCLE_HOOK("rivals.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, 0,
                [](const lifecycle::Ctx& c) {
@@ -2024,6 +2026,7 @@ std::string request_relation(uint8_t target, RelAction action)
     return "not connected";
 }
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 void set_player_progress(uint8_t player_id, const PlayerProgress& p)
 {
     if (!g_rivals_core_fix || !valid_player(player_id))
@@ -2097,6 +2100,7 @@ uint8_t report_stage_complete(uint8_t player_id)
     }
     return rank;
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 bool is_catchup_active() { return g_rivals_core_fix && g_state.race.catchup_active; }
 double catchup_remaining() { return g_rivals_core_fix && g_state.race.catchup_active ? g_state.race.catchup_remaining_secs : 0.0; }

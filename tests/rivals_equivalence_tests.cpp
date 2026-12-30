@@ -375,6 +375,25 @@ static void test_shared_race_catchup_2p_3p_4p()
         CHECK(r.tick(290.0) && !r.catchup_active && r.stage_finished && r.winner == 0, "4p: catch-up expires cleanly");
     }
 
+    // BUG-2193: 4p drop 2nd then 1st keeps original 3rd at rank 1 and awards 4th finisher rank 2
+    {
+        Race r;
+        r.reset(Stage::Creature);
+        for (int i = 0; i < 4; i++)
+            r.players[i].present = true;
+        CHECK(r.report_complete(1, 4, 200.0, 10.0) == 1, "BUG-2193: p1 #1");
+        CHECK(r.report_complete(2, 4, 200.0, 20.0) == 2, "BUG-2193: p2 #2");
+        CHECK(r.report_complete(3, 4, 200.0, 30.0) == 3, "BUG-2193: p3 #3");
+        r.clear_player(2);
+        CHECK(r.players[1].finish_rank == 1 && r.players[3].finish_rank == 2 && r.winner == 1 && r.rank1_claimed,
+              "BUG-2193: clearing #2 compacts #3 -> #2");
+        r.clear_player(1);
+        CHECK(r.players[3].finish_rank == 1 && r.winner == 3 && r.rank1_claimed,
+              "BUG-2193: clearing #1 promotes original #3 -> #1");
+        CHECK(r.report_complete(0, 2, 200.0, 40.0) == 2 && r.winner == 3 && r.stage_finished,
+              "BUG-2193: 4th finisher gets #2 behind original #3");
+    }
+
     // Unfinished player leaves -> remaining all finished ends catch-up immediately
     {
         Race r;

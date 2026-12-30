@@ -2069,6 +2069,7 @@ static void mark_owners(pstore::Store&, const char*, const std::vector<std::stri
 } // namespace store
 
 namespace rivals {
+using ::rivals::all_remaining_catchup_skipped;
 using ::rivals::BaseDistance;
 using ::rivals::BreakNotice;
 using ::rivals::Chronicle;
@@ -2082,6 +2083,9 @@ using ::rivals::kMaxBreakNotices;
 using ::rivals::kMaxInfluenceCarryover;
 using ::rivals::kMaxPlayers;
 using ::rivals::kMaxProtections;
+using ::rivals::kPtsSecond;
+using ::rivals::kPtsStageWin;
+using ::rivals::kPtsThird;
 using ::rivals::PersistedWorld;
 using ::rivals::PlayerProgress;
 using ::rivals::Preset;
@@ -2127,11 +2131,30 @@ static double g_clock_now = 100.0;
 static Stage g_cur_stage = Stage::Tribe;
 
 static bool is_host() { return g_is_host; }
+static bool connected() { return true; }
 static double now_s() { return g_clock_now; }
 static uint8_t my_id() { return 0; }
 static Stage current_stage() { return g_cur_stage; }
 static void sync_space_rivalry() {}
+static int g_race_end_calls = 0;
+static uint8_t g_last_race_end_winner = 255;
+struct FakeStageHooks {
+    void (*on_stage_race_end)(uint8_t) = nullptr;
+};
+static FakeStageHooks g_stage_hook_stub{[](uint8_t w) {
+    g_race_end_calls++;
+    g_last_race_end_winner = w;
+}};
+static FakeStageHooks* active_stage_hooks(Stage) { return &g_stage_hook_stub; }
+static std::string render_rivals_event(uint8_t, uint8_t, uint8_t, uint8_t, int32_t, const std::string&) { return ""; }
+static void emit_notice(const std::string&) {}
+static void send_event_to_guests(uint8_t, uint8_t, uint8_t, int32_t, const std::string&) {}
 static void host_broadcast(bool bump_rev = true, int only_peer = -1);
+
+namespace wire::rivals {
+using ::wire::rivals::E_DRAFT;
+using ::wire::rivals::E_RACE;
+} // namespace wire::rivals
 
 #define RIVALS_WORLD_SWITCH_TEST_ONLY
 #include "rivals.cpp"
@@ -2180,6 +2203,8 @@ static void reset_harness()
     store::g_mem = pstore::Store{};
     store::g_open = true;
     store::g_serial = 1;
+    g_race_end_calls = 0;
+    g_last_race_end_winner = 255;
 }
 } // namespace rivals
 } // namespace rivals_world_switch_harness
@@ -2609,6 +2634,103 @@ static void test_bug2187_npc_protection_unrelated_joins()
           "BUG-2187 host-start: subsequent join at t=104 does not extend host protection past 400.0");
 }
 
+static void test_bug2193_race_departure_order_rank1()
+{
+    printf("rivals: BUG-2193 departure orders preserve finish order, rank-1 ownership, and points\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto setup_4p_with_3_finishers = [&] {
+        reset_harness();
+        g_mode = modes::kCreature;
+        g_cur_stage = Stage::Creature;
+        g_race_store_world = g_persisted_world = "game1/alpha.spo";
+        g_store_serial = 1;
+        g_sess.roster = {{0, "P0"}, {1, "P1"}, {2, "P2"}, {3, "P3"}};
+        g_state.race.reset(Stage::Creature);
+        for (int i = 0; i < 4; i++)
+            g_state.race.players[i].present = true;
+        for (uint8_t id = 1; id <= 3; id++) {
+            g_clock_now += 1.0;
+            CHECK(report_stage_complete(id) == id, "BUG-2193: initial 1..3 finish order");
+        }
+    };
+    auto leave_player = [&](uint8_t id) {
+        g_sess.roster.erase(
+            std::remove_if(g_sess.roster.begin(), g_sess.roster.end(), [&](const FakePlayer& p) { return p.id == id; }),
+            g_sess.roster.end());
+        on_player_leave(id);
+    };
+
+    // 1. Regression & reverse control: drop 2nd then 1st, and drop 1st then 2nd -> P3 leads at #1, P0 gets #2 & 60 pts.
+    for (int first_drop : {2, 1}) {
+        int second_drop = 3 - first_drop;
+        setup_4p_with_3_finishers();
+        leave_player((uint8_t)first_drop);
+        leave_player((uint8_t)second_drop);
+        CHECK(g_state.race.winner == 3 && g_state.race.players[3].finish_rank == 1 && g_state.race.rank1_claimed &&
+                  g_state.race.finished_count == 1,
+              "BUG-2193: P3 owns rank 1 after both earlier finishers depart in either order");
+        g_clock_now += 1.0;
+        uint8_t p0_rank = report_stage_complete(0);
+        CHECK(p0_rank == 2, "BUG-2193: last finisher P0 gets rank 2, never rank 1");
+        CHECK(g_state.race.stage_finished && g_state.race.winner == 3,
+              "BUG-2193: race ends with original 3rd finisher P3 as winner");
+        CHECK(g_state.chronicle.totals[0] == kPtsSecond && g_state.chronicle.stage_wins[0] == 0,
+              "BUG-2193: P0 earns 60 points (2nd place), not 100 (stage win)");
+        CHECK(g_race_end_calls == 1 && g_last_race_end_winner == 3,
+              "BUG-2193: on_stage_race_end dispatched with winner P3");
+    }
+
+    // 2. Regression: drop 2nd while 1st stays, then P0 finishes -> P3 keeps ahead of P0 (P0 gets 3rd/35, not 2nd/60).
+    setup_4p_with_3_finishers();
+    leave_player(2);
+    CHECK(g_state.race.winner == 1 && g_state.race.players[1].finish_rank == 1 &&
+              g_state.race.players[3].finish_rank == 2 && g_state.race.rank1_claimed,
+          "BUG-2193: dropping 2nd compacts 3rd to rank 2 while 1st stays rank 1");
+    g_clock_now += 1.0;
+    CHECK(report_stage_complete(0) == 3 && g_state.race.winner == 1 && g_state.race.stage_finished &&
+              g_state.chronicle.totals[0] == kPtsThird,
+          "BUG-2193: P0 finishing after P2 leaves gets 3rd (35 pts) behind P3");
+
+    // 3. Exhaustive enumeration of all 1-player, 2-player, and 3-player departure orders from {1, 2, 3}.
+    const std::vector<std::vector<uint8_t>> drop_orders = {
+        {1},       {2},       {3},
+        {1, 2},    {1, 3},    {2, 1},    {2, 3},    {3, 1},    {3, 2},
+        {1, 2, 3}, {1, 3, 2}, {2, 1, 3}, {2, 3, 1}, {3, 1, 2}, {3, 2, 1},
+    };
+    for (const auto& drops : drop_orders) {
+        setup_4p_with_3_finishers();
+        std::vector<uint8_t> remaining = {1, 2, 3};
+        for (uint8_t d : drops) {
+            leave_player(d);
+            remaining.erase(std::remove(remaining.begin(), remaining.end(), d), remaining.end());
+            CHECK(g_state.race.finished_count == remaining.size(),
+                  "BUG-2193 enum: finished_count matches remaining finishers");
+            if (remaining.empty()) {
+                CHECK(g_state.race.winner == 255 && !g_state.race.rank1_claimed && !g_state.race.catchup_active &&
+                          !g_state.race.stage_finished,
+                      "BUG-2193 enum: empty finish list resets winner, rank1_claimed, and catch-up");
+            } else {
+                CHECK(g_state.race.winner == remaining[0] && g_state.race.rank1_claimed,
+                      "BUG-2193 enum: earliest remaining finisher is winner with rank1_claimed");
+                for (size_t idx = 0; idx < remaining.size(); idx++) {
+                    CHECK(g_state.race.players[remaining[idx]].finish_rank == (uint8_t)(idx + 1),
+                          "BUG-2193 enum: remaining finishers compacted to dense 1..N ranks in finish order");
+                }
+            }
+        }
+        g_clock_now += 1.0;
+        const uint8_t expect_rank = (uint8_t)(remaining.size() + 1);
+        const int32_t expect_pts = expect_rank == 1 ? kPtsStageWin : (expect_rank == 2 ? kPtsSecond : kPtsThird);
+        const uint8_t expect_winner = remaining.empty() ? 0 : remaining[0];
+        CHECK(report_stage_complete(0) == expect_rank, "BUG-2193 enum: P0 receives exact next rank");
+        CHECK(g_state.race.winner == expect_winner && g_state.race.stage_finished &&
+                  g_state.chronicle.totals[0] == expect_pts && g_last_race_end_winner == expect_winner,
+              "BUG-2193 enum: winner, points, and stage_end callback agree for every departure order");
+    }
+}
+
 int main()
 {
     test_handoff_names_and_unconfirmed_legacy_history();
@@ -2641,6 +2763,7 @@ int main()
     test_bug2186_campaign_switch_influence_and_draft();
     test_bug2190_campaign_switch_relations_and_breakup();
     test_bug2187_npc_protection_unrelated_joins();
+    test_bug2193_race_departure_order_rank1();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
