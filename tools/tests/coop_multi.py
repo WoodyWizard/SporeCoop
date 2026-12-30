@@ -151,7 +151,7 @@ def settled(host_status, g):
     receives no world and has its avatar."""
     gs = g.call('coop.status').get('out', '')
     gid = guest_id(g, gs)
-    if gid is None or 'receiving world' in gs or not g.call('coop.avatar').get('ok'):
+    if gid is None or re.search(r'^receiving world:', gs, re.M) or not g.call('coop.avatar').get('ok'):
         return False
     if not re.search(rf'^together {gid} 1$', host_status, re.M):
         return False

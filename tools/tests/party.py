@@ -139,7 +139,10 @@ class Party:
         t0 = time.time()
         n = 0
         while time.time() - t0 < timeout:
-            n = n + 1 if self.is_in(gp) and 'receiving world' not in gp.call('coop.status') else 0
+            # Match world::status()'s active-transfer line ("receiving world: X/Y bytes"), not a
+            # notify::status() toast line ("toast info (...) 'receiving world from ...'"), whose
+            # lifetime pauses while the co-op window is open during a vote (BUG-2051 / BUG-2195).
+            n = n + 1 if self.is_in(gp) and not re.search(r'^receiving world:', gp.call('coop.status'), re.M) else 0
             if n >= stable:
                 return True
             time.sleep(1)

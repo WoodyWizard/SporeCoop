@@ -284,7 +284,7 @@ def main():
         tog = {int(m.group(1)) for m in re.finditer(r'^together (\d+) 1$', st, re.M)}
         carol.pid = ids.get('Carol')
         inside = carol.pid in tog and bool(carol.con.call('coop.avatar').get('ok')) and \
-            'receiving world' not in carol.call('coop.status')
+            not re.search(r'^receiving world:', carol.call('coop.status'), re.M)
         time.sleep(2)
     ps[0].pid, ps[1].pid = 0, ids.get('Bob', 1)
     ck(inside, f'Carol ({"this build" if old_side else a.old_tag}) plays the host\'s world ({time.time() - t0:.0f} s, '
