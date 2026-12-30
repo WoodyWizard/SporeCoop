@@ -2191,3 +2191,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2230](BUG-2230-an-earlier-world-state-row-can-replace-a-newer-g.md) | open | desync | All | 2026-12-29 |  | An earlier world state row can replace a newer guest target after delivery reordering |
 | [BUG-2231](BUG-2231-the-world-state-marker-row-repeats-the-same-twel.md) | open | desync | Tribe | 2026-12-29 |  | The world state marker row repeats the same twelve spots and never reaches later markers |
 | [BUG-2214](BUG-2214-deferred-lifecycle-observers-reorder-nested-even.md) | open | bug | All | 2026-12-29 |  | Deferred lifecycle observers reorder nested events ahead of earlier queued transitions |
+| [BUG-2216](BUG-2216-a-throwing-lifecycle-state-reset-can-leave-every.md) | open | bug | All | 2026-12-29 |  | A throwing lifecycle state reset can leave every later transition queued forever |

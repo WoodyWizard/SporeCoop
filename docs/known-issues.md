@@ -906,3 +906,10 @@ See [BUG-2231](tickets/BUG-2231-the-world-state-marker-row-repeats-the-same-twel
 Post two events from a deferred observer and a third from the first child. The third overtakes the second only
 on the deferred path.
 See [BUG-2214](tickets/BUG-2214-deferred-lifecycle-observers-reorder-nested-even.md) for reproduction details.
+
+## A throwing lifecycle state reset can leave every later transition queued forever (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2216"></a>
+
+Throw once in a world reset or held callback, catch outside fire, then post session end. The session observer
+never runs and dispatch remains marked busy.
+See [BUG-2216](tickets/BUG-2216-a-throwing-lifecycle-state-reset-can-leave-every.md) for reproduction details.
