@@ -648,7 +648,7 @@ static void present_cut_off(uintptr_t sp)
     SKLOG(SK_WARN, "frames: Present was left by a fault the game's handler caught (%u so far); frames go on (BUG-1024)",
           g_presents_cut);
     if (!g_in_frame && !g_in_loop_frame)
-        outside_tasks_resume();
+        outside_tasks_resume(sp);
 }
 
 static void present_enter(uintptr_t sp)
@@ -681,7 +681,7 @@ static bool frame_cut_off(uintptr_t sp)
     SKLOG(SK_WARN, "frames: the frame %llu was cut off by a fault the game's handler caught (%u so far); frames go on "
                    "(BUG-0667)", (unsigned long long)g_frame, g_frames_cut);
     if (!g_present_depth)
-        outside_tasks_resume(); // BUG-0672
+        outside_tasks_resume(sp); // BUG-0672
     return true;
 }
 
@@ -838,7 +838,7 @@ void frame_from_game_loop()
     if ((g_in_frame || g_in_loop_frame) && !g_present_depth)
         frame_cut_off(sp);
     if (!g_in_frame && !g_in_loop_frame && !g_present_depth)
-        outside_tasks_resume(); // INF-04: drain deferred outside tasks even while unfocused/minimized
+        outside_tasks_resume(sp); // INF-04: drain deferred outside tasks even while unfocused/minimized
     if (!g_dev || g_in_frame || g_in_loop_frame || g_present_depth)
         return;
     bool forced = frames_mode_read() == 1;
@@ -870,7 +870,7 @@ void frame_from_game_loop()
     frame_enter(true, sp);
     frame_common();
     g_in_loop_frame = false;
-    outside_tasks_resume(); // BUG-0672
+    outside_tasks_resume(sp); // BUG-0672
 }
 
 const char* frame_source()

@@ -6,7 +6,7 @@
 #include <ws2tcpip.h>
 
 #include "core.h"
-#include "task_drop.h"
+#include "task_queue_logic.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -19,11 +19,6 @@ namespace sk {
 
 // ---------------- main thread tasks ----------------
 static std::mutex g_task_mu;
-struct Task {
-    std::function<void()> fn;
-    const void* code = nullptr; // a mod's function (h_run_on_main / h_run_outside_frame), else null
-    bool frame_only = false;    // tests (SK_CMD_FRAME_ONLY): run by a frame's pump only, not the window procedure's
-};
 static std::deque<Task> g_tasks;
 static DWORD g_main_tid = 0;
 
@@ -37,16 +32,14 @@ void run_on_main(std::function<void()> fn) { run_on_main_from(nullptr, std::move
 void run_on_main_in_frame(std::function<void()> fn)
 {
     std::lock_guard<std::mutex> lk(g_task_mu);
-    Task t{std::move(fn), nullptr};
-    t.frame_only = true;
-    g_tasks.push_back(std::move(t));
+    g_tasks.emplace_back(std::move(fn), nullptr, true);
 }
 
 void run_on_main_from(const void* code, std::function<void()> fn)
 {
     {
         std::lock_guard<std::mutex> lk(g_task_mu);
-        g_tasks.push_back({std::move(fn), code});
+        g_tasks.emplace_back(std::move(fn), code, false);
     }
     // also wake the window procedure: works during loading screens / broken frames
     if (GetCurrentThreadId() != g_main_tid)
@@ -57,100 +50,80 @@ void run_on_main_from(const void* code, std::function<void()> fn)
 // tasks that must not run inside IDirect3DDevice9::Present (DXVK holds its locks there):
 // anything that may create D3D resources, e.g. Spore UI windows (fonts, textures)
 static std::deque<Task> g_out_tasks;
+// BUG-0672 / BUG-1878 / BUG-2219: coalesced wakeup, reentrancy guard, and per-frame 8 ms budget
+// (protected by g_task_mu; PostMessageW and callbacks always run outside g_task_mu).
+static OutPumpState g_out_state;
+
+static bool post_out_wake()
+{
+    if (HWND w = (HWND)game_window())
+        return PostMessageW(w, WM_SK_PUMP_OUT, 0, 0) != FALSE;
+    return false;
+}
+
+static double out_pump_clock_ms()
+{
+    // Main thread only (called inside pump_outside_tasks).
+    static LARGE_INTEGER s_freq{};
+    static int64_t s_qpc0 = 0;
+    static bool s_init = false;
+    if (!s_init) {
+        s_init = true;
+        if (QueryPerformanceFrequency(&s_freq) && s_freq.QuadPart > 0) {
+            LARGE_INTEGER c{};
+            if (QueryPerformanceCounter(&c))
+                s_qpc0 = c.QuadPart;
+            else
+                s_freq.QuadPart = 0;
+        }
+    }
+    if (s_freq.QuadPart > 0) {
+        LARGE_INTEGER now{};
+        if (QueryPerformanceCounter(&now))
+            return (double)(now.QuadPart - s_qpc0) * 1000.0 / (double)s_freq.QuadPart;
+    }
+    return (double)GetTickCount64();
+}
 
 void run_outside_frame(std::function<void()> fn) { run_outside_frame_from(nullptr, std::move(fn)); }
 
 void run_outside_frame_from(const void* code, std::function<void()> fn)
 {
-    {
-        std::lock_guard<std::mutex> lk(g_task_mu);
-        g_out_tasks.push_back({std::move(fn), code});
-    }
-    if (HWND w = (HWND)game_window())
-        PostMessageW(w, WM_SK_PUMP_OUT, 0, 0);
+    enqueue_outside_task(g_task_mu, g_out_tasks, g_out_state, Task(std::move(fn), code, false),
+                         fixed(g_fix_outpump), post_out_wake);
 }
 
-// BUG-0672: the repost at once looped for ever when the frame flag stayed set after a fault the game's handler caught
-// (kit.fix frameunwind clears it after App::Canvas::Tick, but Canvas::Tick's PeekMessage loop got the reposted message
-// back every time and never returned: no frame ran again). With kit.fix outpump the tasks wait for the frame's end
-// (d3d9hook.cpp: the end of a frame, of Present, or the cut-off), which posts the message again.
-static std::atomic<bool> g_out_deferred{false};
-
-void outside_tasks_resume()
+void run_outside_frame_owned_from(SkTaskFn fn, SkTaskDestroyFn destroy, void* user)
 {
-    if (!g_out_deferred.exchange(false, std::memory_order_acq_rel))
+    if (!fn && !destroy)
         return;
-    if (HWND w = (HWND)game_window())
-        PostMessageW(w, WM_SK_PUMP_OUT, 0, 0);
+    enqueue_outside_task(g_task_mu, g_out_tasks, g_out_state, make_owned_task(fn, destroy, user),
+                         fixed(g_fix_outpump), post_out_wake);
+}
+
+void outside_tasks_resume(uintptr_t sp)
+{
+    if (!sp)
+        sp = (uintptr_t)__builtin_frame_address(0);
+    resume_outside_tasks(g_task_mu, g_out_tasks, g_out_state, sp, post_out_wake);
 }
 
 void pump_outside_tasks()
 {
-    command_tasks_cut_off((uintptr_t)__builtin_frame_address(0)); // BUG-0966
-    if (in_frame()) { // called from a message dispatched inside Present: try again later
-        if (fixed(g_fix_outpump)) {
-            g_out_deferred.store(true, std::memory_order_release);
-            return;
-        }
-        if (HWND w = (HWND)game_window())
-            PostMessageW(w, WM_SK_PUMP_OUT, 0, 0);
-        return;
-    }
-    // BUG-1878: drain at most the tasks already queued on entry (so re-enqueued tasks wait for next frame)
-    // and cap total pump time at 8 ms while always running at least 1 task for forward progress.
-    size_t limit = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_task_mu);
-        limit = std::min<size_t>(g_out_tasks.size(), 256);
-    }
-    if (limit == 0)
-        return;
-    LARGE_INTEGER freq{}, t0{};
-    bool have_qpc = QueryPerformanceFrequency(&freq) && freq.QuadPart > 0 && QueryPerformanceCounter(&t0);
-    uint64_t tick0 = GetTickCount64();
-    for (size_t ran = 0; ran < limit; ran++) {
-        if (ran > 0) {
-            bool over = false;
-            if (have_qpc) {
-                LARGE_INTEGER now{};
-                if (QueryPerformanceCounter(&now))
-                    over = (double)(now.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart >= 8.0;
-            } else {
-                over = GetTickCount64() - tick0 >= 8;
-            }
-            if (over)
-                break;
-        }
-        std::function<void()> fn;
-        {
-            std::lock_guard<std::mutex> lk(g_task_mu);
-            if (g_out_tasks.empty())
-                return;
-            fn = std::move(g_out_tasks.front().fn);
-            g_out_tasks.pop_front();
-        }
-        fn();
-    }
-    bool more = false;
-    {
-        std::lock_guard<std::mutex> lk(g_task_mu);
-        more = !g_out_tasks.empty();
-    }
-    if (more) {
-        if (fixed(g_fix_outpump))
-            g_out_deferred.store(true, std::memory_order_release);
-        else if (HWND w = (HWND)game_window())
-            PostMessageW(w, WM_SK_PUMP_OUT, 0, 0);
-    }
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    command_tasks_cut_off(sp); // BUG-0966
+    pump_outside_tasks_step(g_task_mu, g_out_tasks, g_out_state, in_frame(), fixed(g_fix_outpump), sp,
+                            out_pump_clock_ms, post_out_wake);
 }
 
 // BUG-0060: a hot reload frees the old image of a mod; a task it queued (and the window procedure
 // postponed while a message was dispatched inside Present) would then call into unmapped memory
 size_t drop_tasks_in(uintptr_t lo, uintptr_t hi)
 {
-    // BUG-0860: the dropped tasks are destroyed after g_task_mu is unlocked (task_drop.h); `kit.fix taskdrop 0`: under it
+    // BUG-0860 / BUG-2221: dropped tasks (and owned payloads) are destroyed after g_task_mu is unlocked
+    // (task_drop.h); `kit.fix taskdrop 0`: under it
     return drop_tasks(g_task_mu, {&g_tasks, &g_out_tasks},
-                      [&](const Task& t) { return (uintptr_t)t.code >= lo && (uintptr_t)t.code < hi; }, fixed(g_fix_taskdrop));
+                      [&](const Task& t) { return task_in_range(t, lo, hi); }, fixed(g_fix_taskdrop));
 }
 
 struct DelayedTask {
@@ -183,15 +156,14 @@ void pump_main_tasks()
     for (auto& fn : due)
         fn();
     for (int guard = 0; guard < 256; guard++) {
-        std::function<void()> fn;
+        Task task;
         {
             std::lock_guard<std::mutex> lk(g_task_mu);
-            if (g_tasks.empty() || (g_tasks.front().frame_only && !in_frame()))
+            if (!pop_next_main_task(g_tasks, in_frame(), task))
                 return;
-            fn = std::move(g_tasks.front().fn);
-            g_tasks.pop_front();
         }
-        fn();
+        if (task.fn)
+            task.fn();
     }
 }
 

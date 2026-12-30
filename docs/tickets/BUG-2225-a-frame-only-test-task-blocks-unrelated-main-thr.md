@@ -1,17 +1,17 @@
 ---
 id: BUG-2225
 title: A frame-only test task blocks unrelated main-thread work in game-loop frame mode
-status: open
+status: fixed
 kind: tooling
 stage: Tools
 reported: 2026-12-29
 source: Local architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests: frame_queue.py (local model)
+fixed_in: unreleased
+branch: fix/l3-pump
+commits: cae55f73
+tests: tests/pump_tests.cpp
 signature:
 docs:
 related: BUG-0966, BUG-1016
@@ -30,15 +30,23 @@ sporekit/d3d9hook.cpp:688-693,728-730,870-873 enters a loop frame and pumps main
 flag. Its queueing occurs at sporekit/console.cpp:494-497 and 656-659.
 
 ## Fix
-Open. Separate execution eligibility from the Present guard. Keep the test-only tasks in their own queue
-or reject them with a clear result when no suitable frame source exists. Never let an ineligible task
-stall ordinary actions, and do not move fault tests into the window procedure.
+Added `sk::pop_next_main_task()` in `sporekit/task_queue_logic.h` and wired `pump_main_tasks()` in
+`sporekit/console.cpp` to pop the first eligible task instead of aborting the whole pump when the head
+is `frame_only` and `!in_frame()`. Ordinary main-thread tasks now advance in FIFO order during game-loop
+frame mode and WndProc `WM_SK_PUMP`, while `frame_only` test tasks remain strictly blocked until
+`in_frame()` becomes true (Present returns) and then execute in FIFO order. `g_tasks` and `g_out_tasks`
+remain separate, and `in_frame()` semantics are unchanged.
 
 ## Verification
-The isolated fixture used frame_enter, in_frame, both posting functions and pump_main_tasks with harmless
-counting callbacks. A frame-only task followed by an ordinary one left both pending through 60 loop
-frames. Without the frame-only entry ordinary work completed under the same loop. With Present both ran.
-Resuming Present also drained the blocked pair. This did not execute a fault command or launch the game.
+- Pre-fix FAIL (`d7cc4b05`, `frame_queue.py` and `tests/pump_tests.cpp` pre-fix probe under ASan+UBSan):
+  Present-mode and no-frame-only loop controls passed, while `frame_only` at the head blocked ordinary
+  tasks across all 60 loop frames and `WM_SK_PUMP` (`regular_calls=0`, `remaining=2`).
+- Post-fix PASS (`cae55f73`): `tests/pump_tests.cpp` passes under ASan+UBSan+LSan and TSan: ordinary
+  tasks advance in FIFO order past waiting `frame_only` heads across 60 loop frames and WndProc
+  `WM_SK_PUMP`, `frame_only` tasks never run outside Present and drain once in FIFO order when Present
+  returns, and Present-mode combined FIFO order is preserved. `make -j$(nproc) sporekit coop loader`,
+  `make unit-cpp`, `tools/ratchet_lint.py`, and `tools/labimpact.py --check` all pass.
 
 ## History
 - 2026-12-29: Opened in the architecture review of main at c4c41e0d.
+- 2026-12-30: Fixed in cae55f73 on fix/l3-pump; verified with tests/pump_tests.cpp (ASan+UBSan+LSan, TSan), make unit-cpp, and Windows cross-build.

@@ -947,9 +947,8 @@ void sync_vehicle_roster_owner_change(void* veh, uint8_t old_owner, uint8_t new_
         else
             remove_vehicle_from_civ_ui_roster(v);
     };
-    if (H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_sync)));
+    if (sk_can_run_outside_frame(H))
+        sk_post_outside_frame(H, std::move(do_sync));
     else
         do_sync();
 }
