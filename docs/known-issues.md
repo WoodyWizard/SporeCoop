@@ -570,3 +570,10 @@ Rejoin with a new identity, wait for a temporary village, then adopt the old pla
 <a id="issue-coop-2169"></a>
 
 Keep an existing planet file unchanged while four share saves are posted but never confirmed. After three retries the pending loop can select the old file, mark the guest as shared and request a Tribe host reload. See [BUG-2169](tickets/BUG-2169-repeated-unconfirmed-share-saves-can-send-an-unc.md) for the controls and limits.
+## Two unchanged Adventure invitations repeatedly replace each other in the F9 lobby (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2172"></a>
+
+Keep two guests in different active Adventures while the host waits at the Galaxy Menu. Repeated presence
+refreshes alternate the F9 invitation and can displace earlier feed entries even when neither guest changes
+missions.
+See [BUG-2172](tickets/BUG-2172-two-unchanged-adventure-invitations-repeatedly-r.md) for the controls and isolated reproduction.
