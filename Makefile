@@ -311,7 +311,11 @@ unit-symbols: $(B)/coop.dll $(B)/sporekit.dll $(B)/steam_api.dll
 		--forbid store.cpp:world.cpp \
 		--forbid creations.cpp:species_line.cpp \
 		--forbid space_map.cpp:spacecoop.cpp \
-		--forbid adventure.cpp:mirror_fx.cpp
+		--forbid adventure.cpp:mirror_fx.cpp \
+		--forbid modes.cpp:cellsync.cpp \
+		--forbid game.cpp:puppets.cpp \
+		--forbid space_allies.cpp:space_contracts.cpp \
+		--forbid world.cpp:civ_rivals.cpp
 
 # the same unit tests under AddressSanitizer: a freed object used later fails here (BUG-0029)
 # Positive and --nofix shards halt on UB via UBSAN_OPTIONS=halt_on_error=1; --old-dbbf intentionally

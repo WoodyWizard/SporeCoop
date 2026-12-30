@@ -293,6 +293,7 @@ void cell_create_later(uint32_t id, std::function<void()> create);
 void cell_kill_later(uint32_t idx, std::function<void(uint8_t*)> kill);
 uint8_t* cell_action_target(uint32_t idx);
 bool cell_destroy_pending(uint32_t idx);
+bool cell_in_our_destroy();
 void cell_destroy(uint32_t idx, bool loot = false);
 void drain_cells_on_unload();
 // BUG-0308: the Cell stage is being left (quit posted for a world load or the menu): no mirror creation

@@ -28,6 +28,7 @@
 #include "lifecycle.h"
 #include "net/utf8.h"
 #include "own_world.h"
+#include "space_allies.h"
 #include "space_contracts.h"
 #include "space_ext.h"
 #include "space_logic.h"
@@ -1635,6 +1636,7 @@ bool init(const SkHost* h, SkMod* m)
 {
     H = h;
     M = m;
+    spaceallies::set_armada_planet_guard(&spacecontracts::guest_armada_active_on);
     auto S = [](const char* n) { return H->sym(n); };
     a_PlayerUFOGet = S("Simulator::cSimulatorPlayerUFO::Get");
     a_GetAllUFOs = S("Simulator::GetAllUFOs");

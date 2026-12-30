@@ -6502,11 +6502,14 @@ static std::vector<rivals::NpcUiEntry> hook_npc_ui_list(uint8_t viewer)
 }
 
 // ---- Init & Tick ----
+static const bool g_register_world_rivals_query =
+    (world::set_rivals_active_query(modes::kCiv, &civ_rivals::active), true);
 void init()
 {
     if (g_inited || !H || !M)
         return;
     g_inited = true;
+    world::set_rivals_active_query(modes::kCiv, &civ_rivals::active);
 
     a_GetPlayerCiv = H->sym("Simulator::cGameNounManager::GetPlayerCivilization");
     a_GetPlayerPol = H->sym("SporeCoop::GameNounManager_GetPlayerPoliticalID");

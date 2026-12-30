@@ -1189,7 +1189,7 @@ void SK_CDECL h_Destroy(uint32_t idx, bool loot, float f, int x)
             g_n.wipe_destroyed++;
         }
     }
-    if (is_guest() && !g_our_destroy && in_cell()) {
+    if (is_guest() && !g_our_destroy && !modes::cell_in_our_destroy() && in_cell()) {
         auto it = g_host_of.find(idx);
         if (it != g_host_of.end()) {
             uintptr_t ra = (uintptr_t)__builtin_return_address(0);

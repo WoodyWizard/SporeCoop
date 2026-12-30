@@ -31,10 +31,6 @@ int cell_scope_enter_guard_reset(bool& in_root_cell);
 void cell_scope_leave_guard_reset(bool in_root_cell, int leaked_cell, bool reset_on);
 } // namespace modes
 
-namespace coop_core {
-void note_puppet_destroyed(void* obj);
-} // namespace coop_core
-
 using namespace skg;
 
 namespace game {
@@ -3577,6 +3573,21 @@ LiveRef live_ref(void* obj, uint32_t noun)
     return r;
 }
 bool alive(const LiveRef& r) { return r.p && listed(r.p, r.noun) && object_serial(r.p) == r.serial; }
+static std::vector<DestroyObserver>& destroy_observers()
+{
+    static std::vector<DestroyObserver> obs;
+    return obs;
+}
+
+void add_destroy_observer(DestroyObserver fn)
+{
+    if (!fn)
+        return;
+    auto& obs = destroy_observers();
+    if (std::find(obs.begin(), obs.end(), fn) == obs.end())
+        obs.push_back(fn);
+}
+
 void note_destroyed(void* obj)
 {
     if (g_live.erase(obj))
@@ -3595,7 +3606,8 @@ void note_destroyed(void* obj)
         std::erase_if(g_mound, [obj](const MoundHold& m) { return m.c == obj; });
     if (!g_test_hang.empty())
         std::erase_if(g_test_hang, [obj](const TestHang& h) { return h.c == obj; });
-    coop_core::note_puppet_destroyed(obj);
+    for (DestroyObserver fn : destroy_observers())
+        fn(obj);
 }
 void note_created() { g_live_dirty = true; }
 LiveScope::LiveScope()

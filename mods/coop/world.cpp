@@ -20,7 +20,6 @@
 #include <new>
 
 #include "cellsync.h"
-#include "civ_rivals.h"
 #include "creature_rivals.h"
 #include "creature_rivals_logic.h"
 #include "game.h"
@@ -1103,6 +1102,28 @@ bool share_in_flight(uint8_t peer)
     return drain_in_flight(peer);
 }
 
+static std::map<uint32_t, bool (*)()>& rivals_active_queries()
+{
+    static std::map<uint32_t, bool (*)()> q;
+    return q;
+}
+
+void set_rivals_active_query(uint32_t mode, bool (*fn)())
+{
+    auto& q = rivals_active_queries();
+    if (fn)
+        q[mode] = fn;
+    else
+        q.erase(mode);
+}
+
+static bool rivals_active_for_mode(uint32_t mode)
+{
+    auto& q = rivals_active_queries();
+    auto it = q.find(mode);
+    return it != q.end() && it->second && it->second();
+}
+
 void clear_peer_last_share(uint8_t peer) { g_peer_last_share.erase(peer); }
 
 bool share_with(uint8_t peer, std::string& err, bool save_first, uint32_t tag)
@@ -1114,7 +1135,7 @@ bool share_with(uint8_t peer, std::string& err, bool save_first, uint32_t tag)
         bool cr = (cur_mode == modes::kCreature && creature_rivals::active());
         bool cellr = (cur_mode == modes::kCell && cellsync::rivals_active());
         bool triber = (cur_mode == modes::kTribe && tribe_rivals::active());
-        bool civr = (cur_mode == modes::kCiv && civ_rivals::active());
+        bool civr = (cur_mode == modes::kCiv && rivals_active_for_mode(modes::kCiv));
         creature_rivals_logic::EditorShareQuery q{};
         q.fix_enabled = g_editor_no_reload_fix;
         q.rivals_active = cr || cellr || triber || civr;

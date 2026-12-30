@@ -661,6 +661,8 @@ bool creature_listed(void* c);
 // CreateInstance of this frame walks the list again). Compares pointers only: safe on a freed one.
 bool listed(const void* obj, uint32_t noun = 0); // in the list now (noun 0: any noun) and not destroyed
 void note_destroyed(void* obj); // gamefixes' DestroyInstance hook, before the game destroys obj
+using DestroyObserver = void (*)(void*);
+void add_destroy_observer(DestroyObserver fn);
 // the mod's frame tick (coop.cpp on_frame): listed() keeps its walk only inside it; elsewhere (our hooks inside the
 // game's update, where the game may free objects without DestroyInstance) every question walks the list
 struct LiveScope {

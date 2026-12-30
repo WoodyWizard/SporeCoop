@@ -12,6 +12,7 @@
 
 #include "adventure_logic.h"
 #include "call_guard.h"
+#include "call_guard.h"
 #include "cell_logic.h"
 #include "cellsync.h"
 #include "creations.h"
@@ -25,11 +26,14 @@
 #include "world_name.h"
 #include "net/interp.h"
 
-namespace cellsync { extern bool g_our_destroy; }
 extern const SkHost* g_host_for_modes;
 extern SkMod* g_mod_for_modes;
 
 namespace modes {
+
+static int g_cell_destroy_depth = 0;
+CALL_GUARD_DEPTH("modes.cell_destroy_depth", g_cell_destroy_depth);
+bool cell_in_our_destroy() { return g_cell_destroy_depth > 0; }
 
 void* (*g_species_for_player)(uint8_t player);
 bool (*g_model_for_player)(uint8_t player, int kind, uint32_t key[3]);
@@ -1606,8 +1610,8 @@ static void destroy_cell_now(uint32_t idx, bool loot)
     if (!cell_at(idx) || *(uint32_t*)(cell_game() + 0x411C) == idx)
         return;
     if (uintptr_t a = S("Simulator::Cell::DestroyCell")) {
-        // The guest hook must not report a mod removal as an eat after deferral.
-        callguard::Hold our_destroy(cellsync::g_our_destroy);
+        // The guest hook must not report a mod removal as an eat after deferral (nested-safe depth guard).
+        callguard::Depth our_destroy(g_cell_destroy_depth);
         skg::cdecl_call<void>(a, idx, (int)loot, 0.f, 0);
     }
 }

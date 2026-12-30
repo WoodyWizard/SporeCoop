@@ -286,6 +286,7 @@ void note_puppet_destroyed(void* obj)
         r.relook = true;
     }
 }
+static const bool g_register_puppet_destroy_observer = (game::add_destroy_observer(note_puppet_destroyed), true);
 
 // Creature puppets the game did not destroy when we forgot them: the creature stage world stays
 // through the editor (the local avatar is gone meanwhile), so the old puppet stood on as an

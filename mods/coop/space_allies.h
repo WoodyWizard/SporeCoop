@@ -306,6 +306,9 @@ uint32_t mirror_pol_of(uint8_t player_id);
 bool own_raid_active_on(uint32_t planet_id);
 // Pass 2 (#302 #12): true when the local player is landed on a partner's mirrored colony planet.
 bool on_mirror_planet();
+// Registers a predicate checking whether a delegated Guest Armada wave is active on `planet_id`
+// so helper_raids() preserves it without depending directly on space_contracts.
+void set_armada_planet_guard(bool (*fn)(uint32_t));
 
 } // namespace spaceallies
 

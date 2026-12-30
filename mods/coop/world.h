@@ -111,6 +111,9 @@ struct SaveReqTracker {
 #ifndef SPORECOOP_WORLD_PORTABLE_ONLY
 
 void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)> feed);
+// Registers a stage Rivals active() query for a mode (e.g. modes::kCiv) so world sharing does not
+// link upward into stage Rivals modules.
+void set_rivals_active_query(uint32_t mode, bool (*fn)());
 // host: queue the current save folder for a guest (optionally save the game first)
 // tag: given back to the share-failed callback (coop.cpp: the guest's join serial, BUG-0231)
 bool share_with(uint8_t peer, std::string& err, bool save_first = false, uint32_t tag = 0);

@@ -57,14 +57,12 @@ using skg::cdecl_call;
 using skg::thiscall;
 using skg::vcall;
 
-namespace spacecontracts {
-bool guest_armada_active_on(uint32_t planet);
-}
-
 namespace spaceallies {
 
 static const SkHost* H;
 static SkMod* M;
+static bool (*g_armada_planet_guard)(uint32_t) = nullptr;
+void set_armada_planet_guard(bool (*fn)(uint32_t)) { g_armada_planet_guard = fn; }
 
 template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
@@ -1968,7 +1966,8 @@ static void helper_raids()
             raided.insert(id);
         Mirror* m = mirror_of_planet(id);
         // Pass 4 (SGA-11): Keep delegated Guest Armada waves alive on mirrored Host colonies.
-        if (spacerivals::should_keep_helper_raid_for_armada(id, here, spacecontracts::guest_armada_active_on(id)))
+        const bool armada_active = g_armada_planet_guard && g_armada_planet_guard(id);
+        if (spacerivals::should_keep_helper_raid_for_armada(id, here, armada_active))
             continue;
         bool allied = m && m->online && m->id < net::kMaxPlayers && !spacerivals::stage_rivals_wanted() &&
                       !spacerivals::active() && spacerivals::can_jump_to_partner(m->id);
