@@ -37,8 +37,8 @@ When a partner sends `K_TERRA_REC` while the receiving player is outside Space (
 ## Verification
 - FAIL before fix: `out/lab/20261229-233037` (`space_terra_late` FAIL: guest record of `01460035` stayed `(0.0, 0.45, -1.0)` instead of `(0.27, 0.71, 0.33)`, `guest: terra_rec_got=1 terra_pended=0`).
 - PASS unit check: `tests/space_tests.cpp` (ASan+UBSan), `unit-symbols`, `msg_manifest.py check`.
-- Live Wine lab (`space_terra_late`): queued next.
+- PASS live lab: `out/lab/20261229-235606` (`space_terra_late` OK 43 s, `guest: terra_rec_got=2 terra_rec_set=2 terra_rec_skipped=1 terra_pended=1 terra_pend_applied=1`, 0 faults, 0 log gates).
 
 ## History
 - 2026-12-29: opened from live lab run `20261229-233037` (`space_terra_late`).
-- 2026-12-29: fixed intake and deferred-drain away retention for `K_TERRA_REC` and off-planet `K_PLACE_OBJECT`.
+- 2026-12-29: fixed intake and deferred-drain away retention in `cf0a7ab7` and verified live in `out/lab/20261229-235606`.

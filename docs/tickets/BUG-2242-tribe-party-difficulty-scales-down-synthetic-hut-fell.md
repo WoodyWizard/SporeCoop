@@ -35,8 +35,8 @@ When a guest conquers an NPC village in Tribe Together while the host is away (m
 ## Verification
 - FAIL before fix: `out/lab/20261229-233037` (`tribe_away_conquest` FAIL: host logged `party difficulty: 135 % now` immediately before `a hut falls here (health 400.0, ...): state 1`, hut left at `241/1000` and repaired to `614/1000`).
 - PASS unit check: `tests/tribe_tests.cpp` (ASan+UBSan).
-- Live Wine lab (`tribe_away_conquest`): queued next.
+- PASS live lab: `out/lab/20261229-235606` (`tribe_away_conquest` OK 87 s, host village conquered `state 2` and hut down `0/2` within 3 s of host return, 0 faults, 0 log gates).
 
 ## History
 - 2026-12-29: opened from live lab run `20261229-233037` (`tribe_away_conquest`).
-- 2026-12-29: fixed `h_HutTD` to bypass combat scaling while `tribe::is_felling_hut()` is active.
+- 2026-12-29: fixed `h_HutTD` bypass in `3d87188b` and verified live in `out/lab/20261229-235606`.
