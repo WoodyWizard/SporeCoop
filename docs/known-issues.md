@@ -729,3 +729,9 @@ the guest drains its inbox. The guest restores the earlier relationship. See
 Deliver a guest pack binding while the first outside-frame addition lacks a UI or
 noun manager. Restore that service and refresh the same list. The missed call stays skipped.
 See [BUG-2189](tickets/BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u.md) for evidence and controls.
+## A fourth finisher can win a Rivals race when second place leaves before first (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2193"></a>
+
+Have three guests finish in order, disconnect second then first, and let the host finish. The remaining guest
+loses first place to a later finisher.
+See [BUG-2193](tickets/BUG-2193-a-fourth-finisher-can-win-a-rivals-race-when-sec.md) for evidence and controls.

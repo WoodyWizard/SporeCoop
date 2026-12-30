@@ -2166,3 +2166,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2195](BUG-2195-a-covered-notification-expires-during-a-long-gap.md) | open | bug | All | 2026-12-29 |  | A covered notification expires during a long gap between frames |
 | [BUG-2191](BUG-2191-space-diplomacy-replays-an-older-host-snapshot-a.md) | open | bug | Space | 2026-12-29 |  | Space diplomacy replays an older host snapshot after newer war and peace updates in the same receive pass |
 | [BUG-2189](BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u.md) | open | desync | Creature | 2026-12-29 |  | Guest pack sync treats an unperformed posse or UI addition as complete |
+| [BUG-2193](BUG-2193-a-fourth-finisher-can-win-a-rivals-race-when-sec.md) | open | bug | All | 2026-12-29 |  | A fourth finisher can win a Rivals race when second place leaves before first |
