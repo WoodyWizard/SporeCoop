@@ -97,7 +97,7 @@ static float g_food_vis_delta = 0.f;
 static bool g_food_vis_queued = false;
 static uint32_t g_food_vis_epoch = 0;
 
-enum class FoodPendingKind : uint8_t { None = 0, HostDelta = 1, GuestTarget = 2 };
+enum class FoodPendingKind : uint8_t { None = 0, HostDelta = 1, GuestTarget = 2, LocalTarget = 3 };
 enum class ApplyFoodResult : uint8_t { Failed = 0, Applied = 1, Deferred = 2 };
 
 struct FoodPending {
@@ -152,10 +152,11 @@ static void queue_food_visuals(float shown)
 }
 
 static ApplyFoodResult apply_food_impl(double v, bool outside_frame,
-                                       FoodPendingKind defer_kind = FoodPendingKind::GuestTarget,
+                                       FoodPendingKind defer_kind = FoodPendingKind::LocalTarget,
                                        double host_delta = 0.0, bool from_owed = false);
 static void suspend_host_food_to_owed(double delta, uint32_t world, uint32_t epoch);
 static bool apply_host_food_deferred(double delta, bool from_owed);
+static bool apply_guest_food_deferred(double target);
 
 static void food_add_task(void*)
 {
@@ -169,12 +170,12 @@ static void food_add_task(void*)
     const uint32_t cur_world = modes::current_world();
     const bool same_epoch = (cur_epoch == p.epoch);
     const bool same_world = !(p.world && cur_world && p.world != cur_world);
+    const bool in_editor = (mode == modes::kEditor || mode == modes::kEdit);
     if (p.kind == FoodPendingKind::HostDelta) {
         // BUG-2209: cancel deliberately on true world change; suspend back into owed accounting during an editor visit
         // or transient Tribe read failure in the same world/epoch.
         if (!same_epoch || !same_world)
             return;
-        const bool in_editor = (mode == modes::kEditor || mode == modes::kEdit);
         if (mode != modes::kTribe) {
             if (in_editor)
                 suspend_host_food_to_owed(p.host_delta, p.world, p.epoch);
@@ -184,9 +185,23 @@ static void food_add_task(void*)
             suspend_host_food_to_owed(p.host_delta, p.world, p.epoch);
         return;
     }
+    if (p.kind == FoodPendingKind::GuestTarget) {
+        // BUG-2208: keep pending guest target suspended across a same-world editor visit, cancel on world change, and
+        // update physical r.synced once bundle creation actually materializes.
+        if (!same_epoch || !same_world)
+            return;
+        if (mode != modes::kTribe) {
+            if (in_editor)
+                g_food_pending = p;
+            return;
+        }
+        if (!apply_guest_food_deferred(p.target))
+            g_food_pending = p;
+        return;
+    }
     if (mode != modes::kTribe || !same_epoch || !same_world)
         return;
-    apply_food_impl(p.target, true, FoodPendingKind::GuestTarget);
+    apply_food_impl(p.target, true, FoodPendingKind::LocalTarget);
 }
 
 static ApplyFoodResult apply_food_impl(double v, bool outside_frame, FoodPendingKind defer_kind, double host_delta,
@@ -225,6 +240,10 @@ static ApplyFoodResult apply_food_impl(double v, bool outside_frame, FoodPending
         d -= n;
         if (!food_bundles(t, b, e))
             return ApplyFoodResult::Applied;
+    } else if (!outside_frame && defer_kind == FoodPendingKind::GuestTarget &&
+               g_food_pending.kind == FoodPendingKind::GuestTarget) {
+        // BUG-2208: a superseded guest target (including zero or direct apply into existing bundles) cancels pending creation.
+        g_food_pending.cancel();
     }
     for (float** it = b; it < e && std::fabs(d) > 1e-4; it++) { // spend from the bundles in order
         if (!*it || !skg::readable(*it, 0x138))
@@ -248,7 +267,7 @@ static ApplyFoodResult apply_food_impl(double v, bool outside_frame, FoodPending
     return ApplyFoodResult::Applied;
 }
 
-static void s_food(double v) { apply_food_impl(v, false, FoodPendingKind::GuestTarget); }
+static void s_food(double v) { apply_food_impl(v, false, FoodPendingKind::LocalTarget); }
 
 #ifndef SHARED_CORE_ONLY
 // civilization: GetPlayerCivilization() -> cCivilization::mWealth (+0x98)
@@ -525,6 +544,30 @@ static bool apply_host_food_deferred(double delta, bool from_owed)
     return true;
 }
 
+static bool apply_guest_food_deferred(double target)
+{
+    if (g_hold)
+        return true; // BUG-0231: guest went elsewhere; drop pending host target without touching other world
+    double before = 0.0;
+    if (!g_food(before))
+        return false;
+    Res& r = g_res[0];
+    double eff_target = target;
+    if (r.have && g_join_keep_fix) {
+        double local_d = before - r.synced;
+        if (std::fabs(local_d) > 1e-3) {
+            r.led.fold(before, r.synced);
+            eff_target += local_d;
+        }
+    }
+    if (apply_food_impl(eff_target, true, FoodPendingKind::GuestTarget) != ApplyFoodResult::Applied)
+        return false;
+    double after = eff_target;
+    if (r.have)
+        r.synced = g_food(after) ? after : eff_target;
+    return true;
+}
+
 static uint32_t g_mode; // the game mode of the last tick: status / debug_add use its resources
 static uint32_t g_last_stage_mode; // BUG-1750: last stage mode seen (for owed deltas during editor/load)
 
@@ -674,8 +717,13 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
             r.have = false; // another world of the stage: wait for the host's total
             r.led.reset();  // BUG-1682 (#2): drop pending/in-flight deltas from the previous world
         }
-        if (net::should_defer_res_broadcast(r.id, g_food_pending.active()))
+        if (net::should_defer_res_broadcast(r.id, g_food_pending.active())) {
+            if (!g_food_pending_queued && H) {
+                g_food_pending_queued = true;
+                H->run_outside_frame(food_add_task, nullptr);
+            }
             continue; // wait for deferred cTribe_AddFood outside Present() before sampling food delta
+        }
         if (s.role() == net::Role::Host && r.owed != 0 && !g_hold) { // BUG-0691: pay what was acked while away
             uint32_t cur_w = modes::current_world();
             uint32_t cur_ep = game::stage_epoch(r.mode);
@@ -846,8 +894,12 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                 return; // BUG-0231: the guest plays another world
             }
             if (!g_floor_fix) { // before BUG-0106: only the unsent change is kept
-                r.set(v + r.led.pending);
-                r.synced = v + r.led.pending;
+                const double target = v + r.led.pending;
+                if (r.id == 1)
+                    apply_food_impl(target, false, FoodPendingKind::GuestTarget);
+                else
+                    r.set(target);
+                r.synced = (r.id == 1 && g_food_last_deferred) ? cur : target;
                 r.have = true;
                 return;
             }
@@ -875,10 +927,14 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                 }
             }
             double shown = r.led.shown(v, has_ack, ack);
-            r.set(shown);
+            if (r.id == 1)
+                apply_food_impl(shown, false, FoodPendingKind::GuestTarget);
+            else
+                r.set(shown);
             double got;
-            // what the game holds now: a floored food bundle or money is not an earning next tick
-            r.synced = (r.id == 1 && g_food_last_deferred) ? shown : (r.get(got) ? got : shown);
+            // BUG-2208: keep r.synced at the physical game value while bundle creation is deferred so unrealized food
+            // is never folded as a local spend by a subsequent MSG_RES before food_add_task runs.
+            r.synced = (r.id == 1 && g_food_last_deferred) ? cur : (r.get(got) ? got : shown);
             r.have = true;
             r.epoch = game::stage_epoch(r.mode); // BUG-0692: the world this sync state is of
             if (g_away_due)

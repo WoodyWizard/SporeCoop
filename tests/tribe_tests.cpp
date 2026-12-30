@@ -2498,6 +2498,8 @@ static void shared_test_reset(uint32_t epoch = 9, uint32_t world = 100)
     lifecycle::fire(c, true);
     shared::g_res[0].gained = 0;
     shared::g_res[0].spent = 0;
+    for (auto& r : shared::g_res)
+        r.last_send = 0;
     shared::g_owed_paid = 0;
     shared::g_food_created = 0;
     shared::g_causes_shown = 0;
@@ -2718,6 +2720,187 @@ static void test_bug2209_host_food_editor_suspend()
     }
 }
 
+static void shared_send_food_total(net::Session& s, double total,
+                                   const std::vector<std::pair<uint8_t, uint32_t>>& acks = {})
+{
+    net::Writer w;
+    wire::shared_res::Res m;
+    m.id = 1;
+    m.v = total;
+    m.has_acks = true;
+    m.acks = acks;
+    m.write(w);
+    net::Reader rd(w.data.data(), w.size());
+    shared::on_message(s, net::MSG_RES, 0, rd);
+}
+
+static void test_bug2208_guest_batched_food_totals()
+{
+    printf("BUG-2208: guest batched/split food totals before bundle creation and real outstanding purchases\n");
+
+    auto run_pair = [](bool split, double first, double second, double expect_food) {
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Client;
+        s.self_id = 1;
+
+        shared_send_food_total(s, first);
+        CHECK(!shared_test::bundle_exists);
+        if (split)
+            shared_test::host.flush_outside_frame();
+        shared_send_food_total(s, second);
+        shared::tick(s, modes::kTribe, 1.0, false);
+        shared_test::host.flush_outside_frame();
+        shared::tick(s, modes::kTribe, 2.0, false);
+
+        CHECK(std::fabs(shared_test::bundle.value - (float)expect_food) < 1e-4f);
+        CHECK(s.sent_add.empty());
+        if (!split && expect_food == 0.0)
+            CHECK(!shared_test::bundle_exists);
+    };
+
+    // 1-4. Split (controls) and batched (regressions): 20->25, 20->0, 20->20, 20->12.
+    run_pair(true, 20.0, 25.0, 25.0);
+    run_pair(false, 20.0, 25.0, 25.0);
+    run_pair(true, 20.0, 0.0, 0.0);
+    run_pair(false, 20.0, 0.0, 0.0);
+    run_pair(true, 20.0, 20.0, 20.0);
+    run_pair(false, 20.0, 20.0, 20.0);
+    run_pair(false, 20.0, 12.0, 12.0);
+
+    // 5a. Control: real unsent local spend that emptied the container survives batched 20->25 once (no double spend).
+    {
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Client;
+        s.self_id = 1;
+        shared_test::bundle_exists = true;
+        shared_test::bundle.value = 10.0f;
+        shared_send_food_total(s, 10.0);
+        CHECK(std::fabs(shared_test::bundle.value - 10.0f) < 1e-4f);
+
+        // Guest spends its last 10 food locally, emptying the bundle container before tick() samples.
+        shared_test::bundle_exists = false;
+        shared_test::bundle.value = 0.0f;
+
+        // Two host totals arrive before guest bundle creation runs (host has not seen the -10 yet).
+        shared_send_food_total(s, 20.0);
+        shared_send_food_total(s, 25.0);
+        shared::tick(s, modes::kTribe, 1.0, false);
+        shared_test::host.flush_outside_frame();
+        shared::tick(s, modes::kTribe, 2.0, false);
+
+        CHECK(shared_test::bundle_exists && std::fabs(shared_test::bundle.value - 15.0f) < 1e-4f);
+        CHECK(s.sent_add.size() == 1);
+        if (!s.sent_add.empty())
+            CHECK(std::fabs(s.sent_add[0].msg.v - (-10.0)) < 1e-6);
+    }
+
+    // 5b. Control: real in-flight spend survives batched 20->25 and clears when host acknowledges it.
+    {
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Client;
+        s.self_id = 1;
+        shared_test::bundle_exists = true;
+        shared_test::bundle.value = 10.0f;
+        shared_send_food_total(s, 10.0);
+
+        // Guest spends 10 and reports it in-flight (seq=1).
+        shared_test::bundle_exists = false;
+        shared_test::bundle.value = 0.0f;
+        shared::tick(s, modes::kTribe, 1.0, false);
+        CHECK(s.sent_add.size() == 1);
+        uint32_t seq1 = 0;
+        if (!s.sent_add.empty()) {
+            CHECK(std::fabs(s.sent_add[0].msg.v - (-10.0)) < 1e-6);
+            seq1 = s.sent_add[0].msg.seq;
+        }
+        s.sent_add.clear();
+
+        // Batched unacked totals 20 then 25 keep the in-flight -10 without sending a duplicate spend.
+        shared_send_food_total(s, 20.0);
+        shared_send_food_total(s, 25.0);
+        shared::tick(s, modes::kTribe, 1.5, false);
+        shared_test::host.flush_outside_frame();
+        shared::tick(s, modes::kTribe, 2.0, false);
+        CHECK(shared_test::bundle_exists && std::fabs(shared_test::bundle.value - 15.0f) < 1e-4f);
+        CHECK(s.sent_add.empty());
+        CHECK(shared::g_res[0].led.in_flight.size() == 1);
+
+        // Host finally acks seq1 with total 15.
+        shared_send_food_total(s, 15.0, {{1, seq1}});
+        shared::tick(s, modes::kTribe, 2.5, false);
+        CHECK(std::fabs(shared_test::bundle.value - 15.0f) < 1e-4f);
+        CHECK(shared::g_res[0].led.in_flight.empty());
+        CHECK(s.sent_add.empty());
+    }
+
+    // 5c. Control: in-flight spend + batched 20->5 (shown floors <= 0) cancels pending creation and keeps in-flight.
+    {
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Client;
+        s.self_id = 1;
+        shared_test::bundle_exists = true;
+        shared_test::bundle.value = 10.0f;
+        shared_send_food_total(s, 10.0);
+        shared_test::bundle_exists = false;
+        shared_test::bundle.value = 0.0f;
+        shared::tick(s, modes::kTribe, 1.0, false);
+        CHECK(s.sent_add.size() == 1);
+        s.sent_add.clear();
+
+        shared_send_food_total(s, 20.0); // shown = 10 (deferred)
+        shared_send_food_total(s, 5.0);  // shown = -5 (cancels pending creation)
+        shared_test::host.flush_outside_frame();
+        shared::tick(s, modes::kTribe, 2.0, false);
+        CHECK(!shared_test::bundle_exists && std::fabs(shared_test::bundle.value) < 1e-4f);
+        CHECK(shared::g_res[0].led.in_flight.size() == 1);
+        CHECK(s.sent_add.empty());
+    }
+
+    // 6. Control: guest enters editor while deferred GuestTarget(20) is pending, returns to same epoch -> no phantom spend.
+    {
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Client;
+        s.self_id = 1;
+        shared_send_food_total(s, 20.0);
+        game::g_test_mode = modes::kEditor;
+        shared_test::host.flush_outside_frame();
+        CHECK(!shared_test::bundle_exists && shared_test::add_food_in_non_tribe == 0);
+        shared::tick(s, modes::kEditor, 1.5, false);
+
+        game::g_test_mode = modes::kTribe;
+        shared::tick(s, modes::kTribe, 2.0, false);
+        CHECK(s.sent_add.empty());
+        shared_test::host.flush_outside_frame();
+        shared::tick(s, modes::kTribe, 2.5, false);
+        CHECK(shared_test::bundle_exists && std::fabs(shared_test::bundle.value - 20.0f) < 1e-4f);
+        CHECK(s.sent_add.empty());
+    }
+
+    // 7. Control: real local earning while GuestTarget(20) is pending is folded once and cancels stale deferral.
+    {
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Client;
+        s.self_id = 1;
+        shared_send_food_total(s, 20.0);
+        // Guest locally gathers +4 (creating a bundle) before food_add_task runs, then host sends 25.
+        shared_test::bundle_exists = true;
+        shared_test::bundle.value = 4.0f;
+        shared_send_food_total(s, 25.0);
+        shared_test::host.flush_outside_frame();
+        shared::tick(s, modes::kTribe, 1.0, false);
+        CHECK(std::fabs(shared_test::bundle.value - 29.0f) < 1e-4f);
+        CHECK(s.sent_add.size() == 1);
+        if (!s.sent_add.empty())
+            CHECK(std::fabs(s.sent_add[0].msg.v - 4.0) < 1e-6);
+    }
+}
+
 int main(int argc, char** argv)
 {
     detached_epic_and_ufo_save();
@@ -2760,6 +2943,7 @@ int main(int argc, char** argv)
     pass3_tribe_audit_fixes();
     pass4_tribe_github232_fixes();
     test_bug2209_host_food_editor_suspend();
+    test_bug2208_guest_batched_food_totals();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;
