@@ -138,6 +138,37 @@ inline WorldStep world_step(Got got, bool fix)
     return fix && got == Got::Unreadable ? WorldStep::Wait : WorldStep::Empty;
 }
 
+// BUG-2215: Resolve a world's store path against an already-looked-up profile root.
+// Returns empty when either the profile root is unavailable or `world` is not a valid "<slot>/<planet>" key.
+inline std::string resolve_world_path(std::string_view root_dir, std::string_view world, char sep = '/')
+{
+    if (root_dir.empty())
+        return "";
+    size_t s = world.find('/');
+    if (s == std::string_view::npos || s == 0 || s + 1 >= world.size() ||
+        world.find('/', s + 1) != std::string_view::npos)
+        return "";
+    std::string out(root_dir);
+    out.push_back(sep);
+    out.append(world.substr(0, s));
+    out.push_back(sep);
+    out.append(world.substr(s + 1));
+    out += ".txt";
+    return out;
+}
+
+// BUG-2215: Distinguish an unavailable profile root / unresolved path from confirmed file absence on disk.
+// Only a resolved non-empty path may probe the filesystem; an empty path yields Got::Unreadable so StoreHost
+// keeps the store closed and retries instead of caching an empty bind.
+template <class Path, class ReadPathFn>
+inline Got read_resolved_world(const Path& path, std::string& text, ReadPathFn&& read_path_fn)
+{
+    text.clear();
+    if (path.empty())
+        return Got::Unreadable;
+    return read_path_fn(path, text);
+}
+
 // Fast check for an already-normalized "<slot>/<planet>" world name (zero allocation fast path).
 inline bool is_normalized_slot(std::string_view s)
 {
@@ -756,6 +787,8 @@ struct StoreHost {
                     OnUnreadableFn&& on_unreadable, OnRecoveredFn&& on_recovered, OnBadFn&& on_bad,
                     OnOpenedFn&& on_opened)
     {
+        if (w.empty())
+            return false;
         if (pending.active && pending.world != w) {
             pending = {};
             stale_writes_dropped++;

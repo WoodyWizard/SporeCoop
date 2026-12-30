@@ -194,6 +194,44 @@ static struct {
 } session;
 static struct { decltype(session)* sess = &session; } C;
 static pstore::StoreHost g_host;
+static bool g_unreadable_fix = true;
+static uint32_t g_read_error = 0;
+static uint32_t g_unreadable_n = 0;
+static bool g_fail_profile_lookup = false;
+static bool g_fail_disk_read = false;
+static int g_disk_reads = 0;
+static std::map<std::wstring, std::string> g_disk_files;
+static std::wstring file_of(const std::string& world, bool, uint32_t* err_out = nullptr)
+{
+    if (g_fail_profile_lookup) {
+        if (err_out)
+            *err_out = 0x80004005u; // E_FAIL
+        return L"";
+    }
+    std::string resolved = pstore::resolve_world_path("fixture/Spore/Games-sporecoop-store", world, '/');
+    if (resolved.empty()) {
+        if (err_out)
+            *err_out = 123u; // ERROR_INVALID_NAME
+        return L"";
+    }
+    return std::wstring(resolved.begin(), resolved.end());
+}
+static pstore::Got read_file(const std::wstring& path, std::string& text)
+{
+    g_disk_reads++;
+    text.clear();
+    if (g_fail_disk_read) {
+        g_read_error = 32u; // ERROR_SHARING_VIOLATION
+        if (g_unreadable_fix)
+            g_unreadable_n++;
+        return pstore::Got::Unreadable;
+    }
+    auto it = g_disk_files.find(path);
+    if (it == g_disk_files.end())
+        return pstore::Got::Missing;
+    text = it->second;
+    return pstore::Got::Text;
+}
 static bool g_owner_names_fix = true;
 static unsigned g_adopted;
 static int64_t now_unix() { return 50; }
@@ -1350,6 +1388,202 @@ static void test_atomic_limits_and_recovery_bug2123()
     }
 }
 
+// BUG-2215: a temporary profile folder lookup failure must never cache an empty bind or overwrite an existing store.
+static void test_profile_lookup_failure_bug2215()
+{
+    printf("profile folder lookup failure (BUG-2215)\n");
+    using namespace pstore;
+
+    // Path resolution helper differentiates unavailable profile root and malformed world keys from valid paths.
+    CHECK(resolve_world_path("", "game1/alpha.spo").empty());
+    CHECK(resolve_world_path("root", "").empty());
+    CHECK(resolve_world_path("root", "alpha.spo").empty());
+    CHECK(resolve_world_path("root", "/alpha.spo").empty());
+    CHECK(resolve_world_path("root", "game1/").empty());
+    CHECK(resolve_world_path("root", "game1/sub/alpha.spo").empty());
+    CHECK(resolve_world_path("root", "game1/alpha.spo", '/') == "root/game1/alpha.spo.txt");
+
+    // read_resolved_world never calls read_path_fn on an empty path and returns Got::Unreadable.
+    {
+        int calls = 0;
+        std::string txt = "stale";
+        Got g = read_resolved_world(std::string{}, txt, [&](const std::string&, std::string&) {
+            calls++;
+            return Got::Missing;
+        });
+        CHECK(g == Got::Unreadable && calls == 0 && txt.empty());
+    }
+
+    const std::string world = "game1/alpha.spo";
+    const std::string offline_key = "s:0000000000000001";
+
+    auto reset_env = [&]() {
+        store::g_unreadable_fix = true;
+        store::g_read_error = 0;
+        store::g_unreadable_n = 0;
+        store::g_fail_profile_lookup = false;
+        store::g_fail_disk_read = false;
+        store::g_disk_reads = 0;
+        store::g_disk_files.clear();
+    };
+    auto seed_world = [&](const std::string& w) {
+        Store initial;
+        initial.reset(w);
+        CHECK(initial.put(offline_key, "offline", "progress", 1, {42}, 7));
+        std::wstring path = store::file_of(w, false);
+        CHECK(!path.empty());
+        store::g_disk_files[path] = initial.text();
+        return path;
+    };
+    auto write_disk = [&](StoreHost& h) -> bool {
+        std::wstring path = store::file_of(h.cur.world, true);
+        if (path.empty())
+            return false;
+        std::string encoded;
+        auto prep = h.prepare_write(false, store::g_disk_files.count(path) != 0, 8, encoded);
+        if (prep != StoreHost::WritePrep::Ready)
+            return prep == StoreHost::WritePrep::SkipEmpty;
+        return h.write_sync(encoded, [&](const std::string&, const std::string& txt) {
+            store::g_disk_files[path] = txt;
+            h.writes++;
+            return true;
+        });
+    };
+
+    // 1. Transient profile lookup failure -> stays closed, retries after recovery, preserves offline record.
+    {
+        reset_env();
+        std::wstring path = seed_world(world);
+        StoreHost h;
+        int warn_n = 0, recov_n = 0, open_n = 0;
+        store::g_fail_profile_lookup = true;
+
+        auto act1 = h.tick(world, "alpha", false, false, 1.0, true, store::read_world_cb,
+                           [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
+                           [](const std::string&, Parsed) {}, [&](const std::string&, bool, Parsed) { open_n++; });
+        CHECK(act1 == StoreHost::TickAction::WaitingUnreadable);
+        CHECK(!h.open && h.is_unreadable() && h.serial == 0 && store::g_disk_reads == 0);
+        CHECK(warn_n == 1 && recov_n == 0 && open_n == 0 && store::g_read_error == 0x80004005u &&
+              store::g_unreadable_n == 1u);
+
+        // Save while profile lookup is still unavailable must NOT open empty, collect, or overwrite.
+        CHECK(!h.after_save(world, "alpha", false, false, 1.5, true, store::read_world_cb,
+                            [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
+                            [](const std::string&, Parsed) {}, [&](const std::string&, bool, Parsed) { open_n++; },
+                            []() { CHECK(false); }, []() { CHECK(false); }, [&]() { CHECK(false); return false; }));
+        CHECK(!h.open && store::g_disk_reads == 0);
+
+        // Restore profile folder availability: retry after backoff reads existing offline record and preserves it.
+        store::g_fail_profile_lookup = false;
+        auto act2 = h.tick(world, "alpha", false, false, 3.0, true, store::read_world_cb,
+                           [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
+                           [](const std::string&, Parsed) {}, [&](const std::string&, bool, Parsed) { open_n++; });
+        CHECK(act2 == StoreHost::TickAction::Opened && h.open && !h.is_unreadable());
+        CHECK(recov_n == 1 && open_n == 1 && store::g_disk_reads == 1);
+
+        CHECK(h.after_save(world, "alpha", false, false, 4.0, true, store::read_world_cb,
+                           [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                           [](const std::string&, bool, Parsed) {}, []() {},
+                           [&]() { h.cur.put_world("tribe.owners", 1, {7}); }, [&]() { return write_disk(h); }));
+        Store loaded;
+        CHECK(loaded.parse(store::g_disk_files[path], world) == Parsed::Ok);
+        CHECK(loaded.get_world("tribe.owners") != nullptr);
+        CHECK(loaded.get(offline_key, "progress") != nullptr &&
+              loaded.get(offline_key, "progress")->data == bytes({42}));
+    }
+
+    // 2. Profile lookup recovers right before after_save (before tick backoff expires): save opens & preserves offline row.
+    {
+        reset_env();
+        std::wstring path = seed_world(world);
+        StoreHost h;
+        int opened_by_save_cb = 0;
+        store::g_fail_profile_lookup = true;
+        CHECK(h.tick(world, "alpha", false, false, 1.0, true, store::read_world_cb,
+                     [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                     [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::WaitingUnreadable);
+        CHECK(!h.open);
+        store::g_fail_profile_lookup = false;
+        CHECK(h.after_save(world, "alpha", false, false, 1.4, true, store::read_world_cb,
+                           [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                           [](const std::string&, bool, Parsed) {}, [&]() { opened_by_save_cb++; },
+                           [&]() { h.cur.put_world("tribe.owners", 1, {9}); }, [&]() { return write_disk(h); }));
+        CHECK(opened_by_save_cb == 1 && h.open && store::g_disk_reads == 1);
+        Store loaded;
+        CHECK(loaded.parse(store::g_disk_files[path], world) == Parsed::Ok);
+        CHECK(loaded.get_world("tribe.owners") != nullptr && loaded.get(offline_key, "progress") != nullptr);
+    }
+
+    // 3. Adjacent controls: normal open and temporary file read error both preserve offline record.
+    for (bool file_err : {false, true}) {
+        reset_env();
+        std::wstring path = seed_world(world);
+        StoreHost h;
+        store::g_fail_disk_read = file_err;
+        h.tick(world, "alpha", false, false, 1.0, true, store::read_world_cb,
+               [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+               [](const std::string&, bool, Parsed) {});
+        CHECK(h.open == !file_err);
+        store::g_fail_disk_read = false;
+        h.tick(world, "alpha", false, false, 3.0, true, store::read_world_cb,
+               [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+               [](const std::string&, bool, Parsed) {});
+        CHECK(h.open);
+        CHECK(h.after_save(world, "alpha", false, false, 4.0, true, store::read_world_cb,
+                           [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                           [](const std::string&, bool, Parsed) {}, []() {},
+                           [&]() { h.cur.put_world("tribe.owners", 1, {7}); }, [&]() { return write_disk(h); }));
+        Store loaded;
+        CHECK(loaded.parse(store::g_disk_files[path], world) == Parsed::Ok);
+        CHECK(loaded.get_world("tribe.owners") != nullptr && loaded.get(offline_key, "progress") != nullptr);
+    }
+
+    // 4. Adjacent control: genuinely new slot (profile lookup succeeds, file confirmed absent) initializes and saves cleanly.
+    {
+        reset_env();
+        const std::string fresh_world = "game2/brandnew.spo";
+        std::wstring fresh_path = store::file_of(fresh_world, false);
+        StoreHost h;
+        CHECK(h.tick(fresh_world, "brandnew", false, false, 1.0, true, store::read_world_cb,
+                     [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                     [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::Opened);
+        CHECK(h.open && h.parsed == Parsed::Empty && store::g_disk_reads == 1);
+        CHECK(h.after_save(fresh_world, "brandnew", false, false, 2.0, true, store::read_world_cb,
+                           [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                           [](const std::string&, bool, Parsed) {}, []() {},
+                           [&]() { h.cur.put_world("tribe.owners", 1, {5}); }, [&]() { return write_disk(h); }));
+        Store loaded;
+        CHECK(store::g_disk_files.count(fresh_path) == 1 &&
+              loaded.parse(store::g_disk_files[fresh_path], fresh_world) == Parsed::Ok &&
+              loaded.get_world("tribe.owners") != nullptr);
+    }
+
+    // 5. Switching from an open slot A to slot B during profile lookup failure closes A and drops stale queued writes.
+    {
+        reset_env();
+        const std::string slot_b = "game2/beta.spo";
+        seed_world(world);
+        std::wstring path_b = seed_world(slot_b);
+        StoreHost h;
+        CHECK(h.tick(world, "alpha", false, false, 1.0, true, store::read_world_cb,
+                     [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                     [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::Opened);
+        std::string enc;
+        CHECK(h.prepare_write(true, true, 10, enc) == StoreHost::WritePrep::Ready && h.queue_pending(enc, 1));
+        store::g_fail_profile_lookup = true;
+        CHECK(h.tick(slot_b, "beta", false, false, 2.0, true, store::read_world_cb,
+                     [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                     [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::WaitingUnreadable);
+        CHECK(!h.open && !h.pending.active && h.is_unreadable());
+        store::g_fail_profile_lookup = false;
+        CHECK(h.tick(slot_b, "beta", false, false, 4.0, true, store::read_world_cb,
+                     [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                     [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::Opened);
+        CHECK(h.open && h.cur.world == slot_b && h.cur.get(offline_key, "progress") != nullptr);
+        CHECK(store::g_disk_files.count(path_b) == 1);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -1371,6 +1605,7 @@ int main()
     test_rejoin_transient_read();
     test_slot_binding_bug2127();
     test_atomic_limits_and_recovery_bug2123();
+    test_profile_lookup_failure_bug2215();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

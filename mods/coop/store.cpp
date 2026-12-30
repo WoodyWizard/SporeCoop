@@ -49,22 +49,32 @@ static std::wstring widen(const std::string& s)
 }
 
 // <Spore>\Games-sporecoop-store (beside Games: never inside a slot, which a world share sends whole), "" unknown
-static std::wstring root(bool make)
+static std::wstring root(bool make, uint32_t* err_out = nullptr)
 {
-    wchar_t p[MAX_PATH];
-    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, p))) // profile-aware (hooked)
+    wchar_t p[MAX_PATH] = {};
+    HRESULT hr = SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, p); // profile-aware (hooked)
+    if (FAILED(hr) || !p[0]) {
+        if (err_out)
+            *err_out = FAILED(hr) ? (uint32_t)hr : (uint32_t)ERROR_PATH_NOT_FOUND;
         return L"";
+    }
     std::wstring d = std::wstring(p) + L"\\Spore\\Games-sporecoop-store";
     if (make)
         CreateDirectoryW(d.c_str(), nullptr);
     return d;
 }
 
-static std::wstring file_of(const std::string& world, bool make)
+static std::wstring file_of(const std::string& world, bool make, uint32_t* err_out = nullptr)
 {
     size_t s = world.find('/');
-    std::wstring r = root(make);
-    if (r.empty() || s == std::string::npos)
+    if (s == std::string::npos || s == 0 || s + 1 >= world.size() ||
+        world.find('/', s + 1) != std::string::npos) {
+        if (err_out)
+            *err_out = (uint32_t)ERROR_INVALID_NAME;
+        return L"";
+    }
+    std::wstring r = root(make, err_out);
+    if (r.empty())
         return L"";
     std::wstring dir = r + L"\\" + widen(world.substr(0, s));
     if (make)
@@ -251,11 +261,23 @@ uint32_t serial() { return g_host.serial; }
 std::string world_name() { return g_host.open ? g_host.cur.world : ""; }
 bool unreadable() { return g_host.is_unreadable(); }
 
+#else
+namespace store {
+#endif
+// BUG-2215: Keep path resolution failure distinct from confirmed file absence on disk.
 static pstore::Got read_world_cb(const std::string& w, std::string& text)
 {
-    std::wstring f = file_of(w, false);
-    return f.empty() ? pstore::Got::Missing : read_file(f, text);
+    uint32_t path_err = 0;
+    std::wstring f = file_of(w, false, &path_err);
+    pstore::Got got = pstore::read_resolved_world(f, text, read_file);
+    if (f.empty()) {
+        g_read_error = path_err;
+        if (g_unreadable_fix)
+            g_unreadable_n++;
+    }
+    return got;
 }
+#ifndef STORE_ADOPT_ONLY
 static void on_unreadable_cb(const std::string& w)
 {
     if (H && M)
@@ -456,8 +478,6 @@ static void say_status(SkOut* out)
     }
 }
 
-#else
-namespace store {
 #endif
 // Legacy handoff keys live only inside the Rivals world record. They must never become store player keys.
 static bool rivals_has_owner(const std::string& key)
