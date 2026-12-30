@@ -1,17 +1,17 @@
 ---
 id: BUG-2191
 title: Space diplomacy replays an older host snapshot after newer war and peace updates in the same receive pass
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-29
 source: Local module review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests: diplomacy_order.py (local source harness)
+fixed_in: 0.8.15
+branch: fix/l5b-replay
+commits: 0f991037
+tests: tests/space_tests.cpp (Space diplomacy causal snapshot vs delta replay ordering (BUG-2191))
 signature:
 docs:
 related: BUG-0544, BUG-1733
@@ -35,22 +35,15 @@ guest has already made two opposing diplomatic calls.
   Periodic snapshots are sent at lines 1931-1933.
 
 ## Fix
-Open. Record each complete snapshot in the same ordered replay stream as the changes, with its
-own records, reply target and world epoch. Keep partially assembled chunks separate. Preserve
-the existing caps and the recent-local-action guard. Always applying snapshots first would
-break the opposite order, including a host correction sent after a state change.
+Added `diplo::CausalInbox` and `diplo::recent_local_action_guards_reconcile` in `mods/coop/space_diplomacy.h` and updated `mods/coop/space_diplomacy.cpp` so partially assembled `K_SNAP` chunks remain isolated in `partial_snap` outside the replay stream, while each completed snapshot (`last != 0`) is enqueued into the same FIFO causal `stream` as `K_EVENT`, `K_STATE`, `K_CONTACT`, `K_TRIBUTE`, and `K_ASK` messages with its own `recs`, `reply_to`, and `epoch`. Preserved the 8-second recent-local-action guard per snapshot `reply_to`, `kKeepMax` (512) and `kMaxSnapIn` (512) caps, `diplomacy.keep_away` retention, and partial-chunk cleanup on malformed chunks or epoch mismatch without disturbing already-completed snapshots.
 
 ## Verification
-Local `out/review-main-c4c41e0d/modules/space/diplomacy_order.py` and `diplomacy_order.log`.
-The C++ harness uses the production wire formats, receiver, inbox replay, state setter, snapshot
-application and reconciliation. The engine is represented by one met NPC, no event modifiers and
-logged war/peace callbacks. Each run asserts one decoded snapshot and one applied change.
-* Draining after each message preserved the later change in both directions.
-* Delivering state then snapshot in a batch correctly let the snapshot win.
-* Delivering snapshot then state in a batch also let the snapshot win. The calls were war then
-  peace for the neutral baseline and peace then war for the wartime baseline.
-
-No game run. Test both orders with an NPC, plus a multi-chunk snapshot followed by a state delta.
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan against unmodified production `mods/coop/space_diplomacy.cpp` plus `build/host/asan-ubsan/space_tests`; live Wine lab (`space_diplomacy`, `space_diplo_away`) queued for integration pass.
+switch: none (preserving causal receipt ordering between completed host snapshots and diplomacy deltas is an unconditional correctness fix with no legacy toggle needed)
+- Pre-fix FAIL (ASan+UBSan native repro against unmodified `mods/coop/space_diplomacy.cpp`): `snap+state(batch) initial_war=0` emitted `calls=WP` leaving `final_war=0` (`FAIL snap+state(batch) initial_war=0: expected final_war=1 got 0`), and `snap+state(batch) initial_war=1` emitted `calls=PW` leaving `final_war=1` (`FAIL snap+state(batch) initial_war=1: expected final_war=0 got 1`).
+- Post-fix PASS (`0f991037`, `build/host/asan-ubsan/space_tests`): verified snapshot-then-war (`calls=W, final_war=1`), war-then-correcting-snapshot (`calls=WP, final_war=0`), snapshot-then-peace (`calls=P, final_war=0`), peace-then-correcting-snapshot (`calls=PW, final_war=1`), `W_RESET_RECONTACT` peace reset in both orders, separate-drain control, multi-chunk snapshot assembly surviving intermediate drains and malformed chunks without touching completed snapshots, per-snapshot `reply_to` local-action guard isolation, `kMaxSnapIn=512` / `kKeepMax=512` limits, and per-item world epoch pruning.
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `python3 tools/ratchet_lint.py`, `python3 tools/re_lint.py`, `python3 tools/docs_lint.py`, `python3 tools/labimpact.py --check`, `python3 tools/msg_manifest.py check`, `python3 tools/refactor_oracle.py --verify`, and `python3 tools/dep_cycles.py --forbid space_map.cpp:spacecoop.cpp --forbid creations.cpp:species_line.cpp`.
 
 ## History
 - 2026-12-29: Opened after reproducing both reversed transitions against main c4c41e0d.
+- 2026-12-30: Fixed on `fix/l5b-replay` (`0f991037`) and verified with ASan+UBSan `space_tests` and Windows cross-build.

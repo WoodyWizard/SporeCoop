@@ -1,17 +1,17 @@
 ---
 id: BUG-2199
 title: Paced Space replay can overwrite newer terraforming records and star or planet names
-status: open
+status: fixed
 kind: desync
 stage: Space
 reported: 2026-12-29
 source: Local module review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests: space_paced_replay.py (local source harness)
+fixed_in: 0.8.15
+branch: fix/l5b-replay
+commits: 211a43a0
+tests: tests/space_tests.cpp (Space paced terraforming and entity-rename replay send-time resolution (BUG-2199))
 signature:
 docs:
 related: BUG-0883, BUG-1155, BUG-1736, BUG-1787, BUG-2143
@@ -36,21 +36,15 @@ queue, separate from the shared city layout queue in BUG-2143.
   record does not trigger another live broadcast. Entering the star again may repair the record.
 
 ## Fix
-Open. Queue keys per peer and resolve the latest retained value at send time, or invalidate the
-pending copy when a newer live update supersedes it. Include the entity kind in the rename key.
-Keep the pacing limits and world reset. Handle cache eviction explicitly so obsolete names or
-planet values cannot be revived, and check the last queued item as well as the first.
+Added `spacecoop::PacedWorldReplay` in `mods/coop/space_dispatch_internal.h` and wired `mods/coop/spacecoop.cpp` and `mods/coop/spacecoop_terra.cpp` through `g_paced_world_replay`. Per-peer terraforming and custom-rename queues now store deduplicated keys (`uint32_t` planet ID for terraforming and 64-bit `((is_star << 32) | id)` typed key for renames so equal numeric star and planet IDs stay isolated) and resolve the current retained value from bounded LRU caches (`kTerraKeptCap = 64`, `kCustomRenamesCap = 256`) right before sending, keeping the 4-per-tick pacing limit. Cache eviction explicitly prunes evicted keys from pending peer queues and skips absent keys at drain time so obsolete values cannot be revived, and `sync_epoch` / `clear_all` reset caches and peer queues consistently on world and session resets.
 
 ## Verification
-Local `out/review-main-c4c41e0d/modules/space/space_paced_replay.py` and `space_paced_replay.log`.
-The C++ harness uses the production queue, cache, live sender, wire data and off-planet record
-application. It stubs the transport, game record lookup and optional T-score callback. For names
-it checks the last serialized name, without invoking the game UI.
-* Draining first left the atmosphere at 0.75 and the last name at New, matching the host.
-* Updating before the second batch delivered 0.75 then 0.25 and New then Old. The guest's
-  atmosphere ended at 0.25. The host still held 0.75 and New. All twelve messages were delivered.
-
-No game run. Verify that an off-planet guest sees the latest values and labels after a full drain.
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan against unmodified production `mods/coop/spacecoop.cpp` + `mods/coop/spacecoop_terra.cpp` plus `build/host/asan-ubsan/space_tests`; live Wine lab (`space_terra_late`, `space_spice_names`) queued for integration pass.
+switch: none (resolving current retained terraforming and rename values at paced send time is an unconditional correctness fix with no legacy toggle needed)
+- Pre-fix FAIL (ASan+UBSan native repro against unmodified `mods/coop/spacecoop.cpp` + `mods/coop/spacecoop_terra.cpp`): `drain_before_live` ended at `(0.75, New)`, while `live_before_drain` rolled back to `(0.25, Old)` (`FAIL live_before_drain: expected (0.75, New), got (0.25, Old)`).
+- Post-fix PASS (`211a43a0`, `build/host/asan-ubsan/space_tests`): verified both `drain_before_live` and `live_before_drain` end at `(0.75, New)`, superseding both the first and last queued entries across multiple paced batches cannot be rolled back, equal numeric star and planet IDs stay isolated by entity kind, over-256 rename and over-64 terraforming insertions perform deterministic LRU eviction without reviving obsolete values or rolling back live updates, and world epoch resets drop all stale caches and queued replays.
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `python3 tools/ratchet_lint.py`, `python3 tools/re_lint.py`, `python3 tools/docs_lint.py`, `python3 tools/labimpact.py --check`, `python3 tools/msg_manifest.py check`, `python3 tools/refactor_oracle.py --verify`, and `python3 tools/dep_cycles.py --forbid space_map.cpp:spacecoop.cpp --forbid creations.cpp:species_line.cpp`.
 
 ## History
 - 2026-12-29: Opened after reproducing stale paced world replay against main c4c41e0d.
+- 2026-12-30: Fixed on `fix/l5b-replay` (`211a43a0`) and verified with ASan+UBSan `space_tests` and Windows cross-build.
