@@ -954,3 +954,10 @@ See [BUG-2223](tickets/BUG-2223-same-pass-slot-reuse-can-preserve-a-departed-cre
 Fail only the initial profile directory lookup, recover it and save the same campaign. A valid existing
 world file can be replaced before any read.
 See [BUG-2215](tickets/BUG-2215-a-temporary-profile-folder-lookup-failure-can-re.md) for evidence and controls.
+
+## Guest DNA wallets cross save slots when the next campaign has no wallet for that player (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2226"></a>
+
+Open two different slots named planet.spo in one session. If only the first has a guest wallet, saving the
+second can copy the first wallet into it.
+See [BUG-2226](tickets/BUG-2226-guest-dna-wallets-cross-save-slots-when-the-next.md) for evidence and controls.
