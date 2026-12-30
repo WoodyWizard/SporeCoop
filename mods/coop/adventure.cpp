@@ -254,6 +254,7 @@ static bool g_adv_restarting = false;
 CALL_GUARD("adventure.restarting", g_adv_restarting);
 static int g_in_restart_playmode = 0;
 CALL_GUARD_DEPTH("adventure.in_restart", g_in_restart_playmode);
+static FxRecvFn g_fx_recv = nullptr;
 static bool g_in_prop_mirror = false;
 CALL_GUARD("adventure.prop_mirror", g_in_prop_mirror);
 static bool g_in_ability_mirror = false;
@@ -6095,6 +6096,20 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         }
         break;
     }
+    case ext::K_MIRROR_FX: {
+        ext::ScenarioMirrorFx msg;
+        if (!host_actors_enabled() || !is_run_follower() || from != ldr || from == me || !msg.read(r))
+            return;
+        if (msg.hdr.mission != m || msg.hdr.run_id != g_guest_journal.run_id)
+            return;
+        if (!fx_accept_from(from))
+            return;
+        if (g_fx_recv) {
+            net::Reader inner(msg.body.data(), msg.body.size());
+            g_fx_recv(from, inner);
+        }
+        break;
+    }
     case wire::adventure::K_ACTOR_ANIMS: {
         wire::adventure::ActorAnimBatch batch;
         if (!is_run_follower() || from != ldr || !host_actors_enabled() || !batch.read(r))
@@ -6269,6 +6284,8 @@ void on_message(uint8_t from, net::Reader& r)
             wire::Key3 m;
             if (!g_host_election.group_of(from, m) || PeerElection::is_empty_key(m))
                 return;
+            if (env.inner_kind == ext::K_MIRROR_FX && g_host_election.leader_of(m) != from)
+                return;
             bool rel = (env.reliable != 0);
             if (env.target_peer == 0xFF) {
                 for (uint8_t pid : g_host_election.members_of(m)) {
@@ -6279,8 +6296,8 @@ void on_message(uint8_t from, net::Reader& r)
                     net::Reader inner(env.payload.data(), env.payload.size());
                     dispatch_run_message(from, env.inner_kind, inner);
                 }
-            } else if (env.target_peer != 0 && env.target_peer != from && peer_reads_adv(env.target_peer) &&
-                       g_host_election.has_member(m, env.target_peer)) {
+            } else if (env.inner_kind != ext::K_MIRROR_FX && env.target_peer != 0 && env.target_peer != from &&
+                       peer_reads_adv(env.target_peer) && g_host_election.has_member(m, env.target_peer)) {
                 send_direct(env.target_peer, ext::K_RELAY, env, rel);
             }
             return;
@@ -6299,7 +6316,67 @@ void on_message(uint8_t from, net::Reader& r)
 }
 
 // ---------------- Cross-Module Hooks ----------------
+void fx_set_recv(FxRecvFn fn) { g_fx_recv = fn; }
+
 bool fx_is_leader() { return connected() && in_scenario() && is_run_leader(); }
+
+uint32_t fx_run_id()
+{
+    if (!connected() || !in_scenario())
+        return 0u;
+    return is_run_leader() ? g_host_journal.run_id : g_guest_journal.run_id;
+}
+
+wire::Key3 fx_mission()
+{
+    if (!connected() || !in_scenario())
+        return {};
+    return current_mission();
+}
+
+bool fx_accept_from(uint8_t from)
+{
+    if (!connected() || !in_scenario() || !host_actors_enabled() || !is_run_follower())
+        return false;
+    if (from == my_id() || from != run_leader_peer() || !peer_in_session(from))
+        return false;
+    if (g_guest_journal.run_id == 0 || g_visitors.departed.count(from) != 0)
+        return false;
+    wire::Key3 m = current_mission();
+    if (PeerElection::is_empty_key(m) || g_guest_journal.mission != m)
+        return false;
+    if (is_host() && g_guest_leader_fix)
+        return g_host_election.has_member(m, from) && g_host_election.leader_of(m) == from;
+    return true;
+}
+
+bool fx_broadcast(const std::vector<uint8_t>& body, bool reliable)
+{
+    if (!connected() || !in_scenario() || !host_actors_enabled() || !is_run_leader())
+        return false;
+    if (!g_host_journal.active() || body.size() < ext::ScenarioMirrorFx::kMinBody ||
+        body.size() > ext::ScenarioMirrorFx::kMaxBody)
+        return false;
+    if (!any_guest_reads_adv())
+        return false;
+    ext::ScenarioMirrorFx msg;
+    msg.hdr = {g_host_journal.mission, g_host_journal.run_id};
+    msg.body = body;
+    if (is_host()) {
+        bool sent = false;
+        for (const auto& p : C.sess->players()) {
+            if (p.id == 0 || !peer_reads_adv(p.id) || !peer_in_our_scenario(p.id, g_host_journal.mission))
+                continue;
+            send_direct(p.id, ext::K_MIRROR_FX, msg, reliable);
+            sent = true;
+        }
+        return sent;
+    }
+    if (!g_guest_leader_fix || !can_send_adv())
+        return false;
+    broadcast_adv_u8(ext::K_MIRROR_FX, msg, reliable);
+    return true;
+}
 
 bool fx_ident(void* c, uint16_t& id)
 {

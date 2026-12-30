@@ -9,6 +9,23 @@ enum Space : uint8_t { S_NPC = 0, S_MEMBER = 1, S_ADV = 2 };
 static bool can_send(uint8_t space) { return space != S_ADV || adventure::fx_is_leader(); }
 static bool can_apply(uint8_t space) { return space != S_ADV || !adventure::fx_is_leader(); }
 
+// BUG-2178: Scenario NPC mirror events are owned by the elected Run Leader (Host or Guest) and relayed
+// over MSG_ADVENTURE ext::K_MIRROR_FX; ordinary Creature/Tribe mirror events remain Host-only MSG_MIRROR_FX.
+inline bool can_send_in_mode(bool scenario_mode, bool is_host_role)
+{
+    return scenario_mode ? adventure::fx_is_leader() : is_host_role;
+}
+inline bool can_receive_legacy_mirror_fx(uint8_t from, bool is_guest_role, uint8_t space, bool scenario_sender_ok)
+{
+    if (from != 0 || !is_guest_role)
+        return false;
+    return space != S_ADV || (can_apply(S_ADV) && scenario_sender_ok);
+}
+inline bool can_receive_scenario_relay(uint8_t space, bool connected_ok, bool scenario_sender_ok)
+{
+    return space == S_ADV && connected_ok && can_apply(S_ADV) && scenario_sender_ok;
+}
+
 } // namespace mirror_fx
 
 #ifndef MIRROR_FX_RULES_ONLY
@@ -49,6 +66,7 @@ enum Kind : uint8_t {
     K_SPRINT = 2, // {u8 space, u16 id, u8 on}: SporeCoop::Creature_SetSprint (its Update makes the sprint effect E55DC391)
 };
 
+static bool connected() { return C.sess && C.sess->connected(); }
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host && C.sess->connected(); }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client && C.sess->connected(); }
 static bool stage_ok()
@@ -132,7 +150,7 @@ COOP_FIX("mirror.fx_stops", "BUG-1516", g_stops_fix, "tribe / creature: the end 
 static uint32_t g_ends_unlimited; // ends sent past the empty limit
 
 // end: a stop / an off edge (BUG-1516); token_paid: caller already took a token before mutating g_keys (BUG-1761)
-static void send(Kind k, const net::Writer& w, bool reliable, bool end = false, bool token_paid = false)
+static void send(Kind k, uint8_t space, const net::Writer& w, bool reliable, bool end = false, bool token_paid = false)
 {
     if (!token_paid && !take_token()) {
         if (!end || !g_stops_fix) {
@@ -141,13 +159,20 @@ static void send(Kind k, const net::Writer& w, bool reliable, bool end = false, 
         }
         g_ends_unlimited++;
     }
-    for (auto& p : C.sess->players())
-        if (p.id != 0) {
-            if (reliable)
-                C.sess->send_reliable_to(p.id, net::MSG_MIRROR_FX, w);
-            else
-                C.sess->send_unreliable_to(p.id, net::MSG_MIRROR_FX, w);
-        }
+    if (space == S_ADV) {
+        if (!adventure::fx_broadcast(w.data, reliable))
+            return;
+    } else {
+        if (!is_host())
+            return;
+        for (auto& p : C.sess->players())
+            if (p.id != 0) {
+                if (reliable)
+                    C.sess->send_reliable_to(p.id, net::MSG_MIRROR_FX, w);
+                else
+                    C.sess->send_unreliable_to(p.id, net::MSG_MIRROR_FX, w);
+            }
+    }
     g_sent[k]++;
 }
 
@@ -172,15 +197,91 @@ static constexpr size_t kLiveAttachedMax = 64;
 static constexpr double kLiveAttachedSec = 8.0;
 static LiveAttached g_live_attached[kLiveAttachedMax];
 static size_t g_live_attached_n = 0;
+// BUG-2178: active keyed S_ADV effects received while following so a promoted Run Leader can relay
+// their matching STOP once under its own local creature serial without duplicates or cross-run leakage.
+struct AdvRxKey {
+    uint16_t local_id = 0;
+    uint32_t key = 0;
+    uint8_t pool = 0;
+};
+static AdvRxKey g_adv_rx_keys[kKeys];
+static size_t g_adv_rx_keys_n = 0;
+static uint32_t g_adv_run_id = 0;
+static wire::Key3 g_adv_mission{};
+static bool g_adv_was_leader = false;
 static bool g_keys_fix = true;
 COOP_FIX("mirror.fx_keys", "BUG-1049", g_keys_fix, "tribe / creature: the host's keyed effect table ends with the session and the world, and a full table stops its oldest effect on the guest instead of losing it");
 LIFECYCLE_STATE("mirror_fx.keys", lifecycle::kSession | lifecycle::kWorld, &g_keys_fix,
                 [] {
                     g_keys_n = 0;
                     g_live_attached_n = 0;
+                    g_adv_rx_keys_n = 0;
+                    g_adv_run_id = 0;
+                    g_adv_mission = {};
+                    g_adv_was_leader = false;
                     g_rx_stops.clear();
                 },
-                []() -> size_t { return g_keys_n + g_live_attached_n + g_rx_stops.size(); });
+                []() -> size_t { return g_keys_n + g_live_attached_n + g_adv_rx_keys_n + g_rx_stops.size(); });
+static void adv_rx_key_add(uint16_t local_id, uint32_t key, uint8_t pool)
+{
+    if (!local_id || !key)
+        return;
+    for (size_t i = 0; i < g_adv_rx_keys_n; i++) {
+        if (g_adv_rx_keys[i].local_id == local_id && g_adv_rx_keys[i].key == key && g_adv_rx_keys[i].pool == pool)
+            return;
+    }
+    if (g_adv_rx_keys_n >= kKeys) {
+        memmove(g_adv_rx_keys, g_adv_rx_keys + 1, (g_adv_rx_keys_n - 1) * sizeof g_adv_rx_keys[0]);
+        g_adv_rx_keys_n--;
+    }
+    g_adv_rx_keys[g_adv_rx_keys_n++] = {local_id, key, pool};
+}
+static void adv_rx_key_erase(uint16_t local_id, uint32_t key, uint8_t pool)
+{
+    size_t w = 0;
+    for (size_t i = 0; i < g_adv_rx_keys_n; i++) {
+        if (g_adv_rx_keys[i].local_id == local_id && g_adv_rx_keys[i].key == key && g_adv_rx_keys[i].pool == pool)
+            continue;
+        g_adv_rx_keys[w++] = g_adv_rx_keys[i];
+    }
+    g_adv_rx_keys_n = w;
+}
+static bool key_put(uint8_t s, uint16_t id, uint32_t key, uint8_t pool, KeyOn* out);
+static void sync_adv_run()
+{
+    const uint32_t run = adventure::fx_run_id();
+    const wire::Key3 mission = adventure::fx_mission();
+    const bool leader = adventure::fx_is_leader();
+    if (run == g_adv_run_id && mission == g_adv_mission && leader == g_adv_was_leader)
+        return;
+    const bool same_mission_promotion = leader && !g_adv_was_leader && run != 0 &&
+                                        !adventure::PeerElection::is_empty_key(mission) &&
+                                        mission == g_adv_mission && g_adv_run_id != 0;
+    size_t wk = 0;
+    for (size_t i = 0; i < g_keys_n; i++) {
+        if (g_keys[i].space == S_ADV)
+            continue;
+        g_keys[wk++] = g_keys[i];
+    }
+    g_keys_n = wk;
+    size_t wl = 0;
+    for (size_t i = 0; i < g_live_attached_n; i++) {
+        if (g_live_attached[i].space == S_ADV)
+            continue;
+        g_live_attached[wl++] = g_live_attached[i];
+    }
+    g_live_attached_n = wl;
+    if (same_mission_promotion) {
+        for (size_t i = 0; i < g_adv_rx_keys_n && g_keys_n < kKeys; i++) {
+            KeyOn ignored{};
+            key_put(S_ADV, g_adv_rx_keys[i].local_id, g_adv_rx_keys[i].key, g_adv_rx_keys[i].pool, &ignored);
+        }
+    }
+    g_adv_rx_keys_n = 0;
+    g_adv_run_id = run;
+    g_adv_mission = mission;
+    g_adv_was_leader = leader;
+}
 static void live_attached_add(uint8_t s, uint16_t id, uint32_t key, double now)
 {
     if (!key)
@@ -211,15 +312,19 @@ static void live_attached_erase(uint8_t s, uint16_t id, uint32_t key)
 }
 void tick_live(double now)
 {
+    if (game::mode_id() == modes::kScenario)
+        sync_adv_run();
     if (!g_live_attached_n)
         return;
-    if (!is_guest() || !stage_ok()) {
+    if (!connected() || !stage_ok()) {
         g_live_attached_n = 0;
         return;
     }
     size_t w = 0;
     for (size_t i = 0; i < g_live_attached_n; i++) {
         LiveAttached e = g_live_attached[i];
+        if (e.space != S_ADV && !is_guest())
+            continue;
         void* c = mirror(e.space, e.id, true);
         if (!c)
             continue;
@@ -282,12 +387,16 @@ static void send_effect(uint8_t s, uint16_t id, bool stop, uint8_t pool, uint32_
     w.u8(K_EFFECT); w.u8(s); w.u16(id); w.u8(stop ? 1 : 0); w.u8(pool); w.u32(eid); w.u32(key);
     if (!stop && pool == 3 && extra != 0)
         w.u32(extra); // BUG-1846: optional attached-effect stop key
-    send(K_EFFECT, w, pool != 3 || stop || extra != 0, stop, token_paid);
+    send(K_EFFECT, s, w, pool != 3 || stop || extra != 0, stop, token_paid);
 }
 
 void on_creature_effect(void* c, const game::EffectEvent& ev)
 {
-    if (!g_fix || !is_host() || !stage_ok() || game::is_puppet(c))
+    const uint32_t mode = game::mode_id();
+    const bool scenario_mode = (mode == modes::kScenario);
+    if (scenario_mode)
+        sync_adv_run();
+    if (!g_fix || !can_send_in_mode(scenario_mode, is_host()) || !stage_ok() || game::is_puppet(c))
         return;
     uint8_t s;
     uint16_t id;
@@ -331,10 +440,14 @@ static uint8_t byte_at(void* c, uint32_t off) { return skg::readable((uint8_t*)c
 
 static void SK_THISCALL h_Voice(void* c, bool enter, bool force)
 {
-    if (g_playing || !g_fix || !is_host() || !c) {
+    const uint32_t mode = game::mode_id();
+    const bool scenario_mode = (mode == modes::kScenario);
+    if (g_playing || !g_fix || !can_send_in_mode(scenario_mode, is_host()) || !c) {
         o_Voice(c, enter, force);
         return;
     }
+    if (scenario_mode)
+        sync_adv_run();
     uint8_t before = byte_at(c, 0xBB1);
     o_Voice(c, enter, force);
     uint8_t after = byte_at(c, 0xBB1);
@@ -343,15 +456,19 @@ static void SK_THISCALL h_Voice(void* c, bool enter, bool force)
     if (before != after && stage_ok() && !game::is_puppet(c) && ident(c, s, id)) {
         net::Writer w;
         w.u8(K_VOICE); w.u8(s); w.u16(id); w.u8(after ? 1 : 0);
-        send(K_VOICE, w, true, !after);
+        send(K_VOICE, s, w, true, !after);
     }
 }
 static void SK_THISCALL h_Sprint(void* c, bool on)
 {
-    if (g_playing || !g_fix || !is_host() || !c) {
+    const uint32_t mode = game::mode_id();
+    const bool scenario_mode = (mode == modes::kScenario);
+    if (g_playing || !g_fix || !can_send_in_mode(scenario_mode, is_host()) || !c) {
         o_Sprint(c, on);
         return;
     }
+    if (scenario_mode)
+        sync_adv_run();
     uint8_t before = byte_at(c, 0xFA4) & 0x20;
     o_Sprint(c, on);
     uint8_t after = byte_at(c, 0xFA4) & 0x20;
@@ -360,20 +477,12 @@ static void SK_THISCALL h_Sprint(void* c, bool on)
     if (before != after && stage_ok() && !game::is_puppet(c) && ident(c, s, id)) {
         net::Writer w;
         w.u8(K_SPRINT); w.u8(s); w.u16(id); w.u8(after ? 1 : 0);
-        send(K_SPRINT, w, true, !after);
+        send(K_SPRINT, s, w, true, !after);
     }
 }
 
-void on_message(uint8_t type, uint8_t from, net::Reader& r)
+static void apply_payload(uint8_t k, uint8_t s, uint16_t id, net::Reader& r)
 {
-    if (type != net::MSG_MIRROR_FX || from != 0 || !is_guest())
-        return;
-    uint8_t k = r.u8(), s = r.u8();
-    uint16_t id = r.u16();
-    if (!r.ok() || k > K_SPRINT) {
-        g_bad++;
-        return;
-    }
     if (!can_apply(s))
         return;
     g_rx[k]++;
@@ -394,18 +503,25 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             g_nomirror++;
             return;
         }
+        const uint16_t local_adv_id = (s == S_ADV) ? (uint16_t)(game::object_serial(c) & 0xFFFFu) : 0u;
         bool ok;
         if (stop) {
             ok = (pool == 3) ? game::stop_creature_effect(c, key, false) : game::stop_effect(c, key);
             if (pool == 3)
                 live_attached_erase(s, id, key);
+            if (s == S_ADV)
+                adv_rx_key_erase(local_adv_id, key, pool == 3 ? 3u : 0u);
         } else if (pool == 3) { // bone index: checked against model's bone array; preserve attached stop key (BUG-1846)
             const uint32_t akey = extra ? extra : eid;
             ok = game::creature_bone_ok(c, (int32_t)key) && game::create_creature_effect(c, (int)key, eid, akey);
             if (ok && (extra != 0 || eid == 0xE1B24DDBu || eid == 0x4EC6CD85u))
                 live_attached_add(s, id, akey, H ? H->time_seconds() : 0.0);
+            if (ok && s == S_ADV && extra != 0)
+                adv_rx_key_add(local_adv_id, extra, 3u);
         } else {
             ok = game::start_effect(c, {eid, key, pool, false}) != nullptr;
+            if (ok && s == S_ADV && key != 0)
+                adv_rx_key_add(local_adv_id, key, 0u);
         }
         if (ok)
             g_played[k]++;
@@ -429,6 +545,37 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         o_Sprint(c, on != 0);
         g_played[k]++;
     }
+}
+
+static void on_scenario_message(uint8_t from, net::Reader& r)
+{
+    sync_adv_run();
+    uint8_t k = r.u8(), s = r.u8();
+    uint16_t id = r.u16();
+    if (!r.ok() || k > K_SPRINT || s != S_ADV) {
+        g_bad++;
+        return;
+    }
+    if (!can_receive_scenario_relay(s, connected(), adventure::fx_accept_from(from)))
+        return;
+    apply_payload(k, s, id, r);
+}
+
+void on_message(uint8_t type, uint8_t from, net::Reader& r)
+{
+    if (type != net::MSG_MIRROR_FX || from != 0 || !is_guest())
+        return;
+    uint8_t k = r.u8(), s = r.u8();
+    uint16_t id = r.u16();
+    if (!r.ok() || k > K_SPRINT) {
+        g_bad++;
+        return;
+    }
+    if (s == S_ADV)
+        sync_adv_run();
+    if (!can_receive_legacy_mirror_fx(from, is_guest(), s, s == S_ADV && adventure::fx_accept_from(from)))
+        return;
+    apply_payload(k, s, id, r);
 }
 
 std::string status()
@@ -500,6 +647,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     H = host;
     M = mod;
     C = ctx;
+    adventure::fx_set_recv(on_scenario_message);
     if (uintptr_t a = H->sym("SporeCoop::CreatureSetSneaking"))
         H->hook_create(M, (void*)a, (void*)h_Voice, (void**)&o_Voice);
     if (uintptr_t a = H->sym("SporeCoop::Creature_SetSprint"))

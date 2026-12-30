@@ -14,6 +14,12 @@
 #include "adventure_logic.h"
 #include "wire/adventure.h"
 
+#define MIRROR_FX_RULES_ONLY
+#include "mirror_fx.cpp"
+
+static bool g_test_fx_is_leader = false;
+bool adventure::fx_is_leader() { return g_test_fx_is_leader; }
+
 static int g_fail = 0;
 #define CHECK(c)                                                         \
     do {                                                                 \
@@ -3672,12 +3678,137 @@ static void test_bug2162_move_to_visited_handoff_and_compaction()
     }
 }
 
+static void test_bug2178_guest_leader_scenario_mirror_fx()
+{
+    printf("adventure: BUG-2178 elected guest Run Leader relays scenario NPC effects, sneak, and sprint\n");
+    using namespace adventure;
+    using namespace mirror_fx;
+    const wire::Key3 mission{{11, 22, 33}};
+
+    // 1. ext::ScenarioMirrorFx wire roundtrip, strict prefix rejection, and bounds validation.
+    {
+        net::Writer body_fx, body_voice, body_sprint;
+        body_fx.u8(0); body_fx.u8(S_ADV); body_fx.u16(42); body_fx.u8(0); body_fx.u8(1); body_fx.u32(11); body_fx.u32(22);
+        body_voice.u8(1); body_voice.u8(S_ADV); body_voice.u16(42); body_voice.u8(1);
+        body_sprint.u8(2); body_sprint.u8(S_ADV); body_sprint.u16(42); body_sprint.u8(1);
+
+        for (const auto& body : {body_fx.data, body_voice.data, body_sprint.data}) {
+            ext::ScenarioMirrorFx msg{{mission, 71u}, body};
+            check_roundtrip_and_prefixes(msg);
+        }
+
+        // Reject run_id == 0, body shorter than 5 B, and oversized body.
+        ext::ScenarioMirrorFx bad_run{{mission, 0u}, body_voice.data};
+        {
+            auto b = encode_msg(bad_run);
+            net::Reader r(b.data(), b.size());
+            ext::ScenarioMirrorFx out;
+            CHECK(!out.read(r));
+        }
+        ext::ScenarioMirrorFx bad_short{{mission, 71u}, {0, S_ADV, 1, 0}};
+        {
+            auto b = encode_msg(bad_short);
+            net::Reader r(b.data(), b.size());
+            ext::ScenarioMirrorFx out;
+            CHECK(!out.read(r));
+        }
+        {
+            net::Writer w;
+            wire::adventure::RunHeader{mission, 71u}.write(w);
+            w.u16(ext::ScenarioMirrorFx::kMaxBody + 1u);
+            for (size_t i = 0; i < ext::ScenarioMirrorFx::kMaxBody + 1u; ++i)
+                w.u8(0);
+            net::Reader r(w.data.data(), w.data.size());
+            ext::ScenarioMirrorFx out;
+            CHECK(!out.read(r));
+        }
+    }
+
+    // 2. Role predicates: Guest Run Leader sends S_ADV; Host/Guest followers apply S_ADV;
+    // ordinary Creature/Tribe (S_NPC, S_MEMBER) stay strictly Host-only on MSG_MIRROR_FX.
+    {
+        // Guest 1 is elected Run Leader in scenario (is_host = false, fx_is_leader = true):
+        g_test_fx_is_leader = true;
+        CHECK(can_send_in_mode(/*scenario=*/true, /*is_host=*/false));
+        CHECK(can_send(S_ADV));
+        CHECK(!can_apply(S_ADV)); // self-echo guard: leader never applies scenario mirror events
+        CHECK(!can_receive_scenario_relay(S_ADV, true, true));
+        // Guest cannot send ordinary Creature or Tribe mirror events!
+        CHECK(!can_send_in_mode(/*scenario=*/false, /*is_host=*/false));
+
+        // Host outside or in Creature/Tribe: Host owns S_NPC / S_MEMBER exclusively.
+        g_test_fx_is_leader = false;
+        CHECK(can_send_in_mode(/*scenario=*/false, /*is_host=*/true));
+        CHECK(can_receive_legacy_mirror_fx(0, /*is_guest=*/true, S_NPC, false));
+        CHECK(can_receive_legacy_mirror_fx(0, /*is_guest=*/true, S_MEMBER, false));
+        CHECK(!can_receive_legacy_mirror_fx(1, /*is_guest=*/true, S_NPC, false));  // guest cannot send MSG_MIRROR_FX
+        CHECK(!can_receive_legacy_mirror_fx(0, /*is_guest=*/false, S_NPC, false)); // host never receives MSG_MIRROR_FX
+
+        // Follower (either Guest 2 OR Host 0 after entering Guest 1's run) receives S_ADV via scenario relay!
+        CHECK(!can_send_in_mode(/*scenario=*/true, /*is_host=*/false));
+        CHECK(!can_send_in_mode(/*scenario=*/true, /*is_host=*/true));
+        CHECK(can_receive_scenario_relay(S_ADV, /*connected=*/true, /*sender_ok=*/true));
+        CHECK(!can_receive_scenario_relay(S_ADV, /*connected=*/true, /*sender_ok=*/false)); // non-leader/departed
+        CHECK(!can_receive_scenario_relay(S_NPC, /*connected=*/true, /*sender_ok=*/true));  // Creature blocked from GA relay
+        CHECK(!can_receive_scenario_relay(S_MEMBER, /*connected=*/true, /*sender_ok=*/true)); // Tribe blocked from GA relay
+
+        // Legacy 0.8.15 host-leader S_ADV over MSG_MIRROR_FX stays accepted only when host 0 is our active leader.
+        CHECK(can_receive_legacy_mirror_fx(0, true, S_ADV, true));
+        CHECK(!can_receive_legacy_mirror_fx(0, true, S_ADV, false));
+        CHECK(!can_receive_legacy_mirror_fx(1, true, S_ADV, true));
+    }
+
+    // 3. Mission-scoped relay topology: Host outside, Guests 1 & 2 inside -> Guest 1 leads ->
+    // relays to Guest 2 (no self-echo, not to outside Host) -> Host enters -> relays to Guest 2 AND Host ->
+    // Guest 1 leaves -> handoff to Host 0 (or Guest 2) blocks stale Guest 1 events.
+    {
+        PeerElection election;
+        RunVisitors host_visitors;
+        host_visitors.presence(election, 1, mission, {});
+        host_visitors.presence(election, 2, mission, {});
+        CHECK(election.leader_of(mission) == 1u);
+        CHECK(!election.has_member(mission, 0u));
+
+        auto relay_recipients = [&](uint8_t from) {
+            std::vector<uint8_t> dst;
+            wire::Key3 m;
+            if (!election.group_of(from, m) || election.leader_of(m) != from)
+                return dst;
+            for (uint8_t pid : election.members_of(m)) {
+                if (pid != from)
+                    dst.push_back(pid);
+            }
+            return dst;
+        };
+
+        // Host outside: Guest 1 relays ONLY to Guest 2 (no self-echo, no outside Host); non-leader Guest 2 blocked.
+        auto r1 = relay_recipients(1u);
+        CHECK(r1.size() == 1u && r1[0] == 2u);
+        CHECK(relay_recipients(2u).empty());
+        CHECK(relay_recipients(0u).empty());
+
+        // Host 0 enters Guest 1's run: Guest 1 remains incumbent leader; relay now reaches both Host 0 and Guest 2!
+        host_visitors.presence(election, 0, mission, {});
+        CHECK(election.leader_of(mission) == 1u);
+        auto r2 = relay_recipients(1u);
+        CHECK(r2.size() == 2u && r2[0] == 0u && r2[1] == 2u);
+
+        // Guest 1 departs: Host 0 (lowest remaining ID) takes over; departed Guest 1 can no longer relay!
+        host_visitors.presence(election, 1, {}, mission);
+        CHECK(election.leader_of(mission) == 0u);
+        CHECK(relay_recipients(1u).empty());
+        auto r3 = relay_recipients(0u);
+        CHECK(r3.size() == 1u && r3[0] == 2u);
+    }
+}
+
 int main()
 {
     test_bug2154_departed_captain_rescue_filter();
     test_bug2158_paused_collect_handoff();
     test_bug2159_collect_handoff_late_join_replay();
     test_bug2162_move_to_visited_handoff_and_compaction();
+    test_bug2178_guest_leader_scenario_mirror_fx();
     test_paused_bring_handoff();
     test_large_bring_departure();
     test_bring_local_delta_between_ticks();

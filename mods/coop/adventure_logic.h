@@ -2697,6 +2697,7 @@ enum ExtKind : uint8_t {
     K_TIME_SYNC = 19,     // leader -> followers (R): GA Pause (SetState 4/3) and Speed 1x/2x/3x (SetSpeed)
     K_VEHICLES = 20,      // leader -> followers (U, 10 Hz): GA vehicle (0x018C6DE8) positions, rotations, HP
     K_PARTY_LIVES = 21,   // any -> leader / leader -> followers (R): shared party lives pool & downed bitmask (BUG-1816)
+    K_MIRROR_FX = 22,     // leader -> followers (R/U): scenario NPC mirror effect, sneak, or sprint relay (BUG-2178)
 };
 
 constexpr uint16_t kMaxRelayPayload = 1080;
@@ -3113,12 +3114,50 @@ struct PartyLifeMsg {
     }
 };
 
+struct ScenarioMirrorFx {
+    static constexpr uint16_t kMinBody = 5u;
+    static constexpr uint16_t kMaxBody = 64u;
+
+    wire::adventure::RunHeader hdr;
+    std::vector<uint8_t> body;
+
+    void write(net::Writer& w) const
+    {
+        hdr.write(w);
+        uint16_t n = (uint16_t)std::min<size_t>(body.size(), kMaxBody);
+        w.u16(n);
+        if (n > 0)
+            w.raw(body.data(), n);
+    }
+    bool read(net::Reader& r)
+    {
+        body.clear();
+        if (!hdr.read(r))
+            return false;
+        uint16_t n = r.u16();
+        if (!r.ok() || hdr.run_id == 0 || n < kMinBody || n > kMaxBody || r.left() < n)
+            return false;
+        body.resize(n);
+        if (!r.raw(body.data(), n)) {
+            body.clear();
+            return false;
+        }
+        return true;
+    }
+};
+
 } // namespace ext
 
 // Cross-module mirror_fx bridge declarations (implemented in adventure.cpp, consumed by mirror_fx.cpp)
+using FxRecvFn = void (*)(uint8_t from, net::Reader& r);
 bool fx_ident(void* creature, uint16_t& out_id);
 void* fx_mirror(uint16_t id);
 bool fx_is_leader();
+void fx_set_recv(FxRecvFn fn);
+bool fx_broadcast(const std::vector<uint8_t>& body, bool reliable);
+bool fx_accept_from(uint8_t from);
+uint32_t fx_run_id();
+wire::Key3 fx_mission();
 
 } // namespace adventure
 
