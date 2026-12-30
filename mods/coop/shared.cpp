@@ -659,12 +659,34 @@ WORLD_STATE("shared.world", &g_reset_fix,
                 return n;
             });
 
+// BUG-2201: retire display-only notice batches, throttle timestamps, and unsent wire causes for a departing or
+// newly assigned player slot without touching the shared balance or ledger accounting.
+static void retire_slot_causes(uint8_t id)
+{
+    for (auto it = g_cause_sums.begin(); it != g_cause_sums.end();) {
+        if ((it->first >> 16) == id)
+            it = g_cause_sums.erase(it);
+        else
+            ++it;
+    }
+    for (auto& r : g_res)
+        r.causes.erase(id);
+}
+
 void on_player_leave(uint8_t id)
 {
+    retire_slot_causes(id);
     for (auto& r : g_res)
         r.acked.erase(id); // the id is given to the next newcomer, whose sequence starts at 1
 }
 LIFECYCLE_HOOK("shared.leave", lifecycle::kPlayerLeave, -50, [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
+LIFECYCLE_HOOK(
+    "shared.join_causes", lifecycle::kPlayerJoin, -50,
+    [](const lifecycle::Ctx& c) {
+        if (c.player != 0xFF)
+            retire_slot_causes(c.player);
+    },
+    false);
 
 void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
 {

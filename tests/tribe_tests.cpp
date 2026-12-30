@@ -2901,6 +2901,237 @@ static void test_bug2208_guest_batched_food_totals()
     }
 }
 
+static void shared_send_res_add(net::Session& s, uint8_t res_id, uint8_t from, double delta, uint32_t seq)
+{
+    net::Writer w;
+    wire::shared_res::ResAdd m;
+    m.id = res_id;
+    m.v = delta;
+    m.has_seq = true;
+    m.seq = seq;
+    m.write(w);
+    net::Reader rd(w.data.data(), w.size());
+    shared::on_message(s, net::MSG_RES_ADD, from, rd);
+}
+
+static void shared_send_res_total(net::Session& s, uint8_t res_id, double total,
+                                  const std::vector<std::pair<uint8_t, uint32_t>>& acks = {},
+                                  const std::vector<std::pair<uint8_t, double>>& causes = {})
+{
+    net::Writer w;
+    wire::shared_res::Res m;
+    m.id = res_id;
+    m.v = total;
+    m.has_acks = true;
+    m.acks = acks;
+    m.has_causes = !causes.empty();
+    m.causes = causes;
+    m.write(w);
+    net::Reader rd(w.data.data(), w.size());
+    shared::on_message(s, net::MSG_RES, 0, rd);
+}
+
+static void test_bug2201_shared_notice_slot_reuse()
+{
+    printf("BUG-2201: shared spending notices retire departing slot attribution and throttle before reuse\n");
+
+    // 1. Regression: A spends 25 (shown) + 40 (throttled) in slot 1, leaves, B reuses slot 1 and spends 60 ->
+    // B's genuine 60 notice appears immediately without A's 40 or A's throttle, and balance stays 875.
+    {
+        shared_test_reset(9, 100);
+        game::g_test_mode = modes::kCiv;
+        shared::g_mode = modes::kCiv;
+        shared::g_last_stage_mode = modes::kCiv;
+        shared_test::civ_wealth = 1000.f;
+
+        net::Session s;
+        s.who = net::Role::Host;
+        s.self_id = 0;
+        s.names[0] = "Host";
+        s.names[1] = "First";
+        std::vector<std::string> events;
+        shared::set_feed([&](const std::string& msg) { events.push_back(msg); });
+
+        shared::tick(s, modes::kCiv, 0.5, false);
+        shared_send_res_add(s, 2, 1, -25.0, 1);
+        shared::tick(s, modes::kCiv, 1.0, false);
+        CHECK(events.size() == 1 && events[0] == "First spent 25 money (shared)");
+        CHECK(std::fabs(shared_test::civ_wealth - 975.f) < 1e-3f);
+
+        shared_send_res_add(s, 2, 1, -40.0, 2);
+        shared::tick(s, modes::kCiv, 2.0, false);
+        CHECK(events.size() == 1); // throttled within 10 s
+        CHECK(std::fabs(shared_test::civ_wealth - 935.f) < 1e-3f);
+
+        // Player A leaves slot 1; replacement B joins slot 1 within 10 s.
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 10));
+        CHECK(shared::g_res[1].acked.empty());
+        s.names[1] = "Second";
+        shared::on_player_join(net::Role::Host);
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 11));
+
+        shared_send_res_add(s, 2, 1, -60.0, 1);
+        shared::tick(s, modes::kCiv, 3.0, false);
+        CHECK(std::fabs(shared_test::civ_wealth - 875.f) < 1e-3f);
+        // Throttle was retired too: B's genuine 60 notice appears right away at t=3, never 100.
+        CHECK(events.size() == 2);
+        if (events.size() >= 2)
+            CHECK(events[1] == "Second spent 60 money (shared)");
+        shared::tick(s, modes::kCiv, 12.0, false);
+        CHECK(events.size() == 2);
+        for (const auto& ev : events)
+            CHECK(ev.find("100") == std::string::npos);
+    }
+
+    // 2. Control: replacement B in a different slot (slot 2) still gets its genuine 60 notice and exact balance.
+    {
+        shared_test_reset(9, 100);
+        game::g_test_mode = modes::kCiv;
+        shared::g_mode = modes::kCiv;
+        shared::g_last_stage_mode = modes::kCiv;
+        shared_test::civ_wealth = 1000.f;
+
+        net::Session s;
+        s.who = net::Role::Host;
+        s.self_id = 0;
+        s.names[0] = "Host";
+        s.names[1] = "First";
+        std::vector<std::string> events;
+        shared::set_feed([&](const std::string& msg) { events.push_back(msg); });
+
+        shared::tick(s, modes::kCiv, 0.5, false);
+        shared_send_res_add(s, 2, 1, -25.0, 1);
+        shared::tick(s, modes::kCiv, 1.0, false);
+        shared_send_res_add(s, 2, 1, -40.0, 2);
+        shared::tick(s, modes::kCiv, 2.0, false);
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 10));
+        s.names[2] = "Second";
+        shared::on_player_join(net::Role::Host);
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerJoin, 2, 11));
+
+        shared_send_res_add(s, 2, 2, -60.0, 1);
+        shared::tick(s, modes::kCiv, 3.0, false);
+        shared::tick(s, modes::kCiv, 12.0, false);
+        CHECK(std::fabs(shared_test::civ_wealth - 875.f) < 1e-3f);
+        CHECK(events.size() == 2);
+        if (events.size() >= 2) {
+            CHECK(events[0] == "First spent 25 money (shared)");
+            CHECK(events[1] == "Second spent 60 money (shared)");
+        }
+    }
+
+    // 3a. Regression (Host wire r.causes): A spends 40 and leaves before Host broadcasts -> balance stays 960,
+    // no stale pid=1 cause goes on the wire, and host_own_cause stays 0 (no fake host spend).
+    {
+        shared_test_reset(9, 100);
+        game::g_test_mode = modes::kCiv;
+        shared::g_mode = modes::kCiv;
+        shared::g_last_stage_mode = modes::kCiv;
+        shared_test::civ_wealth = 1000.f;
+
+        net::Session s;
+        s.who = net::Role::Host;
+        s.self_id = 0;
+        s.names[0] = "Host";
+        s.names[1] = "First";
+        shared::tick(s, modes::kCiv, 0.5, false);
+        s.sent_res.clear();
+
+        shared_send_res_add(s, 2, 1, -40.0, 1);
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 10));
+        shared::tick(s, modes::kCiv, 1.0, false);
+        CHECK(s.sent_res.size() == 1);
+        if (!s.sent_res.empty()) {
+            CHECK(std::fabs(s.sent_res.back().msg.v - 960.0) < 1e-6);
+            CHECK(s.sent_res.back().msg.causes.empty());
+        }
+    }
+
+    // 3b. Regression (Guest observer + late wire cause during vacancy + ledger untouched):
+    // Guest C (slot 2) keeps its own pending/in-flight ledger intact across slot 1 leave/join, retires A's pending
+    // and late vacant-slot causes before B joins slot 1, and shows B's genuine 60 notice immediately.
+    {
+        shared_test_reset(9, 100);
+        game::g_test_mode = modes::kCiv;
+        shared::g_mode = modes::kCiv;
+        shared::g_last_stage_mode = modes::kCiv;
+        shared_test::civ_wealth = 1000.f;
+
+        net::Session s;
+        s.who = net::Role::Client;
+        s.self_id = 2;
+        s.names[0] = "Host";
+        s.names[1] = "First";
+        s.names[2] = "Observer";
+        std::vector<std::string> events;
+        shared::set_feed([&](const std::string& msg) { events.push_back(msg); });
+
+        shared_send_res_total(s, 2, 1000.0);
+        // Observer makes its own local spend of -50 (kept in ledger across slot 1 churn).
+        shared_test::civ_wealth = 950.f;
+        shared::tick(s, modes::kCiv, 0.8, false);
+        CHECK(s.sent_add.size() == 1 && std::fabs(s.sent_add[0].msg.v - (-50.0)) < 1e-6);
+        CHECK(shared::g_res[1].led.in_flight.size() == 1);
+
+        shared_send_res_total(s, 2, 975.0, {}, {{1, -25.0}});
+        shared::tick(s, modes::kCiv, 1.0, false);
+        CHECK(events.size() == 1 && events[0] == "First spent 25 money (shared)");
+
+        shared_send_res_total(s, 2, 935.0, {}, {{1, -40.0}});
+        shared::tick(s, modes::kCiv, 2.0, false);
+        CHECK(events.size() == 1);
+
+        // A leaves slot 1; a late host total still mentioning slot 1 arrives during vacancy; then B joins slot 1.
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 10));
+        shared_send_res_total(s, 2, 905.0, {}, {{1, -30.0}});
+        s.names[1] = "Second";
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 11));
+
+        // B spends 60 in slot 1.
+        shared_send_res_total(s, 2, 845.0, {}, {{1, -60.0}});
+        shared::tick(s, modes::kCiv, 3.0, false);
+        shared::tick(s, modes::kCiv, 12.0, false);
+        CHECK(events.size() == 2);
+        if (events.size() >= 2)
+            CHECK(events[1] == "Second spent 60 money (shared)");
+        // Observer's own in-flight -50 ledger entry and local display balance (845 - 50 = 795) stay intact!
+        CHECK(shared::g_res[1].led.in_flight.size() == 1);
+        CHECK(std::fabs(shared_test::civ_wealth - 795.f) < 1e-3f);
+    }
+
+    // 4. Control: direct slot reuse via kPlayerJoin (without kPlayerLeave) still retires stale attribution & throttle.
+    {
+        shared_test_reset(9, 100);
+        game::g_test_mode = modes::kCiv;
+        shared::g_mode = modes::kCiv;
+        shared::g_last_stage_mode = modes::kCiv;
+        shared_test::civ_wealth = 1000.f;
+
+        net::Session s;
+        s.who = net::Role::Host;
+        s.self_id = 0;
+        s.names[0] = "Host";
+        s.names[1] = "First";
+        std::vector<std::string> events;
+        shared::set_feed([&](const std::string& msg) { events.push_back(msg); });
+
+        shared::tick(s, modes::kCiv, 0.5, false);
+        shared_send_res_add(s, 2, 1, -25.0, 1);
+        shared::tick(s, modes::kCiv, 1.0, false);
+        shared_send_res_add(s, 2, 1, -40.0, 2);
+        shared::tick(s, modes::kCiv, 2.0, false);
+
+        s.names[1] = "Second";
+        CHECK(lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 20));
+        shared_send_res_add(s, 2, 1, -60.0, 3);
+        shared::tick(s, modes::kCiv, 3.0, false);
+        shared::tick(s, modes::kCiv, 12.0, false);
+        CHECK(events.size() == 2);
+        if (events.size() >= 2)
+            CHECK(events[1] == "Second spent 60 money (shared)");
+    }
+}
+
 int main(int argc, char** argv)
 {
     detached_epic_and_ufo_save();
@@ -2944,6 +3175,7 @@ int main(int argc, char** argv)
     pass4_tribe_github232_fixes();
     test_bug2209_host_food_editor_suspend();
     test_bug2208_guest_batched_food_totals();
+    test_bug2201_shared_notice_slot_reuse();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;
