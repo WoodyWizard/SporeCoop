@@ -63,7 +63,6 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
                 uint32_t vpol = skg::readable(target, 0x34) ? F<uint32_t>(target, 0x30) : 0xFFFFFFFFu;
                 uint32_t apol = spacelogic::remote_attack_pol(space_rivals_active(), player_pol(),
                                                               spaceallies::mirror_pol_of(origin), vpol);
-                g_wc_rx++;
                 callguard::Depth ra(spaceext::remote_action_depth());
                 callguard::Hold cg(g_applying_combat);
                 skg::vcall<int>(tc, 0x18 / 4, dmg, apol, type, dir.data(), att);
@@ -80,8 +79,7 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid) {
                 // GD-22 (BUG-1815): Queue off-planet WC_DESTROY_CITY so War city destructions apply on next visit.
-                if (g_pending_destroy_cities.size() < 64)
-                    g_pending_destroy_cities.push_back({spaceext::world_epoch(), pid, apol, origin, is_pl, pos});
+                queue_pending_destroy_city({spaceext::world_epoch(), pid, apol, origin, is_pl, pos});
                 break;
             }
             defer_world_op([origin, pid, pos, apol, is_pl]() {
@@ -97,7 +95,6 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
                         is_pl ? spacelogic::remote_attack_pol(space_rivals_active(), player_pol(),
                                                               spaceallies::mirror_pol_of(origin), cpol)
                               : apol;
-                    g_wc_rx++;
                     callguard::Depth ra(spaceext::remote_action_depth());
                     callguard::Hold cg(g_applying_combat);
                     thiscall<void>(a_DestroyCity, hl, city, eff_pol);
@@ -135,7 +132,6 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
                             city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
                     }
                     if (city && skg::readable(city, 0x34) && F<uint32_t>(city, 0x30) == mp) {
-                        g_wc_rx++;
                         callguard::Depth ra(spaceext::remote_action_depth());
                         callguard::Hold cg(g_applying_combat);
                         game::destroy_instance(city);
@@ -149,7 +145,6 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
                 void* target = game::find_object(noun, pos, 15.f);
                 if (!target || !skg::readable(target, 0x34) || F<uint32_t>(target, 0x30) != mp)
                     return;
-                g_wc_rx++;
                 callguard::Depth ra(spaceext::remote_action_depth());
                 callguard::Hold cg(g_applying_combat);
                 if (msg == spacelogic::kColonyOpRepairHall) {
@@ -201,7 +196,6 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
         uint8_t op = r.u8();
         if (!r.ok() || !g_tools_sync_fix || !in_space())
             break;
-        g_tfx_rx++;
         if (op == TFX_UFO_FLAG) {
             uint32_t place = r.u32();
             uint8_t bit = r.u8(), on = r.u8();
@@ -209,8 +203,7 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
                 break;
             // BUG-1785 / BUG-2136: track partner's active UFO flag bitmask and route application through
             // one unified pending/confirmed outside-frame path validated against player and live ship identity.
-            if (g_partner_ufo_flags.on_flag_update(origin, bit, on != 0) && (!C.my_place || C.my_place() == place))
-                sync_partner_ufo_flags_peer(origin);
+            on_partner_ufo_flag_msg(origin, bit, on != 0, place);
         } else if (op == TFX_SOOTHING_SONG) {
             uint32_t pid = r.u32();
             (void)pid;
@@ -236,10 +229,8 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
             if (cur_pid != pid)
                 break;
             // Pass 3 (SGA-26): Rate-limit incoming Mind Erase packets per sender.
-            double& last_me = g_mind_erase_rx_at.emplace(origin, -100.0).first->second;
-            if (now - last_me < 0.25)
+            if (!allow_mind_erase_rx(origin, now))
                 break;
-            last_me = now;
             defer_world_op([pid, is_global, pos]() {
                 if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
                     return;
@@ -424,10 +415,8 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
             if (!r.ok() || !net::finite3(&pos.x) || !C.my_place || C.my_place() != place || !coop_bonuses_allowed())
                 break;
             if (op == TFX_AOE_REPAIR) {
-                double& last_rx = g_aoe_repair_rx_at.emplace(origin, -100.0).first->second;
-                if (!spacelogic::aoe_repair_ready(last_rx, now))
+                if (!allow_aoe_repair_rx(origin, now))
                     break; // GD-46: 1.0s receiver throttle (~7% Max HP/s)
-                last_rx = now;
             }
             defer_world_op([op, place, pos]() {
                 if (!g_tools_sync_fix || !C.my_place || C.my_place() != place || !coop_bonuses_allowed())
@@ -447,10 +436,8 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
                                                mhp * spacelogic::kAoeRepairHealFrac);
                         } else if (op == TFX_RALLY_CALL && o_UFOSetFlag) {
                             o_UFOSetFlag(u, 3, 1);
-                            if (H) {
-                                g_rally_flag_until = H->time_seconds() + 30.0;
-                                g_rally_flag_epoch = spaceext::world_epoch();
-                            }
+                            if (H)
+                                note_rally_flag_active(H->time_seconds() + 30.0);
                         }
                     }
                 }

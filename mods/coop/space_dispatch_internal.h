@@ -553,26 +553,23 @@ constexpr uint8_t kAdvDbpfSubChunk = spaceadv::kSubChunk;
 extern bool g_events_eco_ui_fix;
 extern bool g_adv_mission_fix;
 extern bool g_mission_sync_fix;
-extern std::unordered_map<uint64_t, ActiveMapEvent> g_partner_events;
-extern std::string g_last_raid_text;
-extern uint32_t g_tut_sync_rx;
-extern uint8_t g_tut_host_mask;
-extern bool g_tut_host_valid;
-extern uint32_t g_partner_colonize_tut_epoch;
-extern std::unordered_map<uint32_t, double> g_partner_mission_cooldown;
-extern std::unordered_map<uint32_t, PartnerMissionClaim> g_partner_mission_claimed;
-extern spacelogic::EpochQueue<PendingMissionMsg> g_pending_missions;
-extern bool g_missions_flush_queued;
-extern spacelogic::AdvDbpfAsm g_adv_dbpf_asm;
-extern std::unordered_map<uint32_t, double> g_adv_dbpf_asked;
-extern std::vector<PendingAdvMission> g_pending_adv_missions;
-extern uint32_t g_adv_missions_rx;
-extern uint32_t g_mission_claims_rx;
 
 uint64_t map_event_key(uint8_t origin, uint8_t kind, uint32_t planet);
 uint8_t* mission_mgr();
-void schedule_tut_sync_apply();
-void flush_pending_missions_task(void*);
+void upsert_partner_event(uint64_t evk, const ActiveMapEvent& ev);
+void erase_partner_event(uint64_t evk);
+void erase_partner_mission_events(uint8_t origin, uint32_t source_planet);
+const std::string& set_last_raid_text(std::string text);
+void record_tut_sync(uint8_t tut_mask);
+void note_partner_colonize_tut();
+void on_partner_mission_completed(uint8_t origin, uint32_t source_planet, double cooldown_until);
+void enqueue_pending_mission(uint8_t origin, wire::space_core::Mission msg);
+bool ingest_adv_dbpf_chunk(uint32_t sid, uint32_t gid, uint32_t hash, uint32_t total, uint32_t off,
+                           const uint8_t* bytes, uint16_t len, double now, std::vector<uint8_t>& complete);
+void clear_adv_dbpf_asked(uint32_t sid);
+void enqueue_pending_adv_mission(uint8_t origin, const wire::space_core::AdvMission& msg, double now);
+void record_partner_mission_claim(uint8_t origin, uint32_t source_planet, uint32_t owner_pol, uint32_t mission_id,
+                                  bool claimed);
 void defer_world_op(std::function<void()> fn);
 void send_adventure_dbpf(uint8_t to_peer, uint32_t scenario_id, uint32_t group_id);
 
@@ -613,17 +610,13 @@ extern void* g_tool_listener;
 extern bool g_applying_world_tool;
 extern bool g_rename_sync_fix;
 extern bool g_applying_rename;
-extern uint32_t g_sw_rx;
-extern uint32_t g_po_rx;
-extern uint32_t g_rename_rx;
-extern uint32_t g_remote_genesis_pid;
-extern double g_remote_genesis_until;
-extern spacelogic::EpochSet g_pending_busters;
-extern std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
-extern std::unordered_map<uint32_t, PendingMonolith> g_pending_monoliths;
-extern std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames;
-extern uint32_t g_pending_planet_renames_epoch;
 extern PacedWorldReplay g_paced_world_replay;
+
+void set_remote_genesis(uint32_t pid, double until);
+void queue_pending_buster(uint32_t pid);
+void queue_pending_place_obj(const QueuedPlaceObj& q);
+void queue_pending_monolith(uint32_t pid, const PendingMonolith& pm);
+void queue_pending_planet_rename(uint32_t pid, const std::u16string& name);
 
 void* active_high_lod();
 void record_destroyed_planet(uint32_t pid);
@@ -675,26 +668,22 @@ extern bool g_world_combat_fix;
 extern bool g_tools_sync_fix;
 extern bool g_applying_combat;
 extern bool g_applying_tool_fx;
-extern uint32_t g_wc_rx;
-extern uint32_t g_tfx_rx;
 extern uintptr_t a_DestroyCity;
 extern uintptr_t a_CityRemoveBuilding, a_CityRemoveTurret, a_CityUpdate;
 extern uintptr_t a_NounMgrSpace, a_CityBubblesPush, a_RemoveArtifact, a_AddArtifact;
 extern UFOSetFlag_t o_UFOSetFlag;
 extern SoothingSong_t o_SoothingSong;
-extern std::vector<QueuedDestroyCity> g_pending_destroy_cities;
-extern PartnerUfoFlagSync g_partner_ufo_flags;
-extern std::unordered_map<uint8_t, double> g_aoe_repair_rx_at;
-extern std::unordered_map<uint8_t, double> g_mind_erase_rx_at;
-extern double g_rally_flag_until;
-extern uint32_t g_rally_flag_epoch;
+
+void queue_pending_destroy_city(const QueuedDestroyCity& dc);
+void on_partner_ufo_flag_msg(uint8_t origin, uint8_t bit, bool on, uint32_t place);
+bool allow_aoe_repair_rx(uint8_t origin, double now);
+bool allow_mind_erase_rx(uint8_t origin, double now);
+void note_rally_flag_active(double until);
 
 bool readable_vt(void* obj, size_t obj_bytes, size_t vt_bytes);
 void flush_active_planet_city_data(uint32_t pid);
 void clear_combatant_last_attacker(void* combat);
 void clear_city_combatant_attackers(void* city);
-void sync_partner_ufo_flags_peer(uint8_t peer_id);
-void sync_partner_ufo_flags();
 
 // ---------------- Stage E3 split dispatch entry points ----------------
 void handle_events_missions_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now);

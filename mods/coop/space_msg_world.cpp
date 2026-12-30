@@ -67,21 +67,18 @@ void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now)
         if (!r.ok() || !pid || !net::finite3(pos) || spacerivals::is_protected_homeworld_planet(pid) ||
             !rivals_world_packet_allowed(origin, pid))
             break;
-        g_sw_rx++;
         uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
         std::array<float, 3> p_copy{pos[0], pos[1], pos[2]};
         if (op == SW_GENESIS) {
             if (cur_pid == pid && a_StartGenesis) {
                 // Pass 2 (#302 #2): Keep remote Genesis suppression active across the entire wave duration
                 // (h_GenesisUpdate clears early once m158 == 0, with a 30 s upper bound).
-                g_remote_genesis_pid = pid;
-                g_remote_genesis_until = now + 30.0;
+                set_remote_genesis(pid, now + 30.0);
                 defer_world_op([pid, p_copy]() {
                     if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !a_StartGenesis)
                         return;
                     if (void* hl = active_high_lod()) {
-                        g_remote_genesis_pid = pid;
-                        g_remote_genesis_until = H->time_seconds() + 30.0;
+                        set_remote_genesis(pid, H->time_seconds() + 30.0);
                         callguard::Hold guard(g_applying_world_tool);
                         thiscall<void>(a_StartGenesis, hl, p_copy.data());
                     }
@@ -107,7 +104,7 @@ void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now)
             } else if (op == SW_BUSTER_FIN) {
                 // BUG-1731 / BUG-1785 (SPACE-02): defer real destroyed-planet state (SetDestroyed 0x100 +
                 // SetTechLevel(0) + star 0x40 + child moons) out of Present via g_pending_busters.
-                g_pending_busters.insert(spaceext::world_epoch(), pid, kPendingBustersMax);
+                queue_pending_buster(pid);
             }
         } else if (op == SW_MONOLITH) {
             std::array<uint32_t, 3> sp_copy{0u, 0u, 0u};
@@ -125,8 +122,7 @@ void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now)
             if (cur_pid == pid) {
                 defer_world_op([pid, pm]() { apply_monolith_on_planet(pid, pm); });
             } else {
-                if (g_pending_monoliths.count(pid) || g_pending_monoliths.size() < 64)
-                    g_pending_monoliths[pid] = pm;
+                queue_pending_monolith(pid, pm);
                 // P1-42 + Pass 2 (#278 #16): Persist species_key, mPlanetObjects (+0x134), AND
                 // cSPSimulatorSpaceGame::mPlanetsToUplift (+0xDC) off-planet so uplift persists across saves.
                 defer_world_op([pid, pm]() {
@@ -174,7 +170,6 @@ void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now)
         } else {
             break;
         }
-        g_po_rx++;
         uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
         if (cur_pid == q.planet) {
             defer_world_op([q]() {
@@ -198,7 +193,7 @@ void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now)
                         persist_planet_tool_object(rec, q.prop_id, q.pos, false);
                         return;
                     }
-                    spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
+                    queue_pending_place_obj(q);
                 });
                 break;
             }
@@ -212,11 +207,11 @@ void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now)
                             F<uint32_t>(rec, 0x2C) |= 0x800u;
                         return;
                     }
-                    spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
+                    queue_pending_place_obj(q);
                 });
                 break;
             }
-            spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
+            queue_pending_place_obj(q);
         }
         break;
     }
@@ -247,25 +242,17 @@ void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now)
             const char16_t* view[2] = {u16.data(), u16.data() + u16.size()};
             if (is_star && o_StarSetName) {
                 if (void* sr = star_record(sid)) {
-                    g_rename_rx++;
                     callguard::Depth ra(spaceext::remote_action_depth());
                     callguard::Hold rg(g_applying_rename);
                     o_StarSetName(sr, view);
                 }
             } else if (!is_star && o_PlanetSetName) {
                 if (void* pr = planet_record_checked(id)) {
-                    g_rename_rx++;
                     callguard::Depth ra(spaceext::remote_action_depth());
                     callguard::Hold rg(g_applying_rename);
                     o_PlanetSetName(pr, view);
                 } else {
-                    uint32_t ep = spaceext::world_epoch();
-                    if (g_pending_planet_renames_epoch != ep) {
-                        g_pending_planet_renames.clear();
-                        g_pending_planet_renames_epoch = ep;
-                    }
-                    if (g_pending_planet_renames.count(id) || g_pending_planet_renames.size() < kPendingPlanetRenamesMax)
-                        g_pending_planet_renames[id] = u16;
+                    queue_pending_planet_rename(id, u16);
                 }
             }
         });

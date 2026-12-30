@@ -92,11 +92,25 @@ bool g_events_eco_ui_fix = true;
 COOP_FIX("space.events_and_eco_ui", "BUG-2048", g_events_eco_ui_fix,
          "space: show partner raid/eco-disaster/mission map beacons, live planet defense HUD counters, and food-web stabilization banner");
 bool events_and_eco_ui_enabled() { return g_events_eco_ui_fix; }
-std::unordered_map<uint64_t, ActiveMapEvent> g_partner_events;
+static spacelogic::PartnerEventsTable<ActiveMapEvent> g_partner_events;
 static std::unordered_map<void*, uint32_t> g_local_eco_disasters; // local active eco-disaster mission -> place
 uint64_t map_event_key(uint8_t origin, uint8_t kind, uint32_t planet)
 {
     return ((uint64_t)origin << 40) | ((uint64_t)kind << 32) | (uint64_t)(planet & 0x3FFFFFFFu);
+}
+void upsert_partner_event(uint64_t evk, const ActiveMapEvent& ev)
+{
+    g_partner_events.upsert(evk, ev);
+}
+void erase_partner_event(uint64_t evk)
+{
+    g_partner_events.erase(evk);
+}
+void erase_partner_mission_events(uint8_t origin, uint32_t source_planet)
+{
+    g_partner_events.erase_if([origin, source_planet](uint64_t, const ActiveMapEvent& ev) {
+        return ev.info.origin == origin && ev.info.kind == 2u && ev.source_planet == source_planet;
+    });
 }
 static void clear_map_events_state()
 {
@@ -113,7 +127,7 @@ std::vector<MapEventInfo> active_map_events()
     if (!g_events_eco_ui_fix || !connected())
         return out;
     out.reserve(g_partner_events.size());
-    for (const auto& [k, ev] : g_partner_events)
+    for (const auto& [k, ev] : g_partner_events.entries)
         out.push_back(ev.info);
     return out;
 }
@@ -127,15 +141,15 @@ struct AdvMissionKey {
     }
 };
 static std::vector<AdvMissionKey> g_adv_missions_sent;
-std::vector<PendingAdvMission> g_pending_adv_missions;
+static std::vector<PendingAdvMission> g_pending_adv_missions;
 static std::unordered_set<void*> g_remote_adv_missions; // P1-41: tagged remotely-synced cSPMission* objects
-std::unordered_map<uint32_t, double> g_partner_mission_cooldown;
-std::unordered_map<uint32_t, PartnerMissionClaim> g_partner_mission_claimed;
+static std::unordered_map<uint32_t, double> g_partner_mission_cooldown;
+static std::unordered_map<uint32_t, PartnerMissionClaim> g_partner_mission_claimed;
 static uint32_t g_adv_missions_tx;
-uint32_t g_adv_missions_rx;
+static uint32_t g_adv_missions_rx;
 static uint32_t g_adv_missions_applied;
 static uint32_t g_mission_claims_tx;
-uint32_t g_mission_claims_rx;
+static uint32_t g_mission_claims_rx;
 static uint32_t g_missions_cleaned, g_missions_blocked;
 static void reset_mission_sync_state()
 {
@@ -145,6 +159,39 @@ static void reset_mission_sync_state()
     g_partner_mission_cooldown.clear();
     g_partner_mission_claimed.clear();
 }
+void on_partner_mission_completed(uint8_t origin, uint32_t source_planet, double cooldown_until)
+{
+    g_partner_mission_claimed.erase(source_planet);
+    erase_partner_mission_events(origin, source_planet);
+    if (g_partner_mission_cooldown.size() < 256 || g_partner_mission_cooldown.count(source_planet))
+        g_partner_mission_cooldown[source_planet] = cooldown_until;
+}
+void enqueue_pending_adv_mission(uint8_t origin, const wire::space_core::AdvMission& msg, double now)
+{
+    g_adv_missions_rx++;
+    for (const auto& q : g_pending_adv_missions) {
+        if (q.msg.mission_id == msg.mission_id && q.msg.target_planet == msg.target_planet &&
+            q.msg.scenario_id == msg.scenario_id)
+            return;
+    }
+    if (g_pending_adv_missions.size() < 32)
+        g_pending_adv_missions.push_back({origin, msg, spaceext::world_epoch(), now});
+}
+void record_partner_mission_claim(uint8_t origin, uint32_t source_planet, uint32_t owner_pol, uint32_t mission_id,
+                                  bool claimed)
+{
+    g_mission_claims_rx++;
+    if (claimed) {
+        if (g_partner_mission_claimed.size() < 256 || g_partner_mission_claimed.count(source_planet))
+            g_partner_mission_claimed[source_planet] = {origin, owner_pol, mission_id};
+    } else {
+        auto it = g_partner_mission_claimed.find(source_planet);
+        if (it != g_partner_mission_claimed.end() && it->second.origin == origin)
+            g_partner_mission_claimed.erase(it);
+        erase_partner_mission_events(origin, source_planet);
+    }
+}
+static PartnerUfoFlagSync g_partner_ufo_flags; // BUG-1785 / BUG-2136: unified pending/confirmed partner UFO flags
 // BUG-0422: a newcomer under a departed player's id: Jump-to went to the departed player's star, a down timer
 // of the departed player kept the newcomer out of rescues
 PLAYER_STATE("spacecoop",
@@ -157,8 +204,8 @@ PLAYER_STATE("spacecoop",
                      g_tut_last_peers &= ~(1ull << id);
                  for (auto it = g_partner_mission_claimed.begin(); it != g_partner_mission_claimed.end();)
                      it = it->second.origin == id ? g_partner_mission_claimed.erase(it) : std::next(it);
-                 for (auto it = g_partner_events.begin(); it != g_partner_events.end();)
-                     it = it->second.info.origin == id ? g_partner_events.erase(it) : std::next(it);
+                 g_partner_events.erase_if(
+                     [id](uint64_t, const ActiveMapEvent& ev) { return ev.info.origin == id; });
              },
              [](uint8_t id) -> size_t {
                  size_t n = g_partner_down.count(id) + g_last_star.count(id) + g_partner_ufo_flags.held(id) +
@@ -166,7 +213,7 @@ PLAYER_STATE("spacecoop",
                  for (const auto& [pl, cl] : g_partner_mission_claimed)
                      if (cl.origin == id)
                          n++;
-                 for (const auto& [k, ev] : g_partner_events)
+                 for (const auto& [k, ev] : g_partner_events.entries)
                      if (ev.info.origin == id)
                          n++;
                  return n;
@@ -177,7 +224,12 @@ float g_terra_acc[3];
 uint32_t g_terra_planet;
 double g_terra_last;
 static std::unordered_map<void*, double> g_raid_since; // raid mission -> start
-std::string g_last_raid_text;
+static std::string g_last_raid_text;
+const std::string& set_last_raid_text(std::string text)
+{
+    g_last_raid_text = std::move(text);
+    return g_last_raid_text;
+}
 
 bool connected() { return C.sess && C.sess->connected(); }
 
@@ -1298,9 +1350,24 @@ static std::string planet_name_utf8(void* rec, uint32_t pid)
 }
 
 static_assert(spaceadv::kMaxBytes == spacelogic::AdvDbpfAsm::kMaxBytes);
-spacelogic::AdvDbpfAsm g_adv_dbpf_asm;
+static spacelogic::AdvDbpfAsm g_adv_dbpf_asm;
 static spaceadv::TxQueue g_adv_dbpf_tx;
-std::unordered_map<uint32_t, double> g_adv_dbpf_asked;
+static std::unordered_map<uint32_t, double> g_adv_dbpf_asked;
+
+bool ingest_adv_dbpf_chunk(uint32_t sid, uint32_t gid, uint32_t hash, uint32_t total, uint32_t off,
+                           const uint8_t* bytes, uint16_t len, double now, std::vector<uint8_t>& complete)
+{
+    auto ask_it = g_adv_dbpf_asked.find(sid);
+    if (ask_it == g_adv_dbpf_asked.end() || now - ask_it->second > spacelogic::AdvDbpfAsm::kTtlSecs ||
+        !spaceadv::can_mount(sid))
+        return false;
+    bool assembled = g_adv_dbpf_asm.add_chunk(sid, gid, hash, total, off, bytes, len, now, complete);
+    if (!assembled && g_adv_dbpf_asm.entries.count(sid))
+        ask_it->second = now; // keep request alive while chunks make active progress
+    return assembled;
+}
+
+void clear_adv_dbpf_asked(uint32_t sid) { g_adv_dbpf_asked.erase(sid); }
 
 static void reset_adventure_transfers()
 {
@@ -2000,7 +2067,8 @@ COOP_FIX("space.colonize_mission", "BUG-1539", g_colonize_mission_fix,
 using ColonizeUpdate_t = int(SK_THISCALL*)(void*, float);
 static ColonizeUpdate_t o_ColonizeUpdate;
 static uintptr_t a_ColonizeFinish;
-uint32_t g_partner_colonize_tut_epoch; // BUG-1539: world_epoch in which an allied partner completed 0x398ACA5E
+static uint32_t g_partner_colonize_tut_epoch; // BUG-1539: world_epoch in which an allied partner completed 0x398ACA5E
+void note_partner_colonize_tut() { g_partner_colonize_tut_epoch = spaceext::world_epoch(); }
 static uint32_t g_colonize_missions_partner;  // tests: cMissionColonize objectives completed via a partner
 static uint32_t mission_target_pid(void* m)
 {
@@ -2145,12 +2213,12 @@ static bool g_starter_tools_fix = true;
 COOP_FIX("space.starter_tools_sync", "BUG-1570", g_starter_tools_fix,
          "space: sync Flight School starter tools (scan, laser, abduct, dropcargo, health/energy) and never strip starter tools on kept-hold restore");
 static uint32_t g_tut_sync_tx;
-uint32_t g_tut_sync_rx;
+static uint32_t g_tut_sync_rx;
 static uint32_t g_tut_flags_applied, g_tut_drive_granted, g_tut_starter_granted;
 static uint8_t g_tut_last_mask;
-uint8_t g_tut_host_mask;
+static uint8_t g_tut_host_mask;
 static uint32_t g_tut_last_epoch;
-bool g_tut_host_valid;
+static bool g_tut_host_valid;
 static double g_tut_last_poll, g_tut_guest_last_apply;
 
 uint8_t* mission_mgr()
@@ -2401,12 +2469,20 @@ static void tut_sync_apply_guest_task(void*)
     g_tut_sync_queued = false;
     tut_sync_apply_guest();
 }
-void schedule_tut_sync_apply()
+static void schedule_tut_sync_apply()
 {
     if (!g_tut_sync_queued && H) {
         g_tut_sync_queued = true;
         H->run_outside_frame(tut_sync_apply_guest_task, nullptr);
     }
+}
+
+void record_tut_sync(uint8_t tut_mask)
+{
+    g_tut_sync_rx++;
+    g_tut_host_mask = g_tut_host_valid ? (uint8_t)(g_tut_host_mask | tut_mask) : tut_mask;
+    g_tut_host_valid = true;
+    schedule_tut_sync_apply();
 }
 
 static void tut_sync_tick(double now)
@@ -2484,11 +2560,27 @@ static void tut_sync_tick(double now)
 static spacelogic::EpochSet g_destroyed_planets; // BUG-1785 (SPACE-02): Host ledger of Planet-Bustered planets for rejoin replay
 constexpr size_t kDestroyedPlanetsMax = 128;
 PacedWorldReplay g_paced_world_replay; // BUG-2199: key-paced terraforming & custom rename replay with send-time resolution
-std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames; // off-star planet renames awaiting generation
-uint32_t g_pending_planet_renames_epoch = 0;
-PartnerUfoFlagSync g_partner_ufo_flags; // BUG-1785 / BUG-2136: unified pending/confirmed partner UFO flags
-double g_rally_flag_until = 0.0; // BUG-1785 (SPACE-16): auto-expire Rally Call bit 3
-uint32_t g_rally_flag_epoch = 0;
+static std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames; // off-star planet renames awaiting generation
+static uint32_t g_pending_planet_renames_epoch = 0;
+static double g_rally_flag_until = 0.0; // BUG-1785 (SPACE-16): auto-expire Rally Call bit 3
+static uint32_t g_rally_flag_epoch = 0;
+
+void queue_pending_planet_rename(uint32_t pid, const std::u16string& name)
+{
+    uint32_t ep = spaceext::world_epoch();
+    if (g_pending_planet_renames_epoch != ep) {
+        g_pending_planet_renames.clear();
+        g_pending_planet_renames_epoch = ep;
+    }
+    if (g_pending_planet_renames.count(pid) || g_pending_planet_renames.size() < kPendingPlanetRenamesMax)
+        g_pending_planet_renames[pid] = name;
+}
+
+void note_rally_flag_active(double until)
+{
+    g_rally_flag_until = until;
+    g_rally_flag_epoch = spaceext::world_epoch();
+}
 
 static game::LiveRef resolve_partner_ufo_ref(uint8_t peer_id)
 {
@@ -2520,7 +2612,7 @@ static void post_partner_ufo_flags_flush(uint32_t token)
         g_partner_ufo_flags.cancel_pending();
 }
 
-void sync_partner_ufo_flags_peer(uint8_t peer_id)
+static void sync_partner_ufo_flags_peer(uint8_t peer_id)
 {
     if (!g_tools_sync_fix || !o_UFOSetFlag)
         return;
@@ -2528,11 +2620,17 @@ void sync_partner_ufo_flags_peer(uint8_t peer_id)
                                   post_partner_ufo_flags_flush);
 }
 
-void sync_partner_ufo_flags()
+static void sync_partner_ufo_flags()
 {
     if (!g_tools_sync_fix || !o_UFOSetFlag)
         return;
     g_partner_ufo_flags.sync_all(spaceext::world_epoch(), resolve_partner_ufo_ref, post_partner_ufo_flags_flush);
+}
+
+void on_partner_ufo_flag_msg(uint8_t origin, uint8_t bit, bool on, uint32_t place)
+{
+    if (g_partner_ufo_flags.on_flag_update(origin, bit, on) && (!C.my_place || C.my_place() == place))
+        sync_partner_ufo_flags_peer(origin);
 }
 
 void record_destroyed_planet(uint32_t pid)
@@ -2828,7 +2926,8 @@ static uintptr_t a_MsgMgr;
 static bool g_probing_tool_listener = false;
 CALL_GUARD("spacecoop.probing_tool_listener", g_probing_tool_listener);
 static uint32_t g_tool_listener_probed_epoch = 0;
-spacelogic::EpochSet g_pending_busters; // BUG-1731: off-planet SW_BUSTER_FIN for ungenerated planets / Editor visits
+static spacelogic::EpochSet g_pending_busters; // BUG-1731: off-planet SW_BUSTER_FIN for ungenerated planets / Editor visits
+void queue_pending_buster(uint32_t pid) { g_pending_busters.insert(spaceext::world_epoch(), pid, kPendingBustersMax); }
 
 void probe_tool_listener()
 {
@@ -2853,17 +2952,47 @@ static float g_sculpt_last[3];
 // BUG-1646 / BUG-1665 / BUG-1666: Superweapons (Genesis, Planet Buster, Monolith, Frenzy) and
 // Planetary Buildings / Terrain Props / Wildlife Sanctuary replication.
 // SuperweaponOp and PlaceObjOp declared in space_dispatch_internal.h.
-std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
-std::unordered_map<uint32_t, PendingMonolith> g_pending_monoliths;
+static std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
+static std::unordered_map<uint32_t, PendingMonolith> g_pending_monoliths;
 static spacelogic::AbductTracker g_abduct_tracker; // P1-39: track beamed targets until cSpaceGameBehaviorAbducted removes them
-std::vector<QueuedDestroyCity> g_pending_destroy_cities;
-std::unordered_map<uint8_t, double> g_aoe_repair_rx_at; // GD-46: receiver-side AOE Repair 1.0s throttle per sender
-std::unordered_map<uint8_t, double> g_mind_erase_rx_at; // Pass 3 (SGA-26): receiver-side Mind Erase throttle per sender
+static std::vector<QueuedDestroyCity> g_pending_destroy_cities;
+static std::unordered_map<uint8_t, double> g_aoe_repair_rx_at; // GD-46: receiver-side AOE Repair 1.0s throttle per sender
+static std::unordered_map<uint8_t, double> g_mind_erase_rx_at; // Pass 3 (SGA-26): receiver-side Mind Erase throttle per sender
 static spacelogic::EpochQueue<std::function<void()>> g_deferred_world_ops;
 static bool g_deferred_world_ops_queued = false;
 constexpr size_t kDeferredWorldOpsMax = 128;
 [[maybe_unused]] static uint32_t g_sw_tx, g_po_tx;
-uint32_t g_sw_rx, g_po_rx;
+
+void queue_pending_place_obj(const QueuedPlaceObj& q)
+{
+    spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
+}
+void queue_pending_monolith(uint32_t pid, const PendingMonolith& pm)
+{
+    if (g_pending_monoliths.count(pid) || g_pending_monoliths.size() < 64)
+        g_pending_monoliths[pid] = pm;
+}
+void queue_pending_destroy_city(const QueuedDestroyCity& dc)
+{
+    if (g_pending_destroy_cities.size() < 64)
+        g_pending_destroy_cities.push_back(dc);
+}
+bool allow_aoe_repair_rx(uint8_t origin, double now)
+{
+    double& last_rx = g_aoe_repair_rx_at.emplace(origin, -100.0).first->second;
+    if (!spacelogic::aoe_repair_ready(last_rx, now))
+        return false;
+    last_rx = now;
+    return true;
+}
+bool allow_mind_erase_rx(uint8_t origin, double now)
+{
+    double& last_me = g_mind_erase_rx_at.emplace(origin, -100.0).first->second;
+    if (now - last_me < 0.25)
+        return false;
+    last_me = now;
+    return true;
+}
 
 bool readable_vt(void* obj, size_t obj_bytes, size_t vt_bytes)
 {
@@ -2945,7 +3074,6 @@ uintptr_t a_DestroyCity;
 bool g_applying_combat = false;
 CALL_GUARD("spacecoop.applying_combat", g_applying_combat);
 [[maybe_unused]] static uint32_t g_wc_tx;
-uint32_t g_wc_rx;
 
 static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir,
                                          void* attacker)
@@ -3109,7 +3237,6 @@ CALL_GUARD("spacecoop.applying_tool_fx", g_applying_tool_fx);
 bool g_applying_rename = false;
 CALL_GUARD("spacecoop.applying_rename", g_applying_rename);
 [[maybe_unused]] static uint32_t g_tfx_tx, g_rename_tx;
-uint32_t g_tfx_rx, g_rename_rx;
 
 using StrategyHit_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int, int);
 using StrategyFire_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int);
@@ -3696,8 +3823,13 @@ static uint8_t SK_THISCALL h_GenesisHit(void* self, void* tool, const float* pos
 // Pass 2 (#302 #2): Keep remote Genesis wave suppression active on on-planet receivers through
 // the entire h_GenesisUpdate duration so they never broadcast random species, emit N*3 0x0526E535
 // diplomacy, or fight K_TERRA_REC.
-uint32_t g_remote_genesis_pid = 0;
-double g_remote_genesis_until = -100.0;
+static uint32_t g_remote_genesis_pid = 0;
+static double g_remote_genesis_until = -100.0;
+void set_remote_genesis(uint32_t pid, double until)
+{
+    g_remote_genesis_pid = pid;
+    g_remote_genesis_until = until;
+}
 
 bool is_remote_genesis_active()
 {
@@ -4120,7 +4252,6 @@ static void world_tools_tick()
                             return;
                         if (void* pr = planet_record_checked(rpid)) {
                             const char16_t* view[2] = {u16.data(), u16.data() + u16.size()};
-                            g_rename_rx++;
                             callguard::Depth ra(spaceext::remote_action_depth());
                             callguard::Hold rg(g_applying_rename);
                             o_PlanetSetName(pr, view);
@@ -4190,7 +4321,6 @@ static void world_tools_tick()
                         dc.is_pl ? spacelogic::remote_attack_pol(space_rivals_active(), player_pol(),
                                                                  spaceallies::mirror_pol_of(dc.origin), cpol)
                                  : dc.apol;
-                    g_wc_rx++;
                     callguard::Depth ra(spaceext::remote_action_depth());
                     callguard::Hold cg(g_applying_combat);
                     thiscall<void>(a_DestroyCity, hl, city, eff_pol);
@@ -4740,10 +4870,21 @@ int give_spice(int n, uint8_t to)
 // ---------------- messages ----------------
 static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n);
 
-spacelogic::EpochQueue<PendingMissionMsg> g_pending_missions;
-bool g_missions_flush_queued = false;
+static spacelogic::EpochQueue<PendingMissionMsg> g_pending_missions;
+static bool g_missions_flush_queued = false;
 
-void flush_pending_missions_task(void*)
+static void flush_pending_missions_task(void*);
+
+void enqueue_pending_mission(uint8_t origin, wire::space_core::Mission msg)
+{
+    g_pending_missions.push(spaceext::world_epoch(), {origin, std::move(msg)}, kPendingMissionsMax);
+    if (!g_missions_flush_queued && H) {
+        g_missions_flush_queued = true;
+        H->run_outside_frame(flush_pending_missions_task, nullptr);
+    }
+}
+
+static void flush_pending_missions_task(void*)
 {
     g_missions_flush_queued = false;
     auto items = g_pending_missions.take_if_epoch(spaceext::world_epoch());
@@ -5195,8 +5336,7 @@ void tick(double now)
     abduct_tick(now);       // P1-39: emit TFX_ABDUCT when beamed targets finish collection
     for (auto it = g_partner_down.begin(); it != g_partner_down.end();)
         it = now > it->second + 2 ? g_partner_down.erase(it) : std::next(it);
-    for (auto it = g_partner_events.begin(); it != g_partner_events.end();)
-        it = now - it->second.updated_at > 600.0 ? g_partner_events.erase(it) : std::next(it);
+    g_partner_events.expire(now);
     // a disabled partner here: a beacon on its ship
     if (C.beacon)
         for (auto& p : partners_here())
@@ -5244,7 +5384,7 @@ void draw_overlay()
                 }
             }
             if (active_kind < 0) {
-                for (const auto& [k, ev] : g_partner_events) {
+                for (const auto& [k, ev] : g_partner_events.entries) {
                     if ((ev.info.kind == 0u || ev.info.kind == 1u) && ev.info.planet == pid &&
                         spacerivals::can_jump_to_partner(ev.info.origin)) {
                         active_kind = (int)ev.info.kind;

@@ -7384,6 +7384,49 @@ int main()
             CHECK(kept.empty() && r.renames.empty() && r.peers.empty() && r.epoch == 0u);
         }
     }
+    // Space partner map-events single-owner table (63/64/65 cap, update-in-place, player/mission erase, expiry)
+    {
+        struct FakeEv {
+            uint8_t origin = 0;
+            uint8_t kind = 0;
+            uint32_t source_planet = 0;
+            double updated_at = 0.0;
+            uint16_t remaining = 0;
+        };
+        spacelogic::PartnerEventsTable<FakeEv> tbl;
+        for (uint64_t k = 1; k <= 63; k++)
+            CHECK(tbl.upsert(k, FakeEv{(uint8_t)(k % 3), (uint8_t)(k % 3), (uint32_t)k, 100.0, (uint16_t)k}));
+        CHECK(tbl.size() == 63u);
+        // 64th distinct key fits at exact cap.
+        CHECK(tbl.upsert(64, FakeEv{1, 2, 64, 200.0, 64}));
+        CHECK(tbl.size() == 64u);
+        // 65th distinct key is rejected while full.
+        CHECK(!tbl.upsert(65, FakeEv{2, 0, 65, 200.0, 65}));
+        CHECK(tbl.size() == 64u);
+        // Updating an existing key while at 64 succeeds in place.
+        CHECK(tbl.upsert(64, FakeEv{1, 2, 64, 250.0, 99}));
+        CHECK(tbl.size() == 64u && tbl.entries.at(64).remaining == 99u);
+        // Erasing one key frees a slot for key 65.
+        CHECK(tbl.erase(1) == 1u);
+        CHECK(tbl.upsert(65, FakeEv{2, 0, 65, 300.0, 65}));
+        CHECK(tbl.size() == 64u);
+        // Mission-specific erase removes only matching (origin, kind==2, source_planet).
+        CHECK(tbl.erase_if([](uint64_t, const FakeEv& ev) {
+            return ev.origin == 1 && ev.kind == 2 && ev.source_planet == 64u;
+        }) == 1u);
+        CHECK(!tbl.entries.count(64));
+        // Player leave erase removes all entries owned by origin 2.
+        size_t p2_removed = tbl.erase_if([](uint64_t, const FakeEv& ev) { return ev.origin == 2; });
+        CHECK(p2_removed > 0u);
+        for (const auto& [k, ev] : tbl.entries)
+            CHECK(ev.origin != 2);
+        // 600 s TTL expiry keeps entries with now - updated_at <= 600 and removes strictly older ones.
+        tbl.clear();
+        CHECK(tbl.upsert(1, FakeEv{1, 0, 10, 100.0, 1}));
+        CHECK(tbl.upsert(2, FakeEv{1, 0, 20, 100.5, 2}));
+        CHECK(tbl.expire(700.5, 600.0) == 1u); // key 1 delta=600.5 > 600 expired; key 2 delta=600.0 kept
+        CHECK(tbl.size() == 1u && tbl.entries.count(2) == 1u);
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

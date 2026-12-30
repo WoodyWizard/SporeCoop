@@ -11,6 +11,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace spacelogic {
@@ -3621,5 +3622,55 @@ inline bool resolve_paced_city_ref(const PacedCityReplayQueue::Ref& ref, bool sh
     out_owner = ref.owner;
     return true;
 }
+
+// Single-owner bounded partner map-event table (raid / eco-disaster / mission beacons).
+// Preserves exact 64-key cap semantics: updates to existing keys always succeed at capacity,
+// while a 65th distinct key is rejected until an existing entry is erased or expires.
+template <typename EventT>
+struct PartnerEventsTable {
+    static constexpr size_t kMaxEntries = 64;
+    static constexpr double kDefaultTtlSecs = 600.0;
+
+    std::unordered_map<uint64_t, EventT> entries;
+
+    bool upsert(uint64_t key, const EventT& val)
+    {
+        auto it = entries.find(key);
+        if (it != entries.end()) {
+            it->second = val;
+            return true;
+        }
+        if (entries.size() >= kMaxEntries)
+            return false;
+        entries.emplace(key, val);
+        return true;
+    }
+
+    size_t erase(uint64_t key) { return entries.erase(key); }
+
+    template <class Pred>
+    size_t erase_if(Pred&& pred)
+    {
+        size_t removed = 0;
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (pred(it->first, it->second)) {
+                it = entries.erase(it);
+                removed++;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    }
+
+    size_t expire(double now, double ttl_secs = kDefaultTtlSecs)
+    {
+        return erase_if([now, ttl_secs](uint64_t, const EventT& ev) { return now - ev.updated_at > ttl_secs; });
+    }
+
+    void clear() { entries.clear(); }
+    size_t size() const { return entries.size(); }
+    bool empty() const { return entries.empty(); }
+};
 
 } // namespace spacelogic
