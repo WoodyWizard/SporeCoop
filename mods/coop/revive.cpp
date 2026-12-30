@@ -73,7 +73,7 @@ static double g_prev_tick_at = -1.0;
 static double g_seen_rescue_at = -1000.0;
 static uint32_t g_revive_cd_world = 0;
 static bool g_was_host = false;
-static std::map<std::string, double> g_host_cd_until;
+static HostCooldowns g_host_cd_until;
 static float g_host_last_creature_dna = 0.f;
 static uint32_t g_host_last_dna_world = 0;
 static float g_deferred_pool_charge = 0.f;
@@ -418,8 +418,8 @@ void on_player_leave(uint8_t id)
         if (departed.active || departed.awaiting_retry(now)) {
             // GD-07 (BUG-1808): disconnecting while downed cannot escape death DNA fee or revive cooldown.
             const std::string& key = departed.guest.key; // BUG-1923: the slot no longer identifies its owner.
-            if (now > 0.0 && !key.empty())
-                g_host_cd_until[key] = std::max(g_host_cd_until[key], now + kCooldownS);
+            if (now > 0.0)
+                g_host_cd_until.extend(key, now + kCooldownS, now);
             if (is_host() && id != me() && on()) {
                 const int mode = C.dna_mode ? C.dna_mode() : 0;
                 const Price p = departure_price(departed.guest, modes::current_world(), mode, g_own_price_fix,
@@ -433,6 +433,8 @@ void on_player_leave(uint8_t id)
                 H->log(M, SK_INFO, "revive: player %u left while down: kept cooldown (GD-07)", id);
             }
             g_lines_next = 0;
+        } else if (now > 0.0) {
+            g_host_cd_until.prune(now);
         }
     }
 }
@@ -502,11 +504,8 @@ int local_cooldown_seconds()
         return 0;
     const double now = H->time_seconds();
     double eff_cd = g_revive_cd_until;
-    if (is_host()) {
-        auto it = g_host_cd_until.find(player_cd_key(me()));
-        if (it != g_host_cd_until.end() && it->second > eff_cd)
-            eff_cd = it->second;
-    }
+    if (is_host())
+        eff_cd = std::max(eff_cd, g_host_cd_until.deadline_of(player_cd_key(me())));
     double rem = cooldown_left(now, eff_cd, g_cooldown_fix);
     return rem > 0.0 ? (int)std::ceil(rem) : 0;
 }
@@ -697,11 +696,8 @@ bool down_now(void* avatar, float& damage)
     }
     in.host_reads = is_host() || host_reads();
     double eff_cd = g_revive_cd_until;
-    if (is_host()) {
-        auto it = g_host_cd_until.find(player_cd_key(me()));
-        if (it != g_host_cd_until.end() && it->second > eff_cd)
-            eff_cd = it->second;
-    }
+    if (is_host())
+        eff_cd = std::max(eff_cd, g_host_cd_until.deadline_of(player_cd_key(me())));
     in.on_cooldown = on_cooldown(now, eff_cd, g_cooldown_fix);
     if (catch_hit(in) != Catch::Down) {
         if (in.partner_here && !in.host_reads)
@@ -967,11 +963,8 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
             continue;
         }
         // GD-07 (BUG-1808): pause persistent per-player revive CD while player is downed.
-        if (dt > 0.0) {
-            auto it = g_host_cd_until.find(player_cd_key(v));
-            if (it != g_host_cd_until.end())
-                pause_cooldown_while_down(it->second, dt, now);
-        }
+        if (dt > 0.0)
+            g_host_cd_until.pause_while_down(player_cd_key(v), dt, now);
         if (v == my && !w.gave_up && (give_up::held(H, now) || now < g_test_give_up)) {
             w.gave_up = true;
             g_test_give_up = 0;
@@ -997,7 +990,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
             g_revives++;
             vd.result = R_REVIVED;
             if (g_cooldown_fix)
-                g_host_cd_until[player_cd_key(v)] = now + kCooldownS;
+                g_host_cd_until.set(player_cd_key(v), now + kCooldownS, now);
             note(who + i18n::tr(" was revived."), true);
         } else {
             (gave_up ? g_gave_up : g_expired)++;
@@ -1025,6 +1018,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         g_lines_next = now + 1;
         send_lines(now, any);
     }
+    g_host_cd_until.maybe_prune(now);
 }
 
 // ---- guest
@@ -1283,12 +1277,10 @@ void on_message(uint8_t from, net::Reader& r)
                 g_lines_next = 0;
             return;
         }
-        auto cdit = g_host_cd_until.find(pkey);
-        if (cdit != g_host_cd_until.end() && on_cooldown(now, cdit->second, g_cooldown_fix)) {
+        if (g_host_cd_until.consume_if_active(pkey, now, g_cooldown_fix)) {
             g_cd_skips++;
             w = {};
             w.id = id;
-            g_host_cd_until.erase(cdit);
             Verdict vd;
             vd.id = id;
             vd.result = R_EXPIRED;
@@ -1364,11 +1356,12 @@ std::string command(const std::vector<std::string>& a)
     }
     if (a.size() >= 3 && a[1] == "cd") { // tests (BUG-1632): set/clear revive cooldown remaining (seconds)
         double s = std::clamp(atof(a[2].c_str()), 0.0, 300.0);
-        g_revive_cd_until = s > 0 ? H->time_seconds() + s : 0;
+        const double now = H->time_seconds();
+        g_revive_cd_until = s > 0 ? now + s : 0;
         g_revive_cd_world = s > 0 ? modes::current_world() : 0;
         if (is_host()) {
             if (s > 0)
-                g_host_cd_until[player_cd_key(me())] = g_revive_cd_until;
+                g_host_cd_until.set(player_cd_key(me()), g_revive_cd_until, now);
             else
                 g_host_cd_until.clear();
         }

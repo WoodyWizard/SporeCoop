@@ -585,6 +585,78 @@ int main()
         for (int t : {-1, 0, 1, 2, 5, 6, 7, 8, 9, 13})
             CHECK(is_hp_damage_type(t));
     }
+    // BUG-2171: expired host revive cooldowns must be pruned on bounded host operations without shortening
+    // active return penalties or leaking cooldowns across distinct identities in a reused slot.
+    {
+        auto run_churn = [](int count, bool distinct, bool down) {
+            HostCooldowns cd;
+            double now = 10.0;
+            size_t peak = 0;
+            for (int i = 0; i < count; ++i) {
+                now += kCooldownS + 1.0;
+                char who[32];
+                snprintf(who, sizeof who, "s:%016x", distinct ? i : 1);
+                Watch w{1, down, now, -1.0, false, {who, 12, true}};
+                if (w.active || w.awaiting_retry(now))
+                    cd.extend(w.guest.key, now + kCooldownS, now);
+                else
+                    cd.prune(now);
+                if (cd.size() > peak)
+                    peak = cd.size();
+                if (down)
+                    CHECK(cd.active(who, now, true));
+            }
+            now += kCooldownS + 1.0;
+            cd.maybe_prune(now);
+            return std::pair<size_t, size_t>{cd.size(), peak};
+        };
+
+        // 1) Regression: 8 and 32 distinct downed departures spaced 91 s apart must not accumulate expired keys.
+        const auto [rem8, peak8] = run_churn(8, true, true);
+        const auto [rem32, peak32] = run_churn(32, true, true);
+        CHECK(peak8 <= 1 && rem8 == 0);
+        CHECK(peak32 <= 1 && rem32 == 0);
+
+        // 2) Adjacent controls: same identity retains <= 1 key; ordinary (non-downed) departures retain 0.
+        const auto [rem_same, peak_same] = run_churn(32, false, true);
+        const auto [rem_norm, peak_norm] = run_churn(32, true, false);
+        CHECK(peak_same == 1 && rem_same == 0);
+        CHECK(peak_norm == 0 && rem_norm == 0);
+
+        // 3) Active return penalties are never shortened by concurrent churn; exact deadline boundary check.
+        HostCooldowns cd;
+        cd.extend("s:guestA", 100.0 + kCooldownS, 100.0); // deadline = 190.0
+        cd.extend("s:guestB", 130.0 + kCooldownS, 130.0); // deadline = 220.0
+        CHECK(cd.size() == 2);
+        // Extending with an earlier deadline must never shorten an active penalty.
+        cd.extend("s:guestA", 150.0, 140.0);
+        CHECK(std::abs(cd.deadline_of("s:guestA") - 190.0) < 1e-6);
+
+        // Different key in the same slot inherits nothing while guestA's penalty remains live.
+        CHECK(!cd.consume_if_active("s:newcomer", 189.999, true));
+        CHECK(cd.active("s:guestA", 189.999, true));
+        CHECK(cd.active("s:guestB", 189.999, true));
+        CHECK(cd.size() == 2);
+
+        // Rejoin JUST BEFORE deadline (189.999 < 190.0): penalty still applies and consumes only guestA.
+        CHECK(cd.consume_if_active("s:guestA", 189.999, true));
+        CHECK(!cd.active("s:guestA", 189.999, true));
+        CHECK(cd.active("s:guestB", 189.999, true));
+        CHECK(cd.size() == 1);
+
+        // Re-record guestA at t=190 (deadline 280), then let guestB expire at t=220 while guestA stays live.
+        cd.extend("s:guestA", 190.0 + kCooldownS, 190.0); // deadline = 280.0
+        CHECK(cd.size() == 2);
+        // Rejoin at exact deadline (220.0 == 220.0) for guestB: no penalty, and guestB is pruned while guestA stays.
+        CHECK(!cd.consume_if_active("s:guestB", 220.0, true));
+        CHECK(cd.size() == 1);
+        CHECK(cd.active("s:guestA", 220.0, true));
+        CHECK(std::abs(cd.deadline_of("s:guestA") - 280.0) < 1e-6);
+
+        // World reset / host session end clears all active and expired entries.
+        cd.clear();
+        CHECK(cd.empty() && cd.size() == 0);
+    }
     printf("revive_tests: %s\n", g_fail ? "FAIL" : "ok");
     return g_fail ? 1 : 0;
 }

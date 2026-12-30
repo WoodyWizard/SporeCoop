@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -89,6 +90,94 @@ inline void pause_cooldown_while_down(double& cd_until, double dt, double now)
     if (std::isfinite(dt) && dt > 0.0 && std::isfinite(cd_until) && std::isfinite(now) && cd_until > now)
         cd_until += dt;
 }
+// BUG-2171: host-authoritative revive cooldown deadlines keyed by stable player key.
+struct HostCooldowns {
+    std::map<std::string, double> deadlines;
+    double last_prune_at = -1.0;
+
+    void clear()
+    {
+        deadlines.clear();
+        last_prune_at = -1.0;
+    }
+
+    size_t size() const { return deadlines.size(); }
+    bool empty() const { return deadlines.empty(); }
+
+    size_t count_active(double now, bool fix = true) const
+    {
+        size_t n = 0;
+        for (const auto& [_, until] : deadlines)
+            if (on_cooldown(now, until, fix))
+                ++n;
+        return n;
+    }
+
+    size_t prune(double now)
+    {
+        if (!std::isfinite(now) || now <= 0.0)
+            return 0;
+        last_prune_at = now;
+        return std::erase_if(deadlines, [now](const auto& kv) {
+            return !on_cooldown(now, kv.second, true);
+        });
+    }
+
+    size_t maybe_prune(double now, double cadence_s = kCooldownS)
+    {
+        if (deadlines.empty() || !std::isfinite(now) || now <= 0.0)
+            return 0;
+        if (last_prune_at >= 0.0 && now >= last_prune_at && now - last_prune_at < cadence_s)
+            return 0;
+        return prune(now);
+    }
+
+    void extend(const std::string& key, double until, double now)
+    {
+        prune(now);
+        if (!key.empty() && on_cooldown(now, until, true)) {
+            double& dst = deadlines[key];
+            dst = std::max(dst, until);
+        }
+    }
+
+    void set(const std::string& key, double until, double now)
+    {
+        prune(now);
+        if (!key.empty() && on_cooldown(now, until, true))
+            deadlines[key] = until;
+    }
+
+    double deadline_of(const std::string& key) const
+    {
+        auto it = deadlines.find(key);
+        return it == deadlines.end() ? 0.0 : it->second;
+    }
+
+    bool active(const std::string& key, double now, bool fix) const
+    {
+        return on_cooldown(now, deadline_of(key), fix);
+    }
+
+    bool consume_if_active(const std::string& key, double now, bool fix)
+    {
+        prune(now);
+        auto it = deadlines.find(key);
+        if (it == deadlines.end() || !on_cooldown(now, it->second, fix))
+            return false;
+        deadlines.erase(it);
+        return true;
+    }
+
+    void pause_while_down(const std::string& key, double dt, double now)
+    {
+        auto it = deadlines.find(key);
+        if (it != deadlines.end())
+            pause_cooldown_while_down(it->second, dt, now);
+    }
+
+    void erase(const std::string& key) { deadlines.erase(key); }
+};
 inline void pause_last_time_while_down(double& last_at, double cooldown_s, double dt, double now)
 {
     if (std::isfinite(dt) && dt > 0.0 && std::isfinite(last_at) && std::isfinite(now) && now - last_at < cooldown_s)
