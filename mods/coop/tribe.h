@@ -145,5 +145,7 @@ uint32_t spoofed_player_pol_id();
 // Pass 2 (#278 P1 #4/#6): Shared with player_rules's single hook on SporeCoop::Ability_Use (EP1 0x00D1E930).
 // Records Host Fireworks & consequence ability casts on the player tribe before Ability_Use runs.
 void on_ability_use(void* c, int ab_idx);
+// BUG-2242: True while fell_hut_by() is issuing a synthetic lethal TakeDamage on a conquered village's hut.
+bool is_felling_hut();
 
 } // namespace tribe

@@ -17,6 +17,7 @@
 #include "i18n.h"
 #include "lifecycle.h"
 #include "net/shared_ledger.h"
+#include "party_difficulty_logic.h"
 #include "stage_epoch.h"
 #include "tribe_logic.h"
 #include "tribe_rivals_logic.h"
@@ -3775,6 +3776,28 @@ static void test_bug2166_together_birth_payment_correlation()
     }
 }
 
+static void test_bug2242_synthetic_hut_fell_bypasses_party_difficulty()
+{
+    // Repro: at 2p auto party_difficulty (135%), fell_hut_by's hp + 10.f (410.0) scaled by party::scale
+    // leaves a 400 HP NPC hut alive at 400 - 410 / 1.35 = 96.3 HP (241/1000, state 1).
+    const float hut_hp = 400.0f;
+    const float raw_fell = hut_hp + 10.0f;
+    const float scaled_135 = party::scale(raw_fell, party::Side::Npc, party::Side::Player, 135);
+    CHECK(scaled_135 < hut_hp);
+    CHECK(std::fabs((hut_hp - scaled_135) / hut_hp * 1000.0f - 240.74f) < 1.0f);
+
+    // Normal player hits still scale (should_bypass == false).
+    CHECK(!tribe_logic::should_bypass_hut_damage_scaling(false));
+    // Synthetic fell_hut_by bypasses scaling across 135%, 200%, 300% so the hut always falls.
+    CHECK(tribe_logic::should_bypass_hut_damage_scaling(true));
+    for (int pct : {100, 135, 200, 300}) {
+        float applied = tribe_logic::should_bypass_hut_damage_scaling(true)
+                            ? raw_fell
+                            : party::scale(raw_fell, party::Side::Npc, party::Side::Player, pct);
+        CHECK(applied > hut_hp);
+    }
+}
+
 int main(int argc, char** argv)
 {
     detached_epic_and_ufo_save();
@@ -3821,6 +3844,7 @@ int main(int argc, char** argv)
     test_bug2201_shared_notice_slot_reuse();
     test_bug2160_together_baby_slot_reuse();
     test_bug2166_together_birth_payment_correlation();
+    test_bug2242_synthetic_hut_fell_bypasses_party_difficulty();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

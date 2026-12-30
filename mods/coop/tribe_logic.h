@@ -3403,4 +3403,12 @@ struct TogetherFoodTracker {
     }
 };
 
+// BUG-2242: Synthetic hut destruction from tribe::fell_hut_by (BUG-0777 guest sync and BUG-0879 host
+// away-conquest replay) must bypass combat damage scaling (all.party_difficulty in Tribe Together and
+// protected-NPC reduction in Tribe Rivals) so a conquered village's hut always falls cleanly to state 2.
+inline bool should_bypass_hut_damage_scaling(bool felling_hut)
+{
+    return felling_hut;
+}
+
 } // namespace tribe_logic

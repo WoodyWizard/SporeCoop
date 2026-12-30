@@ -5195,6 +5195,10 @@ int fell_hut(void* hut)
         return 0;
     return fell_hut_by(hut, -1);
 }
+static int g_felling_hut_depth = 0;
+CALL_GUARD_DEPTH("tribe.felling_hut", g_felling_hut_depth);
+bool is_felling_hut() { return g_felling_hut_depth > 0; }
+
 static int fell_hut_by(void* hut, int owner) // owner >= 0: the attacker a member of that player if there is one
 {
     if (!hut || game::mode_id() != modes::kTribe || !skg::readable(hut, 0x160))
@@ -5219,7 +5223,12 @@ static int fell_hut_by(void* hut, int owner) // owner >= 0: the attacker a membe
             }
     static const float zero[3] = {0, 0, 0}; // the hit direction must not be null
     float hp = F<float>(hut, 0x120 + 0x38);
-    vcall<int>((uint8_t*)hut + 0x120, 0x18 / 4, hp + 10.f, 0xFFFFFFFFu, 0, zero, att ? (uint8_t*)att + 0x5A8 : nullptr);
+    {
+        // BUG-2242: Bypass party-difficulty / protected-NPC hut scaling during synthetic conquest fell.
+        callguard::Depth fell_guard(g_felling_hut_depth);
+        vcall<int>((uint8_t*)hut + 0x120, 0x18 / 4, hp + 10.f, 0xFFFFFFFFu, 0, zero,
+                   att ? (uint8_t*)att + 0x5A8 : nullptr);
+    }
     H->log(M, SK_INFO, "tribe: a hut falls here (health %.1f, attacker %p of player %d): state %d (BUG-0777 / BUG-0879)", hp, att,
            att ? (int)owner_of(att) : -1, F<int>(hut, 0x120 + 0x34));
     return 1;

@@ -1457,6 +1457,8 @@ static float scale_together_tribe_structure_damage(void* vt, void* att, uint32_t
 
 static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, const void* pos, void* att)
 {
+    if (tribe_logic::should_bypass_hut_damage_scaling(tribe::is_felling_hut()))
+        return o_HutTD(comb, dmg, pol, type, pos, att);
     if (!active() && is_host() && game::mode_id() == modes::kTribe && comb && skg::readable(comb, 0x114)) {
         dmg = scale_together_tribe_structure_damage(F<void*>(comb, 0x110), att, pol, dmg);
     }
