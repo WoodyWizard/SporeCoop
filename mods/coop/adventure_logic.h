@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -735,10 +736,10 @@ inline bool should_emit_posse_recruit(bool is_mind_melded) { return !is_mind_mel
 inline bool should_suppress_credit_goal(bool suppress_flag) { return suppress_flag; }
 
 // Vehicle HP sync threshold in follower_apply_vehicles: any update also refreshes g_buildings[lser].hp so
-// poll_building_deaths does not echo PROP_DAMAGE back to the leader.
+// poll_building_deaths does not echo PROP_DAMAGE back to the leader. Never revive a locally dead vehicle (BUG-2167).
 inline bool should_sync_vehicle_hp(float local_hp, float remote_hp)
 {
-    return std::isfinite(local_hp) && std::isfinite(remote_hp) && remote_hp > 0.f &&
+    return std::isfinite(local_hp) && std::isfinite(remote_hp) && local_hp > 0.f && remote_hp > 0.f &&
            std::fabs(local_hp - remote_hp) > 0.05f;
 }
 
@@ -3147,6 +3148,239 @@ struct ScenarioMirrorFx {
 };
 
 } // namespace ext
+
+// Rotates bounded K_VEHICLES wire batches (<= ext::kMaxVehiclesPerBatch = 16 per send)
+// across all eligible scenario vehicles ordered by host_key so vehicles beyond position 16
+// are never permanently skipped and list removals/reversals/spawns cannot starve survivors (BUG-2167).
+struct VehicleStreamRotator {
+    uint32_t last_sent_key = 0;
+
+    void reset() { last_sent_key = 0; }
+
+    static size_t planned_sweep_batches(size_t eligible_count)
+    {
+        if (eligible_count == 0)
+            return 0;
+        const size_t cap = ext::kMaxVehiclesPerBatch;
+        return (eligible_count + cap - 1u) / cap;
+    }
+
+    // Selects up to `ext::kMaxVehiclesPerBatch` distinct samples from `eligible`, advancing
+    // past `last_sent_key` and wrapping around so every surviving vehicle is emitted within
+    // `planned_sweep_batches(eligible.size())` sends.
+    std::vector<ext::VehicleSample> select_batch(std::vector<ext::VehicleSample> eligible)
+    {
+        std::vector<ext::VehicleSample> out;
+        eligible.erase(std::remove_if(eligible.begin(), eligible.end(),
+                                      [](const ext::VehicleSample& s) { return s.host_key == 0; }),
+                       eligible.end());
+        if (eligible.empty()) {
+            last_sent_key = 0;
+            return out;
+        }
+        std::stable_sort(eligible.begin(), eligible.end(),
+                         [](const ext::VehicleSample& a, const ext::VehicleSample& b) {
+                             return a.host_key < b.host_key;
+                         });
+        size_t w = 0;
+        for (size_t i = 0; i < eligible.size(); ++i) {
+            if (w > 0 && eligible[w - 1].host_key == eligible[i].host_key) {
+                const bool was_dead = (eligible[w - 1].flags & wire::adventure::kActorFlagDead) != 0;
+                eligible[w - 1] = eligible[i];
+                if (was_dead) {
+                    eligible[w - 1].flags |= wire::adventure::kActorFlagDead;
+                    eligible[w - 1].hp = 0.f;
+                }
+            } else {
+                eligible[w++] = eligible[i];
+            }
+        }
+        eligible.resize(w);
+
+        const size_t cap = ext::kMaxVehiclesPerBatch;
+        if (eligible.size() <= cap) {
+            last_sent_key = eligible.back().host_key;
+            return eligible;
+        }
+
+        auto it = std::upper_bound(eligible.begin(), eligible.end(), last_sent_key,
+                                   [](uint32_t k, const ext::VehicleSample& s) { return k < s.host_key; });
+        const size_t start = (it == eligible.end()) ? 0u : (size_t)(it - eligible.begin());
+        out.reserve(cap);
+        for (size_t i = 0; i < cap; ++i)
+            out.push_back(eligible[(start + i) % eligible.size()]);
+        last_sent_key = out.back().host_key;
+        return out;
+    }
+};
+
+// Coalesces multiple incoming K_VEHICLES batches queued before drain_adv_jobs_task runs
+// without truncating distinct host_keys to ext::kMaxVehiclesPerBatch, rejecting strictly older
+// out-of-order timestamps while keeping death sticky per vehicle (BUG-2167).
+struct PendingVehicleSync {
+    static constexpr size_t kMaxPendingVehicles = 1024u;
+
+    struct Entry {
+        ext::VehicleSample sample;
+        uint32_t time_ms = 0;
+        uint64_t arrival_seq = 0;
+    };
+
+    wire::adventure::RunHeader hdr;
+    uint32_t latest_time_ms = 0;
+    uint64_t next_seq = 0;
+    std::map<uint32_t, Entry> by_key;
+
+    void clear()
+    {
+        hdr = {};
+        latest_time_ms = 0;
+        next_seq = 0;
+        by_key.clear();
+    }
+
+    bool empty() const { return by_key.empty(); }
+    size_t size() const { return by_key.size(); }
+
+    void merge_sample(const ext::VehicleSample& s, uint32_t sample_time_ms)
+    {
+        if (s.host_key == 0)
+            return;
+        const bool incoming_dead = (s.flags & wire::adventure::kActorFlagDead) != 0;
+        auto it = by_key.find(s.host_key);
+        if (it == by_key.end()) {
+            if (by_key.size() >= kMaxPendingVehicles) {
+                auto victim = by_key.end();
+                for (auto cur = by_key.begin(); cur != by_key.end(); ++cur) {
+                    const bool cur_dead = (cur->second.sample.flags & wire::adventure::kActorFlagDead) != 0;
+                    if (victim == by_key.end()) {
+                        victim = cur;
+                    } else {
+                        const bool vic_dead = (victim->second.sample.flags & wire::adventure::kActorFlagDead) != 0;
+                        if (!cur_dead && vic_dead)
+                            victim = cur;
+                        else if (cur_dead == vic_dead && cur->second.arrival_seq < victim->second.arrival_seq)
+                            victim = cur;
+                    }
+                }
+                if (victim != by_key.end())
+                    by_key.erase(victim);
+            }
+            ext::VehicleSample stored = s;
+            if (incoming_dead)
+                stored.hp = 0.f;
+            by_key.emplace(s.host_key, Entry{stored, sample_time_ms, ++next_seq});
+            return;
+        }
+
+        auto& e = it->second;
+        const bool was_dead = (e.sample.flags & wire::adventure::kActorFlagDead) != 0;
+        const bool newer_or_equal = (int32_t)(sample_time_ms - e.time_ms) >= 0;
+        if (newer_or_equal) {
+            e.sample = s;
+            e.time_ms = sample_time_ms;
+            e.arrival_seq = ++next_seq;
+            if (was_dead || incoming_dead) {
+                e.sample.flags |= wire::adventure::kActorFlagDead;
+                e.sample.hp = 0.f;
+            }
+        } else if (incoming_dead && !was_dead) {
+            e.sample.flags |= wire::adventure::kActorFlagDead;
+            e.sample.hp = 0.f;
+        }
+    }
+
+    void merge(const ext::VehicleBatch& batch)
+    {
+        if (batch.hdr.run_id == 0)
+            return;
+        if (hdr.run_id == 0) {
+            hdr = batch.hdr;
+            latest_time_ms = batch.time_ms;
+        } else if (hdr.run_id != batch.hdr.run_id || hdr.mission != batch.hdr.mission) {
+            clear();
+            hdr = batch.hdr;
+            latest_time_ms = batch.time_ms;
+        } else if ((int32_t)(batch.time_ms - latest_time_ms) >= 0) {
+            latest_time_ms = batch.time_ms;
+        }
+        for (const auto& s : batch.vehicles)
+            merge_sample(s, batch.time_ms);
+    }
+
+    void merge_from(const PendingVehicleSync& other)
+    {
+        if (other.hdr.run_id == 0)
+            return;
+        if (hdr.run_id == 0) {
+            hdr = other.hdr;
+            latest_time_ms = other.latest_time_ms;
+        } else if (hdr.run_id != other.hdr.run_id || hdr.mission != other.hdr.mission) {
+            clear();
+            hdr = other.hdr;
+            latest_time_ms = other.latest_time_ms;
+        } else if ((int32_t)(other.latest_time_ms - latest_time_ms) >= 0) {
+            latest_time_ms = other.latest_time_ms;
+        }
+        for (const auto& [k, e] : other.by_key)
+            merge_sample(e.sample, e.time_ms);
+    }
+};
+
+// Bounded set of retired (dead or deleted) vehicle host_keys in the active run so delayed
+// K_VEHICLES packets can never re-pair, hijack a sibling vehicle, or revive a deleted object (BUG-2167).
+struct RetiredVehicleKeys {
+    static constexpr size_t kMaxEntries = 2048u;
+    std::unordered_set<uint32_t> keys;
+    std::deque<uint32_t> order;
+
+    void clear()
+    {
+        keys.clear();
+        order.clear();
+    }
+
+    bool contains(uint32_t host_key) const { return host_key != 0 && keys.count(host_key) != 0; }
+
+    void retire(uint32_t host_key)
+    {
+        if (host_key == 0 || !keys.insert(host_key).second)
+            return;
+        order.push_back(host_key);
+        while (order.size() > kMaxEntries) {
+            keys.erase(order.front());
+            order.pop_front();
+        }
+    }
+};
+
+enum class VehicleApplyAction : uint8_t {
+    Skip = 0,
+    UpdatePoseOnly = 1,
+    UpdatePoseAndHp = 2,
+    QueueKill = 3,
+};
+
+inline VehicleApplyAction decide_vehicle_sample_apply(bool key_retired, bool local_object_alive, bool has_combatant,
+                                                      float local_hp, float local_max_hp,
+                                                      const ext::VehicleSample& sample)
+{
+    if (key_retired || !local_object_alive)
+        return VehicleApplyAction::Skip;
+    const bool remote_dead = (sample.flags & wire::adventure::kActorFlagDead) != 0;
+    const bool local_dead = has_combatant && std::isfinite(local_hp) && std::isfinite(local_max_hp) &&
+                            local_max_hp > 0.f && local_hp <= 0.f;
+    if (local_dead)
+        return VehicleApplyAction::Skip;
+    if (remote_dead) {
+        if (has_combatant && std::isfinite(local_hp) && local_hp > 0.f)
+            return VehicleApplyAction::QueueKill;
+        return VehicleApplyAction::Skip;
+    }
+    if (has_combatant && should_sync_vehicle_hp(local_hp, sample.hp))
+        return VehicleApplyAction::UpdatePoseAndHp;
+    return VehicleApplyAction::UpdatePoseOnly;
+}
 
 // Cross-module mirror_fx bridge declarations (implemented in adventure.cpp, consumed by mirror_fx.cpp)
 using FxRecvFn = void (*)(uint8_t from, net::Reader& r);
