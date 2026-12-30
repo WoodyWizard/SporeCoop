@@ -1653,7 +1653,7 @@ static void gh_answer(SOCKET c)
     std::lock_guard<std::mutex> l(g_gh_mu);
     std::string base = "http://127.0.0.1:" + std::to_string(g_gh_port);
     std::string repo = "/WoodyWizard/SporeCoop/releases";
-    std::string ver = g_gh.tag.substr(1);
+    std::string ver = g_gh.tag.size() > 1 ? g_gh.tag.substr(1) : std::string();
     std::string status = "404 Not Found", extra, body;
     std::vector<uint8_t> bin;
     bool truncate = false;
@@ -1697,7 +1697,7 @@ static void gh_answer(SOCKET c)
             status = "404 Not Found";
         } else
             status = std::to_string(g_gh.web_status) + " Refused";
-    } else if (path == repo + "/tag/" + g_gh.tag) {
+    } else if (!g_gh.tag.empty() && path == repo + "/tag/" + g_gh.tag) {
         g_gh.tag_hits++;
         status = "200 OK";
         body = "<html>release " + g_gh.tag + "</html>";
@@ -1733,11 +1733,11 @@ static void gh_answer(SOCKET c)
             body += "</feed>";
         } else
             status = std::to_string(astat) + " Refused";
-    } else if (path == repo + "/download/" + g_gh.tag + "/SHA256SUMS.txt") {
+    } else if (!g_gh.tag.empty() && path == repo + "/download/" + g_gh.tag + "/SHA256SUMS.txt") {
         g_gh.asset_hits++;
         status = "200 OK";
         body = g_gh.sums;
-    } else if (path == repo + "/download/" + g_gh.tag + "/SporeCoop-" + ver + ".pack") {
+    } else if (!g_gh.tag.empty() && path == repo + "/download/" + g_gh.tag + "/SporeCoop-" + ver + ".pack") {
         g_gh.asset_hits++;
         status = "200 OK";
         bin = g_gh.pack;

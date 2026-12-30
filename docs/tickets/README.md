@@ -2210,4 +2210,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2236](BUG-2236-queued-f9-typing-moves-to-the-newly-focused-line.md) | open | bug | All | 2026-12-29 |  | Queued F9 typing moves to the newly focused line when edit callbacks are delayed |
 | [BUG-2237](BUG-2237-guest-pack-cleanup-calls-the-game-during-player.md) | open | bug | Creature | 2026-12-29 |  | Guest pack cleanup calls the game during player event dispatch before the game phase |
 | [BUG-2238](BUG-2238-at-the-nation-record-limit-civ-persists-an-owner.md) | open | bug | Civ | 2026-12-29 |  | At the nation record limit Civ persists an owner marker without the matching claim |
-| [BUG-2239](BUG-2239-civ-guest-editors-leaks-stale-g-own-open-across.md) | open | bug | Civ | 2026-12-29 |  | Civ guest_editors leaks stale g_own_open across session end after editor return |
+| [BUG-2239](BUG-2239-civ-guest-editors-leaks-stale-g-own-open-across.md) | fixed | bug | Civ | 2026-12-29 | 0.8.15 | Civ guest_editors leaks stale g_own_open across session end after editor return |

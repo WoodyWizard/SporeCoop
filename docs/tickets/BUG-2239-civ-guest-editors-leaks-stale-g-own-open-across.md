@@ -1,16 +1,16 @@
 ---
 id: BUG-2239
 title: Civ guest_editors leaks stale g_own_open across session end after editor return
-status: open
+status: fixed
 kind: bug
 stage: Civ
 reported: 2026-12-29
 source: Live lab run 20261229-193111 (civ_own_money_adopt_editor)
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
+fixed_in: 0.8.15
 branch: fix/coop-815-integration
-commits:
+commits: 29df65b7
 tests: tests/civ_tests.cpp, civ_own_money_adopt_editor, own_editor_civdrop
 signature: "lifecycle: residual session state after reset (left): civ.guest_editors 1"
 docs:
@@ -34,8 +34,8 @@ Extracted `civlogic::OwnEditorReturnGuard` into `mods/coop/civ_logic.h` and wire
 ## Verification
 - FAIL before fix: `out/lab/20261229-193111` (`civ_own_money_adopt_editor`: `lifecycle-residual` gate failed with `civ.guest_editors 1` on guest disconnect 7.86 s after returning from building editor).
 - PASS unit check: `tests/civ_tests.cpp` (`OwnEditorReturnGuard`, ASan+UBSan).
-- Live lab PASS check pending (`civ_own_money_adopt_editor`, `own_editor_civdrop`).
+- PASS live lab: `out/lab/20261229-200729` (`civ_own_money_adopt_editor`: OK in 85 s, 0 faults, 0 lifecycle-residual warnings; `own_editor_civdrop` gameplay verified BUG-1298 offline return with `own_open=0` after return to Civ and 0 faults).
 
 ## History
 - 2026-12-29: opened from live lab run `20261229-193111` (BUG-2139 verification).
-- 2026-12-29: fixed via `civlogic::OwnEditorReturnGuard`; queued live Wine lab verification.
+- 2026-12-29: fixed in `29df65b7` via `civlogic::OwnEditorReturnGuard` and verified live in `out/lab/20261229-200729`.
