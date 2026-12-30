@@ -384,6 +384,12 @@ static bool write_now(bool force, bool sync = false)
             C.notice("SporeCoop store could not be saved because it exceeds the 8 MiB limit; previous save file was kept.");
         return false;
     }
+    if (prep == pstore::StoreHost::WritePrep::CollectionFailed) {
+        if (H && M)
+            H->log(M, SK_WARN, "store: world '%s' NOT written: %s (previous file kept)", g_host.cur.world.c_str(),
+                   g_host.last_error.c_str());
+        return false;
+    }
     if (prep != pstore::StoreHost::WritePrep::Ready)
         return true; // SkipEmpty is not a failure
     if (sync || !H)
@@ -399,14 +405,21 @@ void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::st
         s.mark_owners(marker, {}, now);
         return;
     }
+    pstore::Store::CollectScope scope(s);
     std::map<std::string, std::string> owners;
     for (auto& k : keys)
         if (pstore::key_ok(k) && k != "host")
             owners[k] = "";
-    if (C.sess && is_host())
-        for (auto& p : C.sess->players())
-            if (auto it = owners.find(key_of(p.id)); it != owners.end())
+    if (C.sess && is_host()) {
+        for (auto& p : C.sess->players()) {
+            std::string pk = key_of(p.id);
+            if (!pstore::key_ok(pk))
+                continue;
+            s.protect_player(pk);
+            if (auto it = owners.find(pk); it != owners.end())
                 it->second = p.name;
+        }
+    }
     s.mark_owners(marker, owners, now);
 }
 
@@ -423,9 +436,26 @@ static void opened_by_save()
 static void collect()
 {
     int64_t now = now_unix();
+    g_host.cur.clear_collection_error();
+    // BUG-2170: stage all feature records and marker writes before pruning once, protect connected
+    // players, and update `seen` only from real session activity or actual mutations.
+    pstore::Store::CollectScope scope(g_host.cur);
+    std::vector<std::pair<std::string, std::string>> active_players;
+    if (C.sess && is_host()) {
+        const uint8_t my_id = C.sess->my_id();
+        for (const auto& p : C.sess->players()) {
+            std::string pk = key_of(p.id);
+            if (!pstore::key_ok(pk))
+                continue;
+            g_host.cur.protect_player(pk);
+            active_players.push_back({std::move(pk), p.id == my_id ? std::string() : p.name});
+        }
+    }
     for (auto& f : features())
         if (f.save)
             f.save(g_host.cur, now);
+    for (const auto& [pk, pname] : active_players)
+        g_host.cur.touch(pk, pname, now);
 }
 
 void after_save(std::string_view resolved_slot)
@@ -619,7 +649,16 @@ int command(int argc, const char* const* argv, SkOut* out, std::string_view reso
             return 1;
         }
         pstore::Store prev = g_host.cur;
+        g_host.cur.clear_collection_error();
         collect();
+        if (g_host.cur.collection_failed()) {
+            g_host.write_fails++;
+            g_host.last_error = g_host.cur.collection_error();
+            g_host.cur = std::move(prev);
+            H->out_printf(out, "store: %s NOT written (%s; previous snapshot kept)\n", g_host.cur.world.c_str(),
+                          g_host.last_error.c_str());
+            return 1;
+        }
         if (!write_now(true)) {
             g_host.cur = std::move(prev);
             H->out_printf(out, "store: %s NOT written (%s; previous snapshot kept)\n", g_host.cur.world.c_str(),

@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -334,6 +335,10 @@ public:
         saved = 0;
         wrecs.clear();
         players.clear();
+        collect_depth_ = 0;
+        protected_keys_.clear();
+        pruned_keys_.clear();
+        collection_error_.clear();
     }
 
     // the file's text for world `w`. Anything but this format (another version, another world, a cut or changed
@@ -446,6 +451,58 @@ public:
         return out.size() <= kMaxFileBytes;
     }
 
+    // BUG-2170: RAII scope that defers player-cap pruning until all writes of a collection pass complete,
+    // so intermediate insertions never evict and reinsert offline rows or discard unrelated feature records.
+    struct CollectScope {
+        Store& store;
+        explicit CollectScope(Store& s) : store(s) { store.begin_collect(); }
+        ~CollectScope() { store.finish_collect(); }
+        CollectScope(const CollectScope&) = delete;
+        CollectScope& operator=(const CollectScope&) = delete;
+    };
+
+    void begin_collect() { collect_depth_++; }
+    void protect_player(const std::string& key)
+    {
+        if (key_ok(key))
+            protected_keys_.insert(key);
+    }
+    void finish_collect()
+    {
+        if (collect_depth_ == 0)
+            return;
+        collect_depth_--;
+        if (collect_depth_ == 0) {
+            prune();
+            protected_keys_.clear();
+        }
+    }
+    bool was_pruned(const std::string& key) const { return pruned_keys_.count(key) != 0; }
+
+    // BUG-2233: allow a feature save callback to signal an unrecoverable collection error (for example
+    // a rejected oversized world record) so StoreHost aborts and rolls back the entire snapshot atomically.
+    void fail_collection(std::string reason)
+    {
+        if (collection_error_.empty())
+            collection_error_ = reason.empty() ? std::string("store collection failed") : std::move(reason);
+    }
+    void clear_collection_error() { collection_error_.clear(); }
+    bool collection_failed() const { return !collection_error_.empty(); }
+    const std::string& collection_error() const { return collection_error_; }
+
+    // Record real session activity for an existing player without creating an empty player row.
+    bool touch(const std::string& key, const std::string& name, int64_t now)
+    {
+        auto it = players.find(key);
+        if (it == players.end())
+            return false;
+        if (!name.empty())
+            it->second.name = name;
+        if (now > it->second.seen)
+            it->second.seen = now;
+        return true;
+    }
+
     // ---- per player ----
     // a player's record (any version: the caller checks r->ver); nullptr = none
     const Record* get(const std::string& key, const std::string& feature) const
@@ -458,7 +515,7 @@ public:
     }
     enum class PutStatus : uint8_t { Unchanged, Changed, Invalid, TooLarge };
     PutStatus put_checked(const std::string& key, const std::string& name, const std::string& feature, uint16_t ver,
-                          std::vector<uint8_t> data, int64_t now, bool drop_empty = false)
+                          std::vector<uint8_t> data, int64_t now, bool drop_empty = false, bool touch_seen = true)
     {
         if (!key_ok(key) || !feature_ok(feature))
             return PutStatus::Invalid;
@@ -466,23 +523,38 @@ public:
             return PutStatus::TooLarge;
         if (drop_empty && data.empty())
             return erase(key, feature) ? PutStatus::Changed : PutStatus::Unchanged;
+        Record r{ver, std::move(data)};
+        auto pit = players.find(key);
+        if (pit != players.end()) {
+            Player& p = pit->second;
+            if (!name.empty())
+                p.name = name;
+            auto it = p.recs.find(feature);
+            if (it != p.recs.end() && it->second == r)
+                return PutStatus::Unchanged;
+            if (touch_seen)
+                p.seen = std::max(p.seen, now);
+            p.recs[feature] = std::move(r);
+            if (collect_depth_ == 0)
+                prune();
+            return PutStatus::Changed;
+        }
+        pruned_keys_.erase(key);
         Player& p = players[key];
         if (!name.empty())
             p.name = name;
-        p.seen = std::max(p.seen, now);
-        Record r{ver, std::move(data)};
-        auto it = p.recs.find(feature);
-        if (it != p.recs.end() && it->second == r)
-            return PutStatus::Unchanged;
+        if (touch_seen)
+            p.seen = std::max(p.seen, now);
         p.recs[feature] = std::move(r);
-        prune();
+        if (collect_depth_ == 0)
+            prune();
         return PutStatus::Changed;
     }
     // true: changed. An empty `data` with `drop_empty` removes the record (a player with nothing left is not written)
     bool put(const std::string& key, const std::string& name, const std::string& feature, uint16_t ver,
-             std::vector<uint8_t> data, int64_t now, bool drop_empty = false)
+             std::vector<uint8_t> data, int64_t now, bool drop_empty = false, bool touch_seen = true)
     {
-        return put_checked(key, name, feature, ver, std::move(data), now, drop_empty) == PutStatus::Changed;
+        return put_checked(key, name, feature, ver, std::move(data), now, drop_empty, touch_seen) == PutStatus::Changed;
     }
     bool erase(const std::string& key, const std::string& feature)
     {
@@ -515,16 +587,22 @@ public:
         auto r = wrecs.find(feature);
         return r == wrecs.end() ? nullptr : &r->second;
     }
-    bool put_world(const std::string& feature, uint16_t ver, std::vector<uint8_t> data)
+    PutStatus put_world_checked(const std::string& feature, uint16_t ver, std::vector<uint8_t> data)
     {
-        if (!feature_ok(feature) || data.size() > kMaxRecordBytes)
-            return false;
+        if (!feature_ok(feature))
+            return PutStatus::Invalid;
+        if (data.size() > kMaxRecordBytes)
+            return PutStatus::TooLarge;
         Record r{ver, std::move(data)};
         auto it = wrecs.find(feature);
         if (it != wrecs.end() && it->second == r)
-            return false;
+            return PutStatus::Unchanged;
         wrecs[feature] = std::move(r);
-        return true;
+        return PutStatus::Changed;
+    }
+    bool put_world(const std::string& feature, uint16_t ver, std::vector<uint8_t> data)
+    {
+        return put_world_checked(feature, ver, std::move(data)) == PutStatus::Changed;
     }
     bool erase_world(const std::string& feature) { return wrecs.erase(feature) != 0; }
 
@@ -535,12 +613,22 @@ public:
     bool mark_owners(const std::string& marker, const std::map<std::string, std::string>& owners, int64_t now)
     {
         bool changed = false;
+        CollectScope scope(*this);
         for (auto& k : keys_with(marker))
             if (!owners.count(k))
                 changed |= erase(k, marker);
-        for (auto& [k, n] : owners)
-            if (k != "host" && key_ok(k))
-                changed |= put(k, n.empty() ? name_of(k) : n, marker, 1, {1}, now);
+        for (auto& [k, n] : owners) {
+            if (k == "host" || !key_ok(k))
+                continue;
+            const bool active_owner = !n.empty();
+            if (active_owner)
+                protect_player(k);
+            else if (was_pruned(k))
+                continue; // Do not resurrect an offline player already pruned at capacity.
+            const bool existed = players.count(k) != 0;
+            const bool touch_new = !existed && active_owner;
+            changed |= put(k, active_owner ? n : name_of(k), marker, 1, {1}, now, false, touch_new);
+        }
         return changed;
     }
 
@@ -564,6 +652,7 @@ public:
             return false;
         Player src = std::move(players[from]);
         players.erase(from);
+        pruned_keys_.erase(to);
         Player& d = players[to];
         for (auto& [f, r] : src.recs)
             d.recs[f] = std::move(r);
@@ -608,15 +697,32 @@ private:
     {
         return parse_number(ver, r.ver) && unhex(data, r.data);
     }
+    uint32_t collect_depth_ = 0;
+    std::set<std::string> protected_keys_;
+    std::set<std::string> pruned_keys_;
+    std::string collection_error_;
+
     void prune()
     {
         while (players.size() > kMaxPlayers) {
-            auto old = players.end();
-            for (auto it = players.begin(); it != players.end(); ++it)
-                if (it->first != "host" && (old == players.end() || it->second.seen < old->second.seen))
-                    old = it;
+            auto pick = [&](bool respect_protected) {
+                auto old = players.end();
+                for (auto it = players.begin(); it != players.end(); ++it) {
+                    if (it->first == "host")
+                        continue;
+                    if (respect_protected && protected_keys_.count(it->first))
+                        continue;
+                    if (old == players.end() || it->second.seen < old->second.seen)
+                        old = it;
+                }
+                return old;
+            };
+            auto old = pick(true);
+            if (old == players.end())
+                old = pick(false);
             if (old == players.end())
                 break;
+            pruned_keys_.insert(old->first);
             players.erase(old);
         }
     }
@@ -732,6 +838,7 @@ struct StoreHost {
         NotOpen,
         SkipEmpty,
         TooLarge,
+        CollectionFailed,
         Ready,
     };
     struct PendingWrite {
@@ -964,7 +1071,14 @@ struct StoreHost {
         }
         record_slot_save(w, now);
         Store prev_snapshot = cur;
+        cur.clear_collection_error();
         collect_fn();
+        if (cur.collection_failed()) {
+            write_fails++;
+            last_error = cur.collection_error();
+            cur = std::move(prev_snapshot);
+            return false;
+        }
         if (!write_sync_fn()) {
             // Preserve the last snapshot on either an oversized encode (BUG-2123) or a disk failure.
             cur = std::move(prev_snapshot);
@@ -978,6 +1092,11 @@ struct StoreHost {
         encoded.clear();
         if (!open || cur.world.empty() || !serial)
             return WritePrep::NotOpen;
+        if (cur.collection_failed()) {
+            write_fails++;
+            last_error = cur.collection_error();
+            return WritePrep::CollectionFailed;
+        }
         if (!force && !cur.records() && !file_exists)
             return WritePrep::SkipEmpty;
         cur.saved = unix_now;

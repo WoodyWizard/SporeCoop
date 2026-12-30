@@ -9,6 +9,7 @@
 #include "creature_rivals_logic.h"
 #define CREATURE_RIVALS_PURE_HELPERS_ONLY
 #include "creature_rivals.h"
+#include "player_store.h"
 #include "settings_core.h"
 
 using namespace creature_rivals_logic;
@@ -894,6 +895,286 @@ static void test_own_family_social_mode_and_dna_charges()
     }
 }
 
+// Exercise the production creature_rivals.cpp store callbacks (store_load_if_opened, store_save, store_adopt)
+// with pstore::StoreHost for BUG-2233.
+namespace creature_rivals_store_harness {
+using namespace creature_rivals_logic;
+namespace net {
+struct Vec3 {
+    float x = 0.f, y = 0.f, z = 0.f;
+};
+} // namespace net
+namespace game {
+struct LiveRef {};
+} // namespace game
+namespace rivals {
+using ::rivals::kMaxPlayers;
+using ::rivals::Stage;
+static bool stage_is_rivals(Stage) { return true; }
+} // namespace rivals
+struct FakePlayer {
+    uint8_t id = 0;
+    std::string name;
+};
+struct FakeSession {
+    std::vector<FakePlayer> roster{{0, "Host"}, {1, "Guest"}};
+    const std::vector<FakePlayer>& players() const { return roster; }
+};
+static FakeSession g_sess;
+struct {
+    FakeSession* sess = &g_sess;
+} C;
+struct FakeHost {
+    void log(int, int, const char*, ...) {}
+};
+static FakeHost g_log, *H = &g_log;
+static constexpr int M = 1, SK_INFO = 0, SK_WARN = 1;
+static std::string g_guest_key = "s:fffffffffffffffe";
+static bool is_host() { return true; }
+static bool active() { return true; }
+
+namespace store {
+static pstore::StoreHost session;
+static pstore::Store* world() { return session.open ? &session.cur : nullptr; }
+static uint32_t serial() { return session.serial; }
+static std::string key_of(uint8_t id) { return id ? g_guest_key : "host"; }
+static void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::string>& keys, int64_t now)
+{
+    pstore::Store::CollectScope scope(s);
+    std::map<std::string, std::string> owners;
+    for (const auto& k : keys)
+        if (pstore::key_ok(k) && k != "host")
+            owners[k] = "";
+    for (const auto& p : C.sess->players()) {
+        std::string pk = key_of(p.id);
+        if (!pstore::key_ok(pk))
+            continue;
+        s.protect_player(pk);
+        if (auto it = owners.find(pk); it != owners.end())
+            it->second = p.name;
+    }
+    s.mark_owners(marker, owners, now);
+}
+} // namespace store
+
+static bool g_creature_rivals_fix = true;
+static uint32_t g_store_serial = 0;
+static std::string g_slot_key[rivals::kMaxPlayers];
+static std::map<std::string, struct SavedPlayerState> g_saved_players;
+
+#define CREATURE_RIVALS_STORE_ONLY
+#include "creature_rivals.cpp"
+#undef CREATURE_RIVALS_STORE_ONLY
+} // namespace creature_rivals_store_harness
+
+// BUG-2233: Creature Rivals must reserve active slots first, bound offline retention by documented priority
+// at both the 32-row and 256-KiB limits, distinguish unchanged from rejected world writes, and derive owner
+// markers strictly from accepted rows (zero orphan markers).
+static void test_store_limits_and_markers_bug2233()
+{
+    std::printf("creature_rivals store limits and markers (BUG-2233)\n");
+    using namespace creature_rivals_store_harness;
+    int fail = 0;
+    auto ck = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  FAIL BUG-2233: %s\n", msg);
+            fail++;
+        }
+    };
+
+    auto noop = [](auto&&...) {};
+    const std::string slot = "game1/planet.spo";
+    std::string disk;
+    auto read_fn = [&](const std::string&, std::string& out) {
+        if (disk.empty())
+            return pstore::Got::Missing;
+        out = disk;
+        return pstore::Got::Text;
+    };
+    auto reset_runtime = [&]() {
+        store::session = {};
+        g_store_serial = 0;
+        g_tables = {};
+        g_saved_players.clear();
+        for (auto& n : g_nests)
+            n = {};
+        for (auto& k : g_slot_key)
+            k.clear();
+    };
+    auto save_now = [&](int64_t now_ts) -> bool {
+        auto& h = store::session;
+        return h.after_save(
+            slot, "planet.spo", false, false, (double)now_ts, true, read_fn, noop, noop, noop, noop,
+            []() { store_load_if_opened(); },
+            [&]() { store_save(h.cur, now_ts); },
+            [&]() {
+                std::string text;
+                if (h.prepare_write(false, !disk.empty(), now_ts, text) != pstore::StoreHost::WritePrep::Ready)
+                    return false;
+                return h.write_sync(text, [&](const std::string&, const std::string& data) {
+                    disk = data;
+                    return true;
+                });
+            });
+    };
+    auto reload_now = [&]() {
+        reset_runtime();
+        auto& h = store::session;
+        h.tick(slot, "planet.spo", false, false, 1.0, true, read_fn, noop, noop, noop, noop);
+        ck(h.open && h.cur.get_world("creature.rivals") != nullptr, "reloaded world has creature.rivals");
+        store_load_if_opened();
+    };
+    auto make_key = [](int i) {
+        char b[32];
+        std::snprintf(b, sizeof b, "s:%016x", i);
+        return std::string(b);
+    };
+
+    // Exercise both limits independently:
+    //  - 31 and 32 prior rows + 1 live guest (1 relation each -> ~3 KiB, pure row-limit boundary)
+    //  - 16 and 17 prior rows + 1 live guest (512 relations each -> ~253 KiB vs ~268 KiB, pure byte-limit boundary)
+    auto run_cap_case = [&](int prior_rows, int species_per_player, const std::string& guest_key, bool reverse_ages,
+                            const char* label) {
+        reset_runtime();
+        disk.clear();
+        g_guest_key = guest_key;
+        const int offline_prior = prior_rows - 1;
+        g_nests[0].assigned = true;
+        g_nests[0].nest_pos = {10.f, 20.f, 30.f};
+        for (int i = 1; i <= offline_prior; i++) {
+            const std::string k = make_key(100 + i);
+            auto& sp = g_saved_players[k];
+            sp.nest.assigned = true;
+            sp.nest.nest_pos = {(float)i, 2.f, 3.f};
+            for (int j = 1; j <= species_per_player; j++) {
+                auto& e = sp.rels[(uint32_t)j];
+                e.key[0] = (uint32_t)j;
+                e.relation = 3;
+            }
+            if (i == 1)
+                g_tables.by_player[0] = sp.rels;
+        }
+        // Seed initial store with distinct `seen` ages per offline player so oldest-offline eviction is testable.
+        ck(save_now(50), label);
+        for (int i = 1; i <= offline_prior; i++) {
+            const std::string k = make_key(100 + i);
+            const int64_t age = reverse_ages ? (100 + offline_prior - i + 1) : (100 + i);
+            store::session.cur.players[k].seen = age;
+        }
+        {
+            std::string seeded;
+            ck(store::session.cur.encode_checked(seeded), "seeded store encodes cleanly");
+            disk = seeded;
+        }
+        reload_now();
+        ck((int)g_saved_players.size() == offline_prior, "initial reload restores all prior offline rows");
+
+        // Now connect live guest with nest + species_per_player relations and save!
+        g_nests[1].assigned = true;
+        g_nests[1].nest_pos = {99.f, 88.f, 77.f};
+        g_slot_key[1] = guest_key;
+        g_tables.by_player[1] = g_tables.by_player[0];
+
+        const bool ok = save_now(200);
+        ck(ok, label);
+        reload_now();
+
+        const auto* rec = store::session.cur.get_world("creature.rivals");
+        ck(rec != nullptr && rec->data.size() <= pstore::kMaxRecordBytes, "record fits within 256 KiB");
+        const bool has_guest_data = g_saved_players.count(guest_key) == 1 && g_saved_players[guest_key].nest.assigned &&
+                                    (int)g_saved_players[guest_key].rels.size() == species_per_player;
+        const bool has_guest_marker = store::session.cur.get(guest_key, "creature.rivals.owner") != nullptr;
+        ck(has_guest_data, label);
+        ck(has_guest_marker, label);
+
+        // Verify exact 1-to-1 coherence between persisted non-host rows and "creature.rivals.owner" markers!
+        std::set<std::string> persisted_non_host;
+        for (const auto& [k, _] : g_saved_players)
+            persisted_non_host.insert(k);
+        auto marker_keys = store::session.cur.keys_with("creature.rivals.owner");
+        std::set<std::string> marker_set(marker_keys.begin(), marker_keys.end());
+        ck(persisted_non_host == marker_set, "owner markers match persisted non-host rows 1-to-1 (no orphan markers)");
+
+        // When at a cap (32 prior rows OR 17 prior rows x 512 rels), verify the oldest offline row was evicted.
+        const bool expects_eviction = (prior_rows == 32 && species_per_player == 1) ||
+                                      (prior_rows == 17 && species_per_player == 512);
+        const std::string oldest_offline = make_key(100 + (reverse_ages ? offline_prior : 1));
+        if (expects_eviction) {
+            ck(persisted_non_host.count(oldest_offline) == 0, "oldest offline row evicted at cap");
+            ck(marker_set.count(oldest_offline) == 0, "evicted offline row has no stale marker");
+        } else {
+            ck(persisted_non_host.size() == (size_t)(offline_prior + 1), "under cap retains all prior rows plus guest");
+        }
+    };
+
+    for (const std::string& gk : {std::string("s:fffffffffffffffe"), std::string("s:0000000000000001")}) {
+        run_cap_case(31, 1, gk, false, "31 prior rows + guest (under 32-row limit)");
+        run_cap_case(32, 1, gk, false, "32 prior rows + guest (at 32-row limit, forward ages)");
+        run_cap_case(32, 1, gk, true, "32 prior rows + guest (at 32-row limit, reverse ages)");
+        run_cap_case(16, 512, gk, false, "16 prior rows x 512 rels + guest (under 256 KiB limit)");
+        run_cap_case(17, 512, gk, false, "17 prior rows x 512 rels + guest (at 256 KiB limit, forward ages)");
+        run_cap_case(17, 512, gk, true, "17 prior rows x 512 rels + guest (at 256 KiB limit, reverse ages)");
+    }
+
+    // Explicit rejection + full rollback when active rows alone exceed the record byte limit:
+    // after_save must return false, leave disk and in-memory snapshot intact, and emit zero orphan markers.
+    {
+        reset_runtime();
+        disk.clear();
+        g_guest_key = "s:fffffffffffffffe";
+        g_nests[0].assigned = true;
+        g_nests[0].nest_pos = {10.f, 20.f, 30.f};
+        const std::string off_k = make_key(101);
+        g_saved_players[off_k].nest.assigned = true;
+        g_saved_players[off_k].nest.nest_pos = {1.f, 2.f, 3.f};
+        for (int j = 1; j <= 10; j++) {
+            auto& e = g_saved_players[off_k].rels[(uint32_t)j];
+            e.key[0] = (uint32_t)j;
+            e.relation = 3;
+        }
+        g_tables.by_player[0] = g_saved_players[off_k].rels;
+        ck(save_now(50), "seed prior valid snapshot before rejection test");
+        const uint32_t prior_fails = store::session.write_fails;
+
+        // Repeat unchanged save returns true (PutStatus::Unchanged must NOT be treated as rejection).
+        ck(save_now(60), "unchanged repeat save succeeds");
+        ck(store::session.write_fails == prior_fails, "unchanged repeat save does not increment write_fails");
+        const std::string prior_disk = disk;
+
+        // Now connect a live guest whose active state exceeds the byte budget: must abort and roll back.
+        g_nests[1].assigned = true;
+        g_nests[1].nest_pos = {55.f, 66.f, 77.f};
+        g_slot_key[1] = g_guest_key;
+        g_tables.by_player[1] = g_tables.by_player[0];
+        g_store_max_record_bytes = 64; // smaller than active host + guest rows
+        const bool rejected_ok = save_now(200);
+        g_store_max_record_bytes = pstore::kMaxRecordBytes;
+
+        ck(!rejected_ok, "oversized active snapshot fails save explicitly");
+        ck(store::session.write_fails == prior_fails + 1, "rejected save increments write_fails");
+        ck(disk == prior_disk, "rejected save keeps prior disk snapshot intact");
+        ck(store::session.cur.get(g_guest_key, "creature.rivals.owner") == nullptr,
+           "rejected save writes zero orphan owner markers");
+        ck(store::session.cur.get(off_k, "creature.rivals.owner") != nullptr,
+           "rejected save preserves prior owner markers in memory");
+
+        // Restoring budget and adopting off_k -> new key succeeds cleanly.
+        const std::string adopted_k = make_key(202);
+        store_adopt(off_k, adopted_k);
+        ck(g_saved_players.count(off_k) == 0 && g_saved_players.count(adopted_k) == 1, "store_adopt rekeys saved row");
+        ck(save_now(210), "subsequent valid save recovers cleanly after rejection");
+        reload_now();
+        ck(g_saved_players.count(g_guest_key) == 1 && g_saved_players.count(adopted_k) == 1,
+           "recovery save persists guest and adopted row");
+        ck(store::session.cur.get(g_guest_key, "creature.rivals.owner") != nullptr &&
+               store::session.cur.get(adopted_k, "creature.rivals.owner") != nullptr &&
+               store::session.cur.get(off_k, "creature.rivals.owner") == nullptr,
+           "recovery save aligns owner markers with accepted rows");
+    }
+
+    assert(fail == 0);
+}
+
 int main()
 {
     test_nest_selection_distances();
@@ -1172,6 +1453,7 @@ int main()
         uint32_t m_rev = select_migration_nest(migs, 0.f, 0.f, 0.f, 2, {}, {});
         assert(m_fwd == 200u && m_rev == m_fwd);
     }
+    test_store_limits_and_markers_bug2233();
     std::printf("creature_rivals_tests: all passed\n");
     return 0;
 }

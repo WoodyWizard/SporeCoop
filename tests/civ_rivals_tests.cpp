@@ -2558,23 +2558,31 @@ static uint32_t g_mode = modes::kCiv;
 [[maybe_unused]] static uint32_t mode_id() { return g_mode; }
 } // namespace game
 static const std::string kGuestKey = "s:fffffffffffffffe";
+static std::string g_guest_key = kGuestKey;
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host; }
 namespace store {
 static pstore::StoreHost active;
 static pstore::Store* world() { return active.open ? &active.cur : nullptr; }
 static uint32_t serial() { return active.serial; }
 static std::string world_name() { return active.open ? active.cur.world : ""; }
-static std::string key_of(uint8_t id) { return id ? kGuestKey : "host"; }
+static std::string key_of(uint8_t id) { return id ? g_guest_key : "host"; }
 static void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::string>& keys, int64_t now)
 {
+    pstore::Store::CollectScope scope(s);
     std::map<std::string, std::string> owners;
     for (const auto& k : keys)
         if (pstore::key_ok(k) && k != "host")
             owners[k] = "";
-    if (C.sess && is_host())
-        for (const auto& p : C.sess->players())
-            if (auto it = owners.find(key_of(p.id)); it != owners.end())
+    if (C.sess && is_host()) {
+        for (const auto& p : C.sess->players()) {
+            std::string pk = key_of(p.id);
+            if (!pstore::key_ok(pk))
+                continue;
+            s.protect_player(pk);
+            if (auto it = owners.find(pk); it != owners.end())
                 it->second = p.name;
+        }
+    }
     s.mark_owners(marker, owners, now);
 }
 } // namespace store
@@ -2804,6 +2812,263 @@ static void test_saved_nations_store_authority_bug2232()
            "slot switch A -> B does not copy A's rival nation claims into B");
     }
 
+    assert(fail == 0);
+}
+
+// BUG-2238: At the 32-nation record limit, nation encoding, specialty masks (0x53 / 0x4C), and
+// civ.rivals_nation owner markers must all come from the same bounded ordered selection, prioritizing
+// live assignments, preserving both flags per row at either sort extreme, supporting reconnect, and
+// reflecting intentional deletion cleanly after parse.
+static void test_nation_record_limit_and_markers_bug2238()
+{
+    printf("test_nation_record_limit_and_markers_bug2238\n");
+    using namespace civ_rivals_store_harness;
+    namespace st = civ_rivals_store_harness::store;
+    namespace gm = civ_rivals_store_harness::game;
+
+    int fail = 0;
+    auto ck = [&](bool cond, const char* msg) {
+        if (!cond) {
+            printf("  FAIL BUG-2238: %s\n", msg);
+            fail++;
+        }
+    };
+
+    const std::string slot = "game1/planet.spo";
+    std::string disk;
+    auto noop = [](auto&&...) {};
+    auto read_fn = [&](const std::string&, std::string& out) {
+        if (disk.empty())
+            return pstore::Got::Missing;
+        out = disk;
+        return pstore::Got::Text;
+    };
+    auto make_key = [](int i) {
+        char b[32];
+        snprintf(b, sizeof b, "s:%016x", i);
+        return std::string(b);
+    };
+    auto save_host = [&](int64_t now_ts, bool reset_host) -> bool {
+        auto& h = st::active;
+        if (reset_host) {
+            h = {};
+            reset_saved_nations_store_authority(true);
+        }
+        g_sess.current = civ_rivals_store_harness::net::Role::Host;
+        return h.after_save(
+            slot, "planet.spo", false, false, (double)now_ts, true, read_fn, noop, noop, noop, noop,
+            []() { load_saved_nations_from_store(); },
+            [&]() { save_nations_to_store(h.cur, now_ts); },
+            [&]() {
+                std::string text;
+                auto prep = h.prepare_write(false, !disk.empty(), now_ts, text);
+                if (prep != pstore::StoreHost::WritePrep::Ready)
+                    return prep == pstore::StoreHost::WritePrep::SkipEmpty;
+                return h.write_sync(text, [&](const std::string&, const std::string& data) {
+                    disk = data;
+                    return true;
+                });
+            });
+    };
+
+    auto run_case = [&](int hist_count, const std::string& guest_key, bool reverse_ages,
+                        bool guest_picked, bool guest_locked, const char* label) {
+        disk.clear();
+        gm::g_mode = modes::kCiv;
+        g_guest_key = guest_key;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        g_saved_nations.clear();
+        st::active = {};
+        reset_saved_nations_store_authority(true);
+
+        // Seed `hist_count` historical keys with varied per-row specialty flag pairs (picked, locked)
+        // and distinct store `seen` timestamps.
+        std::map<std::string, SavedNation> expected_rows;
+        for (int i = 1; i <= hist_count; i++) {
+            const std::string k = make_key(100 + i);
+            const bool picked = (i % 3 == 0);
+            const bool locked = picked || (i % 2 == 0); // exercises (0,0), (0,1), and (1,1)
+            const int8_t spec = (int8_t)(i % 3);
+            const Vec3 pos{(float)i * 10.f, 20.f, 30.f};
+            g_saved_nations.remember(k, (uint32_t)(1000 + i), pos, spec, picked, locked);
+            expected_rows[k] = {(uint32_t)(1000 + i), pos, spec, picked, locked};
+        }
+        ck(save_host(50, true), label);
+        for (int i = 1; i <= hist_count; i++) {
+            const std::string k = make_key(100 + i);
+            st::active.cur.players[k].seen = reverse_ages ? (100 + hist_count - i + 1) : (100 + i);
+        }
+        {
+            std::string seeded;
+            ck(st::active.cur.encode_checked(seeded), "seeded Civ store encodes cleanly");
+            disk = seeded;
+        }
+
+        // Fresh host session loads historical claims, assigns live guest at either sort extreme, and saves.
+        g_saved_nations.clear();
+        const Vec3 guest_pos{777.f, 888.f, 999.f};
+        const uint32_t guest_pol = 6400u;
+        g_saved_nations.remember(guest_key, guest_pol, guest_pos, kCitySpecEconomic, guest_picked, guest_locked);
+        expected_rows[guest_key] = {guest_pol, guest_pos, kCitySpecEconomic, guest_picked, guest_locked || guest_picked};
+        ck(save_host(200, true), label);
+
+        // Parse saved store from scratch and verify membership, both flags per row, and 1-to-1 owner markers!
+        pstore::Store parsed;
+        ck(parsed.parse(disk, slot) == pstore::Parsed::Ok, "parsed store is Ok");
+        const pstore::Record* rec = parsed.get_world("civ.rivals_nations");
+        ck(rec != nullptr && rec->ver == 1, "civ.rivals_nations v1 record present");
+        ::net::Reader rd(rec->data.data(), rec->data.size());
+        NationMemory loaded;
+        ck(read_saved_nations(rd, loaded), "civ.rivals_nations decodes cleanly");
+
+        const size_t expected_count = std::min<size_t>(32u, (size_t)(hist_count + 1));
+        ck(loaded.by_key.size() == expected_count, label);
+        ck(loaded.has(guest_key), label);
+
+        // Exact 1-to-1 match between persisted non-host claims and civ.rivals_nation owner markers!
+        std::set<std::string> claim_keys;
+        for (const auto& [k, sv] : loaded.by_key) {
+            if (k != "host")
+                claim_keys.insert(k);
+            auto exp_it = expected_rows.find(k);
+            ck(exp_it != expected_rows.end(), "parsed key belongs to input set");
+            if (exp_it != expected_rows.end()) {
+                const SavedNation& exp = exp_it->second;
+                ck(sv.pol_id == exp.pol_id && sv.cap_specialty == exp.cap_specialty, "pol_id and specialty preserved");
+                ck(sv.starting_specialty_picked == exp.starting_specialty_picked,
+                   "starting_specialty_picked flag aligned per row");
+                ck(sv.spec_pick_locked == exp.spec_pick_locked, "spec_pick_locked flag aligned per row");
+            }
+        }
+        auto mkeys = parsed.keys_with("civ.rivals_nation");
+        std::set<std::string> marker_set(mkeys.begin(), mkeys.end());
+        ck(claim_keys == marker_set, "civ.rivals_nation markers match persisted claims 1-to-1 (no orphan markers)");
+        ck(marker_set.count(guest_key) == 1, "guest has matching owner marker");
+
+        const std::string oldest_hist = make_key(100 + (reverse_ages ? hist_count : 1));
+        if (hist_count == 32) {
+            ck(!loaded.has(oldest_hist), "oldest historical key evicted at 32-nation limit");
+            ck(marker_set.count(oldest_hist) == 0, "evicted historical key has no stale marker");
+        } else {
+            ck(loaded.has(oldest_hist) && marker_set.count(oldest_hist) == 1, "31 historical keys all retained");
+        }
+
+        // Reconnect verification after fresh reload from disk:
+        // guest reclaims nation by pol_id and by capital position fallback, preserves both flags, and resolves by name!
+        st::active = {};
+        reset_saved_nations_store_authority(true);
+        g_saved_nations.clear();
+        st::active.tick(slot, "planet.spo", false, false, 300.0, true, read_fn, noop, noop, noop, noop);
+        load_saved_nations_from_store();
+        ck(g_saved_nations.has(guest_key), "reload restores guest nation claim");
+        ck(g_saved_nations.specialty_picked(guest_key) == guest_picked, "reload preserves guest specialty_picked");
+        ck(g_saved_nations.specialty_locked(guest_key) == (guest_locked || guest_picked),
+           "reload preserves guest specialty_locked");
+        std::vector<BaseCandidate> live_by_pol = {{guest_pol, guest_pos, 1}};
+        ck(g_saved_nations.find_reclaim(guest_key, live_by_pol, {}) == guest_pol,
+           "reconnecting guest reclaims saved nation by pol_id");
+        std::vector<BaseCandidate> live_by_pos = {{9999u, {guest_pos.x + 5.f, guest_pos.y, guest_pos.z}, 1}};
+        ck(g_saved_nations.find_reclaim(guest_key, live_by_pos, {}) == 9999u,
+           "reconnecting guest reclaims saved nation by capital position fallback");
+        ck(parsed.by_name("Guest", "s:1234567890abcdef") == std::vector<std::string>{guest_key},
+           "owner marker preserves guest name lookup after reload");
+
+        // Intentional deletion after parse:
+        // 1) Delete only the guest row -> guest claim & marker both removed, remaining rows keep exact flags!
+        g_saved_nations.by_key.erase(guest_key);
+        ck(save_host(350, false), "intentional single-key deletion save succeeds");
+        pstore::Store after_del1;
+        ck(after_del1.parse(disk, slot) == pstore::Parsed::Ok, "store parses after single-key deletion");
+        const pstore::Record* rec_del1 = after_del1.get_world("civ.rivals_nations");
+        ck(rec_del1 != nullptr, "world record stays present with remaining claims");
+        ::net::Reader rd_del1(rec_del1->data.data(), rec_del1->data.size());
+        NationMemory loaded_del1;
+        ck(read_saved_nations(rd_del1, loaded_del1), "remaining claims decode cleanly");
+        ck(!loaded_del1.has(guest_key) && after_del1.get(guest_key, "civ.rivals_nation") == nullptr,
+           "deleted guest loses both claim and marker");
+        ck(loaded_del1.by_key.size() == expected_count - 1, "remaining claim count decremented by 1");
+        for (const auto& [k, sv] : loaded_del1.by_key) {
+            const SavedNation& exp = expected_rows.at(k);
+            ck(sv.starting_specialty_picked == exp.starting_specialty_picked &&
+                   sv.spec_pick_locked == exp.spec_pick_locked,
+               "remaining rows keep exact specialty flags after single-key deletion");
+        }
+        std::set<std::string> del1_claims, del1_markers;
+        for (const auto& [k, _] : loaded_del1.by_key)
+            if (k != "host")
+                del1_claims.insert(k);
+        for (const auto& k : after_del1.keys_with("civ.rivals_nation"))
+            del1_markers.insert(k);
+        ck(del1_claims == del1_markers, "markers match remaining claims after single-key deletion");
+
+        // 2) Clear all claims -> 0 claims and 0 markers!
+        g_saved_nations.clear();
+        ck(save_host(400, false), "intentional full deletion save succeeds");
+        pstore::Store after_clear;
+        ck(after_clear.parse(disk, slot) == pstore::Parsed::Ok, "store parses after full deletion");
+        const pstore::Record* rec_clear = after_clear.get_world("civ.rivals_nations");
+        ck(rec_clear != nullptr, "world record present as empty v1 payload");
+        ::net::Reader rd_clear(rec_clear->data.data(), rec_clear->data.size());
+        NationMemory loaded_clear;
+        ck(read_saved_nations(rd_clear, loaded_clear) && loaded_clear.by_key.empty(), "full deletion writes 0 claims");
+        ck(after_clear.keys_with("civ.rivals_nation").empty(), "full deletion clears all owner markers");
+    };
+
+    // 31 and 32 historical keys, guest at BOTH sort extremes (first & last), both age orders, varied flags!
+    for (int hist : {31, 32}) {
+        run_case(hist, "s:fffffffffffffffe", false, false, true, "guest sorting last (forward ages, locked-only)");
+        run_case(hist, "s:fffffffffffffffe", true, true, true, "guest sorting last (reverse ages, picked+locked)");
+        run_case(hist, "s:0000000000000000", false, true, true, "guest sorting first (forward ages, picked+locked)");
+        run_case(hist, "s:0000000000000000", true, false, false, "guest sorting first (reverse ages, neither flag)");
+    }
+
+    // Host entry ("host") + 31 historical keys + live guest = 33 candidates:
+    // both "host" and guest survive, oldest historical key evicted, 31 markers match the 31 non-host claims.
+    {
+        disk.clear();
+        gm::g_mode = modes::kCiv;
+        g_guest_key = "s:fffffffffffffffe";
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        g_saved_nations.clear();
+        st::active = {};
+        reset_saved_nations_store_authority(true);
+
+        g_saved_nations.remember("host", 10u, {1.f, 2.f, 3.f}, kCitySpecMilitary, true, true);
+        for (int i = 1; i <= 31; i++) {
+            const std::string k = make_key(100 + i);
+            g_saved_nations.remember(k, (uint32_t)(1000 + i), {(float)i, 2.f, 3.f}, (int8_t)(i % 3), (i % 3 == 0),
+                                     (i % 2 == 0));
+        }
+        ck(save_host(50, true), "seed host + 31 historical claims");
+        for (int i = 1; i <= 31; i++)
+            st::active.cur.players[make_key(100 + i)].seen = 100 + i;
+        std::string seeded;
+        ck(st::active.cur.encode_checked(seeded), "seeded host + 31 claims encodes");
+        disk = seeded;
+
+        g_saved_nations.clear();
+        g_saved_nations.remember(g_guest_key, 6400u, {9.f, 8.f, 7.f}, kCitySpecReligious, false, true);
+        ck(save_host(200, true), "save host + 31 historical + live guest");
+
+        pstore::Store parsed;
+        ck(parsed.parse(disk, slot) == pstore::Parsed::Ok, "host+31+guest store parses");
+        const pstore::Record* rec = parsed.get_world("civ.rivals_nations");
+        ck(rec != nullptr, "host+31+guest world record present");
+        ::net::Reader rd(rec->data.data(), rec->data.size());
+        NationMemory loaded;
+        ck(read_saved_nations(rd, loaded), "host+31+guest decodes");
+        ck(loaded.by_key.size() == 32 && loaded.has("host") && loaded.has(g_guest_key),
+           "host and live guest both retained at 32-nation cap");
+        ck(!loaded.has(make_key(101)) && parsed.get(make_key(101), "civ.rivals_nation") == nullptr,
+           "oldest historical key evicted from both claims and markers");
+        ck(loaded.specialty_picked("host") && loaded.specialty_locked("host"), "host specialty flags preserved");
+        ck(!loaded.specialty_picked(g_guest_key) && loaded.specialty_locked(g_guest_key),
+           "guest specialty flags preserved alongside host");
+        ck(parsed.get("host", "civ.rivals_nation") == nullptr && parsed.keys_with("civ.rivals_nation").size() == 31,
+           "markers cover exact 31 non-host claims without marking host");
+    }
+
+    g_guest_key = kGuestKey;
     assert(fail == 0);
 }
 
@@ -3115,6 +3380,7 @@ int main()
     test_pass3_civ_and_rivals_fixes();
     test_pass4_ver_game_01_swap_ledger_borrow_unwind();
     test_saved_nations_store_authority_bug2232();
+    test_nation_record_limit_and_markers_bug2238();
     test_same_pass_civ_slot_reuse_bug2222();
     printf("civ_rivals_tests: all passed\n");
     return 0;

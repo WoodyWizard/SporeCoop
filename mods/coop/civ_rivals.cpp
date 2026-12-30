@@ -2384,14 +2384,42 @@ static void save_nations_to_store(pstore::Store& s, int64_t now)
         return;
     if (g_saved_nations.by_key.empty() && !s.get_world("civ.rivals_nations"))
         return;
-    net::Writer w;
-    write_saved_nations(w, g_saved_nations);
-    s.put_world("civ.rivals_nations", 1, w.data);
-    std::vector<std::string> keys;
-    for (const auto& [k, sv] : g_saved_nations.by_key) {
-        (void)sv;
-        keys.push_back(k);
+
+    // BUG-2238: derive one bounded ordered selection (live assignments first, then most recently seen
+    // historical entries) and feed that exact selection to encoding, specialty masks, and owner markers.
+    std::set<std::string> live_keys;
+    if (C.sess) {
+        for (const auto& p : C.sess->players()) {
+            std::string pk = store::key_of(p.id);
+            if (!pk.empty())
+                live_keys.insert(std::move(pk));
+        }
     }
+#ifndef CIV_RIVALS_STORE_ONLY
+    for (int i = 0; i < kMaxPlayers; i++) {
+        if (g_nations[i].assigned && !g_slot_key[i].empty())
+            live_keys.insert(g_slot_key[i]);
+    }
+#endif
+    std::map<std::string, int64_t> seen_by_key;
+    for (const auto& [k, pl] : s.players)
+        seen_by_key[k] = pl.seen;
+
+    const auto selected = select_saved_nations_for_store(g_saved_nations, live_keys, seen_by_key);
+    net::Writer w;
+    write_saved_nations(w, selected);
+    const auto wr = s.put_world_checked("civ.rivals_nations", 1, w.data);
+    if (wr != pstore::Store::PutStatus::Changed && wr != pstore::Store::PutStatus::Unchanged) {
+        if (H && M)
+            H->log(M, SK_INFO, "civ_rivals: world record write rejected (status=%u): skipping owner markers (BUG-2238)",
+                   (unsigned)wr);
+        s.fail_collection("civ.rivals_nations world record rejected");
+        return;
+    }
+    std::vector<std::string> keys;
+    keys.reserve(selected.size());
+    for (const auto& row : selected)
+        keys.push_back(row.key);
     store::mark_owners(s, "civ.rivals_nation", keys, now);
 }
 
