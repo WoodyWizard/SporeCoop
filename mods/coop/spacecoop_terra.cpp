@@ -353,6 +353,10 @@ bool apply_terra_rec(uint32_t planet_place, const float v[3])
 {
     if (!g_terra_elsewhere_fix || !(planet_place & 0x40000000u) || !a_StarMgr)
         return true;
+    if (!in_space() && g_terra_rec_checked_fix) {
+        g_terra_rec_skipped++;
+        return false;
+    }
     uint32_t mine = C.my_place ? C.my_place() : 0;
     void* rec = nullptr;
     if (mine == planet_place) {
@@ -394,24 +398,95 @@ bool apply_terra_rec(uint32_t planet_place, const float v[3])
     g_terra_rec_set++;
     return true;
 }
+static std::vector<std::pair<uint32_t, TerraVals>> g_terra_rx_deferred;
+static uint32_t g_terra_rx_deferred_epoch = 0;
+
+void clear_deferred_terra_recs()
+{
+    g_terra_rx_deferred.clear();
+    g_terra_rx_deferred_epoch = 0;
+}
+
+static void pend_terra_rec_locked(uint32_t id, const TerraVals& vals)
+{
+    if (g_terra_late_fix && g_terra_rec_checked_fix &&
+        (g_terra_pending.count(id) || g_terra_pending.size() < kTerraPendingMax)) {
+        g_terra_pending[id] = vals;
+        g_terra_pended++;
+    }
+}
+
+void drain_deferred_terra_recs(bool in_space_now)
+{
+    if (g_terra_rx_deferred.empty())
+        return;
+    const uint32_t ep = spaceext::world_epoch();
+    auto items = std::move(g_terra_rx_deferred);
+    g_terra_rx_deferred.clear();
+    if (!ep || (g_terra_rx_deferred_epoch != 0 && g_terra_rx_deferred_epoch != ep)) {
+        g_terra_rx_deferred_epoch = ep;
+        return;
+    }
+    for (const auto& [planet_place, vals] : items) {
+        const uint32_t id = planet_place & 0x3FFFFFFFu;
+        if (in_space_now && in_space()) {
+            if (apply_terra_rec(planet_place, vals.v)) {
+                g_terra_pending.erase(id);
+                continue;
+            }
+            pend_terra_rec_locked(id, vals);
+        } else {
+            if (g_terra_rec_checked_fix)
+                g_terra_rec_skipped++;
+            pend_terra_rec_locked(id, vals);
+        }
+    }
+}
+
 void on_terra_rec(uint32_t planet_place, const float v[3])
 {
     float cv[3] = {};
-    if (!spacelogic::sanitize_terra_rec(v, cv)) {
+    const bool valid = spacelogic::sanitize_terra_rec(v, cv);
+    const auto act = spacelogic::classify_terra_rec_intake(valid, in_space(), g_terra_rec_checked_fix, g_terra_late_fix);
+    if (act == spacelogic::TerraRecIntake::RejectInvalid) {
         g_terra_refused++;
         return;
     }
     g_terra_rec_got++;
-    uint32_t id = planet_place & 0x3FFFFFFFu;
-    terra_keep(id, cv); // BUG-1155
-    if (apply_terra_rec(planet_place, cv)) {
-        g_terra_pending.erase(id);
+    const uint32_t id = planet_place & 0x3FFFFFFFu;
+    const TerraVals vals{{cv[0], cv[1], cv[2]}};
+    terra_keep(id, cv); // BUG-1155 / BUG-2241: keep latest values even while outside Space
+    if (act == spacelogic::TerraRecIntake::QueueAwayPending) {
+        g_terra_rec_skipped++;
+        pend_terra_rec_locked(id, vals);
         return;
     }
-    if (g_terra_late_fix && g_terra_rec_checked_fix && (g_terra_pending.count(id) || g_terra_pending.size() < kTerraPendingMax)) {
-        g_terra_pending[id] = {{cv[0], cv[1], cv[2]}};
-        g_terra_pended++;
+    if (act == spacelogic::TerraRecIntake::DropAwaySkipped) {
+        if (g_terra_rec_checked_fix)
+            g_terra_rec_skipped++;
+        return;
     }
+    // DeferApplyInSpace (SGA-09 / BUG-2241): defer cPlanetRecord mutation out of Present()
+    // while retaining the latest values if the player leaves Space before the drain runs.
+    const uint32_t ep = spaceext::world_epoch();
+    if (!ep)
+        return;
+    if (g_terra_rx_deferred_epoch != ep) {
+        g_terra_rx_deferred.clear();
+        g_terra_rx_deferred_epoch = ep;
+    }
+    bool updated = false;
+    for (auto& kv : g_terra_rx_deferred) {
+        if ((kv.first & 0x3FFFFFFFu) == id) {
+            kv.first = planet_place;
+            kv.second = vals;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated && g_terra_rx_deferred.size() < kTerraPendingMax)
+        g_terra_rx_deferred.push_back({planet_place, vals});
+    schedule_deferred_world_ops();
 }
 void send_terra_rec(uint32_t planet, const TerraVals& t)
 {

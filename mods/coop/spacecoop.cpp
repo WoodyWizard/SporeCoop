@@ -2808,6 +2808,7 @@ static void terra_late_tick(double now)
     if (ep != g_terra_epoch) { // another Space world: other planets
         g_paced_world_replay.sync_epoch(ep, g_terra_kept);
         g_terra_pending.clear();
+        clear_deferred_terra_recs();
         g_terra_partner_star.clear();
         g_peer_replay.clear();
         g_terra_pending_flush_queued = false;
@@ -3040,12 +3041,26 @@ static void flush_deferred_world_ops(void*)
 {
     g_deferred_world_ops_queued = false;
     auto ops = g_deferred_world_ops.take_if_epoch(spaceext::world_epoch());
-    if (ops.empty() || !in_space() || !connected())
+    if (!connected()) {
+        clear_deferred_terra_recs();
+        return;
+    }
+    const bool space_now = in_space();
+    drain_deferred_terra_recs(space_now);
+    if (ops.empty() || !space_now)
         return;
     for (auto& fn : ops) {
         if (!in_space() || !connected())
             break;
         fn();
+    }
+}
+
+void schedule_deferred_world_ops()
+{
+    if (!g_deferred_world_ops_queued && H) {
+        g_deferred_world_ops_queued = true;
+        H->run_outside_frame(flush_deferred_world_ops, nullptr);
     }
 }
 
@@ -3055,10 +3070,7 @@ void defer_world_op(std::function<void()> fn)
     if (!ep)
         return;
     g_deferred_world_ops.push(ep, std::move(fn), kDeferredWorldOpsMax);
-    if (!g_deferred_world_ops_queued && H) {
-        g_deferred_world_ops_queued = true;
-        H->run_outside_frame(flush_deferred_world_ops, nullptr);
-    }
+    schedule_deferred_world_ops();
 }
 
 // BUG-1668: Space player weapon damage to cities/buildings/turrets/creatures (via cCombatant::TakeDamage),
@@ -5474,6 +5486,7 @@ void on_session_end()
     g_terra_rec_place = 0; // BUG-0883
     g_paced_world_replay.clear_all(g_terra_kept); // BUG-1155 / BUG-2199
     g_terra_pending.clear();
+    clear_deferred_terra_recs();
     g_terra_partner_star.clear();
     g_peer_replay.clear();
     g_pending_busters.clear();
@@ -5546,6 +5559,7 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    g_rally_flag_epoch = 0;
                    g_deferred_world_ops.clear();
                    g_deferred_world_ops_queued = false;
+                   clear_deferred_terra_recs();
                    g_terra_pending_flush_queued = false;
                    g_mind_erase_rx_at.clear();
                    g_pending_missions.clear();

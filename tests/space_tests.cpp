@@ -7436,6 +7436,20 @@ int main()
         CHECK(tbl.expire(700.5, 600.0) == 1u); // key 1 delta=600.5 > 600 expired; key 2 delta=600.0 kept
         CHECK(tbl.size() == 1u && tbl.entries.count(2) == 1u);
     }
+    // BUG-2241: K_TERRA_REC intake classifies away receivers into synchronous pending queue
+    // without passing through defer_world_op (which drops tasks while !in_space).
+    {
+        using spacelogic::TerraRecIntake;
+        using spacelogic::classify_terra_rec_intake;
+        CHECK(classify_terra_rec_intake(false, true, true, true) == TerraRecIntake::RejectInvalid);
+        CHECK(classify_terra_rec_intake(false, false, true, true) == TerraRecIntake::RejectInvalid);
+        CHECK(classify_terra_rec_intake(true, true, true, true) == TerraRecIntake::DeferApplyInSpace);
+        CHECK(classify_terra_rec_intake(true, true, true, false) == TerraRecIntake::DeferApplyInSpace);
+        CHECK(classify_terra_rec_intake(true, false, true, true) == TerraRecIntake::QueueAwayPending);
+        CHECK(classify_terra_rec_intake(true, false, true, false) == TerraRecIntake::DropAwaySkipped);
+        CHECK(classify_terra_rec_intake(true, false, false, true) == TerraRecIntake::DropAwaySkipped);
+        CHECK(classify_terra_rec_intake(true, false, false, false) == TerraRecIntake::DropAwaySkipped);
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

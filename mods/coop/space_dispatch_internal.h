@@ -571,6 +571,7 @@ void enqueue_pending_adv_mission(uint8_t origin, const wire::space_core::AdvMiss
 void record_partner_mission_claim(uint8_t origin, uint32_t source_planet, uint32_t owner_pol, uint32_t mission_id,
                                   bool claimed);
 void defer_world_op(std::function<void()> fn);
+void schedule_deferred_world_ops();
 void send_adventure_dbpf(uint8_t to_peer, uint32_t scenario_id, uint32_t group_id);
 
 // ---------------- World / Terraforming / Superweapon shared state (space_msg_world.cpp) ----------------

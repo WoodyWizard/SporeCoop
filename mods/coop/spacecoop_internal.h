@@ -151,6 +151,8 @@ void apply_terra(uint32_t planet_place, const float d_in[3]);
 void* planet_record_checked(uint32_t planet);
 bool apply_terra_rec(uint32_t planet_place, const float v[3]);
 void on_terra_rec(uint32_t planet_place, const float v[3]);
+void drain_deferred_terra_recs(bool in_space_now);
+void clear_deferred_terra_recs();
 void send_terra_rec(uint32_t planet, const TerraVals& t);
 void send_terra_rec_to(uint8_t peer, uint32_t planet, const TerraVals& t);
 void clear_remote_terra_diplo();

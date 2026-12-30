@@ -3673,4 +3673,25 @@ struct PartnerEventsTable {
     bool empty() const { return entries.empty(); }
 };
 
+// BUG-2241: Classify incoming K_TERRA_REC at network intake (Present-safe, zero Spore calls).
+// Away receivers (!in_space) must keep host records and queue g_terra_pending synchronously
+// instead of passing through defer_world_op (which drops tasks while !in_space).
+enum class TerraRecIntake : uint8_t {
+    RejectInvalid = 0,
+    DeferApplyInSpace = 1,
+    QueueAwayPending = 2,
+    DropAwaySkipped = 3,
+};
+
+inline TerraRecIntake classify_terra_rec_intake(bool values_valid, bool in_space, bool checked_fix, bool late_fix)
+{
+    if (!values_valid)
+        return TerraRecIntake::RejectInvalid;
+    if (in_space)
+        return TerraRecIntake::DeferApplyInSpace;
+    if (checked_fix && late_fix)
+        return TerraRecIntake::QueueAwayPending;
+    return TerraRecIntake::DropAwaySkipped;
+}
+
 } // namespace spacelogic

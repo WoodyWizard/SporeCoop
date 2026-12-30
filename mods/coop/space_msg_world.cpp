@@ -36,14 +36,10 @@ void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now)
         }
         break;
     }
-    case K_TERRA_REC: { // BUG-0883
+    case K_TERRA_REC: { // BUG-0883 / BUG-1155 / BUG-2241
         wire::space_core::TerraRec msg;
-        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu)) {
-            std::array<float, 3> v{msg.v[0], msg.v[1], msg.v[2]};
-            uint32_t place = msg.place;
-            // Pass 3 (SGA-09): Defer planet record terraforming updates out of Present().
-            defer_world_op([place, v]() { on_terra_rec(place, v.data()); });
-        }
+        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
+            on_terra_rec(msg.place, msg.v);
         break;
     }
     case K_SCULPT: { // BUG-0763 / BUG-1734
@@ -188,6 +184,10 @@ void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now)
             if (riv_act == spacerivals::RivalPlaceObjAction::SkipRivalEmbassy)
                 break;
             if (q.op == PO_UBER_TURRET && spacerivals::persist_offplanet_uber_only(riv_act)) {
+                if (!in_space()) {
+                    queue_pending_place_obj(q);
+                    break;
+                }
                 defer_world_op([q]() {
                     if (void* rec = planet_record_checked(q.planet)) {
                         persist_planet_tool_object(rec, q.prop_id, q.pos, false);
@@ -198,8 +198,12 @@ void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now)
                 break;
             }
             if (q.op == PO_BUILDING && riv_act == spacerivals::RivalPlaceObjAction::ApplyNative) {
-                // Pass 3 (SGA-06): Persist with sanitized health and only fall back to g_pending_place_objs
-                // when planet_record_checked(q.planet) == nullptr so Planet_Enter never spawns duplicates.
+                // Pass 3 (SGA-06) / BUG-2241: Queue immediately when outside Space so flush_deferred_world_ops
+                // cannot drop the off-planet building before planet_record_checked runs.
+                if (!in_space()) {
+                    queue_pending_place_obj(q);
+                    break;
+                }
                 defer_world_op([q]() {
                     if (void* rec = planet_record_checked(q.planet)) {
                         persist_planet_tool_object(rec, q.prop_id, q.pos, true, q.health);
