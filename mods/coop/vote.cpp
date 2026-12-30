@@ -4,6 +4,140 @@
 // (SelectUI, StageMsg, Submit, BlockingErrors, CreatureGame / Simulator messages, CellToCreature), what makes the game
 // busy for a share (game_busy, save_blocker) and the editor-pending flag (BUG-0920). The MSG_VOTE handler is in the
 // session callbacks.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+#include "net/buffer.h"
+#include "rivals_logic.h"
+#ifndef VOTE_WIRE_ONLY
+#include "i18n.h"
+#endif
+
+namespace coop_core {
+
+// Portable MSG_VOTE wire codec (BUG-1975 / BUG-2157).
+struct VoteMsg {
+    bool active = false;
+    uint8_t left = 0;
+    std::string text;
+    bool has_editor = true;
+    uint32_t editor = 0;
+    bool has_flags = true;
+    uint8_t flags = 0;
+    bool has_round = true;
+    uint32_t round = 0;
+    bool has_next_stage = true;
+    uint8_t next_stage = (uint8_t)rivals::Stage::None;
+
+    void write(net::Writer& w) const
+    {
+        w.u8(active ? 1u : 0u);
+        w.u8(left);
+        w.str8(text);
+        if (has_editor) {
+            w.u32(editor);
+            if (has_flags) {
+                w.u8(flags);
+                if (has_round) {
+                    w.u32(round);
+                    if (has_next_stage)
+                        w.u8(active ? next_stage : (uint8_t)rivals::Stage::None);
+                }
+            }
+        }
+    }
+
+    bool read(net::Reader& r)
+    {
+        *this = VoteMsg{};
+        active = r.u8() != 0;
+        left = r.u8();
+        text = r.str8();
+        if (!r.ok())
+            return false;
+        has_editor = r.left() >= 4;
+        editor = has_editor ? r.u32() : 0;
+        has_flags = has_editor && r.left() >= 1;
+        flags = has_flags ? r.u8() : 0;
+        has_round = has_flags && r.left() >= 4;
+        round = has_round ? r.u32() : 0;
+        has_next_stage = has_round && r.left() >= 1;
+        next_stage = has_next_stage ? r.u8() : (uint8_t)rivals::Stage::None;
+        return r.ok();
+    }
+};
+
+#ifndef VOTE_WIRE_ONLY
+inline uint8_t resolve_vote_next_stage(bool active, bool has_explicit_next_stage, uint8_t explicit_next_stage,
+                                       uint32_t mode, bool is_tribe_civ_editor, bool is_civ_ship_editor,
+                                       const std::string& text)
+{
+    if (!active)
+        return (uint8_t)rivals::Stage::None;
+    if (has_explicit_next_stage) {
+        return explicit_next_stage < (uint8_t)rivals::kStages
+                   ? explicit_next_stage
+                   : (uint8_t)rivals::Stage::None;
+    }
+    if (explicit_next_stage < (uint8_t)rivals::kStages)
+        return explicit_next_stage;
+    if (mode == rivals::kModeTribe && is_tribe_civ_editor)
+        return (uint8_t)rivals::Stage::Civ;
+    if (mode == rivals::kModeCiv && is_civ_ship_editor)
+        return (uint8_t)rivals::Stage::Space;
+    // Legacy 0.8.15 host fallback (no trailing next_stage field): match English or any supported locale sentence.
+    auto has = [&](const char* en) {
+        if (text.find(en) != std::string::npos)
+            return true;
+        for (int l = 0; l < (int)i18n::Lang::Count; ++l) {
+            const char* loc = i18n::tr_lang((i18n::Lang)l, en);
+            if (loc && *loc && text.find(loc) != std::string::npos)
+                return true;
+        }
+        return false;
+    };
+    if (has(" wants to move on to the Creature stage") || text.find("Creature stage") != std::string::npos)
+        return (uint8_t)rivals::Stage::Creature;
+    if (has(" wants to move on to the Tribe stage") || text.find("Tribe stage") != std::string::npos)
+        return (uint8_t)rivals::Stage::Tribe;
+    if (has(" wants to move on to the Civilization stage") || text.find("Civilization stage") != std::string::npos ||
+        text.find("evolve (Tribe)") != std::string::npos)
+        return (uint8_t)rivals::Stage::Civ;
+    if (has(" wants to move on to the Space stage") || text.find("Space stage") != std::string::npos)
+        return (uint8_t)rivals::Stage::Space;
+    return (uint8_t)rivals::Stage::None;
+}
+
+// Mirrors coop.cpp ui_world_line() vote banner rendering in the local language.
+inline std::string format_vote_banner(const std::string& host_name, uint8_t next_stage, const std::string& fallback_text,
+                                      bool rivals_on, rivals::StageMode next_mode, int ready, int total, int left)
+{
+    char b[256];
+    char rdy[48];
+    snprintf(rdy, sizeof rdy, i18n::tr("ready %d/%d"), ready, total);
+    const char* sec = i18n::tr("s");
+    if (next_stage < rivals::kStages) {
+        rivals::Stage s = (rivals::Stage)next_stage;
+        const char* stg = i18n::tr(rivals::stage_name(s, false), rivals::stage_name(s, true));
+        if (rivals_on) {
+            snprintf(b, sizeof b, "%s -> %s [%s] - %s - %d %s", host_name.c_str(), stg,
+                     i18n::tr(rivals::mode_name(next_mode, false), rivals::mode_name(next_mode, true)),
+                     rdy, left, sec);
+        } else {
+            snprintf(b, sizeof b, "%s -> %s - %s - %d %s", host_name.c_str(), stg, rdy, left, sec);
+        }
+    } else {
+        snprintf(b, sizeof b, "%s - %s - %d %s", fallback_text.c_str(), rdy, left, sec);
+    }
+    return b;
+}
+#endif // VOTE_WIRE_ONLY
+
+} // namespace coop_core
+
+#if !defined(VOTE_PURE_ONLY) && !defined(VOTE_WIRE_ONLY)
 #include <unordered_map>
 
 #include "tribe_editors.h"
@@ -16,7 +150,6 @@
 #include "arrival_rule.h"
 #include "designs.h"
 #include "civ_editors.h"
-#include "i18n.h"
 #include "history.h"
 #include "parts.h"
 #include "rivals.h"
@@ -32,38 +165,18 @@ struct VoteStuckAsked {
 };
 static std::unordered_map<uint8_t, VoteStuckAsked> g_vote_stuck_asked;
 
-// WP-R1 (BUG-0794 / BUG-1749): target stage of an active stage-transition vote (rivals::Stage::None if none).
-// Host sets g_vote_next_stage directly from mode/editor so non-English locales never break the F9 toggle.
+// WP-R1 (BUG-0794 / BUG-1749 / BUG-2157): target stage of an active stage-transition vote (rivals::Stage::None if none).
+// Host sets g_vote_next_stage directly from mode/editor and carries it on MSG_VOTE so guests in any locale render locally.
 static uint8_t g_vote_next_stage = (uint8_t)rivals::Stage::None;
+static bool g_vote_has_next_stage = false;
 bool tribe_civ_editor(uint32_t id);
 
 uint8_t vote_next_stage()
 {
-    if (!g_vote.active)
-        return (uint8_t)rivals::Stage::None;
-    if (g_vote_next_stage != (uint8_t)rivals::Stage::None)
-        return g_vote_next_stage;
-    if (g_mode == modes::kTribe && tribe_civ_editor(g_vote.editor))
-        return (uint8_t)rivals::Stage::Civ;
-    if (g_mode == modes::kCiv && g_vote.editor == designs::kShipEditor)
-        return (uint8_t)rivals::Stage::Space;
-    const std::string& t = g_vote.text;
-    auto has = [&](const char* en) {
-        if (t.find(en) != std::string::npos)
-            return true;
-        const char* loc = i18n::tr(en);
-        return loc && *loc && t.find(loc) != std::string::npos;
-    };
-    if (has(" wants to move on to the Creature stage") || t.find("Creature stage") != std::string::npos)
-        return (uint8_t)rivals::Stage::Creature;
-    if (has(" wants to move on to the Tribe stage") || t.find("Tribe stage") != std::string::npos)
-        return (uint8_t)rivals::Stage::Tribe;
-    if (has(" wants to move on to the Civilization stage") || t.find("Civilization stage") != std::string::npos ||
-        t.find("evolve (Tribe)") != std::string::npos)
-        return (uint8_t)rivals::Stage::Civ;
-    if (has(" wants to move on to the Space stage") || t.find("Space stage") != std::string::npos)
-        return (uint8_t)rivals::Stage::Space;
-    return (uint8_t)rivals::Stage::None;
+    return resolve_vote_next_stage(g_vote.active, g_vote_has_next_stage, g_vote_next_stage, g_mode,
+                                   g_mode == modes::kTribe && tribe_civ_editor(g_vote.editor),
+                                   g_mode == modes::kCiv && g_vote.editor == designs::kShipEditor,
+                                   g_vote.text);
 }
 
 // Civilization and Space editors change designs (buildings, vehicles, ships, the anthem), not the
@@ -436,8 +549,8 @@ static bool same_requester(uint8_t id, uint32_t serial)
 }
 
 // a vote whose result runs `action` (outside the frame) when everybody is ready (or time is up for non-superweapon votes)
-bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action,
-                       uint8_t superweapon_requester)
+static bool start_action_vote_impl(const std::string& text, const std::string& done, std::function<void()> action,
+                                   uint8_t superweapon_requester, uint8_t next_stage)
 {
     const uint8_t initiator = superweapon_requester == 0xFF ? 0 : superweapon_requester;
     if (g_vote.active || (g_vote_queue_fix && superweapon_requester != 0xFF && g_vote_action_due))
@@ -447,7 +560,8 @@ bool start_action_vote(const std::string& text, const std::string& done, std::fu
     if (guard_guest && requester == g_remotes.end())
         return false;
     g_vote = Vote{true, nullptr, H->time_seconds(), text, 60, 0u, game::mode_id(), modes::current_world()};
-    g_vote_next_stage = (uint8_t)rivals::Stage::None;
+    g_vote_next_stage = next_stage < (uint8_t)rivals::kStages ? next_stage : (uint8_t)rivals::Stage::None;
+    g_vote_has_next_stage = true;
     g_vote_superweapon = superweapon_requester != 0xFF;
     if (requester != g_remotes.end()) {
         g_vote.guest_requester = initiator;
@@ -474,6 +588,13 @@ bool start_action_vote(const std::string& text, const std::string& done, std::fu
     g_vote_opened_ui = !coop_ui::is_open();
     coop_ui::open_for_vote();
     return true;
+}
+
+bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action,
+                       uint8_t superweapon_requester)
+{
+    return start_action_vote_impl(text, done, std::move(action), superweapon_requester,
+                                  (uint8_t)rivals::Stage::None);
 }
 
 void start_vote(void* req, const std::string& text)
@@ -507,6 +628,7 @@ void start_vote(void* req, const std::string& text)
             g_vote_next_stage = (uint8_t)rivals::Stage::Civ;
         else if (g_vote.mode == modes::kCiv && g_vote.editor == designs::kShipEditor)
             g_vote_next_stage = (uint8_t)rivals::Stage::Space;
+        g_vote_has_next_stage = true;
         g_vote_stage_end = g_vote_next_stage != (uint8_t)rivals::Stage::None;
     }
     // BUG-0315: the first Creature editor right after a passed switch vote: everybody voted for it already
@@ -1578,8 +1700,8 @@ static bool switch_hold(bool at_end, void* from)
     }
     LOG("the Creature stage waits for a vote (BUG-0315, core.switch_vote%s)", at_end ? "; before the end sequence, BUG-1269" : "");
     g_vote_stats.switch_votes++;
-    if (start_action_vote(g_name + i18n::tr(" wants to move on to the Creature stage"),
-                          i18n::tr("the Creature stage starts"), [at_end] {
+    start_action_vote_impl(g_name + i18n::tr(" wants to move on to the Creature stage"),
+                           i18n::tr("the Creature stage starts"), [at_end] {
         if (!g_sess.connected() || game::mode_id() != modes::kCell) {
             LOG("the Creature stage: the vote passed out of the Cell stage or offline, nothing to start");
             return;
@@ -1602,8 +1724,7 @@ static bool switch_hold(bool at_end, void* from)
             LOG("the Creature stage: the end sequence did not start (state %d): the switch at once", state);
             h_CellToCreature();
         }
-    }))
-        g_vote_next_stage = (uint8_t)rivals::Stage::Creature; // BUG-1749
+    }, 0xFF, (uint8_t)rivals::Stage::Creature); // BUG-1749 / BUG-2157: set before initial broadcast_vote()
     return true;
 }
 
@@ -1876,6 +1997,7 @@ void finish_vote(const char* why)
     g_vote_stage_end = false;
     g_vote_superweapon = false;
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
+    g_vote_has_next_stage = false;
     g_vote_stuck_asked.clear();
     if (was_stage_end && g_sess.role() == net::Role::Host)
         history::host_sync_now();
@@ -1926,11 +2048,12 @@ void broadcast_vote(bool reset_ready)
             ++next_round;
         g_vote.round = next_round;
     }
-    net::Writer w;
-    w.u8(g_vote.active ? 1 : 0);
-    w.u8((uint8_t)std::max(0, g_vote.left));
-    w.str8(g_vote.text);
-    w.u32(g_vote.editor);
+    VoteMsg msg;
+    msg.active = g_vote.active;
+    msg.left = (uint8_t)std::max(0, g_vote.left);
+    msg.text = g_vote.text;
+    msg.has_editor = true;
+    msg.editor = g_vote.editor;
     uint8_t flags = 0; // BUG-0516 / GD-15 / GD-66 (older guests ignore unknown flag bits)
     if (g_vote.active && g_vote_action)
         flags |= kVoteAction;
@@ -1938,8 +2061,14 @@ void broadcast_vote(bool reset_ready)
         flags |= kVoteSuperweapon;
     if (g_vote.active && reset_ready)
         flags |= kVoteResetReady;
-    w.u8(flags);
-    w.u32(g_vote.round);
+    msg.has_flags = true;
+    msg.flags = flags;
+    msg.has_round = true;
+    msg.round = g_vote.round;
+    msg.has_next_stage = true;
+    msg.next_stage = g_vote.active ? g_vote_next_stage : (uint8_t)rivals::Stage::None;
+    net::Writer w;
+    msg.write(w);
     g_sess.broadcast_reliable(net::MSG_VOTE, w);
 }
 
@@ -2061,6 +2190,7 @@ void drop_vote(const char* why)
     g_vote_stage_end = false;
     g_vote_superweapon = false;
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
+    g_vote_has_next_stage = false;
     g_vote_action = nullptr;
     g_vote_stuck_asked.clear();
     if (dropped_stage_end) {
@@ -2510,14 +2640,15 @@ void vote_install_hooks()
 
 uint32_t handle_vote_message(net::Reader& r)
 {
-    bool on = r.u8() != 0;
-    int left = r.u8();
-    std::string text = r.str8();
-    if (!r.ok())
+    VoteMsg msg;
+    if (!msg.read(r))
         return 0;
-    bool has_editor = r.left() >= 4;
-    uint32_t editor = has_editor ? r.u32() : 0;
-    uint8_t flags = r.left() >= 1 ? r.u8() : 0; // BUG-0516 (older hosts send none)
+    const bool on = msg.active;
+    const int left = msg.left;
+    const std::string& text = msg.text;
+    const bool has_editor = msg.has_editor;
+    const uint32_t editor = msg.editor;
+    const uint8_t flags = msg.flags;
     if (flags & kVoteOffer) { // the host evolves now: this guest may follow with its own editor
         if (!editor || (g_vote_world_fix && guest_elsewhere()) || g_mode != modes::kCreature || !g_local ||
             g_own_editor_due || host_creature_mode()) { // F5: the host evolves for everybody
@@ -2578,9 +2709,14 @@ uint32_t handle_vote_message(net::Reader& r)
     }
     const uint32_t ended_editor = (ended && g_vote.editor) ? g_vote.editor : 0u;
     g_vote.active = on;
-    g_vote.round = on && r.left() >= 4 ? r.u32() : 0;
+    g_vote.round = on && msg.has_round ? msg.round : 0;
     g_vote.left = left;
     g_vote.text = text;
+    // BUG-2157: always refresh the target stage on start, timer tick, ready reset, and end.
+    g_vote_has_next_stage = on && msg.has_next_stage;
+    g_vote_next_stage = (on && msg.has_next_stage && msg.next_stage < (uint8_t)rivals::kStages)
+                            ? msg.next_stage
+                            : (uint8_t)rivals::Stage::None;
     g_vote_is_action_remote = on && (flags & kVoteAction) != 0;
     g_vote_is_sw_remote = on && (flags & kVoteSuperweapon) != 0;
     if (started || ended)
@@ -2591,6 +2727,7 @@ uint32_t handle_vote_message(net::Reader& r)
     if (started || (g_vote_reset_fix && on && (flags & kVoteResetReady))) {
         g_vote.sync_initial_ready = g_vote_ready_fix && g_vote_is_sw_remote;
         g_lobby.set_ready(g_sess.my_id(), false);
+        g_lobby.dirty = true;
     }
     if (started) {
         g_vote_opened_ui = !coop_ui::is_open();
@@ -2674,9 +2811,12 @@ SESSION_STATE("core.vote_switch", nullptr,
                   coop_core::g_end_go = false;
                   coop_core::g_vote_is_action_remote = false;
                   coop_core::g_vote_is_sw_remote = false;
+                  coop_core::g_vote_next_stage = (uint8_t)rivals::Stage::None;
+                  coop_core::g_vote_has_next_stage = false;
                   coop_core::g_vote_stuck_asked.clear();
                   coop_core::g_own_editor_entered = false;
               },
               []() -> size_t {
                   return (coop_core::g_switch_go || coop_core::g_end_go || coop_core::g_switch_passed_at > 0) ? 1 : 0;
               });
+#endif // !VOTE_PURE_ONLY && !VOTE_WIRE_ONLY

@@ -102,7 +102,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 40 | `UFO_STATE` | U | host | Module | Squadron | space | NPC ships near the guest (chunked) |
 | 41 | `UFO_HIT` | R | guest | Module | Squadron | space | u16 ship id, f32 damage, i32 type, vec3 dir |
 | 42 | `UFO_DAMAGE` | R | host | Module | Squadron | space | f32 damage, i32 type, vec3 dir, u16 attacker ship id |
-| 43 | `VOTE` | R | host | Session | Vote (guest) | creature | the evolution vote: u8 active, u8 seconds, str8 text, u32 editor, u8 flags, optional u32 round |
+| 43 | `VOTE` | R | host | Session | Vote (guest) | creature | the evolution vote: u8 active, u8 seconds, str8 text, u32 editor, u8 flags, optional u32 round, optional u8 next_stage |
 | 44 | `CELL_KO` | R | any | HostWorld | Cell | cell | u8 player, u8 state, u8 tenths left, u8 revive progress (the host relays it) |
 | 45 | `CREATION` | R | any | Session | Creation | creations | reliable chunks of a player's creation |
 | 46 | `ROLE` | R | guest | Session | Role (host) | civ | u8 role (Civilization: none, military, economic, religious) |

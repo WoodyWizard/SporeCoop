@@ -34,6 +34,12 @@
 #include "wire/creature_social.h"
 #include "wire/tribe_anim.h"
 #include "wire/tribe_cmd.h"
+#define WSYNC_PORTABLE_ONLY
+#include "wsync.h"
+#undef WSYNC_PORTABLE_ONLY
+#define VOTE_WIRE_ONLY
+#include "vote.cpp"
+#undef VOTE_WIRE_ONLY
 
 static int g_fail = 0;
 static int g_golden = 0;
@@ -1948,6 +1954,117 @@ static void test_civ()
     }
 }
 
+static void test_wsync_wire()
+{
+    // Legacy 0.8.15 WSTATE payload without trailer (exact legacy byte sequence).
+    wsync::Entry e;
+    e.key = 1u;
+    e.v[0] = 20u;
+    e.v[1] = 100u;
+    wsync::Packet leg;
+    leg.kind = 0;
+    leg.mode = 0x1654C00u;
+    leg.rows.push_back({6u, 2u, {e}});
+    net::Writer lleg;
+    lleg.u8(0);
+    lleg.u32(0x1654C00u);
+    lleg.u8(1);
+    lleg.u8(6); lleg.u8(2); lleg.u8(1);
+    lleg.u32(1u); lleg.u32(20u); lleg.u32(100u);
+    golden("wsync WSTATE legacy", leg,
+           "00 004c6501 01 06 02 01 01000000 14000000 64000000", &lleg);
+
+    // Revisioned WSTATE payload with backward-compatible trailing (world_gen, rev) trailer (BUG-2230).
+    wsync::Packet revp = leg;
+    revp.has_rev = true;
+    revp.world_gen = 2u;
+    revp.rev = 7u;
+    golden("wsync WSTATE rev trailer", revp,
+           "00 004c6501 01 06 02 01 01000000 14000000 64000000 5357 01 01 02000000 07000000", nullptr);
+
+    auto rb = enc(revp);
+    // Truncated trailer and bad magic must be rejected.
+    rejects<wsync::Packet>("wsync WSTATE trunc trailer", cut(rb, 1));
+    rejects<wsync::Packet>("wsync WSTATE trunc header", cut(rb, 10));
+    auto bad_magic = rb;
+    bad_magic[lleg.size()] = 0x00;
+    rejects<wsync::Packet>("wsync WSTATE bad trailer magic", bad_magic);
+
+    // Paged marker continuation packet with rev + marker page trailer (BUG-2231).
+    wsync::Entry me;
+    me.key = 13u;
+    me.v[0] = 1u; me.v[1] = 2u; me.v[2] = 3u;
+    me.v[3] = 4u; me.v[4] = 5u; me.v[5] = 6u;
+    wsync::Packet mp;
+    mp.kind = 0;
+    mp.mode = 0x1654C02u;
+    mp.rows.push_back({wsync::kRowMarkerPage, 6u, {me}});
+    mp.has_rev = true;
+    mp.world_gen = 1u;
+    mp.rev = 3u;
+    mp.has_marker_page = true;
+    mp.marker_page = {5u, 1u, 2u};
+    golden("wsync WSTATE marker page trailer", mp,
+           "00 024c6501 01 14 06 01 "
+           "0d000000 01000000 02000000 03000000 04000000 05000000 06000000 "
+           "5357 01 03 01000000 03000000 05000000 0100 0200", nullptr);
+    auto mpb = enc(mp);
+    rejects<wsync::Packet>("wsync WSTATE marker page trunc", cut(mpb, 2));
+    // Invalid page_index >= page_count must be rejected.
+    auto bad_pg = mpb;
+    bad_pg[bad_pg.size() - 4] = 2u; // page_index = 2, page_count = 2
+    rejects<wsync::Packet>("wsync WSTATE marker page oob", bad_pg);
+    auto zero_pg = mpb;
+    zero_pg[zero_pg.size() - 2] = 0u; // page_count = 0
+    rejects<wsync::Packet>("wsync WSTATE marker page count zero", zero_pg);
+}
+
+static void test_vote_wire()
+{
+    // Legacy 0.8.15 MSG_VOTE payload (active, left, text, editor, flags, round; no next_stage).
+    coop_core::VoteMsg leg;
+    leg.active = true;
+    leg.left = 60;
+    leg.text = "Go";
+    leg.has_editor = true;
+    leg.editor = 0u;
+    leg.has_flags = true;
+    leg.flags = 2u;
+    leg.has_round = true;
+    leg.round = 1u;
+    leg.has_next_stage = false;
+    net::Writer lleg;
+    lleg.u8(1); lleg.u8(60); lleg.str8("Go"); lleg.u32(0); lleg.u8(2); lleg.u32(1);
+    golden("vote MSG_VOTE legacy 0.8.15", leg,
+           "01 3c 02 476f 00000000 02 01000000", &lleg);
+
+    // Extended MSG_VOTE with optional trailing u8 next_stage (BUG-2157).
+    coop_core::VoteMsg ext = leg;
+    ext.flags = 10u; // kVoteAction | kVoteResetReady
+    ext.round = 2u;
+    ext.has_next_stage = true;
+    ext.next_stage = (uint8_t)rivals::Stage::Creature;
+    golden("vote MSG_VOTE next_stage", ext,
+           "01 3c 02 476f 00000000 0a 02000000 01", nullptr);
+
+    // Offer packet (stops after flags, no round or next_stage).
+    coop_core::VoteMsg offer;
+    offer.active = false;
+    offer.left = 90;
+    offer.text = "Ev";
+    offer.has_editor = true;
+    offer.editor = 0x12345678u;
+    offer.has_flags = true;
+    offer.flags = 1u;
+    offer.has_round = false;
+    offer.has_next_stage = false;
+    golden("vote MSG_VOTE offer", offer,
+           "00 5a 02 4576 78563412 01", nullptr);
+
+    // Truncated required header rejected.
+    rejects<coop_core::VoteMsg>("vote MSG_VOTE trunc", {1, 60, 5, 'A'});
+}
+
 int main()
 {
     printf("wire golden bytes\n");
@@ -1970,6 +2087,8 @@ int main()
     test_tribe_cmd();
     test_cell();
     test_civ();
+    test_wsync_wire();
+    test_vote_wire();
     printf(g_fail ? "wire_tests: FAILED (%d)\n" : "wire_tests: %d message kinds, ALL OK\n", g_fail ? g_fail : g_golden);
     return g_fail ? 1 : 0;
 }

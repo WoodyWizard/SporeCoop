@@ -4,7 +4,7 @@
 session 1 6 165c59575d8dce09
 world 1 2 3e76419e3af137f0
 creature 1 8 f770c41843b78d2d
-npc 1 3 ca69f9d05b7e505c
+npc 1 3 5db54a1cb69c3737
 cell 1 4 86a8287fa0c466a6
 tribe 1 3 121d077db7f26ff8
 civ 1 4 e84908103095f6ac
@@ -68,3 +68,5 @@ creations 1 3 56d59736df30ae84
 # rebased cell: extract byte-identical Cell and Civ payload codecs to wire/cell.h and wire/civ.h (BUG-2228); all golden vectors pass
 # rebased civ: extract byte-identical Cell and Civ payload codecs to wire/cell.h and wire/civ.h (BUG-2228); all golden vectors pass
 # rebased session: disk-only settings file parsing and HostState in settings_core.h (BUG-2153); MSG_SETTINGS wire bytes unchanged
+# rebased npc: BUG-2230: lock wsync.h WSTATE codec with optional trailing world_gen/rev trailer (legacy prefix byte-identical)
+# rebased npc: BUG-2231: extend optional WSTATE trailer with marker page metadata (page_gen, page_index, page_count) and continuation row id 20 (legacy <= 0.8.15 prefix unchanged)

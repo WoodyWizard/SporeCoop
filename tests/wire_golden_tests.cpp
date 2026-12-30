@@ -46,6 +46,12 @@
 #include "wire/space_ufo.h"
 #include "wire/tribe_anim.h"
 #include "wire/tribe_cmd.h"
+#define WSYNC_PORTABLE_ONLY
+#include "wsync.h"
+#undef WSYNC_PORTABLE_ONLY
+#define VOTE_WIRE_ONLY
+#include "vote.cpp"
+#undef VOTE_WIRE_ONLY
 
 namespace {
 
@@ -1764,6 +1770,72 @@ void test_wire_civ()
                   "0000 f1 00 0000803f 00000040 00000000 10000000 20000000");
 }
 
+void test_wsync_golden()
+{
+    wsync::Entry e;
+    e.key = 1u;
+    e.v[0] = 20u;
+    e.v[1] = 100u;
+    wsync::Packet leg;
+    leg.kind = 0;
+    leg.mode = 0x1654C00u;
+    leg.rows.push_back({6u, 2u, {e}});
+    golden_strict("wsync::Packet(legacy)", leg,
+                  "00 004c6501 01 06 02 01 01000000 14000000 64000000");
+
+    wsync::Packet revp = leg;
+    revp.has_rev = true;
+    revp.world_gen = 2u;
+    revp.rev = 7u;
+    golden_opt("wsync::Packet(rev)", revp,
+               "00 004c6501 01 06 02 01 01000000 14000000 64000000 5357 01 01 02000000 07000000",
+               21);
+
+    wsync::Entry me;
+    me.key = 13u;
+    me.v[0] = 1u; me.v[1] = 2u; me.v[2] = 3u;
+    me.v[3] = 4u; me.v[4] = 5u; me.v[5] = 6u;
+    wsync::Packet mp;
+    mp.kind = 0;
+    mp.mode = 0x1654C02u;
+    mp.rows.push_back({wsync::kRowMarkerPage, 6u, {me}});
+    mp.has_rev = true;
+    mp.world_gen = 1u;
+    mp.rev = 3u;
+    mp.has_marker_page = true;
+    mp.marker_page = {5u, 1u, 2u};
+    golden_opt("wsync::Packet(marker_page)", mp,
+               "00 024c6501 01 14 06 01 "
+               "0d000000 01000000 02000000 03000000 04000000 05000000 06000000 "
+               "5357 01 03 01000000 03000000 05000000 0100 0200",
+               37);
+}
+
+void test_vote_golden()
+{
+    coop_core::VoteMsg leg;
+    leg.active = true;
+    leg.left = 60;
+    leg.text = "Go";
+    leg.has_editor = true;
+    leg.editor = 0u;
+    leg.has_flags = true;
+    leg.flags = 2u;
+    leg.has_round = true;
+    leg.round = 1u;
+    leg.has_next_stage = false;
+    golden_opt("coop_core::VoteMsg(legacy_0815)", leg,
+               "01 3c 02 476f 00000000 02 01000000", 5);
+
+    coop_core::VoteMsg ext = leg;
+    ext.flags = 10u;
+    ext.round = 2u;
+    ext.has_next_stage = true;
+    ext.next_stage = (uint8_t)rivals::Stage::Creature;
+    golden_opt("coop_core::VoteMsg(next_stage)", ext,
+               "01 3c 02 476f 00000000 0a 02000000 01", 5);
+}
+
 } // namespace
 
 int main()
@@ -1797,6 +1869,8 @@ int main()
     test_fields_wire();
     test_dna();
     test_net_protocol();
+    test_wsync_golden();
+    test_vote_golden();
 
     if (g_fail) {
         printf("wire_golden_tests: FAILED (%d failures, %d golden vectors, %d checks)\n", g_fail, g_golden, g_checks);
