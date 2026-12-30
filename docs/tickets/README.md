@@ -2181,3 +2181,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2205](BUG-2205-avatar-fx-sends-a-keyed-start-without-its-matchi.md) | open | desync | Creature, Adventure | 2026-12-29 |  | Avatar FX sends a keyed start without its matching stop once 64 keys are tracked |
 | [BUG-2206](BUG-2206-space-finale-loses-the-pending-staff-of-life-if.md) | open | bug | Space | 2026-12-29 |  | Space finale loses the pending Staff of Life if the only Core visitor leaves before reward processing |
 | [BUG-2207](BUG-2207-a-burst-of-queued-one-shot-effects-can-discard-a.md) | open | desync | Creature, Adventure | 2026-12-29 |  | A burst of queued one-shot effects can discard an avatar stop before relay |
+| [BUG-2210](BUG-2210-pending-pack-rebinds-can-apply-guest-stance-chan.md) | open | desync | Creature | 2026-12-29 |  | Pending pack rebinds can apply guest stance changes to a recycled creature |

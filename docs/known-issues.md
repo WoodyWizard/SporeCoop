@@ -829,3 +829,10 @@ player can miss the Staff. See [BUG-2206](tickets/BUG-2206-space-finale-loses-th
 Start one avatar effect and queue 255 hit effects before its stop in the next
 drain interval. The ring drops the stop before the sender can apply its exemption.
 See [BUG-2207](tickets/BUG-2207-a-burst-of-queued-one-shot-effects-can-discard-a.md) for evidence and controls.
+
+## Pending pack rebinds can apply guest stance changes to a recycled creature (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2210"></a>
+
+Keep a guest pack rebind pending, replace the object at its address with another
+serial and deliver a sneak state before reconciliation. The replacement gets the call.
+See [BUG-2210](tickets/BUG-2210-pending-pack-rebinds-can-apply-guest-stance-chan.md) for evidence and controls.
