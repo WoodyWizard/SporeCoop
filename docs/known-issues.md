@@ -775,3 +775,10 @@ See [BUG-2196](tickets/BUG-2196-a-guest-still-editing-25-seconds-after-host-retu
 Generate 512 native species entries without the home species and append the host
 key last in sort order. The guest accepts a snapshot missing that key.
 See [BUG-2202](tickets/BUG-2202-a-full-species-snapshot-silently-loses-a-record.md) for evidence and controls.
+
+## Shared notices attribute prior spending to the next player in the same slot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2201"></a>
+
+Queue a second purchase, replace the player in the same slot during the ten-second notice window, then spend
+again. The last notice combines both players' spending under the new name.
+See [BUG-2201](tickets/BUG-2201-shared-spending-notices-charge-the-previous-occu.md) for evidence and controls.

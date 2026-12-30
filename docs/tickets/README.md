@@ -2167,9 +2167,10 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2193](BUG-2193-a-fourth-finisher-can-win-a-rivals-race-when-sec.md) | open | bug | All | 2026-12-29 |  | A fourth finisher can win a Rivals race when second place leaves before first |
 | [BUG-2194](BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef.md) | open | bug | All | 2026-12-29 |  | Repeated co-op warnings can stay invisible indefinitely after their first card is evicted |
 | [BUG-2195](BUG-2195-a-covered-notification-expires-during-a-long-gap.md) | open | bug | All | 2026-12-29 |  | A covered notification expires during a long gap between frames |
-| [BUG-2200](BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) | open | bug | Cell | 2026-12-29 |  | Together scales partner poison clouds as NPC damage when friendly fire is enabled |
+| [BUG-2196](BUG-2196-a-guest-still-editing-25-seconds-after-host-retu.md) | open | desync | Creature | 2026-12-29 |  | A guest still editing 25 seconds after host return loses queued solo hunt and social events |
 | [BUG-2197](BUG-2197-guests-can-report-a-chronicle-tie-after-a-decisi.md) | open | desync | All | 2026-12-29 |  | Guests can report a Chronicle tie after a decisive stage win leaves the 32-row history |
 | [BUG-2198](BUG-2198-guest-continue-loses-the-originating-stage-of-a.md) | open | desync | All | 2026-12-29 |  | Guest Continue loses the originating stage of a pending Rivals draft payout |
 | [BUG-2199](BUG-2199-queued-space-terraforming-replays-can-overwrite.md) | open | desync | Space | 2026-12-29 |  | Paced Space replay can overwrite newer terraforming records and star or planet names |
-| [BUG-2196](BUG-2196-a-guest-still-editing-25-seconds-after-host-retu.md) | open | desync | Creature | 2026-12-29 |  | A guest still editing 25 seconds after host return loses queued solo hunt and social events |
+| [BUG-2200](BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) | open | bug | Cell | 2026-12-29 |  | Together scales partner poison clouds as NPC damage when friendly fire is enabled |
+| [BUG-2201](BUG-2201-shared-spending-notices-charge-the-previous-occu.md) | open | bug | All | 2026-12-29 |  | Shared notices attribute prior spending to the next player in the same slot |
 | [BUG-2202](BUG-2202-a-full-species-snapshot-silently-loses-a-record.md) | open | desync | Creature | 2026-12-29 |  | A full species snapshot silently loses a record when the host adds its missing home species |
