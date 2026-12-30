@@ -1,4 +1,4 @@
-#ifndef WORLD_PENDING_TEST_ONLY
+#if !defined(WORLD_PENDING_TEST_ONLY) && !defined(WORLD_DRAIN_TEST_ONLY)
 // World sharing: the host streams its current save folder (AppData\Spore\Games\GameN)
 // to a joining guest, who stores it as a new save slot. See docs/03-gameplay.md 3.2.
 #include "share_wait.h"
@@ -104,15 +104,70 @@ static void release_out(Out& o)
     std::vector<File>().swap(o.files);
 }
 
-// BUG-0405: a queued transfer is watched until the guest has acknowledged all of it, then one log
-// line says how many packets it took and how many of them were resends
+#endif // !WORLD_PENDING_TEST_ONLY && !WORLD_DRAIN_TEST_ONLY
+#if !defined(WORLD_PENDING_TEST_ONLY)
+// BUG-0405 / BUG-2161: a queued transfer is watched until the specific connection has acknowledged
+// the entire reliable prefix through MSG_WORLD_DONE (including earlier gaps and fragments), ignoring
+// any unrelated reliable messages queued afterwards and discarding the boundary on disconnect/reconnect.
 struct Drain {
     uint8_t peer;
+    uint32_t conn_id;
+    uint64_t rel_end;
     uint64_t t0;
     size_t kb;
     net::Session::Link l0;
 };
 static std::vector<Drain> g_drain;
+
+static bool drain_in_flight(uint8_t peer)
+{
+    for (const auto& d : g_drain)
+        if (d.peer == peer)
+            return true;
+    return false;
+}
+
+static void drop_drain(uint8_t peer)
+{
+    g_drain.erase(std::remove_if(g_drain.begin(), g_drain.end(),
+                                 [peer](const Drain& d) { return d.peer == peer; }),
+                  g_drain.end());
+}
+
+static void begin_drain(net::Session& s, uint8_t peer, uint64_t t0, size_t kb, const net::Session::Link& l0)
+{
+    drop_drain(peer);
+    uint32_t conn_id = 0;
+    uint64_t rel_end = 0;
+    if (!s.rel_prefix_end(peer, conn_id, rel_end))
+        return;
+    g_drain.push_back({peer, conn_id, rel_end, t0, kb, l0});
+}
+
+static void drain_tick(net::Session& s)
+{
+    for (size_t i = 0; i < g_drain.size();) {
+        Drain& d = g_drain[i];
+        net::Session::Link l;
+        bool acked = false;
+        uint64_t ms = GetTickCount64() - d.t0;
+        if (!s.rel_prefix_status(d.peer, d.conn_id, d.rel_end, acked) || !s.link_of(d.peer, l) || ms > 600000) {
+            g_drain.erase(g_drain.begin() + i); // peer gone, replaced by a new connection, or timed out
+            continue;
+        }
+        if (!acked) {
+            i++;
+            continue;
+        }
+        uint32_t sent = l.sent - d.l0.sent, re = l.resends - d.l0.resends;
+        H->log(M, SK_INFO, "world: transfer to %u acknowledged (%u KB in %.1f s, %.0f KB/s; packets %u, resends %u = %.0f %%, rtt %d ms)",
+               d.peer, (unsigned)d.kb, ms / 1000.0, ms ? d.kb / (ms / 1000.0) : 0.0, sent, re,
+               sent ? 100.0 * re / sent : 0.0, l.rtt_ms);
+        g_drain.erase(g_drain.begin() + i);
+    }
+}
+#endif // !WORLD_PENDING_TEST_ONLY
+#if !defined(WORLD_PENDING_TEST_ONLY) && !defined(WORLD_DRAIN_TEST_ONLY)
 
 using In = world_rx::Transfer;
 
@@ -182,14 +237,16 @@ void note_space_editor_skip(uint8_t peer, uint32_t mode)
                peer, modes::mode_name(mode));
 }
 
-#endif // !WORLD_PENDING_TEST_ONLY
+#endif // !WORLD_PENDING_TEST_ONLY && !WORLD_DRAIN_TEST_ONLY
+#if !defined(WORLD_DRAIN_TEST_ONLY)
 struct PeerShareRec {
     uint32_t tag = 0;
     uint32_t mode = 0;
     uint32_t world = 0;
 };
 static std::map<uint8_t, PeerShareRec> g_peer_last_share;
-#ifndef WORLD_PENDING_TEST_ONLY
+#endif // !WORLD_DRAIN_TEST_ONLY
+#if !defined(WORLD_PENDING_TEST_ONLY) && !defined(WORLD_DRAIN_TEST_ONLY)
 static uint32_t g_rivals_ed_prev_mode = 0;
 static uint32_t g_rivals_ed_from_mode = 0;
 static uint32_t g_rivals_ed_from_world = 0;
@@ -991,7 +1048,8 @@ bool save_game(std::string& err, uint64_t autosave_req)
     return true;
 }
 
-#endif // !WORLD_PENDING_TEST_ONLY
+#endif // !WORLD_PENDING_TEST_ONLY && !WORLD_DRAIN_TEST_ONLY
+#if !defined(WORLD_DRAIN_TEST_ONLY)
 static bool g_planet_missing; // the last share_now failed because the played planet has no file yet
 
 struct PendingShare {
@@ -1014,7 +1072,8 @@ struct PendingShare {
 // BUG-0231: the final failure of a queued share ("cannot share the world"), for the caller's retry
 static void (*g_share_failed)(uint8_t peer, uint32_t tag, bool planet_missing);
 static std::vector<PendingShare> g_pending;
-#ifndef WORLD_PENDING_TEST_ONLY
+#endif // !WORLD_DRAIN_TEST_ONLY
+#if !defined(WORLD_PENDING_TEST_ONLY) && !defined(WORLD_DRAIN_TEST_ONLY)
 void set_share_failed(void (*f)(uint8_t peer, uint32_t tag, bool planet_missing)) { g_share_failed = f; }
 static bool g_fail_next; // tests (coop.worldfix failnext): the next share_now fails once, not as planet-missing
 static int g_fail_peer = -1; // tests (coop.worldfix failpeer <id>, BUG-1505): the next share_now to that peer fails once
@@ -1041,10 +1100,7 @@ bool share_in_flight(uint8_t peer)
     for (auto& o : g_out)
         if (o.peer == peer && !o.done)
             return true;
-    for (auto& d : g_drain)
-        if (d.peer == peer)
-            return true;
-    return false;
+    return drain_in_flight(peer);
 }
 
 void clear_peer_last_share(uint8_t peer) { g_peer_last_share.erase(peer); }
@@ -1155,9 +1211,14 @@ PLAYER_STATE(
         g_pause_wait_logged.erase(id);
         g_share_asked.erase(id);
         g_share_serial.erase(id);
+        drop_drain(id);
     },
     [](uint8_t id) -> size_t {
-        return g_pause_wait_logged.count(id) + g_share_asked.count(id) + g_share_serial.count(id);
+        size_t dr = 0;
+        for (const auto& d : g_drain)
+            if (d.peer == id)
+                dr++;
+        return g_pause_wait_logged.count(id) + g_share_asked.count(id) + g_share_serial.count(id) + dr;
     });
 SESSION_STATE(
     "world.pause_wait_log_sess", nullptr,
@@ -3048,7 +3109,8 @@ void guest_tick()
     }
 }
 
-#endif // !WORLD_PENDING_TEST_ONLY
+#endif // !WORLD_PENDING_TEST_ONLY && !WORLD_DRAIN_TEST_ONLY
+#if !defined(WORLD_DRAIN_TEST_ONLY)
 static void pending_shares_tick()
 {
     for (size_t i = 0; i < g_pending.size();) {
@@ -3270,7 +3332,8 @@ static void pending_shares_tick()
         host_reload_now();
     }
 }
-#ifndef WORLD_PENDING_TEST_ONLY
+#endif // !WORLD_DRAIN_TEST_ONLY
+#if !defined(WORLD_PENDING_TEST_ONLY) && !defined(WORLD_DRAIN_TEST_ONLY)
 
 void tick(net::Session& s)
 {
@@ -3314,6 +3377,11 @@ void tick(net::Session& s)
         for (auto& o : g_out)
             if (!o.done && !here(o.peer))
                 release_out(o);
+        for (size_t i = 0; i < g_drain.size();)
+            if (!here(g_drain[i].peer))
+                g_drain.erase(g_drain.begin() + i);
+            else
+                i++;
         for (auto it = g_peer_last_share.begin(); it != g_peer_last_share.end();) {
             if (!here(it->first))
                 it = g_peer_last_share.erase(it);
@@ -3382,7 +3450,7 @@ void tick(net::Session& s)
         int budget = 300;
         while (budget-- > 0 && s.pending_to(o.peer) < window && !o.done) {
             if (o.fi >= o.files.size()) {
-                s.send_reliable_to(o.peer, net::MSG_WORLD_DONE, o.done_message());
+                bool queued_done = s.send_reliable_to(o.peer, net::MSG_WORLD_DONE, o.done_message());
                 uint64_t ms = GetTickCount64() - o.t0;
                 size_t bytes = 0;
                 for (auto& f : o.files)
@@ -3390,7 +3458,8 @@ void tick(net::Session& s)
                 release_out(o);
                 H->log(M, SK_INFO, "world: transfer to %u queued completely (%u KB in %.1f s, %.0f KB/s, rtt %d ms)", o.peer,
                        (unsigned)(bytes >> 10), ms / 1000.0, ms ? (bytes / 1024.0) / (ms / 1000.0) : 0.0, s.rtt_of(o.peer));
-                g_drain.push_back({o.peer, o.t0, bytes >> 10, o.l0});
+                if (queued_done)
+                    begin_drain(s, o.peer, o.t0, bytes >> 10, o.l0);
                 break;
             }
             File& f = o.files[o.fi];
@@ -3422,24 +3491,7 @@ void tick(net::Session& s)
     }
     // BUG-1744: erase finished/cancelled transfers anywhere in g_out so a slow front peer never pins dead buffers
     g_out.erase(std::remove_if(g_out.begin(), g_out.end(), [](const Out& o) { return o.done; }), g_out.end());
-    for (size_t i = 0; i < g_drain.size();) {
-        Drain& d = g_drain[i];
-        net::Session::Link l;
-        uint64_t ms = GetTickCount64() - d.t0;
-        if (!s.link_of(d.peer, l) || ms > 600000) {
-            g_drain.erase(g_drain.begin() + i); // peer gone
-            continue;
-        }
-        if (l.pending > 0) {
-            i++;
-            continue;
-        }
-        uint32_t sent = l.sent - d.l0.sent, re = l.resends - d.l0.resends;
-        H->log(M, SK_INFO, "world: transfer to %u acknowledged (%u KB in %.1f s, %.0f KB/s; packets %u, resends %u = %.0f %%, rtt %d ms)",
-               d.peer, (unsigned)d.kb, ms / 1000.0, ms ? d.kb / (ms / 1000.0) : 0.0, sent, re,
-               sent ? 100.0 * re / sent : 0.0, l.rtt_ms);
-        g_drain.erase(g_drain.begin() + i);
-    }
+    drain_tick(s);
 }
 
 // the planet file to load from a received slot: the one the host plays (a slot holds every planet
@@ -4012,4 +4064,4 @@ static int c_worldfix(void*, int argc, const char* const* argv, SkOut* out)
 }
 
 } // namespace world
-#endif // !WORLD_PENDING_TEST_ONLY
+#endif // !WORLD_PENDING_TEST_ONLY && !WORLD_DRAIN_TEST_ONLY

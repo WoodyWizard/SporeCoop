@@ -42,6 +42,8 @@
 #include "wire/space_map.h"
 #include "squadron_logic.h"
 #include "wire/space_ufo.h"
+#include "wire/shared_res.h"
+#include "world_rx.h"
 #include "recent_servers.h"
 #include "slotfs.h"
 #include "world_resume.h"
@@ -9073,6 +9075,466 @@ static void test_bug2151_delayed_pose_slot_reuse()
     }
 }
 
+// Exercise the actual production world drain logic from mods/coop/world.cpp with Session, FakeNet, and world_rx::Transfer.
+namespace world_drain_harness {
+static uint64_t GetTickCount64() { return g_fake_ms; }
+struct HostStub {
+    void log(int, int, const char*, ...) const {}
+};
+static HostStub g_host_stub;
+static const HostStub* H = &g_host_stub;
+static constexpr int M = 0, SK_INFO = 1;
+
+#define WORLD_DRAIN_TEST_ONLY
+#include "world.cpp"
+#undef WORLD_DRAIN_TEST_ONLY
+} // namespace world_drain_harness
+
+// BUG-2161: Track per-connection reliable delivery prefix through MSG_WORLD_DONE (including earlier gaps
+// and fragments), ignore later unrelated reliable traffic, survive reliable ID wrap, and release on disconnect/reconnect.
+static void test_bug2161_world_drain_prefix_boundary()
+{
+    printf("world drain reliable prefix boundary (BUG-2161)\n");
+    namespace wd = world_drain_harness;
+
+    struct EndpointPeer {
+        FakeNet net;
+        Session s;
+        EndpointPeer()
+        {
+            s.set_transport(&net);
+            s.clock = fake_ms;
+        }
+        void join(const std::string& who, uint16_t port)
+        {
+            std::string err;
+            CHECK(s.join("127.0.0.1:47810", who, err));
+            net.port = port;
+        }
+    };
+    auto route_now = [](EndpointPeer& src, EndpointPeer& dst) {
+        for (auto& [ep, data] : src.net.out)
+            if (dst.net.port == ep.port)
+                dst.net.in.push_back({ep4(127, 0, 0, 1, src.net.port), std::move(data)});
+        src.net.out.clear();
+    };
+    auto connect_pair = [&](EndpointPeer& host, EndpointPeer& guest, uint16_t guest_port, const std::string& name) {
+        std::string err;
+        CHECK(host.s.host(47810, "Host", err));
+        guest.join(name, guest_port);
+        for (int i = 0; i < 8; i++) {
+            g_fake_ms += 50;
+            guest.s.update();
+            route_now(guest, host);
+            host.s.update();
+            route_now(host, guest);
+        }
+        CHECK(guest.s.connected() && host.s.conn_to(1) != nullptr);
+    };
+
+    // Helper modeling session_glue.cpp load_wait against production world::drain_in_flight.
+    struct LoadWaitSim {
+        bool load_wait = true, load_played = false, joined_phase = false;
+        double load_acked = 0.0, load_left = 0.0;
+        bool step(uint8_t id, uint32_t mode, uint32_t host_mode, double now)
+        {
+            if (!load_wait)
+                return false;
+            if (mode == host_mode)
+                load_played = true;
+            if (wd::drain_in_flight(id)) {
+                load_acked = load_left = 0.0;
+                return true;
+            }
+            if (!load_acked)
+                load_acked = now;
+            if ((mode == 2u || mode == 3u) && !load_left)
+                load_left = now;
+            bool loaded = load_left && mode == host_mode;
+            bool expired = (load_left && now - load_left > 30.0) || (!load_left && now - load_acked > 120.0);
+            if (!loaded && !expired)
+                return true;
+            load_wait = false;
+            joined_phase = load_played;
+            return false;
+        }
+    };
+
+    auto run_rtt_scenario = [&](int one_way_ms, bool continuous_lobby, bool burst_resources, int sim_secs,
+                                int& world_ack_ms, int& drain_free_ms, int& load_end_ms, int& lobby_rx) {
+        g_fake_ms = 5000;
+        wd::g_drain.clear();
+        EndpointPeer host, guest;
+        connect_pair(host, guest, 50001, "Guest");
+
+        world_rx::Transfer rx;
+        int done_count = 0;
+        lobby_rx = 0;
+        guest.s.cb.custom = [&](uint8_t type, uint8_t, Reader& r) {
+            if (type == MSG_WORLD_OFFER)
+                CHECK(rx.begin(r, g_fake_ms));
+            else if (type == MSG_WORLD_FILE) {
+                WorldFile wf;
+                CHECK(wf.read(r) && rx.add_file(wf, true));
+            } else if (type == MSG_WORLD_CHUNK) {
+                WorldChunk wc;
+                CHECK(wc.read(r) && rx.append(wc));
+            } else if (type == MSG_WORLD_DONE) {
+                world_resume::WorldDone wd_msg;
+                CHECK(rx.read_done(r, wd_msg) && rx.complete());
+                done_count++;
+            } else if (type == MSG_LOBBY) {
+                lobby_rx++;
+            }
+        };
+
+        const uint32_t start = g_fake_ms;
+        std::vector<slotfs::File> files{{"planet.spo", std::vector<uint8_t>(1000, 0x3A)}};
+        uint32_t wid = crc32_update(0, (const uint8_t*)files[0].rel.data(), files[0].rel.size());
+        wid = crc32_update(wid, files[0].data.data(), files[0].data.size());
+        auto* link = host.s.conn_to(1);
+        CHECK(link != nullptr);
+        uint16_t lo = link->next_rel_id();
+        Session::Link l0;
+        CHECK(host.s.link_of(1, l0));
+        CHECK(send_world_offer(host.s, 1, wid, "planet", files, "unused"));
+        Writer fw, cw, dw;
+        WorldFile{0, 1000, files[0].rel}.write(fw);
+        WorldChunk ch;
+        ch.index = 0;
+        ch.offset = 0;
+        ch.data = files[0].data;
+        ch.write(cw);
+        world_resume::WorldDone{wid, false, 0}.write(dw);
+        CHECK(host.s.send_reliable_to(1, MSG_WORLD_FILE, fw));
+        CHECK(host.s.send_reliable_to(1, MSG_WORLD_CHUNK, cw));
+        CHECK(host.s.send_reliable_to(1, MSG_WORLD_DONE, dw));
+        uint16_t hi = link->next_rel_id();
+        wd::begin_drain(host.s, 1, start, 1, l0);
+        CHECK(wd::drain_in_flight(1));
+
+        using Mail = decltype(guest.net.in);
+        std::map<int, Mail> down, up;
+        LoadWaitSim lw;
+        world_ack_ms = drain_free_ms = load_end_ms = -1;
+        for (int ms = 0; ms <= sim_secs * 1000; ms += 50) {
+            g_fake_ms = start + (uint32_t)ms;
+            guest.net.in.swap(down[ms]);
+            host.net.in.swap(up[ms]);
+            guest.s.update();
+            host.s.update_receive();
+            if (continuous_lobby && ms % 1050 == 100) {
+                Writer w;
+                write_lobby(w, {{0, false, 0, 0, 0}, {1, false, host.s.rtt_of(1), 0, 0}}, true, true);
+                CHECK(host.s.send_reliable_to(1, MSG_LOBBY, w));
+            }
+            wd::drain_tick(host.s);
+            if (world_ack_ms < 0 && link->rel_acked(lo, hi))
+                world_ack_ms = ms;
+            if (drain_free_ms < 0 && !wd::drain_in_flight(1))
+                drain_free_ms = ms;
+            uint32_t guest_mode = ms < 6000 ? 2u : 7u;
+            if (!lw.step(1, guest_mode, 7u, (double)g_fake_ms / 1000.0) && load_end_ms < 0)
+                load_end_ms = ms;
+            if (burst_resources && ms >= 50 && ms < 10000 && ms % 150 == 50) {
+                wire::shared_res::Res res;
+                res.id = 2;
+                res.v = 500.0 + (double)(ms / 150);
+                res.has_acks = res.has_causes = true;
+                Writer rw;
+                res.write(rw);
+                host.s.broadcast_reliable(MSG_RES, rw);
+            }
+            host.s.flush_now();
+            route_now(host, guest);
+            route_now(guest, host);
+            guest.net.in.swap(down[ms + one_way_ms]);
+            host.net.in.swap(up[ms + one_way_ms]);
+        }
+        CHECK(done_count == 1 && rx.files.at(0).data == files[0].data);
+    };
+
+    // 1. Control: 200 ms RTT with lobby every 1.05 s -> drain releases promptly and load_wait finishes at 6 s.
+    {
+        int ack = -1, free_ms = -1, load_ms = -1, lrx = 0;
+        run_rtt_scenario(100, true, false, 15, ack, free_ms, load_ms, lrx);
+        CHECK(ack >= 0 && ack <= 300);
+        CHECK(free_ms == ack);
+        CHECK(load_ms == 6000);
+    }
+
+    // 2. Short overlap covering the entire menu transition (200 ms RTT + 150 ms resource updates for 10 s):
+    //    later traffic must NOT keep drain alive past world ACK or extend load_wait to 130 s.
+    {
+        int ack = -1, free_ms = -1, load_ms = -1, lrx = 0;
+        run_rtt_scenario(100, true, true, 15, ack, free_ms, load_ms, lrx);
+        CHECK(ack >= 0 && ack <= 300);
+        CHECK(free_ms == ack);
+        CHECK(load_ms == 6000);
+    }
+
+    // 3. Sustained overlap (1200 ms RTT + continuous lobby every 1.05 s):
+    //    later lobby traffic must NOT hold drain to 600 s timeout; drain releases at world ACK (~1.2 s), load at 6 s.
+    {
+        int ack = -1, free_ms = -1, load_ms = -1, lrx = 0;
+        run_rtt_scenario(600, true, false, 15, ack, free_ms, load_ms, lrx);
+        CHECK(ack >= 0 && ack <= 1400);
+        CHECK(free_ms == ack);
+        CHECK(load_ms == 6000);
+        CHECK(lrx >= 10);
+    }
+
+    // 4. Earlier gap BEFORE MSG_WORLD_DONE must block drain release even when WORLD_DONE itself was ACKed,
+    //    and once the earlier gap is filled, drain releases despite later unacked lobby traffic.
+    {
+        g_fake_ms = 20000;
+        wd::g_drain.clear();
+        EndpointPeer host, guest;
+        connect_pair(host, guest, 50002, "GapGuest");
+
+        int done_seen = 0, pre_seen = 0, post_seen = 0;
+        guest.s.cb.chat = [&](uint8_t, const std::string& text) {
+            if (text == "before-world")
+                pre_seen++;
+        };
+        guest.s.cb.custom = [&](uint8_t type, uint8_t, Reader&) {
+            if (type == MSG_WORLD_DONE)
+                done_seen++;
+            else if (type == MSG_LOBBY)
+                post_seen++;
+        };
+
+        // Queue an earlier reliable message and flush it into its own packet, then DROP that packet!
+        Writer pre;
+        pre.u8(0);
+        pre.str16("before-world");
+        CHECK(host.s.send_reliable_to(1, MSG_CHAT, pre));
+        host.s.flush_now();
+        CHECK(!host.net.out.empty());
+        host.net.out.clear(); // Dropped on the wire!
+
+        // Now send MSG_WORLD_DONE and register the drain boundary, then deliver DONE + its ACK!
+        Session::Link l0;
+        CHECK(host.s.link_of(1, l0));
+        Writer dw;
+        world_resume::WorldDone{0x4242u, false, 0}.write(dw);
+        CHECK(host.s.send_reliable_to(1, MSG_WORLD_DONE, dw));
+        wd::begin_drain(host.s, 1, g_fake_ms, 1, l0);
+        g_fake_ms += 40;
+        host.s.flush_now();
+        route_now(host, guest);
+        guest.s.update(); // Receives & ACKs WORLD_DONE, but buffers it behind the missing MSG_CHAT!
+        route_now(guest, host);
+        host.s.update_receive();
+        wd::drain_tick(host.s);
+        CHECK(done_seen == 0);
+        CHECK(wd::drain_in_flight(1)); // Gap before DONE MUST keep drain active!
+
+        // Queue later unrelated lobby traffic (unacked) while the earlier gap is retransmitted and ACKed.
+        Writer lw;
+        write_lobby(lw, {{0, false, 0, 0, 0}, {1, false, 20, 0, 0}}, true, true);
+        CHECK(host.s.send_reliable_to(1, MSG_LOBBY, lw));
+        // Advance past RTO so the dropped earlier MSG_CHAT resends; deliver ONLY the first resend packet
+        // (and hold back a second later lobby packet so pending_reliable() stays > 0!).
+        for (int step = 0; step < 30 && done_seen == 0; step++) {
+            g_fake_ms += 100;
+            host.s.update();
+            route_now(host, guest);
+            guest.s.update();
+            route_now(guest, host);
+            // Continuously inject fresh unacked lobby messages so whole-link pending > 0!
+            CHECK(host.s.send_reliable_to(1, MSG_LOBBY, lw));
+        }
+        host.s.update_receive();
+        CHECK(pre_seen == 1 && done_seen == 1);
+        CHECK(host.s.pending_to(1) > 0); // Unrelated later lobby message still unacked!
+        wd::drain_tick(host.s);
+        CHECK(!wd::drain_in_flight(1)); // Prefix through DONE is ACKed -> released immediately!
+    }
+
+    // 5. Fragmented message in the boundary: losing a middle fragment keeps drain active even when
+    //    earlier/later fragments and later traffic are queued; ACKing the missing fragment releases it.
+    {
+        g_fake_ms = 30000;
+        wd::g_drain.clear();
+        EndpointPeer host, guest;
+        connect_pair(host, guest, 50003, "FragGuest");
+        CHECK(host.s.conn_to(1)->peer_split);
+
+        int big_seen = 0;
+        guest.s.cb.custom = [&](uint8_t type, uint8_t, Reader& r) {
+            if (type == MSG_WORLD_DONE && r.left() == 3000)
+                big_seen++;
+        };
+
+        Session::Link l0;
+        CHECK(host.s.link_of(1, l0));
+        Writer big;
+        big.data.assign(3000, 0x5Au); // > 2 * kMaxSingle -> 3 reliable fragments
+        CHECK(host.s.send_reliable_to(1, MSG_WORLD_DONE, big));
+        wd::begin_drain(host.s, 1, g_fake_ms, 3, l0);
+        host.s.flush_now();
+        CHECK(host.net.out.size() >= 3);
+        // Drop the middle fragment (packet index 1), deliver packets 0 and 2!
+        auto pkts = std::move(host.net.out);
+        host.net.out.clear();
+        for (size_t k = 0; k < pkts.size(); k++)
+            if (k != 1)
+                guest.net.in.push_back({ep4(127, 0, 0, 1, host.net.port), std::move(pkts[k].second)});
+        g_fake_ms += 40;
+        guest.s.update();
+        route_now(guest, host);
+        host.s.update_receive();
+        wd::drain_tick(host.s);
+        CHECK(big_seen == 0 && wd::drain_in_flight(1)); // Missing fragment MUST block drain!
+
+        // Now allow resend of missing fragment while keeping later lobby traffic unacked.
+        Writer lw;
+        write_lobby(lw, {{0, false, 0, 0, 0}, {1, false, 20, 0, 0}}, true, true);
+        for (int step = 0; step < 30 && big_seen == 0; step++) {
+            g_fake_ms += 100;
+            host.s.update();
+            route_now(host, guest);
+            guest.s.update();
+            route_now(guest, host);
+            CHECK(host.s.send_reliable_to(1, MSG_LOBBY, lw));
+        }
+        host.s.update_receive();
+        CHECK(big_seen == 1 && host.s.pending_to(1) > 0);
+        wd::drain_tick(host.s);
+        CHECK(!wd::drain_in_flight(1));
+    }
+
+    // 6. Reliable ID wrap across 65536 (16-bit wire rel_id wrap): gap before wrap blocks;
+    //    ACKing prefix across wrap releases drain even with post-wrap unacked traffic.
+    {
+        g_fake_ms = 40000;
+        wd::g_drain.clear();
+        EndpointPeer host, guest;
+        connect_pair(host, guest, 50004, "WrapGuest");
+        auto* hc = host.s.conn_to(1);
+        auto* gc = guest.s.conn_to(0);
+        CHECK(hc && gc);
+        auto noop = [](uint8_t, Reader&) {};
+        Writer tiny;
+        tiny.u8(1);
+        std::vector<uint8_t> pkt, ack;
+        // Advance host -> guest reliable counter right up to 65533 (packing ~120 msgs/pkt -> ~550 pkts, < 5 ms).
+        while (hc->next_rel_id() != 65533u) {
+            uint16_t rem = (uint16_t)(65533u - hc->next_rel_id());
+            uint16_t batch = std::min<uint16_t>(rem, 120u);
+            for (uint16_t k = 0; k < batch; k++)
+                hc->send_reliable(MSG_RES, tiny);
+            while (hc->build_packet(g_fake_ms, pkt))
+                CHECK(gc->on_packet(pkt.data(), pkt.size(), g_fake_ms, noop));
+            gc->ack_now();
+            if (gc->build_packet(g_fake_ms, ack))
+                CHECK(hc->on_packet(ack.data(), ack.size(), g_fake_ms, noop));
+            g_fake_ms += 1;
+        }
+        CHECK(hc->next_rel_id() == 65533u && hc->pending_reliable() == 0);
+
+        int done_seen = 0;
+        guest.s.cb.custom = [&](uint8_t type, uint8_t, Reader&) {
+            if (type == MSG_WORLD_DONE)
+                done_seen++;
+        };
+
+        // Send pre-wrap message 65533 and drop its packet, then send 65534..65536 (wire 65534, 65535, 0 = DONE)!
+        CHECK(host.s.send_reliable_to(1, MSG_RES, tiny)); // 65533
+        host.s.flush_now();
+        host.net.out.clear(); // Drop 65533!
+
+        Session::Link l0;
+        CHECK(host.s.link_of(1, l0));
+        CHECK(host.s.send_reliable_to(1, MSG_RES, tiny)); // 65534
+        CHECK(host.s.send_reliable_to(1, MSG_RES, tiny)); // 65535
+        Writer dw;
+        world_resume::WorldDone{0x9999u, false, 0}.write(dw);
+        CHECK(host.s.send_reliable_to(1, MSG_WORLD_DONE, dw)); // 65536 -> wire 0!
+        CHECK(hc->next_rel_id() == 1u);
+        wd::begin_drain(host.s, 1, g_fake_ms, 1, l0);
+
+        g_fake_ms += 40;
+        host.s.flush_now();
+        route_now(host, guest);
+        guest.s.update();
+        route_now(guest, host);
+        host.s.update_receive();
+        wd::drain_tick(host.s);
+        CHECK(done_seen == 0 && wd::drain_in_flight(1)); // Pre-wrap gap 65533 MUST block!
+
+        // Let 65533 retransmit and ACK while continuously injecting post-wrap lobby messages (wire 1, 2, ...).
+        Writer lw;
+        write_lobby(lw, {{0, false, 0, 0, 0}, {1, false, 10, 0, 0}}, true, true);
+        for (int step = 0; step < 30 && done_seen == 0; step++) {
+            g_fake_ms += 100;
+            host.s.update();
+            route_now(host, guest);
+            guest.s.update();
+            route_now(guest, host);
+            CHECK(host.s.send_reliable_to(1, MSG_LOBBY, lw));
+        }
+        host.s.update_receive();
+        CHECK(done_seen == 1 && host.s.pending_to(1) > 0);
+        wd::drain_tick(host.s);
+        CHECK(!wd::drain_in_flight(1));
+    }
+
+    // 7. Disconnect and same-slot reconnect: boundary must be discarded on departure AND on conn_id replacement
+    //    even if a replacement guest immediately occupies slot 1 with unacked low rel_id messages!
+    {
+        g_fake_ms = 60000;
+        wd::g_drain.clear();
+        EndpointPeer host, g1, g2;
+        connect_pair(host, g1, 50005, "First");
+        uint32_t old_conn_id = host.s.conn_to(1)->conn_id;
+
+        // Advance rel_id on g1 so its drain boundary rel_end is > 5.
+        Writer pad;
+        pad.u8(7);
+        for (int k = 0; k < 5; k++)
+            CHECK(host.s.send_reliable_to(1, MSG_RES, pad));
+        Session::Link l0;
+        CHECK(host.s.link_of(1, l0));
+        Writer dw;
+        world_resume::WorldDone{0x7777u, false, 0}.write(dw);
+        CHECK(host.s.send_reliable_to(1, MSG_WORLD_DONE, dw));
+        wd::begin_drain(host.s, 1, g_fake_ms, 1, l0);
+        CHECK(wd::drain_in_flight(1));
+
+        // 7a. Explicit drop_drain on leave releases immediately.
+        wd::drop_drain(1);
+        CHECK(!wd::drain_in_flight(1));
+
+        // 7b. Same-slot reconnect WITHOUT explicit drop_drain before drain_tick runs:
+        //     g1 leaves and g2 connects into slot 1 with a new conn_id and unacked reliable traffic.
+        wd::begin_drain(host.s, 1, g_fake_ms, 1, l0);
+        CHECK(wd::drain_in_flight(1));
+        g1.s.leave("left");
+        route_now(g1, host);
+        g_fake_ms += 50;
+        host.s.update();
+        CHECK(host.s.conn_to(1) == nullptr);
+
+        g2.join("Second", 50006);
+        for (int i = 0; i < 8; i++) {
+            g_fake_ms += 50;
+            g2.s.update();
+            route_now(g2, host);
+            host.s.update();
+            route_now(host, g2);
+        }
+        CHECK(g2.s.connected() && host.s.conn_to(1) != nullptr);
+        CHECK(host.s.conn_to(1)->conn_id != old_conn_id);
+        // Queue an unacked reliable message on g2 so g2's rel_out_.front() has a low rel_id < old rel_end!
+        CHECK(host.s.send_reliable_to(1, MSG_RES, pad));
+        CHECK(host.s.pending_to(1) > 0);
+        wd::drain_tick(host.s);
+        CHECK(!wd::drain_in_flight(1)); // Old connection's boundary MUST be discarded!
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -9291,6 +9753,7 @@ int main(int argc, char** argv)
         {"test_net10_rtt_rto_clamp", test_net10_rtt_rto_clamp},
         {"test_bug2229_compat_warning_scoped_to_connection", test_bug2229_compat_warning_scoped_to_connection},
         {"test_bug2151_delayed_pose_slot_reuse", test_bug2151_delayed_pose_slot_reuse},
+        {"test_bug2161_world_drain_prefix_boundary", test_bug2161_world_drain_prefix_boundary},
     };
     for (const auto& name : g_only) {
         if (std::none_of(std::begin(tests), std::end(tests), [&](auto& t) { return name == t.first; })) {

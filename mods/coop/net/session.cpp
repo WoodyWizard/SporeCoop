@@ -451,6 +451,29 @@ bool Session::link_of(uint8_t id, Link& out) const
     return false;
 }
 
+bool Session::rel_prefix_end(uint8_t id, uint32_t& conn_id, uint64_t& end) const
+{
+    for (auto& p : peers_)
+        if (p->id == id && (p->accepted || role_ == Role::Client)) {
+            conn_id = p->conn.conn_id;
+            end = p->conn.rel_prefix_end();
+            return true;
+        }
+    return false;
+}
+
+bool Session::rel_prefix_status(uint8_t id, uint32_t conn_id, uint64_t end, bool& acked) const
+{
+    for (auto& p : peers_)
+        if (p->id == id && (p->accepted || role_ == Role::Client)) {
+            if (p->conn.conn_id != conn_id)
+                return false;
+            acked = p->conn.rel_prefix_acked(end);
+            return true;
+        }
+    return false;
+}
+
 std::string Session::host_address() const
 {
     return role_ == Role::Client && !peers_.empty() ? peers_[0]->conn.remote.str() : std::string();

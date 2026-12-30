@@ -246,6 +246,9 @@ public:
         uint32_t sent = 0, resends = 0, silent_ms = 0, pending = 0;
     };
     bool link_of(uint8_t id, Link& out) const;
+    // BUG-2161: per-connection reliable prefix boundary through the last queued message (bound by conn_id).
+    bool rel_prefix_end(uint8_t id, uint32_t& conn_id, uint64_t& end) const;
+    bool rel_prefix_status(uint8_t id, uint32_t conn_id, uint64_t end, bool& acked) const;
     std::string host_address() const; // guest: "ip:port" of the host
     bool resolving() const { return lookup_ != nullptr; } // guest: the host name is being looked up
     struct Lookup; // a name lookup on a worker thread (BUG-0204)
