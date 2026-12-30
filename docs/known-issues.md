@@ -591,3 +591,7 @@ See [BUG-2172](tickets/BUG-2172-two-unchanged-adventure-invitations-repeatedly-r
 <a id="issue-coop-2173"></a>
 
 After six successful automatic formations, let a newcomer join when the only eligible village belongs to an offline player. The host can assign it twice and reset its food and tier. See [BUG-2173](tickets/BUG-2173-tribe-rivals-can-assign-an-offline-village-twice.md) for the reproduction and controls.
+## Lab reports success when a worker exits with tests left unreported (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2174"></a>
+
+An exception opening a test log ended a worker with two cases unreported. The lab counted only the first pass and returned 0. See [BUG-2174](tickets/BUG-2174-lab-reports-success-when-a-worker-exits-with-tes.md) for the controls and limits.

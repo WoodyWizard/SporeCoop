@@ -2145,3 +2145,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2171](BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) | open | bug | Creature | 2026-12-29 |  | Expired revive cooldowns accumulate for departed guests until the world or host session changes |
 | [BUG-2172](BUG-2172-two-unchanged-adventure-invitations-repeatedly-r.md) | open | bug | Adventure | 2026-12-29 |  | Two unchanged Adventure invitations repeatedly replace each other in the F9 lobby |
 | [BUG-2173](BUG-2173-tribe-rivals-can-assign-an-offline-village-twice.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals can assign an offline village twice after six automatic spawns |
+| [BUG-2174](BUG-2174-lab-reports-success-when-a-worker-exits-with-tes.md) | open | test | Tools | 2026-12-29 |  | Lab reports success when a worker exits with tests left unreported |
