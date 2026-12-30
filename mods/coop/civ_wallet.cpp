@@ -1,6 +1,7 @@
 // Civilization: every player's own money (civ.own_money, BUG-1468; idea and rules from PR #205 by IltonBJSilva). See
 // civ_wallet.h and civ_wallet_logic.h; docs/re/civ.md#civ-own-money.
 #ifndef CIV_WALLET_STORE_ONLY
+#ifndef CIV_WALLET_RUNTIME_ONLY
 #include "civ_internal.h"
 #include "civ_rivals.h"
 #include "civ_wallet.h"
@@ -19,20 +20,25 @@ namespace civ_wallet {
 using civ::C;
 using civ::H;
 using civ::M;
+#endif // CIV_WALLET_RUNTIME_ONLY
 
 enum Kind : uint8_t { K_ASK = 1, K_SET = 2, K_ADD = 3, K_REPORT = 4, K_TRANSFER = 5 };
 constexpr uintptr_t kWealth = 0x98; // cCivilization mWealth (float; GetMoney returns it for the player civilization)
 constexpr double kReportEvery = 2.0, kAskEvery = 5.0;
 
 static bool g_transfer_feedback_fix = true;
+#ifndef CIV_WALLET_RUNTIME_ONLY
 COOP_FIX("civ.wallet_feedback", "BUG-1971", g_transfer_feedback_fix,
          "civ: acknowledge a guest transfer only after settlement and report refusals to its sender");
+#endif
 
 // civ.wallet_row (BUG-1468): a guest with its own wallet does not take the host's shared Civ money total (shared.cpp
 // MSG_RES) nor send its spending there. Off: the shared total overwrites the wallet (one money on the guest's screen).
 static bool g_row_fix = true;
+#ifndef CIV_WALLET_RUNTIME_ONLY
 COOP_FIX("civ.wallet_row", "BUG-1468", g_row_fix,
          "civ: with own money a guest's Civ money is its own wallet, not the host's shared total");
+#endif
 #endif // CIV_WALLET_STORE_ONLY
 
 // ---- the host ----
@@ -48,7 +54,16 @@ struct Guest {
     double verified_spend_pool = 0.0; // host-verified local spend minus built cost (+ sell refunds)
     std::vector<PendingRefund> pending_refunds;
 };
+// BUG-2146: pending newcomer funding debit awaiting donor's confirmed post-clamping contribution.
+struct PendingDonorDebit {
+    uint8_t donor = 0;
+    uint32_t seq = 0;
+    double requested = 0.0;
+    uint8_t recipient = 0;
+    std::string recipient_key;
+};
 static std::map<uint8_t, Guest> g_guests;            // by session id
+static std::vector<PendingDonorDebit> g_pending_donor_debits;
 static std::map<std::string, double> g_kept;         // by store key: a wallet of a player who left, or from disk
 static std::map<std::string, std::string> g_kept_name;
 static uint32_t g_seq;                               // the host's operations
@@ -58,7 +73,9 @@ static uint32_t g_bound_epoch;                       // Civ stage_epoch bound to
 static uint32_t g_provisional_epoch;                 // Civ stage_epoch of unbound provisional wallets before first bind
 #ifndef CIV_WALLET_STORE_ONLY
 static bool g_paying_as;                             // PayAs runs
+#ifndef CIV_WALLET_RUNTIME_ONLY
 CALL_GUARD("civ_wallet.paying_as", g_paying_as);     // BUG-1047: clear on Win32 SEH unwind
+#endif
 static std::vector<size_t> g_pay_swap_marks;         // game::swap_open marks for active PayAs scopes
 #endif
 static uint32_t g_host_epoch;                        // game::stage_epoch(kCiv) of the host's wallets
@@ -66,7 +83,21 @@ static bool g_merge_due;                             // the store has wallets an
 static bool g_end_due;                               // Space: the store's wallets end
 #ifndef CIV_WALLET_STORE_ONLY
 // ---- the guest ----
+struct GuestPendingOpMeta {
+    uint32_t seq = 0;
+    double delta = 0.0;
+};
+// Optional trailing debit receipts appended to K_REPORT after (u32 seq, f64 money) (BUG-2146).
+// Legacy 0.8.15 hosts decode wire::civ::WalletOp::read_body and stop after f64 money, ignoring trailing bytes.
+constexpr uint32_t kDebitReceiptMagic = 0x52445743u; // "CWDR"
+constexpr size_t kMaxDebitReceipts = 16;
+struct DebitReceipt {
+    uint32_t seq = 0;
+    double paid = 0.0;
+};
 static civwallet::GuestWallet g_guest; // BUG-2120: serialized guest wallet apply state machine
+static std::vector<GuestPendingOpMeta> g_guest_pending_meta;
+static std::vector<DebitReceipt> g_guest_debit_receipts;
 static double g_last_report = -1e9, g_last_ask = -1e9;
 // ---- counters (coop.wallet) ----
 static struct {
@@ -75,6 +106,7 @@ static struct {
     double income, shared_out, charged, merged_money, traded;
 } g_n;
 
+#ifndef CIV_WALLET_RUNTIME_ONLY
 static bool setting() { return settings::on(settings::kCivOwnMoney); }
 static bool host() { return C.sess && C.sess->role() == net::Role::Host; }
 static bool guest() { return C.sess && C.sess->role() == net::Role::Client && C.sess->connected(); }
@@ -127,6 +159,88 @@ static void set_money(void* civ, double v)
     if (civ && skg::readable(civ, kWealth + sizeof(float)))
         *(float*)((uint8_t*)civ + kWealth) = (float)civwallet::clamp_money(v);
 }
+#endif // CIV_WALLET_RUNTIME_ONLY
+
+static void write_debit_receipts(net::Writer& w, const std::vector<DebitReceipt>& receipts)
+{
+    if (receipts.empty())
+        return;
+    const size_t n = std::min(receipts.size(), kMaxDebitReceipts);
+    w.u32(kDebitReceiptMagic);
+    w.u8((uint8_t)n);
+    for (size_t i = 0; i < n; i++) {
+        w.u32(receipts[i].seq);
+        w.f64(receipts[i].paid);
+    }
+}
+
+static void read_debit_receipts(net::Reader& r, std::vector<DebitReceipt>& out)
+{
+    out.clear();
+    if (r.left() < 5)
+        return;
+    net::Reader peek = r;
+    const uint32_t magic = peek.u32();
+    const uint8_t n = peek.u8();
+    if (!peek.ok() || magic != kDebitReceiptMagic || n > kMaxDebitReceipts)
+        return;
+    std::vector<DebitReceipt> parsed;
+    parsed.reserve(n);
+    for (uint8_t i = 0; i < n; i++) {
+        const uint32_t seq = peek.u32();
+        const double paid = peek.f64();
+        if (!peek.ok() || seq == 0 || !civwallet::amount_ok(paid) || paid < 0.0)
+            return;
+        parsed.push_back({seq, paid});
+    }
+    r = peek;
+    out = std::move(parsed);
+}
+
+static void record_guest_debit_receipt(uint32_t seq, double paid)
+{
+    if (seq == 0 || !civwallet::amount_ok(paid) || paid < 0.0)
+        return;
+    for (auto& e : g_guest_debit_receipts) {
+        if (e.seq == seq) {
+            e.paid = paid;
+            return;
+        }
+    }
+    if (g_guest_debit_receipts.size() >= kMaxDebitReceipts)
+        g_guest_debit_receipts.erase(g_guest_debit_receipts.begin());
+    g_guest_debit_receipts.push_back({seq, paid});
+}
+
+static void guest_sync_meta_world(uint32_t epoch, bool elsewhere)
+{
+    if (epoch != g_guest.world_epoch || elsewhere) {
+        g_guest_pending_meta.clear();
+        g_guest_debit_receipts.clear();
+    }
+}
+
+static bool record_applied_ops_debits(bool had_pending_set, double pending_set_val, double cur_balance,
+                                      const std::vector<GuestPendingOpMeta>& ops,
+                                      const GuestPendingOpMeta* extra_op)
+{
+    double bal = had_pending_set ? pending_set_val : civwallet::stored_money(cur_balance);
+    bool any_debit = false;
+    auto step = [&](const GuestPendingOpMeta& m) {
+        const double next = civwallet::stored_money(bal + m.delta);
+        if (m.delta < 0.0) {
+            const double paid = std::max(0.0, bal - next);
+            record_guest_debit_receipt(m.seq, paid);
+            any_debit = true;
+        }
+        bal = next;
+    };
+    for (const auto& m : ops)
+        step(m);
+    if (extra_op)
+        step(*extra_op);
+    return any_debit;
+}
 
 static void send(uint8_t to, uint8_t kind, uint32_t seq, double v)
 {
@@ -148,29 +262,53 @@ static void keep(const Guest& g)
         }
     }
 }
+static void cancel_pending_donor_debits(uint8_t donor, Guest* g)
+{
+    for (auto it = g_pending_donor_debits.begin(); it != g_pending_donor_debits.end();) {
+        if (it->donor != donor) {
+            ++it;
+            continue;
+        }
+        if (g) {
+            const uint32_t dseq = it->seq;
+            g->led.sent.erase(
+                std::remove_if(g->led.sent.begin(), g->led.sent.end(),
+                               [dseq](const std::pair<uint32_t, double>& e) { return e.first == dseq; }),
+                g->led.sent.end());
+        }
+        it = g_pending_donor_debits.erase(it);
+    }
+}
+#ifndef CIV_WALLET_RUNTIME_ONLY
 static void clear_live_guests()
 {
+    g_pending_donor_debits.clear();
     for (auto& [p, g] : g_guests) {
         g.have = false;
         g.verified_spend_pool = 0.0;
         g.pending_refunds.clear();
     }
 }
+#endif
 #ifndef CIV_WALLET_STORE_ONLY
 
-// host: an operation on guest `p`'s wallet (+ credit, - charge)
-static void host_op(uint8_t p, double amount)
+// host: an operation on guest `p`'s wallet (+ credit, - charge); returns assigned seq (0 if skipped)
+static uint32_t host_op_seq(uint8_t p, double amount)
 {
     auto it = g_guests.find(p);
     if (it == g_guests.end() || !it->second.have || !civwallet::amount_ok(amount) || amount == 0)
-        return;
+        return 0;
     uint32_t seq = ++g_seq;
     it->second.led.op(seq, amount);
     send(p, K_ADD, seq, amount);
     g_n.adds++;
     keep(it->second);
+    return seq;
 }
 
+static void host_op(uint8_t p, double amount) { (void)host_op_seq(p, amount); }
+
+#ifndef CIV_WALLET_RUNTIME_ONLY
 static std::set<uint8_t> wallets()
 {
     std::set<uint8_t> s;
@@ -179,6 +317,7 @@ static std::set<uint8_t> wallets()
             s.insert(p);
     return s;
 }
+#endif
 
 bool host_has_wallet(uint8_t player)
 {
@@ -186,6 +325,7 @@ bool host_has_wallet(uint8_t player)
     return active() && host() && it != g_guests.end() && it->second.have;
 }
 
+#ifndef CIV_WALLET_RUNTIME_ONLY
 bool sends_request() { return g_transfer_feedback_fix && guest(); }
 
 bool can_transfer_ui()
@@ -379,6 +519,7 @@ bool host_refund(uint8_t player, double amount)
     g_n.refunds++;
     return true;
 }
+#endif // CIV_WALLET_RUNTIME_ONLY
 
 void host_note_local_credit(uint8_t player, double amount)
 {
@@ -466,6 +607,7 @@ double host_request_verified_refund(uint8_t player, double want, const char* why
     return paid_now;
 }
 
+#ifndef CIV_WALLET_RUNTIME_ONLY
 PayAs::PayAs(int player)
 {
     if (!active() || !host() || player < 0 || player == C.sess->my_id())
@@ -515,8 +657,10 @@ PayAs::~PayAs()
         }
     }
 }
+#endif // CIV_WALLET_RUNTIME_ONLY
 
 #endif // CIV_WALLET_STORE_ONLY
+#ifndef CIV_WALLET_RUNTIME_ONLY
 // ---- the store (record civ.wallet v1: i32 money; docs/01-architecture.md#arch-player-store) ----
 // host: bind wallet state to the full resolved slot and store generation; distinguish first binding and
 // same-slot live reopening from a slot switch or reload so balances never cross slots (BUG-1724, BUG-2134).
@@ -624,6 +768,7 @@ static void host_store_settle()
     g_kept.clear();
     g_kept_name.clear();
     g_guests.clear();
+    g_pending_donor_debits.clear();
     g_merge_due = g_end_due = false;
 }
 #endif // CIV_WALLET_STORE_ONLY
@@ -660,6 +805,7 @@ static bool g_store_reg = store::add({pstore::kRecCivWallet, disk_save,
                                               if (!g.have)
                                                   continue;
                                               uint32_t seq = ++g_seq;
+                                              cancel_pending_donor_debits(p, &g);
                                               civwallet::apply_adopt_to_ledger(g.led, seq, res.value);
                                               g.verified_spend_pool = 0.0;
                                               g.pending_refunds.clear();
@@ -675,6 +821,7 @@ static bool g_store_reg = store::add({pstore::kRecCivWallet, disk_save,
                                           }
                                       },
                                       host_store_tick}); // BUG-2134: rebind wallets when a save opens a store before tick()
+#endif // CIV_WALLET_RUNTIME_ONLY
 #ifndef CIV_WALLET_STORE_ONLY
 
 static void host_ask(uint8_t from)
@@ -695,6 +842,7 @@ static void host_ask(uint8_t from)
     auto it = k.empty() ? g_kept.end() : g_kept.find(k);
     double v;
     const char* how;
+    std::vector<PendingDonorDebit> new_debits;
     if (g.have) { // asked again (its answer crossed a new ask): the wallet it has
         v = g.led.value();
         how = "again";
@@ -702,7 +850,7 @@ static void host_ask(uint8_t from)
         v = it->second;
         g_n.kept_back++;
         how = "kept";
-    } else { // GD-39: newcomer funded proportionally from host + all active guest wallets (money moves, none is made)
+    } else { // GD-39 / BUG-2146: credit host's actual contribution immediately; settle each donor guest once after clamping
         std::map<uint8_t, double> existing;
         for (auto& [p, eg] : g_guests)
             if (p != from && eg.have)
@@ -710,9 +858,14 @@ static void host_ask(uint8_t from)
         auto sp = civwallet::proportional_newcomer_shares(money_of(civ), existing);
         if (sp.host_deduct > 0)
             set_money(civ, money_of(civ) - sp.host_deduct);
-        for (auto& [p, d] : sp.guest_deducts)
-            host_op(p, -d);
-        v = sp.newcomer_amount;
+        for (auto& [p, d] : sp.guest_deducts) {
+            if (d > 0.0) {
+                uint32_t dseq = host_op_seq(p, -d);
+                if (dseq != 0)
+                    new_debits.push_back({p, dseq, d, from, k});
+            }
+        }
+        v = sp.host_deduct;
         g_n.newcomers++;
         how = "a new part";
     }
@@ -724,6 +877,8 @@ static void host_ask(uint8_t from)
     g.verified_spend_pool = 0.0;
     g.pending_refunds.clear();
     keep(g);
+    for (auto& ob : new_debits)
+        g_pending_donor_debits.push_back(std::move(ob));
     send(from, K_SET, seq, v);
     g_n.sets++;
     H->log(M, SK_INFO, "civ wallet: player %u gets its own money %.0f (%s)", from, v, how);
@@ -756,20 +911,65 @@ void on_message(uint8_t from, net::Reader& r)
         } else if (kind == K_REPORT) {
             wire::civ::WalletOp op;
             const bool ok = op.read_body(kind, r);
+            std::vector<DebitReceipt> receipts;
+            if (ok)
+                read_debit_receipts(r, receipts);
             auto it = g_guests.find(from);
-            double expected = (it != g_guests.end() && it->second.have) ? it->second.led.predicted(op.seq) : 0.0;
+            const double expected = (it != g_guests.end() && it->second.have) ? it->second.led.predicted(op.seq) : 0.0;
+            const double credit_before =
+                (it != g_guests.end() && it->second.have) ? it->second.led.local_credit_budget : 0.0;
             if (!ok || it == g_guests.end() || !it->second.have || !it->second.led.report(op.seq, op.v)) {
                 g_n.reports_bad++;
                 return;
             }
             g_n.reports++;
-            double drop = expected - it->second.led.reported;
+            // BUG-2146: settle each pending newcomer donor debit for `from` with seq <= op.seq ONCE,
+            // using the donor's actual post-clamping debit receipt; never infer from earlier unrelated reports.
+            double clamp_shortfall = 0.0;
+            std::vector<std::pair<PendingDonorDebit, double>> settled;
+            for (auto pit = g_pending_donor_debits.begin(); pit != g_pending_donor_debits.end();) {
+                if (pit->donor != from || pit->seq > op.seq) {
+                    ++pit;
+                    continue;
+                }
+                double actual_paid = 0.0;
+                bool found_receipt = false;
+                for (const auto& rc : receipts) {
+                    if (rc.seq == pit->seq) {
+                        actual_paid = std::clamp(rc.paid, 0.0, pit->requested);
+                        found_receipt = true;
+                        break;
+                    }
+                }
+                if (!found_receipt) {
+                    // Legacy 0.8.15 donor (no CWDR receipt): strictly positive balance without local sell credit
+                    // proves clamping at 0 did not occur; balance at 0 settles conservatively so no money is created.
+                    actual_paid = (credit_before <= 0.5 && it->second.led.reported > 0.5) ? pit->requested : 0.0;
+                }
+                clamp_shortfall += std::max(0.0, pit->requested - actual_paid);
+                settled.push_back({*pit, actual_paid});
+                pit = g_pending_donor_debits.erase(pit);
+            }
+            double drop = expected - it->second.led.reported + clamp_shortfall;
             if (std::isfinite(drop) && std::fabs(drop) > 0.5) {
                 it->second.verified_spend_pool =
                     std::clamp(it->second.verified_spend_pool + drop, -100000.0, 100000.0);
                 settle_pending_refunds(from, it->second, H ? H->time_seconds() : 0.0);
             }
             keep(it->second);
+            for (const auto& [ob, paid] : settled) {
+                if (!(paid > 0.0))
+                    continue;
+                auto rit = g_guests.find(ob.recipient);
+                if (rit != g_guests.end() && rit->second.have &&
+                    (ob.recipient_key.empty() || rit->second.key == ob.recipient_key)) {
+                    host_op(ob.recipient, paid);
+                } else if (!ob.recipient_key.empty() && g_kept.count(ob.recipient_key)) {
+                    g_kept[ob.recipient_key] = civwallet::clamp_money(g_kept[ob.recipient_key] + paid);
+                } else {
+                    host_op(ob.donor, paid);
+                }
+            }
         } else if (kind == K_TRANSFER) {
             wire::civ::WalletTransfer tr;
             const bool ok = tr.read_body(r);
@@ -797,40 +997,72 @@ void on_message(uint8_t from, net::Reader& r)
     const bool in_civ_mode = (game::mode_id() == modes::kCiv);
     void* civ = in_civ_mode ? civ::player_civ() : nullptr;
     const bool has_civ = (civ != nullptr);
+    guest_sync_meta_world(epoch, elsewhere);
     civwallet::GuestWallet::Outcome out;
-    if (kind == K_SET)
+    if (kind == K_SET) {
         out = g_guest.on_set(epoch, elsewhere, seq, v, in_civ_mode, has_civ);
-    else
-        out = g_guest.on_add(epoch, elsewhere, seq, v, in_civ_mode, has_civ, has_civ ? money_of(civ) : 0.0);
+        if (out.status != civwallet::GuestWallet::Status::Ignored)
+            g_guest_pending_meta.clear();
+    } else {
+        const bool had_ps = g_guest.has_pending_set;
+        const double ps_val = g_guest.pending_set_value;
+        const double cur_bal = has_civ ? money_of(civ) : 0.0;
+        out = g_guest.on_add(epoch, elsewhere, seq, v, in_civ_mode, has_civ, cur_bal);
+        if (out.status == civwallet::GuestWallet::Status::Deferred) {
+            g_guest_pending_meta.push_back({seq, v});
+        } else if (out.status == civwallet::GuestWallet::Status::Overflow) {
+            g_guest_pending_meta.clear();
+            g_guest_debit_receipts.clear();
+        } else if (out.status == civwallet::GuestWallet::Status::Applied) {
+            GuestPendingOpMeta extra{seq, v};
+            if (record_applied_ops_debits(had_ps, ps_val, cur_bal, g_guest_pending_meta, &extra))
+                g_guest.need_report = true;
+            g_guest_pending_meta.clear();
+        }
+    }
     if (out.status == civwallet::GuestWallet::Status::Overflow && H)
         H->log(M, SK_INFO, "civ wallet: pending queue overflow at seq %u; requesting authoritative resync", seq);
     apply_guest_outcome(civ, out);
 }
 
 // a leaver keeps its wallet by its key (it gets it back when it joins again)
+static void forget_guest_slot(uint8_t id)
+{
+    auto it = g_guests.find(id);
+    if (it == g_guests.end()) {
+        cancel_pending_donor_debits(id, nullptr);
+        return;
+    }
+    cancel_pending_donor_debits(id, &it->second);
+    keep(it->second);
+    g_guests.erase(it);
+}
+#ifndef CIV_WALLET_RUNTIME_ONLY
 PLAYER_STATE("civ.wallet",
-             [](uint8_t id) {
-                 auto it = g_guests.find(id);
-                 if (it == g_guests.end())
-                     return;
-                 keep(it->second);
-                 g_guests.erase(it);
-             },
+             [](uint8_t id) { forget_guest_slot(id); },
              [](uint8_t id) -> size_t { return g_guests.count(id); });
+#endif
 
 static void reset_session()
 {
-    for (auto& [p, g] : g_guests)
+    for (auto& [p, g] : g_guests) {
+        cancel_pending_donor_debits(p, &g);
         keep(g);
+    }
     g_guests.clear();
+    g_pending_donor_debits.clear();
     g_guest.reset();
+    g_guest_pending_meta.clear();
+    g_guest_debit_receipts.clear();
     g_last_report = -1e9;
     g_last_ask = -1e9;
     g_paying_as = false;
     g_pay_swap_marks.clear();
     g_host_epoch = 0;
 }
+#ifndef CIV_WALLET_RUNTIME_ONLY
 LIFECYCLE_HOOK("civ.wallet", lifecycle::kSessionEnd, -43, [](const lifecycle::Ctx&) { reset_session(); }, false);
+#endif
 
 void tick(double now)
 {
@@ -843,10 +1075,12 @@ void tick(double now)
             if (e != g_host_epoch) {
                 g_host_epoch = e;
                 for (auto& [p, g] : g_guests) {
+                    cancel_pending_donor_debits(p, &g);
                     if (civwallet::flush_guests_into_kept(store_changed))
                         keep(g);
                     g.have = false;
                 }
+                g_pending_donor_debits.clear();
             }
         }
         host_store_tick();
@@ -855,6 +1089,7 @@ void tick(double now)
             return;
         for (auto& [p, g] : g_guests) {
             if (g.have && own_world::peer_elsewhere(p)) { // it plays a world of its own: its money there is not this one
+                cancel_pending_donor_debits(p, &g);
                 keep(g);
                 g.have = false;
                 g.verified_spend_pool = 0.0;
@@ -870,13 +1105,23 @@ void tick(double now)
         return;
     const uint32_t epoch = game::stage_epoch(modes::kCiv);
     const bool elsewhere = own_world::elsewhere();
+    guest_sync_meta_world(epoch, elsewhere);
     g_guest.sync_world(epoch, elsewhere);
     if (elsewhere)
         return;
     if (!in_civ_world()) // an editor keeps the wallet (the stage's world is the same)
         return;
     void* civ = civ::player_civ();
-    apply_guest_outcome(civ, g_guest.flush(true, civ != nullptr, money_of(civ)));
+    const bool had_ps = g_guest.has_pending_set;
+    const double ps_val = g_guest.pending_set_value;
+    const double cur_bal = civ ? money_of(civ) : 0.0;
+    auto fl = g_guest.flush(true, civ != nullptr, cur_bal);
+    if (fl.status == civwallet::GuestWallet::Status::Applied) {
+        if (record_applied_ops_debits(had_ps, ps_val, cur_bal, g_guest_pending_meta, nullptr))
+            g_guest.need_report = true;
+        g_guest_pending_meta.clear();
+    }
+    apply_guest_outcome(civ, fl);
     if (!g_guest.have) {
         if (g_guest.need_resync || now - g_last_ask >= kAskEvery) { // until the host plays its Civ world and answers
             g_last_ask = now;
@@ -889,11 +1134,24 @@ void tick(double now)
     if (g_guest.can_report() && (g_guest.need_report || now - g_last_report >= kReportEvery)) {
         g_last_report = now;
         g_guest.need_report = false;
-        send(0, K_REPORT, g_guest.applied_seq, money_of(civ));
+        net::Writer w;
+        wire::civ::WalletOp{K_REPORT, g_guest.applied_seq, money_of(civ)}.write(w);
+        std::vector<DebitReceipt> to_send;
+        for (auto it = g_guest_debit_receipts.begin(); it != g_guest_debit_receipts.end();) {
+            if (it->seq <= g_guest.applied_seq) {
+                to_send.push_back(*it);
+                it = g_guest_debit_receipts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        write_debit_receipts(w, to_send);
+        C.sess->send_reliable_to(0, net::MSG_CIV_WALLET, w);
         g_n.reports++;
     }
 }
 
+#ifndef CIV_WALLET_RUNTIME_ONLY
 std::string status()
 {
     char b[520];
@@ -957,4 +1215,5 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
 }
 
 } // namespace civ_wallet
+#endif // CIV_WALLET_RUNTIME_ONLY
 #endif // CIV_WALLET_STORE_ONLY

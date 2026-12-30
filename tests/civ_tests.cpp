@@ -3,18 +3,23 @@
 // BUG-0151). make test; built with AddressSanitizer / UBSan.
 #include <cmath>
 #include <cstdio>
+#include <deque>
+#include <functional>
 #include <limits>
 #include <set>
+#include <tuple>
 #include <vector>
 
 #include "busy_model.h"
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
 #include "civ_wallet_logic.h"
+#include "i18n.h"
 #include "net/interp.h"
 #include "net/shared_ledger.h"
 #include "player_store.h"
 #include "ship_editor_logic.h"
+#include "wire/civ.h"
 #define FIELDS_PORTABLE_ONLY
 #include "fields.h"
 #include "fields_wire.h"
@@ -1423,6 +1428,499 @@ static void test_space_planner_sync()
     }
 }
 
+namespace civ_wallet_runtime_harness {
+
+namespace net {
+using ::net::MSG_CIV_WALLET;
+using ::net::MSG_NOTICE;
+using ::net::Reader;
+using ::net::Writer;
+enum class Role : uint8_t { None = 0, Host = 1, Client = 2 };
+struct Session {
+    Role cur_role = Role::Host;
+    uint8_t self_id = 0;
+    bool conn = true;
+    struct Packet {
+        uint8_t from;
+        uint8_t to;
+        uint8_t kind;
+        Writer w;
+    };
+    std::deque<Packet> wire;
+    Role role() const { return cur_role; }
+    bool connected() const { return conn; }
+    uint8_t my_id() const { return self_id; }
+    std::string name_of(uint8_t p) const { return "player" + std::to_string((unsigned)p); }
+    void send_reliable_to(uint8_t to, uint8_t kind, const Writer& w) { wire.push_back({self_id, to, kind, w}); }
+};
+} // namespace net
+
+namespace modes {
+constexpr uint32_t kCiv = 0x1654C04u;
+constexpr uint32_t kEditor = 0x00DBDBA1u;
+} // namespace modes
+
+struct HostApi {
+    double now = 10.0;
+    void log(int, int, const char*, ...) {}
+    double time_seconds() const { return now; }
+};
+
+static int g_who = 0;
+static float g_money[4]{};
+static uint32_t g_mode[4]{modes::kCiv, modes::kCiv, modes::kCiv, modes::kCiv};
+static uint32_t g_epoch[4]{7, 7, 7, 7};
+static bool g_elsewhere[4]{};
+static bool g_peer_elsewhere[4]{};
+static net::Session g_sess;
+static HostApi g_host_api;
+
+namespace civ {
+struct Ctx {
+    net::Session* sess = &g_sess;
+    std::function<void(const std::string&)> feed;
+};
+static Ctx C;
+static HostApi* H = &g_host_api;
+static int M = 0;
+static void* player_civ() { return g_mode[g_who] == modes::kCiv ? &g_money[g_who] : nullptr; }
+} // namespace civ
+
+namespace game {
+static uint32_t mode_id() { return g_mode[g_who]; }
+static uint32_t stage_epoch(uint32_t) { return g_epoch[g_who]; }
+} // namespace game
+
+namespace own_world {
+static bool peer_elsewhere(uint8_t p) { return p < 4 ? g_peer_elsewhere[p] : false; }
+static bool elsewhere() { return g_elsewhere[g_who]; }
+} // namespace own_world
+
+namespace store {
+static pstore::Store* world() { return nullptr; }
+static uint32_t serial() { return 0; }
+static std::string key_of(uint8_t p) { return "player" + std::to_string((unsigned)p); }
+} // namespace store
+
+static constexpr int SK_INFO = 0;
+
+namespace civ_wallet {
+using civ::C;
+using civ::H;
+using civ::M;
+static bool setting() { return true; }
+static bool host() { return g_who == 0; }
+static bool active() { return true; }
+static bool peer_reads(uint8_t) { return true; }
+static bool self_reads() { return true; }
+static bool guest_runs() { return !host(); }
+static bool in_civ_world() { return game::mode_id() == modes::kCiv && civ::player_civ() != nullptr; }
+static double money_of(void* c) { return c ? (double)(*static_cast<float*>(c)) : 0.0; }
+static void set_money(void* c, double v)
+{
+    if (c)
+        *static_cast<float*>(c) = (float)civwallet::stored_money(v);
+}
+static bool host_apply_transfer(uint8_t, uint8_t, double, std::string*) { return false; }
+static void host_store_tick() {}
+static void host_store_settle() {}
+
+#define CIV_WALLET_RUNTIME_ONLY
+#include "civ_wallet.cpp"
+#undef CIV_WALLET_RUNTIME_ONLY
+} // namespace civ_wallet
+
+struct GuestSlot {
+    civwallet::GuestWallet guest;
+    std::vector<civ_wallet::GuestPendingOpMeta> pending_meta;
+    std::vector<civ_wallet::DebitReceipt> debit_receipts;
+    double last_report = -1e9;
+    double last_ask = -1e9;
+    bool initialized = false;
+};
+
+struct WalletSim {
+    GuestSlot slots[4]{};
+
+    void reset(double host_start)
+    {
+        g_who = 0;
+        for (int i = 0; i < 4; i++) {
+            g_money[i] = 0.f;
+            g_mode[i] = modes::kCiv;
+            g_epoch[i] = 7;
+            g_elsewhere[i] = false;
+            g_peer_elsewhere[i] = false;
+            slots[i] = {};
+        }
+        g_money[0] = (float)host_start;
+        g_sess.wire.clear();
+        g_sess.cur_role = net::Role::Host;
+        g_sess.self_id = 0;
+        g_sess.conn = true;
+        g_host_api.now = 10.0;
+        civ_wallet::reset_session();
+        civ_wallet::g_kept.clear();
+        civ_wallet::g_kept_name.clear();
+        civ_wallet::g_seq = 0;
+        civ_wallet::g_store_serial = 0;
+        civ_wallet::g_store_world.clear();
+        civ_wallet::g_bound_epoch = 0;
+        civ_wallet::g_provisional_epoch = 0;
+        civ_wallet::g_host_epoch = 7;
+        civ_wallet::g_n = {};
+    }
+
+    void select(int p)
+    {
+        if (g_who != 0) {
+            slots[g_who].guest = civ_wallet::g_guest;
+            slots[g_who].pending_meta = civ_wallet::g_guest_pending_meta;
+            slots[g_who].debit_receipts = civ_wallet::g_guest_debit_receipts;
+            slots[g_who].last_report = civ_wallet::g_last_report;
+            slots[g_who].last_ask = civ_wallet::g_last_ask;
+            slots[g_who].initialized = true;
+        }
+        g_who = p;
+        g_sess.self_id = (uint8_t)p;
+        g_sess.cur_role = (p == 0) ? net::Role::Host : net::Role::Client;
+        if (p != 0) {
+            if (!slots[p].initialized) {
+                slots[p].guest.reset();
+                slots[p].pending_meta.clear();
+                slots[p].debit_receipts.clear();
+                slots[p].last_report = -1e9;
+                slots[p].last_ask = -1e9;
+                slots[p].initialized = true;
+            }
+            civ_wallet::g_guest = slots[p].guest;
+            civ_wallet::g_guest_pending_meta = slots[p].pending_meta;
+            civ_wallet::g_guest_debit_receipts = slots[p].debit_receipts;
+            civ_wallet::g_last_report = slots[p].last_report;
+            civ_wallet::g_last_ask = slots[p].last_ask;
+        }
+    }
+
+    void deliver_one(const net::Session::Packet& pkt)
+    {
+        if (pkt.kind != net::MSG_CIV_WALLET)
+            return;
+        select(pkt.to);
+        net::Reader r(pkt.w.data.data(), pkt.w.size());
+        civ_wallet::on_message(pkt.from, r);
+    }
+
+    void drain()
+    {
+        while (!g_sess.wire.empty()) {
+            auto pkt = std::move(g_sess.wire.front());
+            g_sess.wire.pop_front();
+            deliver_one(pkt);
+        }
+    }
+
+    void tick(int p, double now, bool auto_drain = true)
+    {
+        g_host_api.now = now;
+        select(p);
+        civ_wallet::tick(now);
+        if (auto_drain)
+            drain();
+    }
+
+    void leave(uint8_t p)
+    {
+        select(0);
+        civ_wallet::forget_guest_slot(p);
+    }
+
+    double total_online(std::initializer_list<int> players) const
+    {
+        double s = 0.0;
+        for (int p : players)
+            s += (double)g_money[p];
+        return s;
+    }
+};
+
+} // namespace civ_wallet_runtime_harness
+
+static void test_bug2146_civ_newcomer_funding()
+{
+    printf("BUG-2146: Civ newcomer funding settles actual clamped guest contributions\n");
+    using namespace civ_wallet_runtime_harness;
+    namespace hnet = civ_wallet_runtime_harness::net;
+    constexpr double kTurretCost = civ_rivals_logic::kDefaultTurretCost; // 500
+
+    auto join_a = [](WalletSim& sim) {
+        sim.reset(1200.0);
+        sim.tick(1, 10.00);
+        sim.tick(1, 10.01);
+        CHECK(g_money[0] == 600.f && g_money[1] == 600.f);
+        CHECK(civ_wallet::g_guests.at(1).led.value() == 600.0);
+        CHECK(civ_wallet::g_guests.at(1).led.acked == 1u);
+    };
+
+    // 1. Control: no spending, B joins at 12.00 -> 400 each, total 1200.
+    {
+        WalletSim sim;
+        join_a(sim);
+        sim.tick(1, 12.00);
+        sim.tick(2, 12.00);
+        sim.tick(1, 12.01);
+        sim.tick(2, 12.01);
+        sim.tick(1, 14.10);
+        sim.tick(2, 14.10);
+        CHECK(civ_wallet::g_n.reports_bad == 0);
+        CHECK(g_money[0] == 400.f && g_money[1] == 400.f && g_money[2] == 400.f);
+        CHECK(sim.total_online({0, 1, 2}) == 1200.0);
+        CHECK(civ_wallet::g_guests.at(1).led.value() == g_money[1]);
+        CHECK(civ_wallet::g_guests.at(2).led.value() == g_money[2]);
+    }
+
+    // 2. Control: A spends 500 in planner, reports 100 at 12.01, B joins AFTER report at 12.02 -> total 700.
+    {
+        WalletSim sim;
+        join_a(sim);
+        g_money[1] -= (float)kTurretCost; // 600 -> 100
+        sim.select(0);
+        civ_wallet::host_note_planner_settle(1, kTurretCost, 0.0);
+        sim.tick(1, 12.02); // A reports 100
+        sim.tick(2, 12.02); // B joins after A's report
+        sim.tick(1, 12.03);
+        sim.tick(2, 12.03);
+        sim.tick(1, 14.20);
+        sim.tick(2, 14.20);
+        CHECK(civ_wallet::g_n.reports_bad == 0);
+        CHECK(g_money[0] == 400.f && g_money[1] == 67.f && g_money[2] == 233.f);
+        CHECK(sim.total_online({0, 1, 2}) == 700.0);
+        CHECK(civ_wallet::g_guests.at(1).led.value() == g_money[1]);
+        CHECK(civ_wallet::g_guests.at(2).led.value() == g_money[2]);
+    }
+
+    // 3. Regression: A spends 500 in planner, B joins BEFORE A reports (at 12.00), both with planner notice
+    // before join AND with planner notice delayed until after join -> total MUST be 700 (never 800!).
+    for (int grant_first = 0; grant_first < 2; grant_first++) {
+        WalletSim sim;
+        join_a(sim);
+        g_money[1] -= (float)kTurretCost; // 600 -> 100
+        if (!grant_first) {
+            sim.select(0);
+            civ_wallet::host_note_planner_settle(1, kTurretCost, 0.0);
+        }
+        sim.tick(1, 12.00); // A does not report yet (12.00 - 10.01 < 2.0 s)
+        sim.tick(2, 12.00); // B joins before A's report
+        if (grant_first) {
+            sim.select(0);
+            civ_wallet::host_note_planner_settle(1, kTurretCost, 0.0);
+        }
+        sim.tick(1, 12.01);
+        sim.tick(2, 12.01);
+        sim.tick(1, 14.20);
+        sim.tick(2, 14.20);
+        CHECK(civ_wallet::g_n.reports_bad == 0);
+        CHECK(g_money[0] == 400.f && g_money[1] == 0.f && g_money[2] == 300.f);
+        CHECK(sim.total_online({0, 1, 2}) == 700.0);
+        CHECK(civ_wallet::g_guests.at(1).led.value() == g_money[1]);
+        CHECK(civ_wallet::g_guests.at(2).led.value() == g_money[2]);
+        CHECK(civ_wallet::g_kept.at("player1") == g_money[1]);
+        CHECK(civ_wallet::g_kept.at("player2") == g_money[2]);
+    }
+
+    // 4. Regression: A spends all 600 locally (balance 0) before B joins -> A pays 0, B gets 200, total 600.
+    {
+        WalletSim sim;
+        join_a(sim);
+        g_money[1] = 0.f;
+        sim.tick(2, 12.00);
+        sim.tick(1, 12.01);
+        sim.tick(2, 12.01);
+        sim.tick(1, 14.20);
+        sim.tick(2, 14.20);
+        CHECK(civ_wallet::g_n.reports_bad == 0);
+        CHECK(g_money[0] == 400.f && g_money[1] == 0.f && g_money[2] == 200.f);
+        CHECK(sim.total_online({0, 1, 2}) == 600.0);
+    }
+
+    // 5. Regression: A receives -200 (600 -> 400), THEN spends 400 locally (400 -> 0) BEFORE reporting ->
+    // Host MUST settle 200 (from actual clamped debit), NOT infer 0 from the 0 balance report -> total 800.
+    {
+        WalletSim sim;
+        join_a(sim);
+        sim.tick(2, 12.00); // delivers K_ADD(-200) to A -> A drops 600 -> 400
+        CHECK(g_money[1] == 400.f);
+        g_money[1] = 0.f;   // A spends remaining 400 locally BEFORE A's tick sends K_REPORT
+        sim.tick(1, 12.01);
+        sim.tick(2, 12.01);
+        sim.tick(1, 14.20);
+        sim.tick(2, 14.20);
+        CHECK(civ_wallet::g_n.reports_bad == 0);
+        CHECK(g_money[0] == 400.f && g_money[1] == 0.f && g_money[2] == 400.f);
+        CHECK(sim.total_online({0, 1, 2}) == 800.0);
+    }
+
+    // 6. Regression: DELAYED donor + unrelated earlier balance report in flight -> must NOT settle from seq=1 report,
+    // then settles once when seq=2 confirmation arrives -> total 700.
+    {
+        WalletSim sim;
+        join_a(sim);
+        g_money[1] -= (float)kTurretCost; // 600 -> 100
+        // B sends K_ASK (auto_drain=false so we control packet arrival order).
+        sim.tick(2, 12.00, false);
+        CHECK(g_sess.wire.size() == 1);
+        auto b_ask = std::move(g_sess.wire.front());
+        g_sess.wire.pop_front();
+        sim.deliver_one(b_ask); // Host sends K_ADD(-200) to A and K_SET(200) to B.
+        std::deque<hnet::Session::Packet> held_for_a;
+        while (!g_sess.wire.empty()) {
+            auto pkt = std::move(g_sess.wire.front());
+            g_sess.wire.pop_front();
+            if (pkt.to == 1)
+                held_for_a.push_back(std::move(pkt));
+            else
+                sim.deliver_one(pkt);
+        }
+        CHECK(g_money[0] == 400.f && g_money[2] == 200.f && !held_for_a.empty());
+        // Before K_ADD(-200) reaches A, A sends an unrelated periodic K_REPORT(seq=1, 100).
+        sim.tick(1, 12.05);
+        // Host must accept report(1, 100) WITHOUT prematurely settling B's pending donor contribution!
+        CHECK(civ_wallet::g_n.reports_bad == 0);
+        CHECK(g_money[2] == 200.f);
+        // Now deliver delayed K_ADD(-200) to A -> A clamps 100 -> 0 and confirms actual_paid=100.
+        while (!held_for_a.empty()) {
+            sim.deliver_one(held_for_a.front());
+            held_for_a.pop_front();
+        }
+        sim.tick(1, 12.06);
+        sim.tick(2, 12.06);
+        CHECK(civ_wallet::g_n.reports_bad == 0);
+        CHECK(g_money[0] == 400.f && g_money[1] == 0.f && g_money[2] == 300.f);
+        CHECK(sim.total_online({0, 1, 2}) == 700.0);
+    }
+
+    // 7. Regression: DUPLICATE K_REPORT from donor A settles contribution strictly ONCE.
+    {
+        WalletSim sim;
+        join_a(sim);
+        g_money[1] -= (float)kTurretCost; // 100
+        sim.tick(2, 12.00);
+        sim.tick(1, 12.01, false);
+        CHECK(!g_sess.wire.empty());
+        auto dup_pkt = g_sess.wire.front(); // save exact K_REPORT wire bytes
+        sim.drain();
+        CHECK(g_money[2] == 300.f);
+        // Replay exact same K_REPORT packet + another periodic report -> B must stay at 300!
+        sim.deliver_one(dup_pkt);
+        sim.drain();
+        sim.tick(1, 14.20);
+        sim.tick(2, 14.20);
+        CHECK(g_money[0] == 400.f && g_money[1] == 0.f && g_money[2] == 300.f);
+        CHECK(sim.total_online({0, 1, 2}) == 700.0);
+    }
+
+    // 8. Regression: DISCONNECTED donor A before confirming -> B gets 0 from A (never phantom 200),
+    // and A's kept balance preserves A's unconfiscated money; also test recipient B leaving before A confirms.
+    {
+        // 8a. A did NOT spend, disconnects while K_ADD(-200) is in flight -> H=400, B=200, kept[A]=600 -> total 1200!
+        WalletSim sim;
+        join_a(sim);
+        sim.tick(2, 12.00, false);
+        auto b_ask = std::move(g_sess.wire.front());
+        g_sess.wire.pop_front();
+        sim.deliver_one(b_ask);
+        // Deliver B's K_SET(200), hold A's K_ADD(-200) because A drops before receiving it.
+        std::deque<hnet::Session::Packet> rest;
+        while (!g_sess.wire.empty()) {
+            auto pkt = std::move(g_sess.wire.front());
+            g_sess.wire.pop_front();
+            if (pkt.to == 2)
+                sim.deliver_one(pkt);
+        }
+        sim.leave(1);
+        sim.drain();
+        CHECK(g_money[0] == 400.f && g_money[2] == 200.f);
+        CHECK(civ_wallet::g_kept.at("player1") == 600.0);
+        CHECK(g_money[0] + g_money[2] + civ_wallet::g_kept.at("player1") == 1200.0);
+
+        // 8b. A spent 500 unreported, disconnects before confirming -> B stays at 200 (never inflated to 400!).
+        join_a(sim);
+        g_money[1] -= (float)kTurretCost;
+        sim.tick(2, 12.00, false);
+        b_ask = std::move(g_sess.wire.front());
+        g_sess.wire.pop_front();
+        sim.deliver_one(b_ask);
+        while (!g_sess.wire.empty()) {
+            auto pkt = std::move(g_sess.wire.front());
+            g_sess.wire.pop_front();
+            if (pkt.to == 2)
+                sim.deliver_one(pkt);
+        }
+        sim.leave(1);
+        sim.drain();
+        CHECK(g_money[0] == 400.f && g_money[2] == 200.f);
+
+        // 8c. Recipient B disconnects AFTER K_SET(200) but BEFORE Donor A confirms actual_paid=100 ->
+        // A's 100 credits g_kept["player2"] (200 -> 300), conserving H(400) + A(0) + kept[B](300) = 700!
+        join_a(sim);
+        g_money[1] -= (float)kTurretCost;
+        sim.tick(2, 12.00); // A clamps 100 -> 0, B gets K_SET(200)
+        sim.leave(2);       // B leaves before A sends K_REPORT
+        CHECK(civ_wallet::g_kept.at("player2") == 200.0);
+        sim.tick(1, 12.01); // A confirms actual_paid=100
+        CHECK(g_money[0] == 400.f && g_money[1] == 0.f);
+        CHECK(civ_wallet::g_kept.at("player2") == 300.0);
+        CHECK(g_money[0] + g_money[1] + civ_wallet::g_kept.at("player2") == 700.0);
+    }
+
+    // 9. Regression: Donor A is in Editor when K_ADD(-200) arrives (deferred flush after spending 500) -> total 700.
+    {
+        WalletSim sim;
+        join_a(sim);
+        g_money[1] -= (float)kTurretCost; // 100
+        g_mode[1] = modes::kEditor;       // A is in planner/editor when B joins
+        sim.tick(2, 12.00);               // K_ADD(-200) deferred on A, B gets 200
+        CHECK(g_money[2] == 200.f);
+        g_mode[1] = modes::kCiv;          // A returns to Civ and flushes deferred -200 against 100
+        sim.tick(1, 12.05);
+        sim.tick(2, 12.05);
+        CHECK(civ_wallet::g_n.reports_bad == 0);
+        CHECK(g_money[0] == 400.f && g_money[1] == 0.f && g_money[2] == 300.f);
+        CHECK(sim.total_online({0, 1, 2}) == 700.0);
+    }
+
+    // 10. Compatibility: legacy 0.8.15 K_REPORT (13 bytes, no trailing receipt) settles unspent donor (400 -> +200,
+    // total 1200) and never creates money when legacy donor hits 0 after unreported spending.
+    {
+        // 10a. Unspent legacy 0.8.15 donor reports (seq=2, 400) with plain 13-byte WalletOp -> B gets +200, total 1200.
+        WalletSim sim;
+        join_a(sim);
+        sim.tick(2, 12.00);
+        // Send a raw 13-byte legacy K_REPORT from A (bypassing A's receipt emission).
+        ::net::Writer raw;
+        wire::civ::WalletOp{wire::civ::K_WALLET_REPORT, 2u, 400.0}.write(raw);
+        CHECK(raw.size() == 13);
+        sim.select(0);
+        ::net::Reader r(raw.data.data(), raw.size());
+        civ_wallet::on_message(1, r);
+        sim.drain();
+        CHECK(g_money[0] == 400.f && g_money[1] == 400.f && g_money[2] == 400.f);
+        CHECK(sim.total_online({0, 1, 2}) == 1200.0);
+
+        // 10b. Legacy 0.8.15 donor spent 500 unreported, clamps to 0, sends plain 13-byte K_REPORT(2, 0) -> no inflation!
+        join_a(sim);
+        g_money[1] -= (float)kTurretCost;
+        sim.tick(2, 12.00);
+        ::net::Writer raw0;
+        wire::civ::WalletOp{wire::civ::K_WALLET_REPORT, 2u, 0.0}.write(raw0);
+        sim.select(0);
+        ::net::Reader r0(raw0.data.data(), raw0.size());
+        civ_wallet::on_message(1, r0);
+        sim.drain();
+        CHECK(g_money[0] == 400.f && g_money[1] == 0.f && g_money[2] == 200.f);
+        CHECK(sim.total_online({0, 1, 2}) <= 700.0);
+    }
+}
+
 int main()
 {
     test_bound_field();
@@ -2443,6 +2941,7 @@ int main()
             CHECK(!g.open);
         }
     }
+    test_bug2146_civ_newcomer_funding();
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
