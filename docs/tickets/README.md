@@ -2197,3 +2197,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2220](BUG-2220-a-disconnect-clears-creature-cocoon-effects-befo.md) | open | bug | Creature | 2026-12-29 |  | A disconnect clears Creature cocoon effects before deferred teardown can stop them |
 | [BUG-2222](BUG-2222-same-pass-civ-slot-reuse-cancels-the-leave-clean.md) | open | bug | Civ | 2026-12-29 |  | Same-pass Civ slot reuse cancels the leave cleanup that returns reserved gifts and clears prompts |
 | [BUG-2223](BUG-2223-same-pass-slot-reuse-can-preserve-a-departed-cre.md) | open | bug | Creature | 2026-12-29 |  | Same-pass slot reuse can preserve a departed Creature cocoon while a new puppet is pending |
+| [BUG-2215](BUG-2215-a-temporary-profile-folder-lookup-failure-can-re.md) | open | bug | All | 2026-12-29 |  | A temporary profile folder lookup failure can replace an existing world store with an empty snapshot |

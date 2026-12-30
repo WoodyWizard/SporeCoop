@@ -948,3 +948,9 @@ See [BUG-2222](tickets/BUG-2222-same-pass-civ-slot-reuse-cancels-the-leave-clean
 Start a silent puppet rebuild while the guest is in a cocoon. Let that guest leave and replace it in the same
 slot before pumping. Check the surviving active entry and the next wrap request.
 See [BUG-2223](tickets/BUG-2223-same-pass-slot-reuse-can-preserve-a-departed-cre.md) for reproduction details.
+## A temporary profile folder lookup failure can replace an existing world store with an empty snapshot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2215"></a>
+
+Fail only the initial profile directory lookup, recover it and save the same campaign. A valid existing
+world file can be replaced before any read.
+See [BUG-2215](tickets/BUG-2215-a-temporary-profile-folder-lookup-failure-can-re.md) for evidence and controls.
