@@ -32,6 +32,7 @@
 #include "own_world.h"
 #include "pause_guard_rt.h"
 #include "space_ext.h"
+#include "space_finale.h"
 #include "space_logic.h"
 #include "space_map.h"
 #include "space_rivals.h"
@@ -78,8 +79,9 @@ struct Peer {
 };
 
 static std::map<uint8_t, Peer> g_peer;
-static std::map<uint8_t, std::string> g_reached_by; // who entered the core in this session
-PLAYER_STATE("space_finale", [](uint8_t id) { g_peer.erase(id); g_reached_by.erase(id); }, // BUG-0422
+static spacefinale::CoreRewardState g_rew;
+static auto& g_reached_by = g_rew.reached_by; // who entered the core in this session
+PLAYER_STATE("space_finale", [](uint8_t id) { g_peer.erase(id); spacefinale::forget_peer(g_rew, id); }, // BUG-0422
              [](uint8_t id) -> size_t { return g_peer.count(id) + g_reached_by.count(id); });
 static uint32_t g_core;                              // StarID of the core (0 = not found yet)
 static uint32_t g_core_epoch;                        // BUG-1736: world_epoch when g_core was resolved
@@ -88,10 +90,12 @@ static uint8_t g_zone, g_flags, g_sent_zone = 0xFF, g_sent_flags = 0xFF;
 static uint32_t g_star, g_prev; // active star, the last one that was not the core
 static float g_dist;
 static double g_next_eval, g_next_send;
-static bool g_waiting, g_alone, g_go, g_reward_pending;
-static std::string g_reward_from;
-static uint32_t g_reward_fails;
-static uint32_t g_waits, g_entries, g_entries_with, g_rewards, g_reward_skipped, g_flights, g_blocked;
+static bool g_waiting, g_alone, g_go;
+static auto& g_reward_pending = g_rew.reward_pending;
+static auto& g_reward_from = g_rew.reward_from;
+static uint32_t g_waits, g_entries, g_entries_with, g_flights, g_blocked;
+static auto& g_rewards = g_rew.rewards;
+static auto& g_reward_skipped = g_rew.reward_skipped;
 // BUG-0320: the wait at the gate ended because every partner arrived. The tick clears g_waiting at
 // that moment, so an entry before the partner's K_REACHED came in was counted as alone.
 // `coop.fix space.finale_waited off`: the old count.
@@ -397,6 +401,7 @@ static bool cancel_together_in_rivals()
     g_fly = Fly();
     g_waiting = g_waited_all = g_alone = false;
     g_enter_at = 0;
+    spacefinale::cancel_for_rivals(g_rew);
     return true;
 }
 
@@ -438,29 +443,32 @@ static void enter_system(void*)
 static bool g_own_save_fix = true;
 COOP_FIX("finale.gift_own_save", "BUG-1415", g_own_save_fix,
          "space: a partner who reached the galactic core gives Steve's gift only in the co-op galaxy, not in a guest's own Space save");
-static bool g_reward_held;        // give_reward waited for the hold's restore: given when it is done ...
-static uint32_t g_reward_held_world; // ... in the same Space world (also after the session ended: it was earned)
-static uint32_t g_reward_waits, g_reward_other_save;
+static auto& g_reward_held = g_rew.reward_held;             // give_reward waited for the hold's restore
+static auto& g_reward_waits = g_rew.reward_waits;
+static auto& g_reward_other_save = g_rew.reward_other_save;
 static void give_reward(void*)
 {
-    g_reward_pending = false;
-    if (!spaceext::in_space() || !player() || is_rivals_mode())
-        return;
-    if (spaceext::hold_grants()) { // BUG-1415: not into the hold the restore replaces
-        if (!g_reward_held)
-            H->log(M, SK_INFO, "finale: Steve's gift from %s waits for the own hold's restore", g_reward_from.c_str());
-        g_reward_held = true;
-        g_reward_held_world = spaceext::world_epoch();
-        g_reward_waits++;
-        return;
-    }
-    g_reward_held = false;
-    if (has_flag(kFlagCoreTools)) {
-        g_reward_skipped++;
-        return;
-    }
+    bool was_held = g_reward_held;
     void* mm = a_MsgMgr ? cdecl_call<void*>(a_MsgMgr) : nullptr;
-    if (!mm)
+    spacefinale::GiveRewardInput in;
+    in.world_epoch = spaceext::world_epoch();
+    in.in_space = spaceext::in_space();
+    in.has_player = player() != nullptr;
+    in.is_rivals = is_rivals_mode();
+    in.busy = busy();
+    in.context = context();
+    in.gate_solo_save = g_own_save_fix;
+    in.solo_other_save = own_world::space_other();
+    in.hold_grants = spaceext::hold_grants();
+    in.has_core_tools = has_flag(kFlagCoreTools);
+    in.has_msg_mgr = mm != nullptr;
+    auto act = spacefinale::begin_give_reward(g_rew, in);
+    if (act == spacefinale::GiveRewardAction::HoldForRestore) {
+        if (!was_held)
+            H->log(M, SK_INFO, "finale: Steve's gift from %s waits for the own hold's restore", g_reward_from.c_str());
+        return;
+    }
+    if (act != spacefinale::GiveRewardAction::SendToolMessage)
         return;
     // the cinematic's own message: the player data gives the core tools (the Staff of Life with its
     // charges), marks the collectible, writes the event log line and sets the flag (docs/re/space.md 16)
@@ -469,10 +477,7 @@ static void give_reward(void*)
         if (void* am = cdecl_call<void*>(a_AchMgr))
             thiscall<void>(a_AchAdd, am, kAchievement42, 1);
     bool ok = has_flag(kFlagCoreTools);
-    if (ok)
-        g_rewards++;
-    else
-        g_reward_fails++;
+    spacefinale::finish_give_reward(g_rew, ok);
     H->log(M, ok ? SK_INFO : SK_WARN, "finale: Steve's gift from %s: %s (staff charges %d)", g_reward_from.c_str(),
            ok ? "given" : "the game did not take the message", tool_charges(kToolStaff));
     if (ok)
@@ -483,10 +488,8 @@ static void give_reward(void*)
 
 static void schedule_reward(const std::string& from)
 {
-    if (g_reward_pending || has_flag(kFlagCoreTools) || g_reward_fails >= 3) // (not taken 3 times: give up, logged)
+    if (!spacefinale::schedule_direct_reward(g_rew, from, spaceext::world_epoch(), has_flag(kFlagCoreTools)))
         return;
-    g_reward_pending = true;
-    g_reward_from = from;
     H->run_outside_frame(give_reward, nullptr);
 }
 
@@ -494,14 +497,18 @@ static void schedule_reward(const std::string& from)
 static void partner_entered(uint8_t id, bool live)
 {
     std::string who = spaceext::name_of(id);
-    g_reached_by[id] = who;
-    // BUG-1680 / BUG-1681: check stage_rivals_wanted() || spaceext::rivals() so Host in Editor/GA still records Rivals core victory.
-    if (spacerivals::stage_rivals_wanted() || spaceext::rivals()) {
+    bool rivals_mode = is_rivals_mode();
+    bool entered = has_flag(kFlagEnteredCore);
+    bool has_tools = has_flag(kFlagCoreTools);
+    spacefinale::on_partner_core_entry(g_rew, id, who, spaceext::world_epoch(), rivals_mode, own_world::space_other(),
+                                       entered, has_tools);
+    // BUG-1680 / BUG-1681: check unified Rivals state so Host in Editor/GA still records Rivals core victory.
+    if (rivals_mode) {
         if (live)
             spacerivals::on_core_entered(id);
         return; // Space Rivals: race to the core, no auto-entry or shared Staff of Life
     }
-    if (has_flag(kFlagEnteredCore))
+    if (entered)
         return;
     void* core = core_record();
     if (live && core && active_star_record() == core && context() >= 1) {
@@ -519,38 +526,27 @@ static void partner_entered(uint8_t id, bool live)
 // Steve's gift for whoever lacks it: a partner reached the core, or the own save says the core was
 // entered (a guest's copy of the host's save) without the gift. Checked again and again: a world
 // load (a rejoin) replaces the game state, the gift of the old world is gone
-static double g_reward_next;
 static void reward_tick(double now)
 {
-    if (spacerivals::stage_rivals_wanted() || spaceext::rivals())
-        return; // Space Rivals: rivals do not inherit Steve's gift
-    if (now < g_reward_next || g_reward_pending || !spaceext::in_space() || g_flags & F_STAFF || busy() ||
-        context() < 0 || g_enter_at || g_waiting)
-        return;
-    g_reward_next = now + 3;
-    if (spaceext::hold_grants()) // BUG-1415: after the own hold's restore
-        return;
-    if (g_reward_held) { // BUG-1415: the gift that waited for the restore
-        g_reward_held = false;
-        if (g_reward_held_world == spaceext::world_epoch()) {
-            schedule_reward(g_reward_from);
-            return;
-        }
-    }
+    spacefinale::RewardTickInput in;
+    in.now = now;
+    in.world_epoch = spaceext::world_epoch();
+    in.my_id = spaceext::my_id();
+    in.is_rivals = is_rivals_mode();
+    in.in_space = spaceext::in_space();
+    in.has_staff_flag = ((g_flags & F_STAFF) != 0) || (in.in_space && has_flag(kFlagCoreTools));
+    in.has_entered_flag = (g_flags & F_ENTERED) != 0;
+    in.local_entered_this_session = g_entries != 0;
+    in.busy = busy();
+    in.context = context();
+    in.enter_pending = g_enter_at != 0 || g_waiting;
+    in.hold_grants = spaceext::hold_grants();
+    in.gate_solo_save = g_own_save_fix;
+    in.solo_other_save = own_world::space_other();
+    in.crew_label = spaceext::tr("Your crew");
     std::string from;
-    bool other_save = g_own_save_fix && own_world::space_other(); // BUG-1415: a partner's entry is the co-op galaxy's
-    if (other_save) {
-        if (!g_reached_by.empty() && !(g_flags & F_ENTERED))
-            g_reward_other_save++;
-        return;
-    }
-    for (auto& [id, n] : g_reached_by)
-        if (id != spaceext::my_id())
-            from = n;
-    if (from.empty() && g_flags & F_ENTERED && !g_entries)
-        from = spaceext::tr("Your crew");
-    if (!from.empty())
-        schedule_reward(from);
+    if (spacefinale::evaluate_reward_tick(g_rew, in, from))
+        H->run_outside_frame(give_reward, nullptr);
 }
 
 // ---------------- flying to a partner at the core ----------------
@@ -759,7 +755,9 @@ static void on_message(uint8_t kind, uint8_t from, net::Reader& r)
         // guest with the flag while it has the flag itself (except in Rivals, where each empire races).
         if ((flags & F_ENTERED) && !p.told_entered && (!has_flag(kFlagEnteredCore) || rivals_mode)) {
             p.told_entered = true;
-            g_reached_by[from] = who;
+            spacefinale::on_partner_core_entry(g_rew, from, who, spaceext::world_epoch(), rivals_mode,
+                                               own_world::space_other(), has_flag(kFlagEnteredCore),
+                                               has_flag(kFlagCoreTools));
             if (rivals_mode) {
                 // BUG-1786 (SPACE-22): credit Chronicle on Host if K_REACHED was missed; suppress non-Chronicle notice.
                 if (spaceext::is_host())
@@ -792,7 +790,7 @@ static void tick(double now)
     if (now < g_next_eval)
         return;
     g_next_eval = now + 0.5;
-    if (g_fly.star || g_waiting || g_enter_at || g_alone)
+    if (g_fly.star || g_waiting || g_enter_at || g_alone || g_rew.pending_gift.active || g_reward_held)
         cancel_together_in_rivals();
     evaluate();
     if (spaceext::connected() && !own_world::space_other() &&
@@ -836,7 +834,7 @@ static void tick(double now)
 static void session_end()
 {
     g_peer.clear();
-    g_reached_by.clear();
+    spacefinale::reset_for_session_end(g_rew);
     g_core = 0;
     g_core_epoch = 0;
     g_core_scan = 0;
@@ -846,10 +844,6 @@ static void session_end()
     g_dist = 0.f;
     g_waiting = g_alone = g_go = g_waited_all = false;
     g_enter_at = 0;
-    g_reward_next = 0;
-    g_reward_fails = 0;
-    g_reward_held = false;
-    g_reward_held_world = 0;
     g_fly = Fly();
     g_sent_zone = g_sent_flags = 0xFF;
     g_next_eval = g_next_send = 0;
@@ -860,7 +854,7 @@ LIFECYCLE_HOOK("space_finale.world", lifecycle::kWorldChange, -35,
                    // Pass 3 (SGA-12): Clear session core-reach/reward state on world switch so loading
                    // a fresh Space save never inherits Staff of Life / Achievement "42" from a prior save.
                    g_peer.clear();
-                   g_reached_by.clear();
+                   spacefinale::reset_for_world_change(g_rew);
                    g_core = 0;
                    g_core_epoch = 0;
                    g_core_scan = 0;
@@ -871,11 +865,6 @@ LIFECYCLE_HOOK("space_finale.world", lifecycle::kWorldChange, -35,
                    g_waiting = g_alone = g_go = g_waited_all = false;
                    g_enter_at = 0;
                    g_fly = Fly();
-                   g_reward_next = 0;
-                   g_reward_fails = 0;
-                   g_reward_held = false;
-                   g_reward_held_world = 0;
-                   g_reward_from.clear();
                    g_entries = 0;
                    g_sent_zone = g_sent_flags = 0xFF;
                    g_next_eval = g_next_send = 0;
@@ -974,8 +963,8 @@ static std::string status()
              "flying=%u not_waited=%u fly_refused=%u reward_waits=%u reward_held=%d reward_other_save=%u peers=[%s ]",
              g_core, context(), busy(), cin, g_zone, g_dist, g_star, (g_flags & F_ENTERED) != 0, (g_flags & F_STAFF) != 0,
              tool_charges(kToolStaff), g_waiting, g_alone, who.c_str(), g_waits, g_blocked, g_entries, g_entries_with,
-             g_rewards, g_reward_skipped, g_flights, g_fly.star, g_not_waited, g_fly_refused, g_reward_waits, (int)g_reward_held,
-             g_reward_other_save, peers.c_str());
+             g_rewards, g_reward_skipped, g_flights, g_fly.star, g_not_waited, g_fly_refused, g_reward_waits,
+             (int)(g_reward_held || g_rew.pending_gift.active), g_reward_other_save, peers.c_str());
     return b;
 }
 

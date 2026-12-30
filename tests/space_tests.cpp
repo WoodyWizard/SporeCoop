@@ -18,11 +18,14 @@
 #include "rejoin_kept.h"
 #include "ship_editor_logic.h"
 #include "space_allies.h"
+#include "space_contracts.h"
+#include "space_finale.h"
 #include "space_kept.h"
 #include "space_logic.h"
 #include "space_rivals_logic.h"
 #include "space_trade.h"
 #include "squadron_logic.h"
+#include "wire/space_contracts.h"
 #include "wire/space_core.h"
 #include "wire/space_diplomacy.h"
 #include "wire/space_planets.h"
@@ -4768,6 +4771,782 @@ int main()
             h.solo_other_space = true;
             deferred();
             CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "in solo space save");
+        }
+    }
+    // BUG-2182: Space Armada must reset wave state, delegation, timers, and pending host launches on
+    // terminal contract transitions while preserving deferred aborts for the previous raid and keeping
+    // temporary host absence semantics intact.
+    {
+        printf("Space Armada terminal contract reset and host absence semantics (BUG-2182)\n");
+        using namespace spacecontracts;
+        constexpr uint32_t kStar = 0x000017u;
+        constexpr uint32_t kPlanet = 0x01000017u;
+        constexpr uint32_t kPlace = 0x40000000u | kPlanet;
+        constexpr uint32_t kEpoch = 5u;
+
+        auto make_offer = [&](uint32_t id, double now) {
+            Contract c;
+            c.id = id;
+            c.type = T_ARMADA;
+            c.state = S_OFFERED;
+            c.needed = 2;
+            c.deadline = now + 180.0;
+            c.targets.push_back({kStar, 0, kPlanet});
+            c.waves = 2;
+            return c;
+        };
+
+        // 1. Control: cancellation before any wave gives a clean 3-player crew and one START on contract B.
+        {
+            ArmadaState st;
+            CHECK(!host_begin_offer(st, make_offer(100, 10.0), kEpoch));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            CHECK(st.contract.state == S_ACTIVE && st.contract.wave == 1 && st.contract.crew.size() == 2);
+            CHECK(!host_finish(st, false, R_CANCELLED, 11.0, 60.0, kEpoch));
+            CHECK(!host_begin_offer(st, make_offer(101, 12.0), kEpoch));
+            CHECK(host_accept(st, 1, 12.0, 600.0));
+            CHECK(host_accept(st, 2, 12.0, 600.0));
+            CHECK(contract_has_zero_progress(st, true));
+            CHECK(host_accept(st, 3, 12.0, 600.0));
+            CHECK(st.contract.crew.size() == 3);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 12.0, pkt));
+            CHECK(pkt.cid == 101 && pkt.leader == 1 && pkt.planet == kPlanet && pkt.wave == 1);
+        }
+
+        // 2. Regression: local wave observed ships and active raid mission in A -> finish A, start B on
+        // same target before pending aborts drain -> B has clean progress (3rd player can join, B delegates),
+        // and A's raid mission is queued to abort exactly once.
+        {
+            ArmadaState st;
+            int fake_mission_a = 0;
+            CHECK(!host_begin_offer(st, make_offer(200, 10.0), kEpoch));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            st.wave_on = true;
+            st.wave_ships = true;
+            st.wave_mission = &fake_mission_a;
+            st.wave_place = kPlace;
+            st.wave_result = 5;
+            st.contract.wave = 2;
+            st.contract.up = 3;
+            st.contract.left = 3;
+            CHECK(host_finish(st, true, R_NONE, 20.0, 60.0, kEpoch));
+            CHECK(st.pending_aborts.size() == 1 && st.pending_aborts[0].mission == &fake_mission_a &&
+                  st.pending_aborts[0].planet == kPlanet && st.pending_aborts[0].epoch == kEpoch);
+            CHECK(!st.wave_ships && !st.wave_on && st.wave_mission == nullptr && st.contract.left == 0);
+
+            // Start contract B on the exact same target before pending_aborts drain.
+            CHECK(!host_begin_offer(st, make_offer(201, 21.0), kEpoch));
+            CHECK(st.pending_aborts.size() == 1 && st.pending_aborts[0].mission == &fake_mission_a);
+            CHECK(host_accept(st, 1, 21.0, 600.0));
+            CHECK(host_accept(st, 2, 21.0, 600.0));
+            CHECK(contract_has_zero_progress(st, true));
+            CHECK(host_accept(st, 3, 21.0, 600.0));
+            CHECK(st.contract.crew.size() == 3);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 21.0, pkt));
+            CHECK(pkt.cid == 201 && pkt.leader == 1);
+        }
+
+        // 3. Regression: delegated wave in A, then A cancels/times out/partner leaves -> B on same target
+        // must clear old delegation so 3rd player can join and B sends a fresh START immediately.
+        for (uint8_t reason : {R_CANCELLED, R_TIMEOUT, R_LEFT}) {
+            ArmadaState st;
+            CHECK(!host_begin_offer(st, make_offer(300 + reason, 10.0), kEpoch));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            ArmadaStartPacket pkt_a{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 10.0, pkt_a));
+            CHECK(st.remote_leader == 1);
+
+            CHECK(!host_finish(st, false, reason, 15.0, 60.0, kEpoch));
+            CHECK(st.remote_leader == 0xFF && st.remote_start_t == 0.0);
+
+            CHECK(!host_begin_offer(st, make_offer(400 + reason, 16.0), kEpoch));
+            CHECK(host_accept(st, 1, 16.0, 600.0));
+            CHECK(host_accept(st, 2, 16.0, 600.0));
+            CHECK(contract_has_zero_progress(st, true));
+            CHECK(host_accept(st, 3, 16.0, 600.0));
+            CHECK(st.contract.crew.size() == 3);
+            ArmadaStartPacket pkt_b{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 16.0, pkt_b));
+            CHECK(pkt_b.cid == 400u + reason && pkt_b.leader == 1 && pkt_b.wave == 1);
+        }
+
+        // 4. Regression: stale next_wave timer and pending_host_raid from A must not leak into B.
+        {
+            ArmadaState st;
+            CHECK(!host_begin_offer(st, make_offer(500, 10.0), kEpoch));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            st.next_wave = 50.0;
+            st.pending_host_raid = {true, kEpoch, 500, kPlace, 2};
+            CHECK(!host_finish(st, false, R_CANCELLED, 15.0, 60.0, kEpoch));
+            CHECK(!st.pending_host_raid.valid && st.next_wave == 0.0);
+
+            CHECK(!host_begin_offer(st, make_offer(501, 16.0), kEpoch));
+            CHECK(host_accept(st, 1, 16.0, 600.0));
+            CHECK(host_accept(st, 2, 16.0, 600.0));
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 16.0, pkt));
+            CHECK(pkt.cid == 501);
+        }
+
+        // 5. Regression + Control: temporary host absence during a live wave must keep wave_mission and
+        // ship progress, reject a 4th latecomer, and MUST NOT delegate/restart the live wave while the
+        // host's raid mission is still running.
+        {
+            ArmadaState st;
+            int live_mission = 0;
+            CHECK(!host_begin_offer(st, make_offer(600, 10.0), kEpoch));
+            CHECK(host_accept(st, 0, 10.0, 600.0));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            st.wave_on = true;
+            st.wave_ships = true;
+            st.wave_mission = &live_mission;
+            st.wave_place = kPlace;
+
+            host_leave_target_planet(st, 20.0);
+            CHECK(!st.wave_on);
+            CHECK(st.wave_mission == &live_mission);
+            CHECK(st.wave_ships);
+            CHECK(st.pending_aborts.empty());
+            CHECK(!contract_has_zero_progress(st, true));
+            CHECK(!host_accept(st, 3, 21.0, 600.0));
+            CHECK(st.contract.crew.size() == 3);
+
+            // Even after next_wave cooldown passes, guests on site must NOT receive a duplicate START
+            // while the host's live raid mission is still active.
+            ArmadaStartPacket pkt{};
+            CHECK(!host_try_delegate(st, 0u, 1, 2, 30.0, pkt));
+            CHECK(st.remote_leader == 0xFF);
+        }
+
+        // 6. Control: a genuinely running second contract wave STILL prevents additional sign-ups, and
+        // result expiry cleans up finished state without dropping pending aborts.
+        {
+            ArmadaState st;
+            int mission_a = 0;
+            CHECK(!host_begin_offer(st, make_offer(700, 10.0), kEpoch));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            st.wave_on = true;
+            st.wave_ships = true;
+            st.wave_mission = &mission_a;
+            CHECK(host_finish(st, true, R_NONE, 15.0, 60.0, kEpoch));
+            CHECK(st.pending_aborts.size() == 1);
+            CHECK(!expire_finished_contract(st, true, kEpoch));
+            CHECK(st.contract.state == S_NONE && !st.wave_ships && st.remote_leader == 0xFF);
+            CHECK(st.pending_aborts.size() == 1);
+
+            // Fresh contract B starts and genuinely begins a wave -> guest 3 is rejected.
+            CHECK(!host_begin_offer(st, make_offer(701, 80.0), kEpoch));
+            CHECK(host_accept(st, 1, 80.0, 600.0));
+            CHECK(host_accept(st, 2, 80.0, 600.0));
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 80.0, pkt));
+            CHECK(!contract_has_zero_progress(st, true));
+            CHECK(!host_accept(st, 3, 81.0, 600.0));
+            CHECK(st.contract.crew.size() == 2);
+        }
+    }
+    // BUG-2177: Space Armada guest must validate pending delegated wave launches separately from
+    // running waves by world, contract, wave, target, and leader, and recheck at callback execution.
+    {
+        printf("Space Armada delegated wave pending-launch validation and callback ordering (BUG-2177)\n");
+        using namespace spacecontracts;
+        constexpr uint32_t kStar = 0x000017u;
+        constexpr uint32_t kPlanet = 0x01000017u;
+        constexpr uint32_t kOtherPlanet = 0x01000022u;
+        constexpr uint32_t kPlace = 0x40000000u | kPlanet;
+        constexpr uint32_t kEpoch = 9u;
+
+        auto make_active = [&](uint32_t id, uint8_t wave = 1, uint32_t planet = kPlanet,
+                               std::vector<uint8_t> crew = {1, 2}, uint8_t state = S_ACTIVE) {
+            Contract c;
+            c.id = id;
+            c.type = T_ARMADA;
+            c.state = state;
+            c.needed = 2;
+            c.deadline = 220.0;
+            c.crew = std::move(crew);
+            c.targets.push_back({kStar, 0, planet});
+            c.wave = wave;
+            c.waves = 2;
+            return c;
+        };
+
+        // Round-trip K_STATE through the real wire::space_contracts::State codec.
+        auto wire_roundtrip_state = [](const Contract& src, double now) {
+            wire::space_contracts::State wmsg;
+            wmsg.id = src.id;
+            wmsg.type = src.type;
+            wmsg.state = src.state;
+            wmsg.reason = src.reason;
+            wmsg.needed = src.needed;
+            wmsg.money = src.money;
+            wmsg.tool = src.tool;
+            wmsg.secs = (uint32_t)std::max(0, (int)std::ceil(src.deadline - now));
+            wmsg.crew = src.crew;
+            for (const auto& tg : src.targets)
+                wmsg.targets.push_back({tg.star, tg.done, tg.planet});
+            wmsg.wave = src.wave;
+            wmsg.waves = src.waves;
+            wmsg.left = src.left;
+            wmsg.up = src.up;
+            net::Writer w;
+            wmsg.write(w);
+            wire::space_contracts::State rmsg;
+            net::Reader r(w.data.data(), w.data.size());
+            CHECK(rmsg.read(r) && r.ok());
+            Contract out;
+            out.id = rmsg.id;
+            out.type = rmsg.type;
+            out.state = rmsg.state;
+            out.reason = rmsg.reason;
+            out.needed = rmsg.needed;
+            out.money = rmsg.money;
+            out.tool = rmsg.tool;
+            out.deadline = now + rmsg.secs;
+            out.crew = std::move(rmsg.crew);
+            for (const auto& tg : rmsg.targets)
+                out.targets.push_back({tg.star, tg.done, tg.planet});
+            out.wave = rmsg.wave;
+            out.waves = rmsg.waves;
+            out.left = rmsg.left;
+            out.up = rmsg.up;
+            return out;
+        };
+
+        struct GuestNode {
+            uint8_t id = 1;
+            uint32_t epoch = kEpoch;
+            bool in_space = true;
+            bool connected = true;
+            uint32_t place = kPlace;
+            uint32_t host_place = 0;
+            bool raid_succeeds = true;
+            bool callback_queued = false;
+            int raids = 0;
+            int left_reports = 0;
+            int fake_mission = 0;
+            ArmadaState st;
+
+            void recv_state(const Contract& c) { guest_on_state_snapshot(st, c, epoch, id); }
+
+            void recv_start(const ArmadaStartPacket& pkt)
+            {
+                bool aborted = false;
+                auto act = guest_on_armada_start(st, pkt, epoch, id, in_space, place, host_place, aborted);
+                if (act == GuestStartAction::ReportLeft)
+                    left_reports++;
+                else if (act == GuestStartAction::QueueCallback)
+                    callback_queued = true;
+            }
+
+            void recv_cancel(uint32_t cid, uint8_t leader, uint8_t wave)
+            {
+                guest_on_armada_cancel(st, cid, leader, wave, epoch, id);
+            }
+
+            void flush(double now)
+            {
+                if (!callback_queued)
+                    return;
+                callback_queued = false;
+                PendingGuestArmada pa;
+                auto act = guest_prepare_pending_start(st, false, connected, epoch, id, in_space, place, host_place,
+                                                       pa);
+                if (act == GuestFlushAction::None)
+                    return;
+                if (act == GuestFlushAction::ReportLeft) {
+                    left_reports++;
+                    return;
+                }
+                if (raid_succeeds) {
+                    raids++;
+                    st.wave_mission = &fake_mission;
+                    guest_commit_started_wave(st, pa, now);
+                } else {
+                    left_reports++;
+                }
+            }
+        };
+
+        // 1. Control: START -> flush -> matching K_STATE produces 1 raid and stays active on repeat K_STATE.
+        {
+            ArmadaState host_st;
+            host_st.contract = make_active(17);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(host_st, 0u, 1, 2, 35.0, pkt));
+            Contract snap = wire_roundtrip_state(host_st.contract, 35.0);
+
+            GuestNode g1;
+            g1.st.contract = make_active(17);
+            g1.recv_start(pkt);
+            CHECK(g1.st.pending_armada.valid && g1.callback_queued);
+            g1.flush(35.0);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.st.guest_wave_cid == 17 && g1.left_reports == 0);
+            g1.recv_state(snap);
+            g1.recv_state(snap);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.st.pending_aborts.empty());
+        }
+
+        // 2. Regression (Order A): Host sends START + matching K_STATE + repeat K_STATE before callback
+        // flushes -> pending launch survives matching states, flushes into 1 raid, no duplicate on repeat.
+        {
+            ArmadaState host_st;
+            host_st.contract = make_active(17);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(host_st, 0u, 1, 2, 35.0, pkt));
+            Contract snap = wire_roundtrip_state(host_st.contract, 35.0);
+
+            GuestNode g1;
+            g1.st.contract = make_active(17);
+            g1.recv_start(pkt);
+            g1.recv_state(snap);
+            CHECK(g1.st.pending_armada.valid);
+            g1.recv_state(snap);
+            CHECK(g1.st.pending_armada.valid);
+            g1.flush(35.0);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.st.guest_wave_cid == 17 && g1.left_reports == 0);
+
+            // Repeat K_STATE and duplicate START after launch must not spawn a second raid.
+            g1.recv_state(snap);
+            g1.recv_start(pkt);
+            g1.flush(36.0);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.st.pending_aborts.empty());
+        }
+
+        // 3. Regression (Order B): matching K_STATE -> START -> repeat K_STATE -> flush produces 1 raid.
+        {
+            ArmadaState host_st;
+            host_st.contract = make_active(18);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(host_st, 0u, 1, 2, 40.0, pkt));
+            Contract snap = wire_roundtrip_state(host_st.contract, 40.0);
+
+            GuestNode g1;
+            g1.st.contract = make_active(18, 0, kPlanet, {1}, S_OFFERED);
+            g1.recv_state(snap);
+            g1.recv_start(pkt);
+            CHECK(g1.st.pending_armada.valid && g1.callback_queued);
+            g1.recv_state(snap);
+            CHECK(g1.st.pending_armada.valid);
+            g1.flush(40.0);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.st.guest_wave_cid == 18 && g1.left_reports == 0);
+        }
+
+        // 4. Two on-site guests: both receive START + K_STATE in one batch; only selected leader launches.
+        {
+            ArmadaState host_st;
+            host_st.contract = make_active(19);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(host_st, 0u, 1, 2, 45.0, pkt));
+            Contract snap = wire_roundtrip_state(host_st.contract, 45.0);
+
+            GuestNode g1{1}, g2{2};
+            g1.st.contract = snap;
+            g2.st.contract = snap;
+            g1.recv_start(pkt);
+            g1.recv_state(snap);
+            g2.recv_start(pkt);
+            g2.recv_state(snap);
+            g1.flush(45.0);
+            g2.flush(45.0);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.left_reports == 0);
+            CHECK(g2.raids == 0 && !g2.st.guest_wave_on && !g2.st.pending_armada.valid && g2.left_reports == 0);
+        }
+
+        // 5. Takeover cases: (a) Host CANCEL before flush, (b) Host arrives on planet before flush,
+        // (c) Host reassigns START to Guest 2 before Guest 1 flushes, (d) Host CANCEL after flush.
+        {
+            // 5a: op 3 CANCEL before flush cancels pending launch cleanly.
+            GuestNode g1{1};
+            Contract c = make_active(20);
+            g1.st.contract = c;
+            g1.recv_start({20, 1, kPlanet, 1, 2});
+            g1.recv_state(c);
+            g1.recv_cancel(20, 1, 1);
+            CHECK(!g1.st.pending_armada.valid);
+            g1.flush(50.0);
+            CHECK(g1.raids == 0 && !g1.st.guest_wave_on);
+
+            // 5b: Host arrives on target planet before callback executes -> no raid, reports left/status=3.
+            GuestNode g1b{1};
+            g1b.st.contract = c;
+            g1b.recv_start({20, 1, kPlanet, 1, 2});
+            g1b.recv_state(c);
+            g1b.host_place = kPlace;
+            g1b.flush(50.0);
+            CHECK(g1b.raids == 0 && !g1b.st.guest_wave_on && g1b.left_reports == 1);
+
+            // 5c: Re-delegation to Guest 2 cancels Guest 1's pending launch before flush.
+            GuestNode g1c{1}, g2c{2};
+            g1c.st.contract = c;
+            g2c.st.contract = c;
+            g1c.recv_start({20, 1, kPlanet, 1, 2});
+            g1c.recv_state(c);
+            CHECK(g1c.st.pending_armada.valid);
+            g1c.recv_start({20, 2, kPlanet, 1, 2});
+            g2c.recv_start({20, 2, kPlanet, 1, 2});
+            g2c.recv_state(c);
+            CHECK(!g1c.st.pending_armada.valid);
+            g1c.flush(50.0);
+            g2c.flush(50.0);
+            CHECK(g1c.raids == 0 && !g1c.st.guest_wave_on);
+            CHECK(g2c.raids == 1 && g2c.st.guest_wave_on);
+
+            // 5d: op 3 CANCEL after flush aborts running wave mission once.
+            g2c.recv_cancel(20, 2, 1);
+            CHECK(!g2c.st.guest_wave_on && g2c.st.pending_aborts.size() == 1 &&
+                  g2c.st.pending_aborts[0].mission == &g2c.fake_mission);
+        }
+
+        // 6. Failure, contract replacement, wave/target/crew mismatch, raid start failure, and departure.
+        {
+            Contract c = make_active(21);
+            // 6a: FAILED state cancels pending launch.
+            GuestNode ga{1};
+            ga.st.contract = c;
+            ga.recv_start({21, 1, kPlanet, 1, 2});
+            ga.recv_state(make_active(21, 1, kPlanet, {1, 2}, S_FAILED));
+            CHECK(!ga.st.pending_armada.valid);
+            ga.flush(60.0);
+            CHECK(ga.raids == 0 && ga.left_reports == 0);
+
+            // 6b: Replaced contract ID cancels pending launch.
+            GuestNode gb{1};
+            gb.st.contract = c;
+            gb.recv_start({21, 1, kPlanet, 1, 2});
+            gb.recv_state(make_active(22));
+            CHECK(!gb.st.pending_armada.valid);
+            gb.flush(60.0);
+            CHECK(gb.raids == 0);
+
+            // 6c: Wave mismatch cancels pending launch.
+            GuestNode gc{1};
+            gc.st.contract = c;
+            gc.recv_start({21, 1, kPlanet, 1, 2});
+            gc.recv_state(make_active(21, 2));
+            CHECK(!gc.st.pending_armada.valid);
+            gc.flush(60.0);
+            CHECK(gc.raids == 0);
+
+            // 6d: Target planet mismatch cancels pending launch.
+            GuestNode gd{1};
+            gd.st.contract = c;
+            gd.recv_start({21, 1, kPlanet, 1, 2});
+            gd.recv_state(make_active(21, 1, kOtherPlanet));
+            CHECK(!gd.st.pending_armada.valid);
+            gd.flush(60.0);
+            CHECK(gd.raids == 0);
+
+            // 6e: Leader removed from crew cancels pending launch.
+            GuestNode ge{1};
+            ge.st.contract = c;
+            ge.recv_start({21, 1, kPlanet, 1, 2});
+            ge.recv_state(make_active(21, 1, kPlanet, {2, 3}));
+            CHECK(!ge.st.pending_armada.valid);
+            ge.flush(60.0);
+            CHECK(ge.raids == 0);
+
+            // 6f: Native start_raid() failure reports status=3 once (BUG-1733 control).
+            GuestNode gf{1};
+            gf.st.contract = c;
+            gf.raid_succeeds = false;
+            gf.recv_start({21, 1, kPlanet, 1, 2});
+            gf.recv_state(c);
+            gf.flush(60.0);
+            CHECK(gf.raids == 0 && !gf.st.guest_wave_on && gf.left_reports == 1);
+
+            // 6g: Guest leaves target planet before callback executes -> no raid, reports status=3 once.
+            GuestNode gg{1};
+            gg.st.contract = c;
+            gg.recv_start({21, 1, kPlanet, 1, 2});
+            gg.recv_state(c);
+            gg.place = 0u;
+            gg.flush(60.0);
+            CHECK(gg.raids == 0 && !gg.st.guest_wave_on && gg.left_reports == 1);
+        }
+
+        // 7. World replacement: epoch advances before flush or before state refresh -> no raid, no status.
+        {
+            Contract c = make_active(25);
+            GuestNode g1{1};
+            g1.st.contract = c;
+            g1.recv_start({25, 1, kPlanet, 1, 2});
+            g1.recv_state(c);
+            CHECK(g1.st.pending_armada.valid);
+            g1.epoch = kEpoch + 1u;
+            g1.flush(70.0);
+            CHECK(g1.raids == 0 && !g1.st.guest_wave_on && g1.left_reports == 0);
+
+            // Also verify matching state arriving after world replacement invalidates old pending launch.
+            GuestNode g2{1};
+            g2.st.contract = c;
+            g2.recv_start({25, 1, kPlanet, 1, 2});
+            g2.epoch = kEpoch + 1u;
+            g2.recv_state(c);
+            CHECK(!g2.st.pending_armada.valid);
+            g2.flush(70.0);
+            CHECK(g2.raids == 0 && !g2.st.guest_wave_on && g2.left_reports == 0);
+        }
+    }
+    // BUG-2206: Space finale must keep an earned Together Staff of Life gift as an obligation of the
+    // recipient's world when the only Core visitor departs during cargo restoration or cinematic/UI
+    // busyness, consume it only on confirmed tool flag, and reject slot reuse, world replacement,
+    // solo Space saves, and Rivals mode.
+    {
+        printf("Space finale pending Staff of Life across visitor departure (BUG-2206)\n");
+        using namespace spacefinale;
+        struct FinaleRecipient {
+            uint8_t my_id = 2;
+            uint32_t epoch = 5;
+            bool is_rivals = false;
+            bool in_space = true;
+            bool has_player = true;
+            bool has_msg_mgr = true;
+            bool has_entered_flag = false;
+            bool has_core_tools = false;
+            bool local_entered = false;
+            bool busy = false;
+            int context = 1;
+            bool enter_pending = false;
+            bool hold_grants = false;
+            bool solo_other_save = false;
+            bool msg_sets_flag = true;
+            bool callback_queued = false;
+            int tool_messages = 0;
+            int achievements = 0;
+            std::string last_from;
+            CoreRewardState st;
+
+            void recv_core_entry(uint8_t peer_id, const std::string& name)
+            {
+                if (solo_other_save) {
+                    if (!has_entered_flag)
+                        st.reward_other_save++;
+                    return;
+                }
+                on_partner_core_entry(st, peer_id, name, epoch, is_rivals, solo_other_save, has_entered_flag,
+                                      has_core_tools);
+            }
+
+            void peer_leaves(uint8_t peer_id) { forget_peer(st, peer_id); }
+
+            void tick_once(double now)
+            {
+                RewardTickInput in;
+                in.now = now;
+                in.world_epoch = epoch;
+                in.my_id = my_id;
+                in.is_rivals = is_rivals;
+                in.in_space = in_space;
+                in.has_staff_flag = has_core_tools;
+                in.has_entered_flag = has_entered_flag;
+                in.local_entered_this_session = local_entered;
+                in.busy = busy;
+                in.context = context;
+                in.enter_pending = enter_pending;
+                in.hold_grants = hold_grants;
+                in.gate_solo_save = true;
+                in.solo_other_save = solo_other_save;
+                std::string from;
+                if (evaluate_reward_tick(st, in, from))
+                    callback_queued = true;
+            }
+
+            void flush()
+            {
+                if (!callback_queued)
+                    return;
+                callback_queued = false;
+                GiveRewardInput in;
+                in.world_epoch = epoch;
+                in.in_space = in_space;
+                in.has_player = has_player;
+                in.is_rivals = is_rivals;
+                in.busy = busy;
+                in.context = context;
+                in.gate_solo_save = true;
+                in.solo_other_save = solo_other_save;
+                in.hold_grants = hold_grants;
+                in.has_core_tools = has_core_tools;
+                in.has_msg_mgr = has_msg_mgr;
+                auto act = begin_give_reward(st, in);
+                if (act != GiveRewardAction::SendToolMessage)
+                    return;
+                tool_messages++;
+                achievements++;
+                last_from = st.reward_from;
+                if (msg_sets_flag)
+                    has_core_tools = true;
+                finish_give_reward(st, has_core_tools);
+            }
+
+            void run_ticks(int from_t, int to_t)
+            {
+                for (int t = from_t; t <= to_t; ++t) {
+                    tick_once((double)t);
+                    flush();
+                }
+            }
+        };
+
+        // 1. Control: ready immediately -> 1 tool message, 1 achievement, consumed cleanly.
+        {
+            FinaleRecipient r;
+            r.recv_core_entry(1, "Visitor");
+            r.run_ticks(10, 50);
+            CHECK(r.tool_messages == 1 && r.achievements == 1 && r.has_core_tools && !r.st.pending_gift.active);
+            CHECK(r.last_from == "Visitor");
+        }
+
+        // 2. Control: cargo restore with visitor still present -> 0 early, 1 grant after restore ends.
+        {
+            FinaleRecipient r;
+            r.hold_grants = true;
+            r.recv_core_entry(1, "Visitor");
+            r.tick_once(10.0);
+            r.flush();
+            CHECK(r.tool_messages == 0);
+            r.hold_grants = false;
+            r.run_ticks(11, 50);
+            CHECK(r.tool_messages == 1 && r.achievements == 1 && r.has_core_tools && !r.st.pending_gift.active);
+        }
+
+        // 3. Regression: 3-player Together, only Core visitor leaves during cargo restoration ->
+        // remaining player receives Staff of Life and Achievement 42 exactly once when restore finishes.
+        {
+            FinaleRecipient r;
+            r.hold_grants = true;
+            r.recv_core_entry(1, "Visitor");
+            CHECK(r.st.pending_gift.active && r.st.pending_gift.world_epoch == 5);
+            r.tick_once(10.0);
+            r.flush();
+            CHECK(r.tool_messages == 0);
+            r.peer_leaves(1);
+            CHECK(r.st.reached_by.empty());
+            CHECK(r.st.pending_gift.active);
+            r.hold_grants = false;
+            r.run_ticks(11, 50);
+            CHECK(r.tool_messages == 1 && r.achievements == 1 && r.has_core_tools);
+            CHECK(!r.st.pending_gift.active && r.last_from == "Visitor");
+        }
+
+        // 4. Regression: only Core visitor leaves while cinematic/UI is active (busy=true) ->
+        // remaining player receives Staff of Life once when cinematic ends.
+        {
+            FinaleRecipient r;
+            r.busy = true;
+            r.recv_core_entry(1, "Visitor");
+            r.tick_once(10.0);
+            r.flush();
+            CHECK(r.tool_messages == 0);
+            r.peer_leaves(1);
+            CHECK(r.st.reached_by.empty());
+            r.busy = false;
+            r.run_ticks(11, 50);
+            CHECK(r.tool_messages == 1 && r.achievements == 1 && r.has_core_tools);
+            CHECK(!r.st.pending_gift.active && r.last_from == "Visitor");
+        }
+
+        // 5. Regression: unconfirmed tool flag keeps obligation alive for retry; consumed once confirmed.
+        {
+            FinaleRecipient r;
+            r.hold_grants = true;
+            r.msg_sets_flag = false;
+            r.recv_core_entry(1, "Visitor");
+            r.tick_once(10.0);
+            r.flush();
+            r.peer_leaves(1);
+            r.hold_grants = false;
+            r.tick_once(13.0);
+            r.flush();
+            CHECK(r.tool_messages == 1 && !r.has_core_tools && r.st.reward_fails == 1 && r.st.pending_gift.active);
+            r.msg_sets_flag = true;
+            r.run_ticks(14, 50);
+            CHECK(r.tool_messages == 2 && r.has_core_tools && r.st.rewards == 1 && !r.st.pending_gift.active);
+        }
+
+        // 6. Slot reuse isolation: Visitor leaves slot 1, Newcomer joins slot 1.
+        // Recipient does not retain departed slot 1 in reached_by and gets gift once crediting Visitor;
+        // Newcomer in reused slot 1 receives nothing from departed Visitor.
+        {
+            FinaleRecipient recipient;
+            recipient.hold_grants = true;
+            recipient.recv_core_entry(1, "Visitor");
+            recipient.peer_leaves(1);
+            CHECK(recipient.st.reached_by.count(1) == 0);
+            recipient.hold_grants = false;
+            recipient.run_ticks(11, 50);
+            CHECK(recipient.tool_messages == 1 && recipient.last_from == "Visitor" && !recipient.st.pending_gift.active);
+            CHECK(recipient.st.reached_by.count(1) == 0);
+
+            FinaleRecipient newcomer;
+            newcomer.my_id = 1;
+            newcomer.run_ticks(11, 50);
+            CHECK(newcomer.tool_messages == 0 && !newcomer.has_core_tools && !newcomer.st.pending_gift.active);
+        }
+
+        // 7. World replacement invalidates the pending gift (both via hook and via epoch mismatch before callback).
+        {
+            FinaleRecipient r1;
+            r1.hold_grants = true;
+            r1.recv_core_entry(1, "Visitor");
+            r1.peer_leaves(1);
+            r1.epoch = 6;
+            r1.hold_grants = false;
+            r1.run_ticks(11, 50);
+            CHECK(r1.tool_messages == 0 && !r1.has_core_tools && !r1.st.pending_gift.active);
+
+            // World replaced AFTER reward_tick scheduled give_reward but BEFORE callback executes.
+            FinaleRecipient r2;
+            r2.recv_core_entry(1, "Visitor");
+            r2.tick_once(10.0);
+            CHECK(r2.callback_queued);
+            r2.epoch = 6;
+            r2.flush();
+            CHECK(r2.tool_messages == 0 && !r2.has_core_tools && !r2.st.pending_gift.active);
+        }
+
+        // 8. Controls: solo Space save and Space Rivals mode never grant shared Staff of Life.
+        {
+            FinaleRecipient solo;
+            solo.solo_other_save = true;
+            solo.recv_core_entry(1, "Visitor");
+            solo.run_ticks(10, 50);
+            CHECK(solo.tool_messages == 0 && !solo.has_core_tools && !solo.st.pending_gift.active);
+            CHECK(solo.st.reward_other_save == 1);
+
+            // Switching to solo save before deferred callback executes also blocks grant.
+            FinaleRecipient solo_late;
+            solo_late.recv_core_entry(1, "Visitor");
+            solo_late.tick_once(10.0);
+            solo_late.solo_other_save = true;
+            solo_late.flush();
+            CHECK(solo_late.tool_messages == 0 && !solo_late.has_core_tools);
+
+            // Space Rivals mode: no Together gift obligation and 0 Staff grants across 40 ticks.
+            FinaleRecipient rivals_r;
+            rivals_r.is_rivals = true;
+            rivals_r.recv_core_entry(1, "Visitor");
+            rivals_r.run_ticks(10, 50);
+            CHECK(rivals_r.tool_messages == 0 && !rivals_r.has_core_tools && !rivals_r.st.pending_gift.active);
+
+            // Mode switch from Together to Rivals while gift is pending cancels/suppresses grant.
+            FinaleRecipient flipped;
+            flipped.hold_grants = true;
+            flipped.recv_core_entry(1, "Visitor");
+            flipped.peer_leaves(1);
+            flipped.is_rivals = true;
+            flipped.hold_grants = false;
+            flipped.run_ticks(11, 50);
+            CHECK(flipped.tool_messages == 0 && !flipped.has_core_tools && !flipped.st.pending_gift.active);
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
