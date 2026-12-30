@@ -1,17 +1,18 @@
 ---
 id: BUG-2203
 title: A species line from the previous campaign can overwrite the next save after kStored
-status: open
+status: fixed
 kind: bug
 stage: Tribe, Civ
 reported: 2026-12-29
 source: Local campaign review, review/main-c4c41e0d
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l4b-world
+commits: fb8c26e3
+tests: tests/species_tests.cpp
+switch: none (campaign-bound species_line store authority and kStored acceptance invariant; no runtime disable switch)
 signature:
 docs:
 related: BUG-1270, BUG-1793, BUG-1867
@@ -29,15 +30,38 @@ take_row at 1079-1091 accepts B's stored references only when g_own has none. Se
 1189-1219. BUG-1793 protected a stored row before an offer, leaving this post-offer window.
 
 ## Fix
-Open. Bind rows and offers to campaign identity. Keep the destination's authoritative references until the guest
-confirms a row from this campaign, and invalidate unrelated guest references on a genuine switch. Preserve
-designs over same-campaign stage changes and first save.
+Updated `mods/coop/species_line.cpp` to bind host rows, offers, store writes, and guest references to the
+active campaign:
+- Tracked `g_store_world` (`"<slot>/<planet>"`), `g_store_serial`, and per-guest `g_row_confirmed` on the host.
+  On a confirmed campaign switch (`g_store_serial != 0 && g_store_world != st->world`) or return to `kMenu`,
+  `sync_store_serial()` retires prior `g_rows`, `g_offered`, `g_row_confirmed`, and `g_seen_at` via
+  `retire_host_campaign_rows()`.
+- Preserved live confirmed rows on first save of an unbound new empty campaign (`g_store_serial == 0` and no
+  pre-existing record on disk for that guest) and across same-campaign stage changes / same-slot reopens
+  (`g_store_world == st->world`), while clearing menu-time offers when loading an existing saved campaign.
+- Updated `store_put()` and `store_save()` to write only guests in `g_row_confirmed` for the exact bound store,
+  refused pre-offer `kRow` packets on the host, and cleared `g_row_confirmed` / `g_rows` on `store_adopt`.
+- On the guest side, tracked `g_own_world` and `g_own_local_edit_before_stored`: `take_row(kStored)` now
+  authoritatively replaces or clears prior-campaign references (re-packing and re-publishing cleanly), and
+  `LIFECYCLE_HOOK("species.world_change")` invalidates unrelated guest references on planet switches or `kMenu`.
 
 ## Verification
-A native fixture used the actual host_tick, take_row, store_save, serial handling and pstore::Store with a mock
-roster, packet capture and no disk or game. A had design 101 and B had 202. Before the offer, B retained 202.
-The guest with A's references retained 101, whereas a clean guest accepted 202 from the same packet. Saving
-after the offer and before any guest reply put 101 in B's store.
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan compiling production `mods/coop/species_line.cpp` (`tests/species_tests.cpp`); live Wine lab (`species_line`) queued for integration pass.
+switch: none (campaign-bound species_line store authority and kStored acceptance invariant; no runtime disable switch)
+- Pre-fix FAIL (ASan+UBSan `build/host/asan-ubsan/species_tests` `test_bug2203_campaign_switch_species_line`):
+  6 FAILED: post-offer save of B overwrote design 202 with A's 101 in memory and after reload (2 checks),
+  guest retaining A's 101 ignored B's `kStored` 202, saving empty C wrote B's 203, guest receiving empty C's
+  `kStored` retained B's designs, and same-campaign stage reopen failed to persist Tribe outfit 505.
+- Post-fix PASS (`fb8c26e3`, ASan+UBSan `build/host/asan-ubsan/species_tests`):
+  `species_tests: all passed`, verifying A -> B post-offer saves and parsed reloads keep 202, guest accepts
+  and publishes B's 202, empty C stays clean on both host and guest, pre-offer stale `kRow` from A is refused,
+  first save + repeat save of a new campaign preserve 303, same-campaign Tribe -> Civ stage change / reopen
+  preserves 505 + 303, `store_adopt` re-offers cleanly, and menu-to-saved-B preserves 202.
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `python3 tools/ratchet_lint.py`
+  (0 problems), `python3 tools/re_lint.py` (0 problems), `python3 tools/docs_lint.py` (0 problems),
+  `python3 tools/labimpact.py --check`, and `python3 tools/dep_cycles.py --forbid creations.cpp:species_line.cpp`
+  (PASS: 0 edges).
 
 ## History
 - 2026-12-29: Opened during the campaign review of main at c4c41e0d.
+- 2026-12-30: Fixed in fb8c26e3 on fix/l4b-world; verified pre-fix FAIL (6 failed) -> post-fix PASS in `tests/species_tests.cpp` (ASan+UBSan) and Windows cross-build.
