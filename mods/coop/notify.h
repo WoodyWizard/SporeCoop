@@ -121,6 +121,81 @@ inline std::deque<Pending> resolve_build_batch(std::deque<Pending>& q, const std
     return to_build;
 }
 
+// BUG-2195: tracks total covered duration independently of capped animation deltas so a long gap
+// between frames while covered pauses toast lifetime by the actual covered interval in which each
+// card existed, without affecting social_prompt invalidation.
+struct CoverClock {
+    bool covered = false;
+    double covered_since = 0.0;
+    double accumulated = 0.0;
+
+    void reset()
+    {
+        covered = false;
+        covered_since = 0.0;
+        accumulated = 0.0;
+    }
+
+    void set(bool next, double now)
+    {
+        if (next == covered)
+            return;
+        if (next) {
+            covered = true;
+            covered_since = now;
+        } else {
+            if (now > covered_since)
+                accumulated += now - covered_since;
+            covered = false;
+        }
+    }
+
+    double total_covered(double now) const
+    {
+        if (!covered)
+            return accumulated;
+        return accumulated + std::max(0.0, now - covered_since);
+    }
+};
+
+struct ToastTiming {
+    double t0 = 0.0;
+    double covered_base = 0.0;
+    double life = 6.0;
+    bool slid_in = false;
+
+    void init(double now, double life_s, double total_cov)
+    {
+        t0 = now;
+        covered_base = total_cov;
+        life = life_s;
+        slid_in = false;
+    }
+
+    double age(double now, double total_cov) const
+    {
+        return (now - t0) - std::max(0.0, total_cov - covered_base);
+    }
+
+    void refresh_live(double now, double total_cov)
+    {
+        if (age(now, total_cov) > kIn) {
+            t0 = now - kIn;
+            covered_base = total_cov;
+        }
+    }
+
+    bool apply_stall_snap(bool after_stall, double now, double total_cov)
+    {
+        if (after_stall && !slid_in && age(now, total_cov) > kIn) {
+            t0 = now - kIn;
+            covered_base = total_cov;
+            return true;
+        }
+        return false;
+    }
+};
+
 } // namespace notify
 
 #ifndef NOTIFY_PORTABLE_ONLY

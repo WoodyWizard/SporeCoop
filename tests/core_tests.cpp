@@ -2145,11 +2145,187 @@ static void notify_repeat_after_eviction_bug2194()
     }
 }
 
+static void notify_covered_gap_bug2195()
+{
+    // BUG-2195: covered notifications must pause expiration by actual covered duration independently of
+    // capped animation deltas (<= 1.0 s), only over the interval in which each card existed, without
+    // pausing unrelated social_prompt invalidation.
+    struct Card {
+        std::string text;
+        std::string kind;
+        notify::ToastTiming timing;
+    };
+    struct AnimHarness {
+        notify::CoverClock cover;
+        std::vector<Card> toasts;
+        double last_anim_at = 0.0;
+        float cover_slide = 1.f;
+        bool can_answer = true;
+
+        void set_covered(bool next, double now) { cover.set(next, now); }
+
+        void add_card(const std::string& text, const std::string& kind, double now)
+        {
+            Card c;
+            c.text = text;
+            c.kind = kind;
+            c.timing.init(now, notify_text::life_of(kind), cover.total_covered(now));
+            toasts.push_back(std::move(c));
+        }
+
+        void animate(double now)
+        {
+            if (toasts.empty()) {
+                last_anim_at = 0.0;
+                return;
+            }
+            const double step = last_anim_at > 0.0 ? std::clamp(now - last_anim_at, 0.0, 1.0) : 0.0;
+            const bool covered = cover.covered;
+            const double total_cov = cover.total_covered(now);
+            const bool after_stall = !covered && last_anim_at > 0.0 && (now - last_anim_at) > 1.0;
+            last_anim_at = now;
+            if (covered)
+                cover_slide = 0.f;
+            else if (cover_slide < 1.f)
+                cover_slide = std::min(1.f, cover_slide + (float)(step / notify::kIn));
+            for (size_t i = 0; i < toasts.size();) {
+                auto& t = toasts[i];
+                (void)t.timing.apply_stall_snap(after_stall, now, total_cov);
+                const double age = t.timing.age(now, total_cov);
+                if (notify_text::expired(t.kind, can_answer, age, t.timing.life + notify::kOut)) {
+                    toasts.erase(toasts.begin() + i);
+                    continue;
+                }
+                if (age >= notify::kIn && age <= t.timing.life)
+                    t.timing.slid_in = true;
+                ++i;
+            }
+            if (toasts.empty())
+                last_anim_at = 0.0;
+        }
+
+        double remaining_life(const std::string& text, double now) const
+        {
+            const double total_cov = cover.total_covered(now);
+            for (const auto& t : toasts)
+                if (t.text == text)
+                    return t.timing.life - t.timing.age(now, total_cov);
+            return -1.0;
+        }
+    };
+
+    // 1) Regression + adjacent control: 8 s covered gap vs eighty 100 ms steps -> identical survival
+    //    and equal remaining lifetime after uncover.
+    auto run_covered_8s = [](bool one_gap) -> double {
+        AnimHarness h;
+        h.set_covered(true, 20.0);
+        h.add_card("new", "info", 20.0);
+        h.animate(20.1);
+        if (one_gap) {
+            h.animate(28.1);
+        } else {
+            for (int i = 1; i <= 80; ++i)
+                h.animate(20.1 + 0.1 * i);
+        }
+        h.set_covered(false, 28.1);
+        h.animate(28.2);
+        h.animate(28.6);
+        return h.remaining_life("new", 28.6);
+    };
+    const double rem_steps = run_covered_8s(false);
+    const double rem_gap = run_covered_8s(true);
+    CHECK(rem_steps > 5.0 && rem_steps < 6.0);
+    CHECK(rem_gap > 5.0 && rem_gap < 6.0);
+    CHECK(std::fabs(rem_steps - rem_gap) < 1e-6);
+
+    // 2) Card created BEFORE coverage (ages 2 s), then covered 8 s in one gap vs 80 steps ->
+    //    retains exact 4.0 s remaining lifetime upon uncover, and expires right after 4.0 + kOut s.
+    auto run_precover = [](bool one_gap) -> double {
+        AnimHarness h;
+        h.add_card("pre", "info", 10.0);
+        h.animate(10.5);
+        h.animate(12.0); // age = 2.0, slid_in = true
+        h.set_covered(true, 12.0);
+        if (one_gap) {
+            h.animate(20.0);
+        } else {
+            for (int i = 1; i <= 80; ++i)
+                h.animate(12.0 + 0.1 * i);
+        }
+        h.set_covered(false, 20.0);
+        h.animate(20.1); // uncovered for 0.1 s -> age = 2.1, remaining = 3.9 s
+        return h.remaining_life("pre", 20.1);
+    };
+    const double pre_steps = run_precover(false);
+    const double pre_gap = run_precover(true);
+    CHECK(std::fabs(pre_steps - 3.9) < 1e-6);
+    CHECK(std::fabs(pre_gap - 3.9) < 1e-6);
+
+    // 3) Card created MID-COVERAGE only pauses the interval in which it existed (never gains lifetime
+    //    from coverage before its creation), even with no animate() until after an 8 s covered gap.
+    {
+        AnimHarness h;
+        h.set_covered(true, 100.0);
+        h.add_card("early", "info", 100.0);
+        h.animate(100.1);
+        // 5 s later, still covered, another card is created before the next animate() at t=108.0.
+        h.add_card("mid", "info", 105.0);
+        h.animate(108.0);
+        h.set_covered(false, 108.0);
+        h.animate(108.5); // uncovered 0.5 s -> both early and mid must have 5.5 s left (NOT > 6 s!)
+        const double rem_early = h.remaining_life("early", 108.5);
+        const double rem_mid = h.remaining_life("mid", 108.5);
+        CHECK(std::fabs(rem_early - 5.5) < 1e-6);
+        CHECK(std::fabs(rem_mid - 5.5) < 1e-6);
+        // After 5.5 + 0.35 + 0.05 = 5.9 s more uncovered, both expire normally.
+        h.animate(114.4);
+        CHECK(h.toasts.empty());
+    }
+
+    // 4) Cover -> 8 s gap -> uncover BEFORE animate() runs still preserves full covered interval.
+    {
+        AnimHarness h;
+        h.add_card("covered_unseen", "info", 50.0);
+        h.animate(51.0); // age = 1.0
+        h.set_covered(true, 51.0);
+        h.set_covered(false, 59.0); // 8 s covered with zero animate calls in between
+        h.animate(59.5);            // uncovered 0.5 s -> total uncovered age = 1.5 s -> 4.5 s left
+        CHECK(std::fabs(h.remaining_life("covered_unseen", 59.5) - 4.5) < 1e-6);
+    }
+
+    // 5) Social prompt invalidation stays independent of visual lifetime pause while covered.
+    {
+        AnimHarness h;
+        h.can_answer = true;
+        h.set_covered(true, 200.0);
+        h.add_card("Sing invite", "social_prompt", 200.0);
+        h.add_card("Keep info", "info", 200.0);
+        h.animate(208.0); // 8 s covered gap while valid: BOTH survive
+        CHECK(h.toasts.size() == 2);
+        h.can_answer = false;
+        h.animate(208.1); // still covered, but prompt became invalid: prompt expires, info survives
+        CHECK(h.toasts.size() == 1 && h.toasts[0].text == "Keep info");
+    }
+
+    // 6) Uncovered stall control: an 8 s uncovered gap expires a 6 s card that was already slid in,
+    //    and snaps a fresh un-slid card to kIn rather than keeping it stuck off-screen.
+    {
+        AnimHarness h;
+        h.add_card("old_slid", "info", 300.0);
+        h.animate(301.0); // age = 1.0, slid_in = true
+        h.add_card("fresh", "info", 301.0);
+        h.animate(309.0); // 8 s uncovered gap: old_slid expires (age 9 > 6.35), fresh snaps to kIn (5.75 left)
+        CHECK(h.toasts.size() == 1 && h.toasts[0].text == "fresh");
+        CHECK(std::fabs(h.remaining_life("fresh", 309.0) - (6.0 - notify::kIn)) < 1e-6);
+    }
+}
+
 int main()
 {
     cinematic_reload();
     fields_host_cache_expiry_bug2137();
     notify_repeat_after_eviction_bug2194();
+    notify_covered_gap_bug2195();
     frame_probe();
     deferred_bodies();
     ornament_fade_rules();

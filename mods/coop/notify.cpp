@@ -33,10 +33,9 @@ struct Toast {
     sui::Win w = nullptr;
     std::vector<sui::Win> labels; // ours (sui::label keeps one reference for the mod: BUG-1025)
     std::string text, kind;
-    double t0 = 0, life = 6;
+    ToastTiming timing;
     float y = -1; // current top (slides when panels above go away)
     float h = kH; // adaptive height (58 px for 1-2 lines, 78 px for 3 lines; BUG-1694)
-    bool slid_in = false;
 };
 static std::vector<Toast> g_toasts; // oldest first (top of the stack)
 static sui::Win g_root;             // the main window the panels live in
@@ -57,10 +56,19 @@ static std::atomic<float> g_right_inset{0.f};
 void set_right_inset(float px) { g_right_inset = px; }
 // BUG-1885 (Pandize BUG-9322 / BUG-9365): while Spore Guide or History covers the screen, shift
 // always-in-front toast panels off the right edge and freeze their lifetime timers; slide back in when uncovered.
-static std::atomic<bool> g_covered{false};
+static CoverClock g_cover;
 static float g_cover_slide = 1.f;
 static unsigned g_covered_frames = 0;
-void set_covered(bool covered) { g_covered = covered; }
+void set_covered(bool covered)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_cover.set(covered, H ? H->time_seconds() : 0.0);
+}
+static std::pair<bool, double> cover_snapshot(double now)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return {g_cover.covered, g_cover.total_covered(now)};
+}
 
 static float right_margin_px() { return kMargin + std::max(0.f, g_right_inset.load()); }
 
@@ -157,10 +165,12 @@ static void build(void*)
         return;
     const double now = H->time_seconds();
     const bool can_answer = g_can_answer.load();
+    const double total_cov = cover_snapshot(now).second;
     auto refresh_visible = [&](const std::string& text) -> bool {
         for (auto& t : g_toasts) {
-            if (t.text == text && now - t.t0 < t.life && !notify_text::expired(t.kind, can_answer)) {
-                t.t0 = std::max(t.t0, now - kIn);
+            if (t.text == text && t.timing.age(now, total_cov) < t.timing.life &&
+                !notify_text::expired(t.kind, can_answer)) {
+                t.timing.refresh_live(now, total_cov);
                 return true;
             }
         }
@@ -219,11 +229,10 @@ static void build(void*)
         t.labels = std::move(labels);
         t.text = text;
         t.kind = kind;
-        t.t0 = H->time_seconds();
-        t.life = notify_text::life_of(kind);
+        const double created_at = H->time_seconds();
+        t.timing.init(created_at, notify_text::life_of(kind), cover_snapshot(created_at).second);
         t.y = y;
         t.h = card_h;
-        t.slid_in = false;
         g_toasts.push_back(t);
         g_shown++;
     }
@@ -244,7 +253,7 @@ static void animate(void*)
     // BUG-1694 / BUG-1759: after a long load/freeze stall while toasts were already active, snap cards whose slide-in
     // window elapsed instead of sliding sluggishly or dying off-screen. Standalone toasts after idle reset g_last_anim_at.
     const double step = g_last_anim_at > 0.0 ? std::clamp(now - g_last_anim_at, 0.0, 1.0) : 0.0;
-    const bool covered = g_covered.load();
+    const auto [covered, total_cov] = cover_snapshot(now);
     bool after_stall = !covered && g_last_anim_at > 0.0 && (now - g_last_anim_at) > 1.0;
     g_last_anim_at = now;
     if (covered) {
@@ -258,15 +267,9 @@ static void animate(void*)
     float x_in = std::max(kMargin, sw - card_w - right_margin_px()), x_out = sw + 10.f;
     for (size_t i = 0; i < g_toasts.size();) {
         Toast& t = g_toasts[i];
-        if (covered) // BUG-1885: pause toast lifetime while Spore Guide / History covers the screen
-            t.t0 += step;
-        bool snapped = false;
-        if (after_stall && !t.slid_in && (now - t.t0) > kIn) {
-            t.t0 = now - kIn;
-            snapped = true;
-        }
-        double age = now - t.t0;
-        if (notify_text::expired(t.kind, g_can_answer.load(), age, t.life + kOut)) {
+        const bool snapped = t.timing.apply_stall_snap(after_stall, now, total_cov);
+        const double age = t.timing.age(now, total_cov);
+        if (notify_text::expired(t.kind, g_can_answer.load(), age, t.timing.life + kOut)) {
             remove(t);
             g_toasts.erase(g_toasts.begin() + i);
             continue;
@@ -274,14 +277,14 @@ static void animate(void*)
         float k; // 0 = out of the screen, 1 = in place (ease out / ease in)
         if (age < kIn) {
             k = snapped ? 1.f : (1.f - (float)std::pow(1.0 - std::max(0.0, age) / kIn, 3));
-        } else if (age > t.life) {
-            k = 1.f - (float)std::pow((age - t.life) / kOut, 2);
+        } else if (age > t.timing.life) {
+            k = 1.f - (float)std::pow((age - t.timing.life) / kOut, 2);
         } else {
             k = 1.f;
-            t.slid_in = true;
+            t.timing.slid_in = true;
         }
         if (k >= 0.99f)
-            t.slid_in = true;
+            t.timing.slid_in = true;
         float want_y = top_of(i, sh);
         if (after_stall) {
             t.y = want_y;
@@ -303,7 +306,10 @@ void init(const SkHost* host, SkMod*, std::function<uint32_t()> font)
     H = host;
     g_font = std::move(font);
     g_closed = false;
-    g_covered = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_cover.reset();
+    }
     g_cover_slide = 1.f;
     g_covered_frames = 0;
 }
@@ -346,21 +352,26 @@ void shutdown()
         std::lock_guard<std::mutex> lk(g_mu);
         g_closed = true;
         g_pending.clear();
+        g_cover.reset();
         g_build_queued = g_anim_queued = false;
     }
     for (auto& t : g_toasts)
         remove(t);
     g_toasts.clear();
     g_last_anim_at = 0.0;
-    g_covered = false;
     g_cover_slide = 1.f;
 }
 
 std::string status()
 {
+    bool covered_now = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        covered_now = g_cover.covered;
+    }
     char b[160];
     snprintf(b, sizeof b, "notify: shown=%u failed=%u visible=%u covered=%d covered_frames=%u\n", g_shown, g_failed,
-             (unsigned)g_toasts.size(), (int)g_covered.load(), g_covered_frames);
+             (unsigned)g_toasts.size(), (int)covered_now, g_covered_frames);
     std::string s = b;
     snprintf(b, sizeof b, "notify dropped=%u labels_freed=%u labels_kept=%u panel_refs=%d label_refs=%d release=%d\n",
              g_dropped, g_labels_freed, g_labels_kept, g_panel_refs, g_label_refs, (int)sui::g_release_fix);
