@@ -28,6 +28,7 @@
 #include "tribe_editors.h"
 #include "wire/shared_res.h"
 #include "wire/tribe_anim.h"
+#include "wire/tribe_cmd.h"
 
 using namespace tribe_logic;
 
@@ -3132,6 +3133,648 @@ static void test_bug2201_shared_notice_slot_reuse()
     }
 }
 
+static void test_bug2160_together_baby_slot_reuse()
+{
+    printf("BUG-2160: Tribe Together baby buys and unmatched newborns tied to buyer incarnation\n");
+
+    struct SimHost {
+        TogetherBabyState babies;
+        int32_t food = 40;
+        std::map<uint8_t, char> roster{{0, 'H'}};
+        std::map<uint8_t, uint32_t> serials{{0, 1}};
+        std::vector<std::pair<char, uint8_t>> births; // (occupant, slot)
+        std::vector<std::pair<char, void*>> claims;
+        int phantom_births = 0;
+        int child_seq = 0;
+        int child_tokens[32]{};
+
+        void join(uint8_t id, char occ, uint32_t serial)
+        {
+            roster[id] = occ;
+            serials[id] = serial;
+            babies.on_player_join(id, serial, [](uint8_t, uint32_t, int32_t) { return 0; });
+        }
+
+        void leave(uint8_t id, uint32_t serial, bool with_lifecycle_repeat = true)
+        {
+            // Simulate PLAYER_STATE("tribe") forget(id) followed by kPlayerLeave(id, leave_serial).
+            babies.on_player_leave(id, 0u, [](uint8_t, uint32_t, int32_t) { return 0; });
+            if (with_lifecycle_repeat)
+                babies.on_player_leave(id, serial, [](uint8_t, uint32_t, int32_t) { return 0; });
+            roster.erase(id);
+            serials.erase(id);
+        }
+
+        void flush_departure_refunds()
+        {
+            int32_t ref = babies.take_pending_departure_refund();
+            if (ref > 0)
+                food += ref;
+        }
+
+        void tick_fallback(double now)
+        {
+            flush_departure_refunds();
+            for (const auto& k : babies.pop_due_asks(now)) {
+                if (!roster.count(k.from) || !babies.slot_matches(k.from, k.incarnation))
+                    continue;
+                bool need_charge = !k.paid;
+                if (need_charge && food < kTogetherBabyCost)
+                    continue;
+                if (need_charge)
+                    food -= kTogetherBabyCost;
+                void* c = &child_tokens[child_seq++ % 32];
+                births.push_back({roster[k.from], k.from});
+                claims.push_back({roster[k.from], c});
+            }
+        }
+
+        void fire_hut_effect(const net::Vec3& pos, double now)
+        {
+            flush_departure_refunds();
+            auto take = babies.take_buy(pos, now);
+            if (take.matched) {
+                if (take.cancelled || (take.buyer != 0 && (!roster.count(take.buyer) ||
+                                                           !babies.slot_matches(take.buyer, take.incarnation))))
+                    return;
+                bool need_charge = !take.paid;
+                if (need_charge && food < kTogetherBabyCost)
+                    return;
+                if (need_charge)
+                    food -= kTogetherBabyCost;
+                void* c = &child_tokens[child_seq++ % 32];
+                births.push_back({roster[take.buyer], take.buyer});
+                claims.push_back({roster[take.buyer], c});
+                if (!babies.erase_ask_for(take.buyer, take.incarnation))
+                    babies.record_made(c, pos, now, (uint32_t)child_seq, take.buyer, take.incarnation);
+                return;
+            }
+            // Legacy unmatched fallback when take_buy returned matched == false.
+            void* c = &child_tokens[child_seq++ % 32];
+            phantom_births++;
+            babies.record_made(c, pos, now, (uint32_t)child_seq, 0xFF, 0u);
+        }
+
+        bool recv_cmd_baby(uint8_t from, const net::Vec3& pos, double now, bool paid = false)
+        {
+            TogetherBabyMade m;
+            if (babies.pair_made_for_ask(from, pos, true, m)) {
+                claims.push_back({roster[from], m.c});
+                return true;
+            }
+            return babies.queue_ask(from, pos, now, paid);
+        }
+    };
+
+    const net::Vec3 hut{12.f, 12.f, 12.f};
+
+    // 1. Control: original buyer A stays present -> 4s fallback grants A 1 child and charges 10 (40 -> 30).
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        h.join(2, 'O', 20);
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, false));
+        h.tick_fallback(13.99);
+        CHECK(h.births.empty() && h.food == 40);
+        h.tick_fallback(14.15);
+        CHECK(h.births.size() == 1 && h.births[0].first == 'A' && h.food == 30);
+    }
+
+    // 2. Control: buyer A leaves and slot 1 stays empty -> no birth, food stays 40.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        h.join(2, 'O', 20);
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, false));
+        h.leave(1, 10);
+        h.tick_fallback(14.15);
+        CHECK(h.births.empty() && h.food == 40);
+    }
+
+    // 3. Control: world reset clears pending queue even when B takes slot 1.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, false));
+        h.leave(1, 10);
+        h.join(1, 'B', 11);
+        h.babies.on_world_change();
+        h.tick_fallback(14.15);
+        CHECK(h.births.empty() && h.food == 40);
+    }
+
+    // 4. Regression: replace buyer A -> B in slot 1 BEFORE 4s fallback (unpaid) -> no child or charge transfers to B.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        h.join(2, 'O', 20);
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, false));
+        h.leave(1, 10);
+        CHECK(h.babies.held_for(1) == 0);
+        h.join(1, 'B', 11);
+        h.tick_fallback(13.99);
+        CHECK(h.births.empty());
+        h.tick_fallback(14.15);
+        CHECK(h.births.empty());
+        CHECK(h.claims.empty());
+        CHECK(h.food == 40);
+    }
+
+    // 5. Regression: replace buyer A -> B BEFORE 4s fallback (PAID request) -> original payment settles ONCE (+10), no birth for B.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        h.food -= 10; // A paid 10 food (40 -> 30)
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, true));
+        h.leave(1, 10, true); // both PLAYER_STATE and kPlayerLeave fire -> must still refund ONCE
+        CHECK(h.babies.held_for(1) == 0);
+        h.join(1, 'B', 11);
+        h.tick_fallback(10.5);
+        CHECK(h.food == 40);
+        h.tick_fallback(14.15);
+        CHECK(h.births.empty() && h.claims.empty() && h.food == 40);
+    }
+
+    // 6. Regression: replace buyer A -> B BEFORE relayed hut effect fires (PAID) -> tombstone suppresses delayed hut effect,
+    // original payment settles once (food = 40), zero phantom births, zero transfer to B.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        int fx_a = 1;
+        h.food -= 10; // A paid 10 (40 -> 30)
+        CHECK(h.babies.record_buy(1, hut, &fx_a, 10.0, true));
+        h.leave(1, 10, true);
+        CHECK(h.babies.held_for(1) == 0);
+        h.join(1, 'B', 11);
+        h.tick_fallback(11.0);
+        CHECK(h.food == 40);
+        // Delayed native hut effect for A arrives at t=15.2 after B holds slot 1.
+        h.fire_hut_effect(hut, 15.2);
+        CHECK(h.births.empty());
+        CHECK(h.phantom_births == 0);
+        CHECK(h.food == 40);
+    }
+
+    // 7. Regression: unmatched newborn in g_baby_made tagged for A cannot be claimed by replacement B in slot 1,
+    // and leaving after birth does NOT refund the already-born child's payment.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        int fx_a = 1;
+        h.food -= 10; // A paid 10 (40 -> 30)
+        CHECK(h.babies.record_buy(1, hut, &fx_a, 10.0, true));
+        h.fire_hut_effect(hut, 15.2); // child already born for A, stored in made[]
+        CHECK(h.births.size() == 1 && h.births[0].first == 'A' && h.food == 30);
+        h.leave(1, 10, true);
+        CHECK(h.babies.held_for(1) == 0);
+        h.flush_departure_refunds();
+        CHECK(h.food == 30); // child already born -> zero refund
+        h.join(1, 'B', 11);
+        // B buys its own baby via CMD_BABY; must NOT pair with A's already-born child.
+        CHECK(h.recv_cmd_baby(1, hut, 15.5, false));
+        CHECK(h.claims.size() == 1); // only A's original birth claim, NOT stolen by B
+        h.tick_fallback(19.6);
+        CHECK(h.births.size() == 2 && h.births[1].first == 'B' && h.food == 20);
+    }
+
+    // 8. Regression: unrelated purchases (C in slot 2 and replacement B in slot 1) proceed cleanly while A's paid
+    // buy + ask (same purchase!) settles ONCE.
+    {
+        SimHost h;
+        h.food = 60;
+        h.join(1, 'A', 10);
+        h.join(2, 'C', 20);
+        int fx_a = 1, fx_c = 2, fx_b = 3;
+        // A starts a paid purchase (both hut fx and ask in flight for the same click).
+        h.food -= 10; // 60 -> 50
+        CHECK(h.babies.record_buy(1, hut, &fx_a, 10.0, true));
+        CHECK(h.recv_cmd_baby(1, hut, 10.1, true));
+        // C starts its own paid purchase.
+        h.food -= 10; // 50 -> 40
+        CHECK(h.babies.record_buy(2, hut, &fx_c, 10.2, true));
+        // A leaves: settles +10 ONCE (not +20!), C untouched.
+        h.leave(1, 10, true);
+        h.tick_fallback(10.5);
+        CHECK(h.food == 50);
+        // B joins slot 1 and makes its own paid purchase.
+        h.join(1, 'B', 11);
+        h.food -= 10; // 50 -> 40
+        CHECK(h.babies.record_buy(1, hut, &fx_b, 10.6, true));
+        // Fire A's delayed hut fx (suppressed), then C's (births C), then B's (births B).
+        h.fire_hut_effect(hut, 15.2);
+        CHECK(h.births.empty() && h.phantom_births == 0);
+        h.fire_hut_effect(hut, 15.4);
+        h.fire_hut_effect(hut, 15.8);
+        CHECK(h.births.size() == 2);
+        if (h.births.size() == 2) {
+            CHECK(h.births[0].first == 'C' && h.births[0].second == 2);
+            CHECK(h.births[1].first == 'B' && h.births[1].second == 1);
+        }
+        CHECK(h.phantom_births == 0);
+        CHECK(h.food == 40);
+    }
+
+    // 9. Regression: direct slot replacement via kPlayerJoin (without prior kPlayerLeave) reconciles and invalidates old incarnation.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        h.food -= 10;
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, true));
+        // Direct replacement join without explicit leave:
+        h.join(1, 'B', 11);
+        h.tick_fallback(10.5);
+        CHECK(h.food == 40);
+        h.tick_fallback(14.15);
+        CHECK(h.births.empty() && h.food == 40);
+    }
+}
+
+static void test_bug2166_together_birth_payment_correlation()
+{
+    printf("BUG-2166: Tribe Together birth payment correlation with simultaneous gains and replay guards\n");
+
+    struct PaymentHost {
+        net::Session sess;
+        TogetherBabyState babies;
+        TogetherFoodTracker tracker;
+        std::map<uint8_t, uint32_t> seqs;
+        std::vector<uint8_t> births;
+        int rejected = 0;
+        int child_seq = 0;
+        int child_tokens[32]{};
+
+        void reset(int initial_food)
+        {
+            shared_test_reset(9, 100);
+            shared_test::bundle_exists = true;
+            shared_test::bundle.value = (float)initial_food;
+            sess = net::Session{};
+            sess.who = net::Role::Host;
+            sess.self_id = 0;
+            sess.names[0] = "Host";
+            sess.names[1] = "Alice";
+            sess.names[2] = "Bob";
+            babies.on_session_end();
+            tracker.reset();
+            seqs.clear();
+            births.clear();
+            rejected = 0;
+            child_seq = 0;
+            shared::tick(sess, modes::kTribe, 0.0, false);
+            sample(0.0);
+        }
+
+        int food() const { return (int)std::lround(shared_test::bundle.value); }
+
+        void join(uint8_t id, uint32_t serial)
+        {
+            babies.on_player_join(id, serial, [&](uint8_t p, uint32_t inc, int32_t max_f) {
+                return tracker.consume_or_retire_player(p, inc, max_f);
+            });
+        }
+
+        void guest_res_add(uint8_t from, double delta)
+        {
+            uint32_t seq = ++seqs[from];
+            shared_send_food_add(sess, from, delta, seq);
+        }
+
+        void sample(double now)
+        {
+            double g = 0.0, sp = 0.0;
+            bool ok = parse_shared_food_totals(shared::status(), g, sp);
+            tracker.sample_food(food(), ok, g, sp, now, &babies);
+        }
+
+        void host_local_spend(int amount, double now)
+        {
+            sample(now);
+            shared_test::bundle.value = std::max(0.f, shared_test::bundle.value - (float)amount);
+            sample(now);
+        }
+
+        void spend_pool(int cost, double now)
+        {
+            sample(now);
+            shared_test::bundle.value = std::max(0.f, shared_test::bundle.value - (float)cost);
+            tracker.sync_after_host_food_change(food());
+        }
+
+        bool relayed_hut_birth(const net::Vec3& pos, double now)
+        {
+            sample(now);
+            auto take = babies.take_buy(pos, now);
+            if (!take.matched || take.cancelled)
+                return false;
+            bool paid = take.paid || tracker.consume_for(take.buyer, take.incarnation, kTogetherBabyCost, now, true);
+            if (!paid && food() < kTogetherBabyCost) {
+                rejected++;
+                return false;
+            }
+            if (!paid)
+                spend_pool(kTogetherBabyCost, now);
+            void* c = &child_tokens[child_seq++ % 32];
+            births.push_back(take.buyer);
+            TogetherBabyAsk matched_ask;
+            if (babies.erase_ask_for(take.buyer, take.incarnation, &matched_ask)) {
+                if (matched_ask.buy_id != 0)
+                    babies.record_settled_receipt(take.buyer, take.incarnation, matched_ask.buy_id);
+            } else {
+                babies.record_made(c, pos, now, (uint32_t)child_seq, take.buyer, take.incarnation);
+            }
+            return true;
+        }
+
+        bool recv_cmd_baby(uint8_t from, const net::Vec3& pos, double now, uint32_t buy_id = 0, uint16_t paid_food = 0)
+        {
+            sample(now);
+            net::Writer w;
+            wire::tribe_cmd::Command cmd;
+            cmd.kind = 3; // CMD_BABY
+            cmd.pos = pos;
+            cmd.write(w);
+            if (buy_id != 0)
+                write_baby_receipt(w, buy_id, paid_food);
+            net::Reader r(w.data.data(), w.size());
+            wire::tribe_cmd::Command dec;
+            if (!dec.read(r)) {
+                rejected++;
+                return false;
+            }
+            BabyReceipt rec;
+            if (!read_baby_receipt(r, rec)) {
+                rejected++;
+                return false;
+            }
+            const uint32_t inc = babies.slot_incarnation(from);
+            if (rec.present && babies.is_receipt_known(from, inc, rec.buy_id)) {
+                rejected++;
+                return false;
+            }
+            TogetherBabyMade m;
+            if (babies.pair_made_for_ask(from, dec.pos, true, m)) {
+                if (rec.present)
+                    babies.record_settled_receipt(from, inc, rec.buy_id);
+                return true;
+            }
+            if (!babies.queue_ask(from, dec.pos, now, false, rec.present ? rec.buy_id : 0u)) {
+                rejected++;
+                return false;
+            }
+            return true;
+        }
+
+        void tick_fallback(double now)
+        {
+            sample(now);
+            for (const auto& k : babies.pop_due_asks(now)) {
+                if (!babies.slot_matches(k.from, k.incarnation))
+                    continue;
+                bool paid = k.paid || tracker.consume_for(k.from, k.incarnation, kTogetherBabyCost, now, true);
+                if (!paid && food() < kTogetherBabyCost) {
+                    rejected++;
+                    continue;
+                }
+                if (!paid)
+                    spend_pool(kTogetherBabyCost, now);
+                births.push_back(k.from);
+                if (k.buy_id != 0)
+                    babies.record_settled_receipt(k.from, k.incarnation, k.buy_id);
+            }
+        }
+    };
+
+    const net::Vec3 hut{12.f, 12.f, 12.f};
+
+    // 1. Control: start=60, A-10 alone -> 1 child, 50 food.
+    {
+        PaymentHost h;
+        h.reset(60);
+        h.join(1, 10);
+        int fx = 1;
+        CHECK(h.babies.record_buy(1, hut, &fx, 0.05));
+        h.guest_res_add(1, -10.0);
+        h.sample(0.24);
+        CHECK(h.relayed_hut_birth(hut, 5.2));
+        CHECK(h.recv_cmd_baby(1, hut, 5.25, 1, 10));
+        CHECK(h.births.size() == 1 && h.food() == 50 && h.rejected == 0);
+    }
+
+    // 2. Control: start=60, A-10 then sample then B+1 -> 1 child, 51 food.
+    {
+        PaymentHost h;
+        h.reset(60);
+        h.join(1, 10);
+        h.join(2, 20);
+        int fx = 1;
+        CHECK(h.babies.record_buy(1, hut, &fx, 0.05));
+        h.guest_res_add(1, -10.0);
+        h.sample(0.12);
+        h.guest_res_add(2, +1.0);
+        h.sample(0.24);
+        CHECK(h.relayed_hut_birth(hut, 5.2));
+        CHECK(h.births.size() == 1 && h.food() == 51 && h.rejected == 0);
+    }
+
+    // 3. Regression: start=60, A-10 and B+1 in BOTH orders before next sample -> 1 child, 51 food!
+    for (int rev = 0; rev < 2; rev++) {
+        PaymentHost h;
+        h.reset(60);
+        h.join(1, 10);
+        h.join(2, 20);
+        int fx = 1;
+        CHECK(h.babies.record_buy(1, hut, &fx, 0.05));
+        if (!rev) {
+            h.guest_res_add(1, -10.0);
+            h.guest_res_add(2, +1.0);
+        } else {
+            h.guest_res_add(2, +1.0);
+            h.guest_res_add(1, -10.0);
+        }
+        h.sample(0.24);
+        CHECK(h.food() == 51);
+        CHECK(h.relayed_hut_birth(hut, 5.2));
+        CHECK(h.recv_cmd_baby(1, hut, 5.25, 1, 10));
+        CHECK(h.births.size() == 1 && h.births[0] == 1 && h.food() == 51 && h.rejected == 0);
+    }
+
+    // 4. Regression: start=60, A-10 and B+10 (net 0 food change) -> 1 child, 60 food!
+    {
+        PaymentHost h;
+        h.reset(60);
+        h.join(1, 10);
+        h.join(2, 20);
+        int fx = 1;
+        CHECK(h.babies.record_buy(1, hut, &fx, 0.05));
+        h.guest_res_add(1, -10.0);
+        h.guest_res_add(2, +10.0);
+        h.sample(0.24);
+        CHECK(h.relayed_hut_birth(hut, 5.2));
+        CHECK(h.births.size() == 1 && h.food() == 60 && h.rejected == 0);
+    }
+
+    // 5. Regression: start=15, A-10 and B+1 in BOTH orders -> 1 child, 6 food, zero rejection!
+    for (int rev = 0; rev < 2; rev++) {
+        PaymentHost h;
+        h.reset(15);
+        h.join(1, 10);
+        h.join(2, 20);
+        int fx = 1;
+        CHECK(h.babies.record_buy(1, hut, &fx, 0.05));
+        if (!rev) {
+            h.guest_res_add(1, -10.0);
+            h.guest_res_add(2, +1.0);
+        } else {
+            h.guest_res_add(2, +1.0);
+            h.guest_res_add(1, -10.0);
+        }
+        h.sample(0.24);
+        CHECK(h.food() == 6);
+        CHECK(h.relayed_hut_birth(hut, 5.2));
+        CHECK(h.recv_cmd_baby(1, hut, 5.25, 1, 10));
+        CHECK(h.births.size() == 1 && h.food() == 6 && h.rejected == 0);
+    }
+
+    // 6. Regression: absent hut effect + simultaneous gain (start=60 and start=15) -> 4s fallback grants 1 child, 51 / 6 food.
+    for (int start_food : {60, 15}) {
+        PaymentHost h;
+        h.reset(start_food);
+        h.join(1, 10);
+        h.join(2, 20);
+        h.guest_res_add(1, -10.0);
+        h.guest_res_add(2, +1.0);
+        h.sample(0.24);
+        CHECK(h.recv_cmd_baby(1, hut, 5.2, 7, 10));
+        h.tick_fallback(9.3);
+        CHECK(h.births.size() == 1 && h.food() == start_food - 9 && h.rejected == 0);
+        // Replay of the exact same CMD_BABY receipt after fallback must NOT grant or charge twice!
+        CHECK(!h.recv_cmd_baby(1, hut, 9.4, 7, 10));
+        h.tick_fallback(13.5);
+        CHECK(h.births.size() == 1 && h.food() == start_food - 9 && h.rejected == 1);
+    }
+
+    // 7. Regression: delayed payment arriving after CMD_BABY (before 4s fallback) with simultaneous gain -> 1 child, 6 food.
+    {
+        PaymentHost h;
+        h.reset(15);
+        h.join(1, 10);
+        h.join(2, 20);
+        CHECK(h.recv_cmd_baby(1, hut, 5.2, 3, 10));
+        h.guest_res_add(2, +1.0);
+        h.guest_res_add(1, -10.0);
+        h.sample(6.0);
+        h.tick_fallback(9.3);
+        CHECK(h.births.size() == 1 && h.food() == 6 && h.rejected == 0);
+    }
+
+    // 8. Regression: replay of CMD_BABY receipt (while pending AND after hut birth) cannot grant twice.
+    {
+        PaymentHost h;
+        h.reset(60);
+        h.join(1, 10);
+        int fx = 1;
+        CHECK(h.babies.record_buy(1, hut, &fx, 0.05));
+        h.guest_res_add(1, -10.0);
+        h.sample(0.24);
+        CHECK(h.recv_cmd_baby(1, hut, 5.1, 42, 10));
+        CHECK(!h.recv_cmd_baby(1, hut, 5.12, 42, 10)); // duplicate while pending
+        CHECK(h.relayed_hut_birth(hut, 5.2));
+        CHECK(!h.recv_cmd_baby(1, hut, 5.3, 42, 10)); // replay after settled
+        h.tick_fallback(10.0);
+        CHECK(h.births.size() == 1 && h.food() == 50 && h.rejected == 2);
+    }
+
+    // 9. Regression: unrelated spends (Host local spend, Guest B's bound baby spend, Guest B's consumed tool spend,
+    // and low-balance clamped spoof) cannot stand in for Buyer A's payment.
+    {
+        // 9a. Host local -10 spend from 15 -> 5 must NOT credit Guest A.
+        PaymentHost h;
+        h.reset(15);
+        h.join(1, 10);
+        h.host_local_spend(10, 0.2);
+        CHECK(h.food() == 5);
+        CHECK(h.recv_cmd_baby(1, hut, 1.0, 1, 10));
+        h.tick_fallback(5.1);
+        CHECK(h.births.empty() && h.food() == 5 && h.rejected == 1);
+
+        // 9b. Guest B's paid baby spend cannot be stolen by Guest A's unpaid birth.
+        h.reset(15);
+        h.join(1, 10);
+        h.join(2, 20);
+        int fx_b = 2;
+        CHECK(h.babies.record_buy(2, hut, &fx_b, 0.05));
+        h.guest_res_add(2, -10.0);
+        h.sample(0.24);
+        CHECK(h.food() == 5);
+        // Unpaid Guest A requests a birth at t=1.0 -> must NOT steal Bob's bound payment!
+        CHECK(h.recv_cmd_baby(1, hut, 1.0, 1, 10));
+        h.tick_fallback(5.1);
+        CHECK(h.births.empty() && h.food() == 5 && h.rejected == 1);
+        // Bob's real hut birth at t=5.2 succeeds using Bob's bound payment.
+        CHECK(h.relayed_hut_birth(hut, 5.2));
+        CHECK(h.births.size() == 1 && h.births[0] == 2 && h.food() == 5);
+
+        // 9c. Guest B's unrelated tool-shack spend consumed by tool buy cannot grant A a baby.
+        h.reset(15);
+        h.join(1, 10);
+        h.join(2, 20);
+        h.guest_res_add(2, -10.0);
+        h.sample(0.24);
+        CHECK(h.tracker.consume_unattributed_only(10, 0.3)); // tool shack consumes it
+        CHECK(h.recv_cmd_baby(1, hut, 1.0, 1, 10));
+        h.tick_fallback(5.1);
+        CHECK(h.births.empty() && h.food() == 5 && h.rejected == 1);
+
+        // 9d. Low-balance spoof: start=5, rogue A sends -10 (clamped to 0) + B sends +1 -> max payable 6 < 10 -> rejected!
+        h.reset(5);
+        h.join(1, 10);
+        h.join(2, 20);
+        h.guest_res_add(1, -10.0);
+        h.guest_res_add(2, +1.0);
+        h.sample(0.24);
+        CHECK(h.food() == 1);
+        CHECK(h.recv_cmd_baby(1, hut, 1.0, 1, 10));
+        h.tick_fallback(5.1);
+        CHECK(h.births.empty() && h.food() == 1 && h.rejected == 1);
+    }
+
+    // 10. Compatibility: 0.8.15 host ignores trailing receipt; new host handles legacy 0.8.15 guest (no receipt) + simultaneous gain.
+    {
+        net::Writer w;
+        wire::tribe_cmd::Command out;
+        out.kind = 3;
+        out.pos = hut;
+        out.write(w);
+        const size_t legacy_len = w.size();
+        write_baby_receipt(w, 99, 10);
+        CHECK(w.size() == legacy_len + kBabyReceiptBytes);
+
+        // 0.8.15 host only runs wire::tribe_cmd::Command::read(r).
+        net::Reader old_r(w.data.data(), w.size());
+        wire::tribe_cmd::Command old_dec;
+        CHECK(old_dec.read(old_r) && old_dec.kind == 3 && old_dec.pos.x == hut.x);
+        CHECK(old_r.left() == kBabyReceiptBytes);
+
+        // New host reads both command and trailing receipt.
+        BabyReceipt rec;
+        CHECK(read_baby_receipt(old_r, rec) && rec.present && rec.buy_id == 99 && rec.paid_food == 10 && old_r.left() == 0);
+
+        // Legacy 0.8.15 guest (no receipt bytes) still succeeds with simultaneous gain (60 -> A-10, B+1 -> 51).
+        PaymentHost h;
+        h.reset(60);
+        h.join(1, 10);
+        h.join(2, 20);
+        int fx = 1;
+        CHECK(h.babies.record_buy(1, hut, &fx, 0.05));
+        h.guest_res_add(1, -10.0);
+        h.guest_res_add(2, +1.0);
+        h.sample(0.24);
+        CHECK(h.relayed_hut_birth(hut, 5.2));
+        CHECK(h.recv_cmd_baby(1, hut, 5.25, 0, 0)); // legacy 0.8.15 guest: buy_id=0 (no trailing receipt)
+        CHECK(h.births.size() == 1 && h.food() == 51 && h.rejected == 0);
+    }
+}
+
 int main(int argc, char** argv)
 {
     detached_epic_and_ufo_save();
@@ -3176,6 +3819,8 @@ int main(int argc, char** argv)
     test_bug2209_host_food_editor_suspend();
     test_bug2208_guest_batched_food_totals();
     test_bug2201_shared_notice_slot_reuse();
+    test_bug2160_together_baby_slot_reuse();
+    test_bug2166_together_birth_payment_correlation();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

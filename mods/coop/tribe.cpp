@@ -1,5 +1,6 @@
 #include "tribe.h"
 #include "tribe_internal.h"
+#include "shared.h"
 #include "tribe_rivals.h"
 #include "tribe_rivals_logic.h"
 
@@ -3881,29 +3882,9 @@ COOP_FIX("tribe.guest_baby", "BUG-0671", g_guest_baby_fix, "tribe: a tribe membe
 static bool g_ask_baby_species_fix = true;
 COOP_FIX("tribe.ask_baby_species", "BUG-1345", g_ask_baby_species_fix,
          "tribe: a member a guest buys that the host's game makes for its ask is born in that guest's own species");
-static constexpr double kBabyPair = 4.0;
-static constexpr float kBabyNear = 6.0f;
-struct BabyAsk {
-    uint8_t from;
-    net::Vec3 pos;
-    double t;
-};
-struct BabyMade {
-    void* c;
-    net::Vec3 pos;
-    double t;
-    uint32_t serial = 0; // BUG-0951
-    uint8_t buyer = 0xFF; // BUG-0824: the guest whose relayed purchase it is (0xFF: not known)
-};
-static std::vector<BabyAsk> g_baby_asks;   // host: guests' babies its game did not make yet
-static std::vector<BabyMade> g_baby_made;  // host: babies its own game made lately that no guest claimed
+static tribe_logic::TogetherBabyState g_together_babies; // BUG-2160: buys, asks, and unmatched newborns bound to slot incarnation
 uint32_t g_babies_sent, g_babies_made, g_babies_paired, g_babies_local;
 uintptr_t g_baby_from; // the last caller (tests: which path made it)
-static bool baby_near(const net::Vec3& a, const net::Vec3& b)
-{
-    float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-    return dx * dx + dy * dy + dz * dz < kBabyNear * kBabyNear;
-}
 void member_claim(void* c, uint8_t owner, uint8_t flag);
 void bonus_food(int n);
 static std::unordered_map<uint8_t, double> g_baby_quota_refund_at; // GD-56: deduplicate 10-food refund per refused click
@@ -3911,12 +3892,24 @@ static std::unordered_map<uint8_t, double> g_baby_quota_refund_at; // GD-56: ded
 // Track Host player_tribe() food spends in Together mode so CMD_BABY and tool_buy can tell whether
 // a Guest's MSG_RES_ADD spend already arrived (preventing free spawns, +10 refund farming, and double-charging).
 static uintptr_t a_AddFood, a_FoodFx;
-struct TogetherFoodDrop {
-    double t = 0.0;
-    int32_t amount = 0;
-};
-static int32_t g_together_last_food = -1;
-static std::vector<TogetherFoodDrop> g_together_food_drops;
+static tribe_logic::TogetherFoodTracker g_together_food; // BUG-2166: separates guest spends from simultaneous gains
+static uint32_t g_local_baby_buy_seq = 0;                // BUG-2166: guest per-world purchase receipt sequence
+
+static uint32_t next_local_baby_buy_id()
+{
+    uint32_t id = ++g_local_baby_buy_seq;
+    if (!id)
+        id = ++g_local_baby_buy_seq;
+    return id;
+}
+
+static void sync_buys_mirror()
+{
+    g_buys.clear();
+    for (const auto& b : g_together_babies.buys)
+        if (!b.cancelled)
+            g_buys.push_back({b.from, b.pos, b.t, b.fx});
+}
 
 int32_t together_tribe_food()
 {
@@ -3928,8 +3921,7 @@ int32_t together_tribe_food()
 
 static void together_food_reset()
 {
-    g_together_last_food = -1;
-    g_together_food_drops.clear();
+    g_together_food.reset();
 }
 
 static void together_food_tick(double now)
@@ -3939,20 +3931,17 @@ static void together_food_tick(double now)
         return;
     }
     int32_t cur = together_tribe_food();
-    if (g_together_last_food >= 0 && cur < g_together_last_food) {
-        int32_t drop = g_together_last_food - cur;
-        // Record purchase-sized drops (>= 8 food; ignores 1..5 food villager meals from the food mat).
-        if (drop >= 8) {
-            if (g_together_food_drops.size() >= 32)
-                g_together_food_drops.erase(g_together_food_drops.begin());
-            g_together_food_drops.push_back({now, drop});
-        }
-    }
-    g_together_last_food = cur;
-    g_together_food_drops.erase(
-        std::remove_if(g_together_food_drops.begin(), g_together_food_drops.end(),
-                       [&](const TogetherFoodDrop& d) { return d.amount <= 0 || now - d.t > 15.0; }),
-        g_together_food_drops.end());
+    double gained = 0.0, spent = 0.0;
+    const bool has_shared = tribe_logic::parse_shared_food_totals(shared::status(), gained, spent);
+    (void)g_together_food.sample_food(cur, has_shared, gained, spent, now, &g_together_babies);
+}
+
+static bool consume_together_food_paid_for(uint8_t buyer, uint32_t incarnation, int32_t cost, double now)
+{
+    if (cost <= 0)
+        return true;
+    together_food_tick(now);
+    return g_together_food.consume_for(buyer, incarnation, cost, now, true);
 }
 
 bool consume_together_food_paid(int32_t cost, double now)
@@ -3960,20 +3949,7 @@ bool consume_together_food_paid(int32_t cost, double now)
     if (cost <= 0)
         return true;
     together_food_tick(now);
-    int32_t avail = 0;
-    for (const auto& d : g_together_food_drops)
-        if (now - d.t <= 15.0 && d.amount > 0)
-            avail += d.amount;
-    if (avail < cost)
-        return false;
-    int32_t need = cost;
-    for (auto it = g_together_food_drops.begin(); it != g_together_food_drops.end() && need > 0;) {
-        int32_t take = std::min(it->amount, need);
-        it->amount -= take;
-        need -= take;
-        it = (it->amount <= 0) ? g_together_food_drops.erase(it) : std::next(it);
-    }
-    return true;
+    return g_together_food.consume_unattributed_only(cost, now);
 }
 
 bool spend_together_food(int32_t cost)
@@ -3990,7 +3966,7 @@ bool spend_together_food(int32_t cost)
     thiscall<void>(a_AddFood, pt, -cost);
     if (a_FoodFx)
         game::tribe_food_visuals(pt, (float)(-cost));
-    g_together_last_food = together_tribe_food();
+    g_together_food.sync_after_host_food_change(together_tribe_food());
     return true;
 }
 
@@ -4103,9 +4079,7 @@ static std::vector<void*> baby_call(void* stage, const net::Vec3& p, uint8_t own
 bool g_baby_pair_fix = true;
 COOP_FIX("tribe.baby_pair", "BUG-0824", g_baby_pair_fix, "tribe: a member a player buys at the hut is that player's, the host's own purchase too; a guest asks only for its own");
 static constexpr uint32_t kHutBuyFx = 0xDB6F2233u; // the effect a click on the own hut starts (lab 20261112-084158)
-static constexpr double kBuyKeep = 12.0;           // the baby comes 5.2 s after the effect
-static constexpr float kBuyNear = 25.0f;           // the baby is born ~10 m from the effect's place
-std::vector<Buy> g_buys; // the purchases (hut effects) of this world whose baby did not come yet, oldest first
+std::vector<Buy> g_buys; // mirrored active buys for tribe_debug.cpp status
 uint32_t g_buys_seen, g_buys_own, g_buys_other, g_buys_none;
 static void on_world_effect_start(uint8_t from, uint32_t id, void* fx, const net::Vec3& pos)
 {
@@ -4114,30 +4088,22 @@ static void on_world_effect_start(uint8_t from, uint32_t id, void* fx, const net
     if (tribe_rivals::active() && C.sess && from != C.sess->my_id())
         return; // RTS-02: never track a foreign relayed hut buy effect in Tribe Rivals
     double now = H->time_seconds();
-    g_buys.erase(std::remove_if(g_buys.begin(), g_buys.end(), [&](const Buy& b) { return now - b.t > kBuyKeep; }), g_buys.end());
-    for (auto& b : g_buys)
-        if (b.fx == fx && now - b.t < 1.0) // the same effect reported by a second creator hook (lab 20261112-084503)
-            return;
-    if (g_buys.size() >= 16)
-        g_buys.erase(g_buys.begin());
-    g_buys.push_back({from, pos, now, fx});
+    uint32_t local_buy_id = 0;
+    if (is_guest() && !tribe_rivals::active() && C.sess && from == C.sess->my_id())
+        local_buy_id = next_local_baby_buy_id();
+    if (!g_together_babies.record_buy(from, pos, fx, now, false, local_buy_id))
+        return;
+    sync_buys_mirror();
     g_buys_seen++;
     if (is_guest() && tribe_rivals::active() && C.sess && from == C.sess->my_id())
         tribe_rivals::note_local_baby_click();
 }
-// the purchase a baby born at p belongs to (the oldest one near), taken from the list; false: none noted
-static bool take_buy(const net::Vec3& p, uint8_t* from)
+// the purchase a baby born at p belongs to (the oldest one near), taken from the list
+static tribe_logic::TogetherBuyTake take_buy(const net::Vec3& p)
 {
-    double now = H->time_seconds();
-    for (auto it = g_buys.begin(); it != g_buys.end(); ++it) {
-        float dx = it->pos.x - p.x, dy = it->pos.y - p.y, dz = it->pos.z - p.z;
-        if (now - it->t <= kBuyKeep && dx * dx + dy * dy + dz * dz < kBuyNear * kBuyNear) {
-            *from = it->from;
-            g_buys.erase(it);
-            return true;
-        }
-    }
-    return false;
+    auto out = g_together_babies.take_buy(p, H->time_seconds());
+    sync_buys_mirror();
+    return out;
 }
 static bool g_outfitter_baby_fix = true;
 COOP_FIX("tribe.outfitter_baby", "BUG-1580", g_outfitter_baby_fix,
@@ -4150,15 +4116,18 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
     g_baby_from = (uintptr_t)__builtin_return_address(0);
     static uintptr_t a_msg_ret = H->sym("SporeCoop::TribeStage_BabyBornMsg_Ret");
     const bool from_hut_msg = !a_msg_ret || g_baby_from == a_msg_ret;
-    // BUG-0824: whose purchase this baby is (only a baby of the hut's message; the stage's first baby is nobody's)
-    uint8_t buyer = 0xFF;
-    bool bought = g_ok && g_baby_pair_fix && g_guest_baby_fix && a_msg_ret && g_baby_from == a_msg_ret && C.sess &&
-                  take_buy(net::Vec3{x, y, z}, &buyer);
+    // BUG-0824 / BUG-2160: whose purchase this baby is (bound to buyer slot incarnation; cancelled buys suppress).
+    tribe_logic::TogetherBuyTake buy_take{};
+    if (g_ok && g_baby_pair_fix && g_guest_baby_fix && a_msg_ret && g_baby_from == a_msg_ret && C.sess)
+        buy_take = take_buy(net::Vec3{x, y, z});
+    const bool bought = buy_take.matched;
+    const uint8_t buyer = buy_take.buyer;
     if (g_baby_pair_fix && g_ok && a_msg_ret && g_baby_from == a_msg_ret && !bought)
         g_buys_none++;
     {
         char b[96];
-        snprintf(b, sizeof b, "at (%.1f %.1f %.1f) buyer=%d", x, y, z, bought ? (int)buyer : -1);
+        snprintf(b, sizeof b, "at (%.1f %.1f %.1f) buyer=%d", x, y, z,
+                 (bought && !buy_take.cancelled) ? (int)buyer : -1);
         g_baby_last = b;
     }
     bool on = g_ok && g_guest_baby_fix && game::mode_id() == modes::kTribe && stage;
@@ -4179,7 +4148,9 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
         }
     }
     if (on && is_guest() && (!g_guest.mirrors.empty() || tribe_rivals::wipe_recovery_active())) {
-        if (bought && buyer != C.sess->my_id()) { // BUG-0824: another player's purchase: the host makes it
+        if (bought && (buy_take.cancelled || buyer != C.sess->my_id())) { // BUG-0824 / BUG-2160: another or departed player's purchase
+            if (buy_take.cancelled && skg::readable(stage, 0x3A4))
+                F<uint8_t>(stage, 0x3A3) = 1;
             g_buys_other++;
             return;
         }
@@ -4190,33 +4161,35 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
             H->log(M, SK_INFO, "tribe: guest skipped CMD_BABY at pop cap or insufficient food (BUG-1580)");
             return;
         }
+        auto send_cmd_baby = [&] {
+            net::Writer w;
+            w.u8(CMD_BABY); w.u8(0); w.u32(0);
+            write_target(w, Target{});
+            w.f32(x); w.f32(y); w.f32(z);
+            if (!tribe_rivals::active()) {
+                uint32_t buy_id = (bought && !buy_take.cancelled && buy_take.buy_id != 0)
+                                      ? buy_take.buy_id
+                                      : next_local_baby_buy_id();
+                tribe_logic::write_baby_receipt(w, buy_id, (uint16_t)tribe_logic::kTogetherBabyCost);
+            }
+            C.sess->send_reliable_to(0, net::MSG_TRIBE_CMD, w);
+            g_babies_sent++;
+            g_cmds_sent++;
+        };
         if (local_play()) {
             // Host is temporarily away (e.g. in an editor): queue the baby on Host so it persists on Host return
             // AND run o_BabyBorn locally so Guest can use the baby immediately while Host is away.
-            if (tribe_rivals::active()) {
+            if (tribe_rivals::active())
                 tribe_rivals::request_away_baby_buy();
-            } else {
-                net::Writer w;
-                w.u8(CMD_BABY); w.u8(0); w.u32(0);
-                write_target(w, Target{});
-                w.f32(x); w.f32(y); w.f32(z);
-                C.sess->send_reliable_to(0, net::MSG_TRIBE_CMD, w);
-                g_babies_sent++;
-                g_cmds_sent++;
-            }
+            else
+                send_cmd_baby();
             g_babies_local++;
             o_BabyBorn(stage, x, y, z);
             return;
         }
         if (tribe_rivals::active())
             tribe_rivals::note_local_baby_born();
-        net::Writer w;
-        w.u8(CMD_BABY); w.u8(0); w.u32(0);
-        write_target(w, Target{});
-        w.f32(x); w.f32(y); w.f32(z);
-        C.sess->send_reliable_to(0, net::MSG_TRIBE_CMD, w);
-        g_babies_sent++;
-        g_cmds_sent++;
+        send_cmd_baby();
         return;
     }
     g_babies_local++;
@@ -4232,9 +4205,15 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
         if (stage && skg::readable((uint8_t*)stage + 0x3A3, 1))
             F<uint8_t>(stage, 0x3A3) = 1;
     };
+    if (bought && buy_take.cancelled) { // BUG-2160: buyer departed before relayed hut effect fired
+        allow_mating();
+        return;
+    }
     if (bought && buyer == C.sess->my_id()) { // BUG-0824: the host's own purchase is the host's
         if (!tribe_rivals::active()) {
-            (void)consume_together_food_paid(10, now); // consume Host's own 10-food drop so guests cannot reuse it
+            together_food_tick(now);
+            if (!g_together_food.have_shared_totals)
+                (void)consume_together_food_paid(10, now); // legacy fallback only: shared totals already exclude Host spends
             if (!together_baby_quota_allows(buyer, now, true)) { // GD-56
                 allow_mating();
                 return;
@@ -4245,16 +4224,18 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
         g_buys_own++;
         return;
     }
-    if (bought) { // BUG-0824: the relayed effect of guest `buyer`: its member; its ask (before or after) pairs with it
+    if (bought) { // BUG-0824 / BUG-2160 / BUG-2166: relayed effect of guest `buyer` bound to its slot incarnation
         if (tribe_rivals::active()) {
             allow_mating();
             return; // RTS-02: guest babies in Tribe Rivals come strictly via CMD_BABY -> tribe_rivals::handle_guest_baby
         }
-        bool paid = consume_together_food_paid(10, now);
+        if (!net::is_player(*C.sess, buyer) || !g_together_babies.slot_matches(buyer, buy_take.incarnation)) {
+            allow_mating();
+            return;
+        }
+        bool paid = buy_take.paid || consume_together_food_paid_for(buyer, buy_take.incarnation, 10, now);
         if (!together_baby_quota_allows(buyer, now, paid)) { // GD-56
-            g_baby_asks.erase(
-                std::remove_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return k.from == buyer; }),
-                g_baby_asks.end());
+            g_together_babies.erase_all_asks_for(buyer, buy_take.incarnation);
             allow_mating();
             return;
         }
@@ -4270,28 +4251,34 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
             g_buys_other++;
             for (void* c : made) {
                 baby_give(c, buyer);
-                auto a = std::find_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return k.from == buyer; });
-                if (a != g_baby_asks.end()) {
-                    g_baby_asks.erase(a);
+                tribe_logic::TogetherBabyAsk matched_ask{};
+                if (g_together_babies.erase_ask_for(buyer, buy_take.incarnation, &matched_ask)) {
+                    if (matched_ask.buy_id != 0)
+                        g_together_babies.record_settled_receipt(buyer, buy_take.incarnation, matched_ask.buy_id);
                     g_babies_paired++;
                 } else
-                    g_baby_made.push_back({c, p, now, game::object_serial(c), buyer});
+                    g_together_babies.record_made(c, p, now, game::object_serial(c), buyer, buy_take.incarnation);
             }
         }
         return;
     }
-    auto asked = std::find_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return baby_near(k.pos, p); });
+    auto asked = std::find_if(g_together_babies.asks.begin(), g_together_babies.asks.end(), [&](const tribe_logic::TogetherBabyAsk& k) {
+        return tribe_logic::baby_positions_near(k.pos, p) && net::is_player(*C.sess, k.from) &&
+               g_together_babies.slot_matches(k.from, k.incarnation);
+    });
     bool asked_need_charge = false;
-    if (!tribe_rivals::active() && asked != g_baby_asks.end()) {
-        bool paid = consume_together_food_paid(10, now);
+    if (!tribe_rivals::active() && asked != g_together_babies.asks.end()) {
+        bool paid = asked->paid || consume_together_food_paid_for(asked->from, asked->incarnation, 10, now);
         if (!together_baby_quota_allows(asked->from, now, paid)) { // GD-56
-            g_baby_asks.erase(asked);
+            if (asked->buy_id != 0)
+                g_together_babies.record_settled_receipt(asked->from, asked->incarnation, asked->buy_id);
+            g_together_babies.asks.erase(asked);
             allow_mating();
             return;
         }
         if (!paid) {
             if (together_tribe_food() < 10) {
-                g_baby_asks.erase(asked);
+                g_together_babies.asks.erase(asked);
                 g_cmds_rejected++;
                 allow_mating();
                 return;
@@ -4299,78 +4286,118 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
             asked_need_charge = true;
         }
     }
-    auto made = baby_call(stage, p, asked != g_baby_asks.end() ? asked->from : (uint8_t)0xFF);
+    const uint8_t asked_owner = asked != g_together_babies.asks.end() ? asked->from : (uint8_t)0xFF;
+    auto made = baby_call(stage, p, asked_owner);
     if (asked_need_charge && !made.empty())
         (void)spend_together_food(10);
     for (void* c : made) {
-        auto a = std::find_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return baby_near(k.pos, p); });
-        if (a != g_baby_asks.end()) { // the guest's baby, made here by its relayed effect
+        auto a = std::find_if(g_together_babies.asks.begin(), g_together_babies.asks.end(), [&](const tribe_logic::TogetherBabyAsk& k) {
+            return tribe_logic::baby_positions_near(k.pos, p) && net::is_player(*C.sess, k.from) &&
+                   g_together_babies.slot_matches(k.from, k.incarnation);
+        });
+        if (a != g_together_babies.asks.end()) { // the guest's baby, made here by its relayed effect
             baby_give(c, a->from);
-            g_baby_asks.erase(a);
+            if (a->buy_id != 0)
+                g_together_babies.record_settled_receipt(a->from, a->incarnation, a->buy_id);
+            g_together_babies.asks.erase(a);
             g_babies_paired++;
         } else {
-            g_baby_made.push_back({c, p, now, game::object_serial(c)});
+            g_together_babies.record_made(c, p, now, game::object_serial(c));
         }
     }
 }
-void baby_on_host(uint8_t from, const net::Vec3& pos)
+void baby_on_host_receipt(uint8_t from, const net::Vec3& pos, const tribe_logic::BabyReceipt& receipt)
 {
     if (tribe_rivals::handle_guest_baby(from, pos.x, pos.y, pos.z)) // WP-R4 (BUG-1548)
         return;
     void* pt = player_tribe();
     if (!o_BabyBorn || !pt || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) ||
         std::fabs(pos.x) > 1e6 || std::fabs(pos.y) > 1e6 || std::fabs(pos.z) > 1e6 ||
-        net::dist(pos, tribe_pos(pt)) > 80.f || g_baby_asks.size() >= 16) {
+        net::dist(pos, tribe_pos(pt)) > 80.f || g_together_babies.asks.size() >= 16) {
         g_cmds_rejected++;
         return;
     }
-    auto m = std::find_if(g_baby_made.begin(), g_baby_made.end(), [&](const BabyMade& k) {
-        return g_baby_pair_fix && k.buyer != 0xFF ? k.buyer == from : baby_near(k.pos, pos); // BUG-0824: only that guest's own purchase
-    });
-    if (m != g_baby_made.end()) { // the host's game made it already (the relayed effect came first)
-        if (kept_alive(m->c, m->serial, 0x18EB4B7u)) // (BUG-0951; kCitizenNoun)
-            baby_give(m->c, from);
-        g_baby_made.erase(m);
+    const uint32_t cur_inc = g_together_babies.slot_incarnation(from);
+    if (receipt.present && g_together_babies.is_receipt_known(from, cur_inc, receipt.buy_id)) {
+        g_cmds_rejected++;
+        return; // BUG-2166: reject duplicate/replayed purchase receipt
+    }
+    tribe_logic::TogetherBabyMade m;
+    if (g_together_babies.pair_made_for_ask(from, pos, g_baby_pair_fix, m)) {
+        if (kept_alive(m.c, m.serial, 0x18EB4B7u)) // (BUG-0951; kCitizenNoun)
+            baby_give(m.c, from);
+        if (receipt.present)
+            g_together_babies.record_settled_receipt(from, cur_inc, receipt.buy_id);
         g_babies_paired++;
-        return;
-    }
-    int from_asks = 0;
-    for (const auto& a : g_baby_asks)
-        if (a.from == from)
-            from_asks++;
-    if (from_asks >= 2) {
-        g_cmds_rejected++;
         return;
     }
     double now = H ? H->time_seconds() : 0.0;
     // Check quota without refunding unpaid asks (refund only if guest's -10 MSG_RES_ADD actually arrived).
     if (!tribe_rivals::active() && !together_baby_quota_allows(from, now, false)) {
-        if (consume_together_food_paid(10, now))
+        if (consume_together_food_paid_for(from, cur_inc, 10, now))
             (void)together_baby_quota_allows(from, now, true);
+        if (receipt.present)
+            g_together_babies.record_settled_receipt(from, cur_inc, receipt.buy_id);
         return;
     }
-    g_baby_asks.push_back({from, pos, now});
+    if (!g_together_babies.queue_ask(from, pos, now, false, receipt.present ? receipt.buy_id : 0u))
+        g_cmds_rejected++;
 }
+void baby_on_host(uint8_t from, const net::Vec3& pos)
+{
+    baby_on_host_receipt(from, pos, {});
+}
+static void baby_on_player_leave(uint8_t id, uint32_t leave_serial)
+{
+    auto consume_bound = [](uint8_t p, uint32_t inc, int32_t max_food) -> int32_t {
+        return g_together_food.consume_or_retire_player(p, inc, max_food);
+    };
+    (void)g_together_babies.on_player_leave(id, leave_serial, consume_bound);
+    sync_buys_mirror();
+}
+static void baby_on_player_join(uint8_t id, uint32_t join_serial)
+{
+    auto consume_bound = [](uint8_t p, uint32_t inc, int32_t max_food) -> int32_t {
+        return g_together_food.consume_or_retire_player(p, inc, max_food);
+    };
+    g_together_babies.on_player_join(id, join_serial, consume_bound);
+    sync_buys_mirror();
+}
+LIFECYCLE_HOOK(
+    "tribe.baby_slot", lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, -50,
+    [](const lifecycle::Ctx& c) {
+        if (c.player == 0xFF)
+            return;
+        if (c.event == lifecycle::kPlayerLeave)
+            baby_on_player_leave(c.player, c.join_serial);
+        else if (c.event == lifecycle::kPlayerJoin)
+            baby_on_player_join(c.player, c.join_serial);
+    },
+    false);
 void baby_tick(double now)
 {
-    g_baby_made.erase(std::remove_if(g_baby_made.begin(), g_baby_made.end(), [&](const BabyMade& k) { return now - k.t > kBabyPair; }),
-                      g_baby_made.end());
-    for (size_t i = 0; i < g_baby_asks.size();) {
-        if (now - g_baby_asks[i].t < kBabyPair) {
-            i++;
-            continue;
+    if (is_host() && active() && !tribe_rivals::active() && player_tribe() && a_AddFood) {
+        int32_t refund = g_together_babies.take_pending_departure_refund();
+        if (refund > 0) {
+            bonus_food(refund);
+            g_together_food.sync_after_host_food_change(together_tribe_food());
         }
-        BabyAsk k = g_baby_asks[i];
-        g_baby_asks.erase(g_baby_asks.begin() + i);
+    }
+    auto due = g_together_babies.pop_due_asks(now);
+    for (const auto& k : due) {
         static uintptr_t a_Stage = H->sym("SporeCoop::cTribeUI_Get");
         void* stage = a_Stage ? skg::cdecl_call<void*>(a_Stage) : nullptr;
-        if (!stage || !player_tribe() || !net::is_player(*C.sess, k.from))
+        if (!stage || !player_tribe() || !C.sess || !net::is_player(*C.sess, k.from) ||
+            !g_together_babies.slot_matches(k.from, k.incarnation))
             continue;
         bool need_charge = false;
         if (!tribe_rivals::active()) {
-            bool paid = consume_together_food_paid(10, now);
-            if (!together_baby_quota_allows(k.from, now, paid)) // GD-56
+            bool paid = k.paid || consume_together_food_paid_for(k.from, k.incarnation, 10, now);
+            if (!together_baby_quota_allows(k.from, now, paid)) { // GD-56
+                if (k.buy_id != 0)
+                    g_together_babies.record_settled_receipt(k.from, k.incarnation, k.buy_id);
                 continue;
+            }
             if (!paid) {
                 if (together_tribe_food() < 10) {
                     g_cmds_rejected++;
@@ -4384,18 +4411,23 @@ void baby_tick(double now)
         auto made = baby_call(stage, k.pos, g_ask_baby_species_fix ? k.from : (uint8_t)0xFF);
         if (need_charge && !made.empty())
             (void)spend_together_food(10);
+        if (!made.empty() && k.buy_id != 0)
+            g_together_babies.record_settled_receipt(k.from, k.incarnation, k.buy_id);
         for (void* c : made) {
             baby_give(c, k.from);
             g_babies_made++;
         }
     }
 }
-static void baby_forget()
+static void baby_forget(bool session_end = true)
 {
+    if (session_end)
+        g_together_babies.on_session_end();
+    else
+        g_together_babies.on_world_change();
+    g_local_baby_buy_seq = 0;
     g_buys.clear(); // BUG-0824
     g_host.born_for.clear();
-    g_baby_asks.clear();
-    g_baby_made.clear();
     g_baby_quota_refund_at.clear();
     together_food_reset();
 }
@@ -5442,10 +5474,11 @@ PLAYER_STATE(
         g_tool_owner_notice_at.erase(id);
         g_baby_quota_refund_at.erase(id);
         g_cons_unequip_notice_at.erase(id);
+        baby_on_player_leave(id, 0u); // BUG-2160: reconcile & clear pending baby requests before slot reuse
     },
     [](uint8_t id) -> size_t {
         size_t n = g_chief.count(id) + g_tool_owner_notice_at.count(id) + g_baby_quota_refund_at.count(id) +
-                   g_cons_unequip_notice_at.count(id);
+                   g_cons_unequip_notice_at.count(id) + g_together_babies.held_for(id);
         for (auto& [t, m] : g_pincer)
             n += m.count(id);
         return n;
@@ -6924,7 +6957,7 @@ void on_session_end()
     g_bt_local.clear(); // (g_left_tribe stays until the world goes: its citizens are torn down later)
     theme_session_end(); // BUG-0568, BUG-1496: the relay's slots stop here
     party_forget(); // BUG-0646
-    baby_forget(); // BUG-0671
+    baby_forget(true); // BUG-0671 / BUG-2160
     clear_coop_tables(true);
     g_host.split_for.clear();
     g_host.members.clear();
@@ -6951,7 +6984,7 @@ void on_world_change()
     g_away_pending.clear(); // BUG-1492 (a conquest of the old world)
     theme_forget(); // BUG-0568
     party_forget(); // BUG-0646
-    baby_forget(); // BUG-0671
+    baby_forget(false); // BUG-0671 / BUG-2160
     g_resets++;
     g_mclaims_serial = 0; // E1 (BUG-1154): the claims of the world loaded now come from the store again
     g_member_claim.clear();

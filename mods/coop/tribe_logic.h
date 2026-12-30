@@ -19,12 +19,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "game.h"
+#include "net/protocol.h"
 
 namespace tribe_logic {
 
@@ -2682,5 +2684,723 @@ inline uint8_t tribe_rivals_party_peer_mask(bool rivals_on, uint8_t firepit_owne
         return (uint8_t)(connected_guest_mask & (uint8_t)(1u << firepit_owner));
     return 0u;
 }
+
+// ---------------- Tribe Together baby purchase pairing & fallback (BUG-0671 / BUG-0824 / BUG-2160) ----------------
+constexpr int32_t kTogetherBabyCost = 10;
+constexpr double kBabyPairWindow = 4.0;
+constexpr float kBabyNearDist = 6.0f;
+constexpr double kBuyKeepWindow = 12.0;
+constexpr float kBuyNearDist = 25.0f;
+constexpr size_t kBabySlotCount = 8;
+
+inline bool baby_positions_near(const net::Vec3& a, const net::Vec3& b, float limit = kBabyNearDist)
+{
+    const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz < limit * limit;
+}
+
+struct TogetherBabyBuy {
+    uint8_t from = 0xFF;
+    uint32_t incarnation = 0;
+    net::Vec3 pos{};
+    double t = 0.0;
+    void* fx = nullptr;
+    bool cancelled = false;
+    bool paid = false;
+    uint32_t buy_id = 0;
+};
+
+struct TogetherBabyAsk {
+    uint8_t from = 0xFF;
+    uint32_t incarnation = 0;
+    net::Vec3 pos{};
+    double t = 0.0;
+    bool paid = false;
+    uint32_t buy_id = 0;
+};
+
+struct TogetherBabyMade {
+    void* c = nullptr;
+    net::Vec3 pos{};
+    double t = 0.0;
+    uint32_t serial = 0;
+    uint8_t buyer = 0xFF;
+    uint32_t buyer_incarnation = 0;
+};
+
+struct TogetherBuyTake {
+    bool matched = false;
+    bool cancelled = false;
+    bool paid = false;
+    uint8_t buyer = 0xFF;
+    uint32_t incarnation = 0;
+    uint32_t buy_id = 0;
+};
+
+// Per-slot occupant incarnation tracking (BUG-2160): mirrors Ctx::join_serial with a monotonic local
+// fallback when a caller passes serial == 0 (e.g., PLAYER_STATE or legacy core.player_events=off).
+struct BabySlotIncarnation {
+    uint32_t current = 0;
+    uint32_t next_fallback = 1;
+
+    uint32_t current_or_bind()
+    {
+        if (current == 0) {
+            current = next_fallback++;
+            if (current == 0)
+                current = next_fallback++;
+        }
+        return current;
+    }
+
+    void on_leave(uint32_t leave_serial)
+    {
+        if (leave_serial != 0 && next_fallback <= leave_serial)
+            next_fallback = leave_serial + 1;
+        current = 0;
+    }
+
+    uint32_t on_join(uint32_t join_serial)
+    {
+        if (join_serial != 0) {
+            current = join_serial;
+            if (next_fallback <= join_serial)
+                next_fallback = join_serial + 1;
+            return current;
+        }
+        uint32_t tok = next_fallback++;
+        if (tok == 0)
+            tok = next_fallback++;
+        current = tok;
+        return current;
+    }
+
+    bool matches(uint32_t inc) const { return inc != 0 && current == inc; }
+};
+
+struct SettledBabyReceipt {
+    uint8_t buyer = 0xFF;
+    uint32_t incarnation = 0;
+    uint32_t buy_id = 0;
+};
+
+// BUG-2160 / BUG-2166: Tribe Together baby purchase queue bound to buyer slot incarnation (join_serial)
+// and per-purchase receipt deduplication. Pending buys, CMD_BABY asks, and unmatched newborn tags cannot
+// transfer across slot reuse; departing buyers reconcile any already-paid cancelled request once before
+// clearing slot state, and in-flight relayed hut effects are tombstoned so delayed callbacks suppress cleanly.
+struct TogetherBabyState {
+    static constexpr size_t kMaxSettledReceipts = 64;
+    std::array<BabySlotIncarnation, kBabySlotCount> slots{};
+    std::vector<TogetherBabyBuy> buys;
+    std::vector<TogetherBabyAsk> asks;
+    std::vector<TogetherBabyMade> made;
+    std::vector<SettledBabyReceipt> settled_receipts;
+    int32_t pending_departure_refund = 0;
+
+    void on_world_change()
+    {
+        buys.clear();
+        asks.clear();
+        made.clear();
+        settled_receipts.clear();
+        pending_departure_refund = 0;
+    }
+
+    void on_session_end()
+    {
+        on_world_change();
+        for (auto& s : slots)
+            s = {};
+    }
+
+    uint32_t slot_incarnation(uint8_t id) { return id < kBabySlotCount ? slots[id].current_or_bind() : 0u; }
+
+    bool slot_matches(uint8_t id, uint32_t inc) const
+    {
+        return id < kBabySlotCount && slots[id].matches(inc);
+    }
+
+    // Reconcile paid pending purchases for departing slot `id` once before clearing/tombstoning.
+    // `consume_bound_paid(id, old_inc, max_food)` consumes up to `max_food` of unspent payment credit
+    // bound to `(id, old_inc)` and returns the food amount consumed (multiple of kTogetherBabyCost);
+    // passing `max_food < 0` discards any remaining unspent credits bound to `(id, old_inc)`.
+    template <class ConsumePaidFn>
+    int32_t on_player_leave(uint8_t id, uint32_t leave_serial, ConsumePaidFn&& consume_bound_paid)
+    {
+        uint32_t old_inc = (id < kBabySlotCount) ? slots[id].current : 0u;
+        if (old_inc == 0 && leave_serial != 0)
+            old_inc = leave_serial;
+
+        size_t n_buys = 0, paid_buys = 0;
+        for (auto& b : buys) {
+            if (!b.cancelled && b.from == id) {
+                n_buys++;
+                if (b.paid)
+                    paid_buys++;
+                if (old_inc == 0 && b.incarnation != 0)
+                    old_inc = b.incarnation;
+                b.cancelled = true;
+                b.from = 0xFF;
+                b.incarnation = 0;
+                b.paid = false;
+            }
+        }
+
+        size_t n_asks = 0, paid_asks = 0;
+        for (auto it = asks.begin(); it != asks.end();) {
+            if (it->from == id) {
+                n_asks++;
+                if (it->paid)
+                    paid_asks++;
+                if (old_inc == 0 && it->incarnation != 0)
+                    old_inc = it->incarnation;
+                it = asks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // Unmatched newborns in `made` were already spawned into the tribe: never refund their food,
+        // only strip their tag so a replacement occupant in slot `id` cannot claim them.
+        made.erase(std::remove_if(made.begin(), made.end(),
+                                  [&](const TogetherBabyMade& m) { return m.buyer == id; }),
+                   made.end());
+        settled_receipts.erase(
+            std::remove_if(settled_receipts.begin(), settled_receipts.end(),
+                           [&](const SettledBabyReceipt& r) { return r.buyer == id; }),
+            settled_receipts.end());
+
+        const size_t cancelled_purchases = std::max(n_buys, n_asks);
+        const size_t already_paid = std::min(cancelled_purchases, std::max(paid_buys, paid_asks));
+        int32_t refund = (int32_t)already_paid * kTogetherBabyCost;
+        if (cancelled_purchases > already_paid) {
+            const int32_t remain_need = (int32_t)(cancelled_purchases - already_paid) * kTogetherBabyCost;
+            int32_t extra = consume_bound_paid(id, old_inc, remain_need);
+            if (extra > 0)
+                refund += std::min(extra, remain_need);
+        }
+        // Discard any leftover payment credits bound to the departing incarnation so slot reuse cannot inherit them.
+        (void)consume_bound_paid(id, old_inc, -1);
+
+        if (refund > 0)
+            pending_departure_refund += refund;
+
+        if (id < kBabySlotCount)
+            slots[id].on_leave(leave_serial);
+        return refund;
+    }
+
+    template <class ConsumePaidFn>
+    void on_player_join(uint8_t id, uint32_t join_serial, ConsumePaidFn&& consume_bound_paid)
+    {
+        if (id >= kBabySlotCount)
+            return;
+        const bool replacing =
+            (slots[id].current != 0 && slots[id].current != join_serial) || held_for(id) > 0;
+        if (replacing)
+            (void)on_player_leave(id, 0u, consume_bound_paid);
+        (void)slots[id].on_join(join_serial);
+    }
+
+    int32_t take_pending_departure_refund()
+    {
+        int32_t r = pending_departure_refund;
+        pending_departure_refund = 0;
+        return r;
+    }
+
+    size_t held_for(uint8_t id) const
+    {
+        size_t n = 0;
+        for (const auto& b : buys)
+            if (!b.cancelled && b.from == id)
+                n++;
+        for (const auto& a : asks)
+            if (a.from == id)
+                n++;
+        for (const auto& m : made)
+            if (m.buyer == id)
+                n++;
+        return n;
+    }
+
+    bool record_buy(uint8_t from, const net::Vec3& pos, void* fx, double now, bool paid = false, uint32_t buy_id = 0)
+    {
+        buys.erase(std::remove_if(buys.begin(), buys.end(),
+                                  [&](const TogetherBabyBuy& b) { return now - b.t > kBuyKeepWindow; }),
+                   buys.end());
+        for (const auto& b : buys)
+            if (b.fx == fx && now - b.t < 1.0)
+                return false;
+        if (buys.size() >= 16)
+            buys.erase(buys.begin());
+        const uint32_t inc = slot_incarnation(from);
+        buys.push_back({from, inc, pos, now, fx, false, paid, buy_id});
+        return true;
+    }
+
+    // Bind a 10-food payment onto the oldest unpaid active guest buy when unambiguous (single active guest buyer).
+    bool bind_payment_to_single_unpaid_buy(double now)
+    {
+        buys.erase(std::remove_if(buys.begin(), buys.end(),
+                                  [&](const TogetherBabyBuy& b) { return now - b.t > kBuyKeepWindow; }),
+                   buys.end());
+        int target_idx = -1;
+        uint8_t unique_buyer = 0xFF;
+        for (size_t i = 0; i < buys.size(); i++) {
+            const auto& b = buys[i];
+            if (b.cancelled || b.paid || b.from == 0 || b.from == 0xFF || !slot_matches(b.from, b.incarnation))
+                continue;
+            if (unique_buyer == 0xFF) {
+                unique_buyer = b.from;
+                target_idx = (int)i;
+            } else if (unique_buyer != b.from) {
+                return false; // multiple distinct guests have unpaid buys: do not guess
+            }
+        }
+        if (target_idx < 0)
+            return false;
+        buys[(size_t)target_idx].paid = true;
+        return true;
+    }
+
+    TogetherBuyTake take_buy(const net::Vec3& pos, double now)
+    {
+        for (auto it = buys.begin(); it != buys.end(); ++it) {
+            if (now - it->t <= kBuyKeepWindow && baby_positions_near(it->pos, pos, kBuyNearDist)) {
+                TogetherBuyTake out;
+                out.matched = true;
+                out.cancelled = it->cancelled || (it->from != 0 && !slot_matches(it->from, it->incarnation));
+                out.paid = out.cancelled ? false : it->paid;
+                out.buyer = out.cancelled ? 0xFF : it->from;
+                out.incarnation = out.cancelled ? 0u : it->incarnation;
+                out.buy_id = it->buy_id;
+                buys.erase(it);
+                return out;
+            }
+        }
+        return {};
+    }
+
+    bool pair_made_for_ask(uint8_t from, const net::Vec3& pos, bool baby_pair_fix, TogetherBabyMade& out)
+    {
+        const uint32_t cur_inc = slot_incarnation(from);
+        auto m = std::find_if(made.begin(), made.end(), [&](const TogetherBabyMade& k) {
+            if (baby_pair_fix && k.buyer != 0xFF)
+                return k.buyer == from && k.buyer_incarnation == cur_inc;
+            return k.buyer == 0xFF && baby_positions_near(k.pos, pos);
+        });
+        if (m == made.end())
+            return false;
+        out = *m;
+        made.erase(m);
+        return true;
+    }
+
+    bool queue_ask(uint8_t from, const net::Vec3& pos, double now, bool paid = false, uint32_t buy_id = 0)
+    {
+        if (asks.size() >= 16)
+            return false;
+        const uint32_t cur_inc = slot_incarnation(from);
+        int from_asks = 0;
+        for (const auto& a : asks)
+            if (a.from == from && a.incarnation == cur_inc)
+                from_asks++;
+        if (from_asks >= 2)
+            return false;
+        asks.push_back({from, cur_inc, pos, now, paid, buy_id});
+        return true;
+    }
+
+    bool erase_ask_for(uint8_t buyer, uint32_t inc, TogetherBabyAsk* out = nullptr)
+    {
+        auto a = std::find_if(asks.begin(), asks.end(), [&](const TogetherBabyAsk& k) {
+            return k.from == buyer && (inc == 0 || k.incarnation == inc);
+        });
+        if (a == asks.end())
+            return false;
+        if (out)
+            *out = *a;
+        asks.erase(a);
+        return true;
+    }
+
+    void erase_all_asks_for(uint8_t buyer, uint32_t inc)
+    {
+        asks.erase(std::remove_if(asks.begin(), asks.end(),
+                                  [&](const TogetherBabyAsk& k) {
+                                      return k.from == buyer && (inc == 0 || k.incarnation == inc);
+                                  }),
+                   asks.end());
+    }
+
+    void record_made(void* c, const net::Vec3& pos, double now, uint32_t serial, uint8_t buyer = 0xFF,
+                     uint32_t buyer_inc = 0)
+    {
+        if (buyer != 0xFF && buyer_inc == 0)
+            buyer_inc = slot_incarnation(buyer);
+        made.push_back({c, pos, now, serial, buyer, buyer_inc});
+    }
+
+    std::vector<TogetherBabyAsk> pop_due_asks(double now)
+    {
+        made.erase(std::remove_if(made.begin(), made.end(),
+                                  [&](const TogetherBabyMade& k) { return now - k.t > kBabyPairWindow; }),
+                   made.end());
+        std::vector<TogetherBabyAsk> due;
+        for (size_t i = 0; i < asks.size();) {
+            if (now - asks[i].t < kBabyPairWindow) {
+                i++;
+                continue;
+            }
+            due.push_back(asks[i]);
+            asks.erase(asks.begin() + i);
+        }
+        return due;
+    }
+
+    // Check whether a non-zero receipt buy_id is already pending or already settled for (buyer, incarnation).
+    bool is_receipt_known(uint8_t buyer, uint32_t inc, uint32_t buy_id) const
+    {
+        if (buy_id == 0 || buyer == 0xFF || inc == 0)
+            return false;
+        for (const auto& a : asks)
+            if (a.from == buyer && a.incarnation == inc && a.buy_id == buy_id)
+                return true;
+        for (const auto& r : settled_receipts)
+            if (r.buyer == buyer && r.incarnation == inc && r.buy_id == buy_id)
+                return true;
+        return false;
+    }
+
+    void record_settled_receipt(uint8_t buyer, uint32_t inc, uint32_t buy_id)
+    {
+        if (buy_id == 0 || buyer == 0xFF || inc == 0)
+            return;
+        for (const auto& r : settled_receipts)
+            if (r.buyer == buyer && r.incarnation == inc && r.buy_id == buy_id)
+                return;
+        if (settled_receipts.size() >= kMaxSettledReceipts)
+            settled_receipts.erase(settled_receipts.begin());
+        settled_receipts.push_back({buyer, inc, buy_id});
+    }
+
+    // Bind a 10-food guest payment onto the oldest unpaid active guest purchase (buy or waiting ask) when
+    // unambiguous (only one active guest buyer currently has an unpaid pending purchase).
+    bool bind_payment_to_single_unpaid_purchase(double now)
+    {
+        buys.erase(std::remove_if(buys.begin(), buys.end(),
+                                  [&](const TogetherBabyBuy& b) { return now - b.t > kBuyKeepWindow; }),
+                   buys.end());
+        uint8_t unique_buyer = 0xFF;
+        int buy_idx = -1;
+        int ask_idx = -1;
+        for (size_t i = 0; i < buys.size(); i++) {
+            const auto& b = buys[i];
+            if (b.cancelled || b.paid || b.from == 0 || b.from == 0xFF || !slot_matches(b.from, b.incarnation))
+                continue;
+            if (unique_buyer == 0xFF) {
+                unique_buyer = b.from;
+                buy_idx = (int)i;
+            } else if (unique_buyer != b.from) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < asks.size(); i++) {
+            const auto& a = asks[i];
+            if (a.paid || a.from == 0 || a.from == 0xFF || !slot_matches(a.from, a.incarnation))
+                continue;
+            if (unique_buyer == 0xFF) {
+                unique_buyer = a.from;
+                ask_idx = (int)i;
+            } else if (unique_buyer != a.from) {
+                return false;
+            } else if (ask_idx < 0) {
+                ask_idx = (int)i;
+            }
+        }
+        if (buy_idx >= 0) {
+            buys[(size_t)buy_idx].paid = true;
+            return true;
+        }
+        if (ask_idx >= 0) {
+            asks[(size_t)ask_idx].paid = true;
+            return true;
+        }
+        return false;
+    }
+};
+
+// Optional trailing backward-compatible receipt appended to MSG_TRIBE_CMD(CMD_BABY) after pos (BUG-2166).
+constexpr uint32_t kBabyReceiptMagic = 0x52424254u; // "TBBR"
+constexpr size_t kBabyReceiptBytes = 10;
+
+struct BabyReceipt {
+    bool present = false;
+    uint32_t buy_id = 0;
+    uint16_t paid_food = 0;
+};
+
+inline void write_baby_receipt(net::Writer& w, uint32_t buy_id, uint16_t paid_food)
+{
+    if (buy_id == 0)
+        return;
+    w.u32(kBabyReceiptMagic);
+    w.u32(buy_id);
+    w.u16(paid_food);
+}
+
+inline bool read_baby_receipt(net::Reader& r, BabyReceipt& out)
+{
+    out = {};
+    if (r.left() < kBabyReceiptBytes)
+        return true;
+    net::Reader peek = r;
+    const uint32_t magic = peek.u32();
+    const uint32_t buy_id = peek.u32();
+    const uint16_t paid_food = peek.u16();
+    if (!peek.ok() || magic != kBabyReceiptMagic)
+        return true;
+    if (buy_id == 0)
+        return false;
+    r = peek;
+    out.present = true;
+    out.buy_id = buy_id;
+    out.paid_food = paid_food;
+    return true;
+}
+
+// Parse cumulative guest food totals ("from_guests=+<gained>/<spent>") from shared::status() for the
+// "shared food=" line so Tribe Together separates guest spends from simultaneous guest/host food gains (BUG-2166).
+inline bool parse_shared_food_totals(const std::string& status, double& gained, double& spent)
+{
+    size_t pos = 0;
+    while (pos < status.size()) {
+        size_t nl = status.find('\n', pos);
+        const size_t end = (nl == std::string::npos) ? status.size() : nl;
+        if (end - pos >= 12 && status.compare(pos, 12, "shared food=") == 0) {
+            const size_t fg = status.find("from_guests=+", pos);
+            if (fg == std::string::npos || fg >= end)
+                return false;
+            const char* p = status.c_str() + fg + 13;
+            char* slash = nullptr;
+            const double g = std::strtod(p, &slash);
+            if (!slash || slash == p || *slash != '/')
+                return false;
+            char* after = nullptr;
+            const double s = std::strtod(slash + 1, &after);
+            if (!after || after == slash + 1)
+                return false;
+            if (!std::isfinite(g) || !std::isfinite(s) || g < -0.5 || s > 0.5)
+                return false;
+            gained = g < 0.0 ? 0.0 : g;
+            spent = s > 0.0 ? 0.0 : s;
+            return true;
+        }
+        if (nl == std::string::npos)
+            break;
+        pos = nl + 1;
+    }
+    return false;
+}
+
+struct TogetherFoodCredit {
+    double t = 0.0;
+    int32_t amount = 0;
+    uint8_t buyer = 0xFF;     // 0xFF = unattributed guest spend; != 0xFF = bound to (buyer, incarnation)
+    uint32_t incarnation = 0;
+};
+
+// BUG-2166: Separate guest food spends from simultaneous gains via cumulative shared guest totals, clamp
+// against floor spoofing, bind unambiguous baby payments to buyer incarnation, and prevent cross-buyer reuse.
+struct TogetherFoodTracker {
+    static constexpr double kCreditKeepWindow = 20.0;
+    int32_t last_food = -1;
+    bool have_shared_totals = false;
+    double last_shared_gained = 0.0;
+    double last_shared_spent = 0.0;
+    std::vector<TogetherFoodCredit> credits;
+
+    void reset()
+    {
+        last_food = -1;
+        have_shared_totals = false;
+        last_shared_gained = 0.0;
+        last_shared_spent = 0.0;
+        credits.clear();
+    }
+
+    void sync_after_host_food_change(int32_t new_food) { last_food = new_food; }
+
+    void prune(double now)
+    {
+        credits.erase(std::remove_if(credits.begin(), credits.end(),
+                                     [&](const TogetherFoodCredit& d) {
+                                         return d.amount <= 0 || now - d.t > kCreditKeepWindow;
+                                     }),
+                      credits.end());
+    }
+
+    void push_credit(int32_t amount, double now, uint8_t buyer, uint32_t incarnation)
+    {
+        if (amount <= 0)
+            return;
+        if (credits.size() >= 32)
+            credits.erase(credits.begin());
+        credits.push_back({now, amount, buyer, incarnation});
+    }
+
+    void note_guest_spend(uint8_t buyer, uint32_t incarnation, int32_t amount, double now)
+    {
+        if (amount >= 8 && buyer != 0 && buyer != 0xFF && incarnation != 0)
+            push_credit(amount, now, buyer, incarnation);
+        prune(now);
+    }
+
+    int32_t sample_food(int32_t cur_food, bool has_shared, double shared_gained, double shared_spent, double now,
+                        TogetherBabyState* babies)
+    {
+        int32_t added = 0;
+        if (has_shared) {
+            if (!have_shared_totals) {
+                have_shared_totals = true;
+                last_shared_gained = shared_gained;
+                last_shared_spent = shared_spent;
+                last_food = cur_food;
+                prune(now);
+                return 0;
+            }
+            if (shared_gained < last_shared_gained - 0.5 || shared_spent > last_shared_spent + 0.5) {
+                // External counter reset: re-baseline without creating spurious credits.
+                last_shared_gained = shared_gained;
+                last_shared_spent = shared_spent;
+                last_food = cur_food;
+                prune(now);
+                return 0;
+            }
+            const double gained_d = std::max(0.0, shared_gained - last_shared_gained);
+            const double spent_d = std::max(0.0, last_shared_spent - shared_spent);
+            if (spent_d >= 0.5) {
+                const int32_t base_food = last_food >= 0 ? last_food : cur_food;
+                const int32_t max_payable = std::max<int32_t>(0, base_food + (int32_t)std::llround(gained_d));
+                int32_t credit = std::min((int32_t)std::llround(spent_d), max_payable);
+                if (credit >= 8) {
+                    added = credit;
+                    if (babies) {
+                        while (credit >= kTogetherBabyCost && babies->bind_payment_to_single_unpaid_purchase(now))
+                            credit -= kTogetherBabyCost;
+                    }
+                    if (credit > 0)
+                        push_credit(credit, now, 0xFF, 0u);
+                }
+            }
+            last_shared_gained = shared_gained;
+            last_shared_spent = shared_spent;
+            last_food = cur_food;
+            prune(now);
+            return added;
+        }
+        // Fallback when shared::status() is unavailable (only before shared totals have been baselined).
+        if (!have_shared_totals && last_food >= 0 && cur_food < last_food) {
+            int32_t drop = last_food - cur_food;
+            if (drop >= 8) {
+                added = drop;
+                if (babies) {
+                    while (drop >= kTogetherBabyCost && babies->bind_payment_to_single_unpaid_purchase(now))
+                        drop -= kTogetherBabyCost;
+                }
+                if (drop > 0)
+                    push_credit(drop, now, 0xFF, 0u);
+            }
+        }
+        last_food = cur_food;
+        prune(now);
+        return added;
+    }
+
+    bool consume_for(uint8_t buyer, uint32_t incarnation, int32_t cost, double now, bool allow_unattributed = true)
+    {
+        if (cost <= 0)
+            return true;
+        prune(now);
+        const bool match_bound = (buyer != 0xFF && incarnation != 0);
+        int32_t avail = 0;
+        for (const auto& d : credits) {
+            if (d.amount <= 0)
+                continue;
+            if (match_bound && d.buyer == buyer && d.incarnation == incarnation)
+                avail += d.amount;
+            else if (allow_unattributed && d.buyer == 0xFF)
+                avail += d.amount;
+        }
+        if (avail < cost)
+            return false;
+        int32_t need = cost;
+        // Pass 1: consume credits strictly bound to (buyer, incarnation) first.
+        if (match_bound) {
+            for (auto it = credits.begin(); it != credits.end() && need > 0;) {
+                if (it->buyer == buyer && it->incarnation == incarnation) {
+                    int32_t take = std::min(it->amount, need);
+                    it->amount -= take;
+                    need -= take;
+                    it = (it->amount <= 0) ? credits.erase(it) : std::next(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        // Pass 2: consume unattributed guest credits (never another buyer's bound credits).
+        if (need > 0 && allow_unattributed) {
+            for (auto it = credits.begin(); it != credits.end() && need > 0;) {
+                if (it->buyer == 0xFF) {
+                    int32_t take = std::min(it->amount, need);
+                    it->amount -= take;
+                    need -= take;
+                    it = (it->amount <= 0) ? credits.erase(it) : std::next(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        return need == 0;
+    }
+
+    bool consume_unattributed_only(int32_t cost, double now) { return consume_for(0xFF, 0u, cost, now, true); }
+
+    // For TogetherBabyState::on_player_leave: when max_food > 0, consume up to max_food from credits bound to
+    // (buyer, incarnation) in kTogetherBabyCost multiples; when max_food < 0, discard all remaining bound credits.
+    int32_t consume_or_retire_player(uint8_t buyer, uint32_t incarnation, int32_t max_food)
+    {
+        if (buyer == 0xFF || incarnation == 0)
+            return 0;
+        if (max_food < 0) {
+            credits.erase(std::remove_if(credits.begin(), credits.end(),
+                                         [&](const TogetherFoodCredit& d) {
+                                             return d.buyer == buyer && d.incarnation == incarnation;
+                                         }),
+                          credits.end());
+            return 0;
+        }
+        if (max_food < kTogetherBabyCost)
+            return 0;
+        int32_t avail = 0;
+        for (const auto& d : credits)
+            if (d.buyer == buyer && d.incarnation == incarnation && d.amount > 0)
+                avail += d.amount;
+        int32_t take_total = std::min(max_food, (avail / kTogetherBabyCost) * kTogetherBabyCost);
+        int32_t need = take_total;
+        for (auto it = credits.begin(); it != credits.end() && need > 0;) {
+            if (it->buyer == buyer && it->incarnation == incarnation) {
+                int32_t take = std::min(it->amount, need);
+                it->amount -= take;
+                need -= take;
+                it = (it->amount <= 0) ? credits.erase(it) : std::next(it);
+            } else {
+                ++it;
+            }
+        }
+        return take_total - need;
+    }
+};
 
 } // namespace tribe_logic
