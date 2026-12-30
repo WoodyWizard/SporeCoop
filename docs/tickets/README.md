@@ -2188,3 +2188,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2224](BUG-2224-the-stage-compatibility-table-omits-active-world.md) | open | bug | All | 2026-12-29 |  | The stage compatibility table omits active world state and voting messages |
 | [BUG-2228](BUG-2228-the-protocol-check-cannot-detect-field-layout-ch.md) | open | test | Tools | 2026-12-29 |  | The protocol check cannot detect field layout changes in Cell or Civ messages |
 | [BUG-2229](BUG-2229-a-replacement-player-can-inherit-a-previous-slot.md) | open | bug | All | 2026-12-29 |  | A replacement player can inherit a previous slot warning and miss the stage compatibility notice |
+| [BUG-2230](BUG-2230-an-earlier-world-state-row-can-replace-a-newer-g.md) | open | desync | All | 2026-12-29 |  | An earlier world state row can replace a newer guest target after delivery reordering |

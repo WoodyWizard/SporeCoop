@@ -888,3 +888,9 @@ See [BUG-2228](tickets/BUG-2228-the-protocol-check-cannot-detect-field-layout-ch
 Warn slot 1 in Space, return to Creature, replace the player occupying slot 1, then return to Space. Compare the
 host callbacks and outgoing notices with a second player joining a different slot.
 See [BUG-2229](tickets/BUG-2229-a-replacement-player-can-inherit-a-previous-slot.md) for evidence and controls.
+
+## An earlier world state row can replace a newer guest target after delivery reordering (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2230"></a>
+
+Reversing two valid world state packets can temporarily roll the guest target back until the host refreshes it.
+See [BUG-2230](tickets/BUG-2230-an-earlier-world-state-row-can-replace-a-newer-g.md) for evidence and controls.
