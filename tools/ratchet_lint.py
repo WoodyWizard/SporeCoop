@@ -418,7 +418,7 @@ def _ns_enclosing(src, pos):
 
 
 def _ns_prefixes(ns):
-    """Outer-to-inner chain from `ns` up to global '', e.g. 'a::b' -> ['a::b', 'a', '']."""
+    """Outer-to-inner chain from `ns` up to global '' (nested namespaces separated by ::)."""
     parts = [p for p in ns.split('::') if p]
     out = []
     for i in range(len(parts), 0, -1):
@@ -692,7 +692,7 @@ def self_test():
                 'LIFECYCLE_HOOK("alpha.leave", lifecycle::kPlayerLeave, 0, [](const lifecycle::Ctx& c){ on_player_leave(c.player); }, false);\n}\n'
             ),
             'mods/coop/beta_split.cpp': 'namespace beta {\nvoid on_player_leave(int) {}\n}\n',
-        }, 1, 'beta::on_player_leave'),
+        }, 1, 'beta::on_player_leave'),  # re_lint: not-a-sym
     ):
         d = tree()
         for rel, text in files.items():

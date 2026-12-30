@@ -2106,10 +2106,10 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2132](BUG-2132-space-splitting-one-star-between-restore-batches.md) | open | desync | Space | 2026-12-29 |  | Space: splitting one star between restore batches can drop both colonies |
 | [BUG-2133](BUG-2133-space-a-late-restore-reply-leaves-subsequent-col.md) | open | desync | Space | 2026-12-29 |  | Space: a late restore reply leaves subsequent colony progress blocked |
 | [BUG-2134](BUG-2134-civ-wallet-records-can-cross-slots-when-a-save-o.md) | open | bug | Civ | 2026-12-29 |  | Civ: wallet records can cross slots when a save opens the next store before the wallet tick |
-| [BUG-2135](BUG-2135-rejoin-a-first-session-can-lose-its-progress-lin.md) | open | bug | All | 2026-12-29 |  | Rejoin: a first session can lose its progress link on a recovery slot or exit read failure |
+| [BUG-2135](BUG-2135-rejoin-a-first-session-can-lose-its-progress-lin.md) | fixed | bug | All | 2026-12-29 | unreleased | Rejoin: a first session can lose its progress link on a recovery slot or exit read failure |
 | [BUG-2136](BUG-2136-space-partner-ship-flags-may-apply-twice-or-stay.md) | open | desync | Space | 2026-12-29 |  | Space: partner ship flags may apply twice or stay stale after a replacement |
 | [BUG-2137](BUG-2137-fields-the-host-retains-expired-values-for-depar.md) | open | bug | All | 2026-12-29 |  | Fields: the host retains expired values for departed world objects |
-| [BUG-2138](BUG-2138-release-documentation-still-identifies-0-8-14-as.md) | open | tooling | Tools | 2026-12-29 |  | Release documentation still identifies 0.8.14 as current after 0.8.15 |
+| [BUG-2138](BUG-2138-release-documentation-still-identifies-0-8-14-as.md) | fixed | tooling | Tools | 2026-12-29 | unreleased | Release documentation still identifies 0.8.14 as current after 0.8.15 |
 | [BUG-2139](BUG-2139-lab-suite-omits-the-wallet-adoption-and-first-sp.md) | fixed | test | Civ, Space | 2026-12-29 | unreleased | Lab suite omits the wallet adoption and first spice pickup regression cases |
 | [BUG-2140](BUG-2140-store-adoption-reports-success-or-consumes-the-s.md) | open | bug | All | 2026-12-29 |  | Store adoption reports success or consumes the source when persistence fails |
 | [BUG-2141](BUG-2141-space-collecting-spice-in-one-city-can-erase-fre.md) | open | desync | Space | 2026-12-29 |  | Space: collecting spice in one city can erase fresh production in another |
@@ -2124,7 +2124,7 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2150](BUG-2150-console-adoption-can-write-the-previous-slot-bef.md) | open | bug | All | 2026-12-29 |  | Console adoption can write the previous slot before the next store tick |
 | [BUG-2151](BUG-2151-a-delayed-player-pose-can-attach-to-the-replacem.md) | open | desync | All | 2026-12-29 |  | A delayed player pose can attach to the replacement before its first fresh pose |
 | [BUG-2152](BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals credits the host for guest conquests after a session restart |
-| [BUG-2153](BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) | open | bug | All | 2026-12-29 |  | A temporary settings read failure can replace a saved world preset with defaults |
+| [BUG-2153](BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) | fixed | bug | All | 2026-12-29 | unreleased | A temporary settings read failure can replace a saved world preset with defaults |
 | [BUG-2154](BUG-2154-adventure-a-departed-captain-can-revive-the-lead.md) | open | bug | Adventure | 2026-12-29 |  | A departed Adventure captain can revive the leader through a lingering puppet |
 | [BUG-2155](BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) | open | desync | Tribe | 2026-12-29 |  | Tribe Rivals drops earned guest totem segments during a pending save |
 | [BUG-2156](BUG-2156-party-difficulty-tooltips-advertise-the-wrong-au.md) | open | bug | UI | 2026-12-29 |  | Party difficulty tooltips advertise the wrong auto scaling in Adventures |
@@ -2150,12 +2150,12 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2176](BUG-2176-automatic-lab-lane-selection-can-include-the-own.md) | fixed | tooling | Tools | 2026-12-29 | unreleased | Automatic lab lane selection can include the owner-reserved lane with valid options |
 | [BUG-2177](BUG-2177-space-armada-drops-a-delegated-wave-when-start-a.md) | open | bug | Space | 2026-12-29 |  | Space Armada drops a delegated wave when START and the matching state arrive before the game callback |
 | [BUG-2178](BUG-2178-an-elected-guest-run-leader-cannot-send-scenario.md) | open | desync | Adventure | 2026-12-29 |  | An elected guest Run Leader cannot send scenario NPC effects, sneak or sprint changes |
-| [BUG-2179](BUG-2179-setup-ignores-the-requested-offline-version-when.md) | open | bug | Tools | 2026-12-29 |  | Setup ignores the requested offline version when a newer local pack is present |
-| [BUG-2180](BUG-2180-setup-loses-an-explicit-version-choice-while-wai.md) | open | bug | Tools | 2026-12-29 |  | Setup loses an explicit version choice while waiting for the release list |
+| [BUG-2179](BUG-2179-setup-ignores-the-requested-offline-version-when.md) | fixed | bug | Tools | 2026-12-29 | unreleased | Setup ignores the requested offline version when a newer local pack is present |
+| [BUG-2180](BUG-2180-setup-loses-an-explicit-version-choice-while-wai.md) | fixed | bug | Tools | 2026-12-29 | unreleased | Setup loses an explicit version choice while waiting for the release list |
 | [BUG-2181](BUG-2181-a-guest-cell-card-from-a-previous-planet-blocks.md) | open | bug | Cell, Creature | 2026-12-29 |  | A guest Cell card from a previous planet blocks reporting or picking it in a new campaign |
 | [BUG-2182](BUG-2182-space-armada-carries-ship-progress-and-delegated.md) | open | bug | Space | 2026-12-29 |  | Space Armada carries ship progress and delegated leadership into the next contract |
-| [BUG-2183](BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) | open | bug | Tools | 2026-12-29 |  | The downgrade confirmation can retry a different release after the setup list refreshes |
-| [BUG-2184](BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) | open | bug | Tools | 2026-12-29 |  | An unavailable latest redirect lets setup promote a preview from the fallback feed |
+| [BUG-2183](BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) | fixed | bug | Tools | 2026-12-29 | unreleased | The downgrade confirmation can retry a different release after the setup list refreshes |
+| [BUG-2184](BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) | fixed | bug | Tools | 2026-12-29 | unreleased | An unavailable latest redirect lets setup promote a preview from the fallback feed |
 | [BUG-2185](BUG-2185-a-queued-solo-species-event-can-outlive-its-gues.md) | open | desync | Creature | 2026-12-29 |  | A queued solo species event can outlive its guest slot in Creature Rivals |
 | [BUG-2186](BUG-2186-rivals-carries-influence-and-pending-draft-rewar.md) | open | bug | All | 2026-12-29 |  | Rivals carries Influence and pending draft rewards into an unrelated campaign |
 | [BUG-2187](BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) | open | bug | All | 2026-12-29 |  | Rivals extends active NPC protection whenever another player joins |
@@ -2185,21 +2185,21 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2211](BUG-2211-reloading-a-decided-civ-rivals-majority-restores.md) | open | bug | Civ | 2026-12-29 |  | Reloading a decided Civ Rivals majority restores a full catch-up timer |
 | [BUG-2212](BUG-2212-a-deferred-space-give-action-can-send-tool-charg.md) | open | bug | Space | 2026-12-29 |  | A deferred Space Give action can send tool charges to a different player in the same slot |
 | [BUG-2213](BUG-2213-out-of-order-guest-poses-change-pack-stance-and.md) | open | desync | Creature, Space | 2026-12-29 |  | Out-of-order guest poses change pack stance and reset Space emigration before rejection |
-| [BUG-2214](BUG-2214-deferred-lifecycle-observers-reorder-nested-even.md) | open | bug | All | 2026-12-29 |  | Deferred lifecycle observers reorder nested events ahead of earlier queued transitions |
-| [BUG-2215](BUG-2215-a-temporary-profile-folder-lookup-failure-can-re.md) | open | bug | All | 2026-12-29 |  | A temporary profile folder lookup failure can replace an existing world store with an empty snapshot |
-| [BUG-2216](BUG-2216-a-throwing-lifecycle-state-reset-can-leave-every.md) | open | bug | All | 2026-12-29 |  | A throwing lifecycle state reset can leave every later transition queued forever |
+| [BUG-2214](BUG-2214-deferred-lifecycle-observers-reorder-nested-even.md) | fixed | bug | All | 2026-12-29 | unreleased | Deferred lifecycle observers reorder nested events ahead of earlier queued transitions |
+| [BUG-2215](BUG-2215-a-temporary-profile-folder-lookup-failure-can-re.md) | fixed | bug | All | 2026-12-29 | unreleased | A temporary profile folder lookup failure can replace an existing world store with an empty snapshot |
+| [BUG-2216](BUG-2216-a-throwing-lifecycle-state-reset-can-leave-every.md) | fixed | bug | All | 2026-12-29 | unreleased | A throwing lifecycle state reset can leave every later transition queued forever |
 | [BUG-2217](BUG-2217-lifecycle-lint-accepts-an-unregistered-handler-w.md) | fixed | tooling | Tools | 2026-12-29 | unreleased | Lifecycle lint accepts an unregistered handler when a sibling namespace registers its namesake |
 | [BUG-2218](BUG-2218-the-session-lifecycle-log-gate-loses-residual-ow.md) | fixed | test | Tools | 2026-12-29 | unreleased | The session lifecycle log gate loses residual owners after the first line |
-| [BUG-2219](BUG-2219-repeated-outside-frame-wakeups-bypass-the-frame.md) | open | bug | All | 2026-12-29 |  | Repeated outside-frame wakeups bypass the frame budget even without task requeueing |
+| [BUG-2219](BUG-2219-repeated-outside-frame-wakeups-bypass-the-frame.md) | fixed | bug | All | 2026-12-29 | unreleased | Repeated outside-frame wakeups bypass the frame budget even without task requeueing |
 | [BUG-2220](BUG-2220-a-disconnect-clears-creature-cocoon-effects-befo.md) | open | bug | Creature | 2026-12-29 |  | A disconnect clears Creature cocoon effects before deferred teardown can stop them |
-| [BUG-2221](BUG-2221-dropping-queued-mod-callbacks-at-unload-leaves-o.md) | open | bug | All | 2026-12-29 |  | Dropping queued mod callbacks at unload leaves owned co-op actions unreleased |
+| [BUG-2221](BUG-2221-dropping-queued-mod-callbacks-at-unload-leaves-o.md) | fixed | bug | All | 2026-12-29 | unreleased | Dropping queued mod callbacks at unload leaves owned co-op actions unreleased |
 | [BUG-2222](BUG-2222-same-pass-civ-slot-reuse-cancels-the-leave-clean.md) | open | bug | Civ | 2026-12-29 |  | Same-pass Civ slot reuse cancels the leave cleanup that returns reserved gifts and clears prompts |
 | [BUG-2223](BUG-2223-same-pass-slot-reuse-can-preserve-a-departed-cre.md) | open | bug | Creature | 2026-12-29 |  | Same-pass slot reuse can preserve a departed Creature cocoon while a new puppet is pending |
-| [BUG-2224](BUG-2224-the-stage-compatibility-table-omits-active-world.md) | open | bug | All | 2026-12-29 |  | The stage compatibility table omits active world state and voting messages |
-| [BUG-2225](BUG-2225-a-frame-only-test-task-blocks-unrelated-main-thr.md) | open | tooling | Tools | 2026-12-29 |  | A frame-only test task blocks unrelated main-thread work in game-loop frame mode |
+| [BUG-2224](BUG-2224-the-stage-compatibility-table-omits-active-world.md) | fixed | bug | All | 2026-12-29 | unreleased | The stage compatibility table omits active world state and voting messages |
+| [BUG-2225](BUG-2225-a-frame-only-test-task-blocks-unrelated-main-thr.md) | fixed | tooling | Tools | 2026-12-29 | unreleased | A frame-only test task blocks unrelated main-thread work in game-loop frame mode |
 | [BUG-2226](BUG-2226-guest-dna-wallets-cross-save-slots-when-the-next.md) | open | bug | Creature | 2026-12-29 |  | Guest DNA wallets cross save slots when the next campaign has no wallet for that player |
 | [BUG-2227](BUG-2227-the-first-named-store-can-discard-progress-colle.md) | open | bug | Creature | 2026-12-29 |  | The first named store can discard progress collected before the first campaign save |
-| [BUG-2228](BUG-2228-the-protocol-check-cannot-detect-field-layout-ch.md) | open | test | Tools | 2026-12-29 |  | The protocol check cannot detect field layout changes in Cell or Civ messages |
+| [BUG-2228](BUG-2228-the-protocol-check-cannot-detect-field-layout-ch.md) | fixed | test | Tools | 2026-12-29 | unreleased | The protocol check cannot detect field layout changes in Cell or Civ messages |
 | [BUG-2229](BUG-2229-a-replacement-player-can-inherit-a-previous-slot.md) | open | bug | All | 2026-12-29 |  | A replacement player can inherit a previous slot warning and miss the stage compatibility notice |
 | [BUG-2230](BUG-2230-an-earlier-world-state-row-can-replace-a-newer-g.md) | open | desync | All | 2026-12-29 |  | An earlier world state row can replace a newer guest target after delivery reordering |
 | [BUG-2231](BUG-2231-the-world-state-marker-row-repeats-the-same-twel.md) | open | desync | Tribe | 2026-12-29 |  | The world state marker row repeats the same twelve spots and never reaches later markers |

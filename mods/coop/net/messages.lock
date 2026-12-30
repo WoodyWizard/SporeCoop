@@ -1,7 +1,7 @@
 # The wire lock of each message family (B6 of 0.7.15, BUG-1137): family rev minor hash. Written by
 # tools/msg_manifest.py lock after a bump; `make test` (msg_manifest.py check) fails when a family's rows
 # or wire files changed and its rev / minor in net/messages.def did not.
-session 1 6 3407e6e64fe7b073
+session 1 6 165c59575d8dce09
 world 1 2 3e76419e3af137f0
 creature 1 8 f770c41843b78d2d
 npc 1 3 ca69f9d05b7e505c
@@ -67,3 +67,4 @@ creations 1 3 56d59736df30ae84
 # rebased creations: Refresh PNG relay progress and release orphaned wants. No change to List or PNG encoding, all 157 golden vectors pass.
 # rebased cell: extract byte-identical Cell and Civ payload codecs to wire/cell.h and wire/civ.h (BUG-2228); all golden vectors pass
 # rebased civ: extract byte-identical Cell and Civ payload codecs to wire/cell.h and wire/civ.h (BUG-2228); all golden vectors pass
+# rebased session: disk-only settings file parsing and HostState in settings_core.h (BUG-2153); MSG_SETTINGS wire bytes unchanged
