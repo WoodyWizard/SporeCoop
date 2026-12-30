@@ -2174,13 +2174,13 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2200](BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) | open | bug | Cell | 2026-12-29 |  | Together scales partner poison clouds as NPC damage when friendly fire is enabled |
 | [BUG-2201](BUG-2201-shared-spending-notices-charge-the-previous-occu.md) | open | bug | All | 2026-12-29 |  | Shared notices attribute prior spending to the next player in the same slot |
 | [BUG-2202](BUG-2202-a-full-species-snapshot-silently-loses-a-record.md) | open | desync | Creature | 2026-12-29 |  | A full species snapshot silently loses a record when the host adds its missing home species |
-| [BUG-2208](BUG-2208-two-food-totals-before-guest-bundle-creation-can.md) | open | desync | Tribe | 2026-12-29 |  | Two food totals before guest bundle creation can report a purchase that never happened |
-| [BUG-2209](BUG-2209-host-can-acknowledge-a-food-contribution-then-di.md) | open | bug | Tribe | 2026-12-29 |  | Host can acknowledge a food contribution then discard it during an editor visit |
 | [BUG-2203](BUG-2203-a-species-line-from-the-previous-campaign-can-ov.md) | open | bug | Tribe, Civ | 2026-12-29 |  | A species line from the previous campaign can overwrite the next save after kStored |
 | [BUG-2204](BUG-2204-a-stored-creature-can-block-all-guest-design-upd.md) | open | desync | Space | 2026-12-29 |  | A stored creature can block all guest design updates in Space |
 | [BUG-2205](BUG-2205-avatar-fx-sends-a-keyed-start-without-its-matchi.md) | open | desync | Creature, Adventure | 2026-12-29 |  | Avatar FX sends a keyed start without its matching stop once 64 keys are tracked |
 | [BUG-2206](BUG-2206-space-finale-loses-the-pending-staff-of-life-if.md) | open | bug | Space | 2026-12-29 |  | Space finale loses the pending Staff of Life if the only Core visitor leaves before reward processing |
 | [BUG-2207](BUG-2207-a-burst-of-queued-one-shot-effects-can-discard-a.md) | open | desync | Creature, Adventure | 2026-12-29 |  | A burst of queued one-shot effects can discard an avatar stop before relay |
+| [BUG-2208](BUG-2208-two-food-totals-before-guest-bundle-creation-can.md) | open | desync | Tribe | 2026-12-29 |  | Two food totals before guest bundle creation can report a purchase that never happened |
+| [BUG-2209](BUG-2209-host-can-acknowledge-a-food-contribution-then-di.md) | open | bug | Tribe | 2026-12-29 |  | Host can acknowledge a food contribution then discard it during an editor visit |
 | [BUG-2210](BUG-2210-pending-pack-rebinds-can-apply-guest-stance-chan.md) | open | desync | Creature | 2026-12-29 |  | Pending pack rebinds can apply guest stance changes to a recycled creature |
 | [BUG-2211](BUG-2211-reloading-a-decided-civ-rivals-majority-restores.md) | open | bug | Civ | 2026-12-29 |  | Reloading a decided Civ Rivals majority restores a full catch-up timer |
 | [BUG-2212](BUG-2212-a-deferred-space-give-action-can-send-tool-charg.md) | open | bug | Space | 2026-12-29 |  | A deferred Space Give action can send tool charges to a different player in the same slot |

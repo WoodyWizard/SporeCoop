@@ -609,6 +609,20 @@ Evaluate automatic assignment for three ordinary worker lanes with the first fiv
 despite its owner reservation. Reproduce with the selector alone, without starting any lanes.
 See [BUG-2176](tickets/BUG-2176-automatic-lab-lane-selection-can-include-the-own.md) for evidence and controls.
 
+## A matching Armada snapshot cancels the guest's queued raid (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2177"></a>
+
+Keep the host away and put two guest crew members on the target. Deliver START and the active
+contract state before the guest's game callback. No wave starts and the host can wait over three
+minutes. See [BUG-2177](tickets/BUG-2177-space-armada-drops-a-delegated-wave-when-start-a.md) for the ordering controls.
+
+## An elected guest Run Leader cannot send scenario NPC effects, sneak or sprint changes (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2178"></a>
+
+Start a mission on guests 1 and 2 with host 0 outside. Trigger a sneak or sprint on
+the elected leader's NPC. None of the participants sends that change to the follower.
+See [BUG-2178](tickets/BUG-2178-an-elected-guest-run-leader-cannot-send-scenario.md) for evidence and controls.
+
 ## Setup ignores the requested offline version when a newer local pack is present (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2179"></a>
 
@@ -623,31 +637,6 @@ Open graphical setup with /version:0.8.15 and a local 0.8.13 file. Let 0.8.15 ap
 inspect the job version without touching the selector.
 See [BUG-2180](tickets/BUG-2180-setup-loses-an-explicit-version-choice-while-wai.md) for evidence and controls.
 
-## The downgrade confirmation can retry a different release after the setup list refreshes (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2183"></a>
-
-Start a local downgrade while release discovery runs. Refresh the automatic choice before accepting the prompt.
-The retry can use the new selection instead of the version named in the question.
-See [BUG-2183](tickets/BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) for evidence and controls.
-
-## An unavailable latest redirect lets setup promote a preview from the fallback feed (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2184"></a>
-
-Feed setup an Atom list led by a release candidate while both API and latest redirect are unavailable. The
-preview becomes the default even with a stable entry present.
-See [BUG-2184](tickets/BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) for evidence and controls.
-## A matching Armada snapshot cancels the guest's queued raid (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2177"></a>
-
-Keep the host away and put two guest crew members on the target. Deliver START and the active
-contract state before the guest's game callback. No wave starts and the host can wait over three
-minutes. See [BUG-2177](tickets/BUG-2177-space-armada-drops-a-delegated-wave-when-start-a.md) for the ordering controls.
-## An elected guest Run Leader cannot send scenario NPC effects, sneak or sprint changes (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2178"></a>
-
-Start a mission on guests 1 and 2 with host 0 outside. Trigger a sneak or sprint on
-the elected leader's NPC. None of the participants sends that change to the follower.
-See [BUG-2178](tickets/BUG-2178-an-elected-guest-run-leader-cannot-send-scenario.md) for evidence and controls.
 ## A guest Cell card from a previous planet blocks reporting or picking it in a new campaign (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2181"></a>
 
@@ -662,12 +651,19 @@ Finish a local raid or cancel a delegated one. Start another Armada and have a t
 accept before the first wave. The host can reject the request or keep the old guest leader and
 skip delegation. See [BUG-2182](tickets/BUG-2182-space-armada-carries-ship-progress-and-delegated.md) for controls.
 
-## Turning borderless off cannot restore the window after a failed placement snapshot (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2192"></a>
+## The downgrade confirmation can retry a different release after the setup list refreshes (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2183"></a>
 
-Fail the initial placement capture while applying borderless, then switch it off with working calls. The flag
-clears but window position and borders do not recover.
-See [BUG-2192](tickets/BUG-2192-turning-borderless-off-cannot-restore-the-window.md) for evidence and controls.
+Start a local downgrade while release discovery runs. Refresh the automatic choice before accepting the prompt.
+The retry can use the new selection instead of the version named in the question.
+See [BUG-2183](tickets/BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) for evidence and controls.
+
+## An unavailable latest redirect lets setup promote a preview from the fallback feed (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2184"></a>
+
+Feed setup an Atom list led by a release candidate while both API and latest redirect are unavailable. The
+preview becomes the default even with a stable entry present.
+See [BUG-2184](tickets/BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) for evidence and controls.
 
 ## A queued solo species event can outlive its guest slot in Creature Rivals (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2185"></a>
@@ -676,12 +672,6 @@ Queue a guest's solo impression on host return. Reuse the slot before the deferr
 callback runs. It can credit the new occupant's Rivals species table.
 See [BUG-2185](tickets/BUG-2185-a-queued-solo-species-event-can-outlive-its-gues.md) for evidence and controls.
 
-## A replacement guest can inherit the departed reporter exception on a delayed DNA goal (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2188"></a>
-
-Receive a guest goal while the host has no avatar. Replace the reporter in the same
-slot before payout. The host selects the newcomer even without a live DNA report.
-See [BUG-2188](tickets/BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) for evidence and controls.
 ## Rivals carries Influence and pending draft rewards into an unrelated campaign (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2186"></a>
 
@@ -696,12 +686,47 @@ Protect a bond, wait four seconds after a broadcast and admit another player. Th
 four seconds without a purchase.
 See [BUG-2187](tickets/BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) for evidence and controls.
 
+## A replacement guest can inherit the departed reporter exception on a delayed DNA goal (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2188"></a>
+
+Receive a guest goal while the host has no avatar. Replace the reporter in the same
+slot before payout. The host selects the newcomer even without a live DNA report.
+See [BUG-2188](tickets/BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) for evidence and controls.
+
+## Guest pack sync treats an unperformed posse or UI addition as complete (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2189"></a>
+
+Deliver a guest pack binding while the first outside-frame addition lacks a UI or
+noun manager. Restore that service and refresh the same list. The missed call stays skipped.
+See [BUG-2189](tickets/BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u.md) for evidence and controls.
+
 ## Rivals loads an old alliance breakup into a different saved campaign (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2190"></a>
 
 Start an alliance breakup, then switch within 60 seconds to another saved campaign where the same players are
 allies. The first campaign's countdown can start a war in the second.
 See [BUG-2190](tickets/BUG-2190-rivals-loads-an-old-alliance-breakup-into-a-diff.md) for evidence and controls.
+
+## An older diplomacy table reverses newer host changes (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2191"></a>
+
+Deliver the host's periodic table and a later declaration of war or peace for the same NPC before
+the guest drains its inbox. The guest restores the earlier relationship. See
+[BUG-2191](tickets/BUG-2191-space-diplomacy-replays-an-older-host-snapshot-a.md) for both delivery orders.
+
+## Turning borderless off cannot restore the window after a failed placement snapshot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2192"></a>
+
+Fail the initial placement capture while applying borderless, then switch it off with working calls. The flag
+clears but window position and borders do not recover.
+See [BUG-2192](tickets/BUG-2192-turning-borderless-off-cannot-restore-the-window.md) for evidence and controls.
+
+## A fourth finisher can win a Rivals race when second place leaves before first (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2193"></a>
+
+Have three guests finish in order, disconnect second then first, and let the host finish. The remaining guest
+loses first place to a later finisher.
+See [BUG-2193](tickets/BUG-2193-a-fourth-finisher-can-win-a-rivals-race-when-sec.md) for evidence and controls.
 
 ## Repeated co-op warnings can stay invisible indefinitely after their first card is evicted (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2194"></a>
@@ -716,32 +741,14 @@ See [BUG-2194](tickets/BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef
 While a new info card is hidden by an overlay, skip animation callbacks for eight seconds. Resume under cover
 and then uncover. The card has already expired.
 See [BUG-2195](tickets/BUG-2195-a-covered-notification-expires-during-a-long-gap.md) for evidence and controls.
-## An older diplomacy table reverses newer host changes (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2191"></a>
 
-Deliver the host's periodic table and a later declaration of war or peace for the same NPC before
-the guest drains its inbox. The guest restores the earlier relationship. See
-[BUG-2191](tickets/BUG-2191-space-diplomacy-replays-an-older-host-snapshot-a.md) for both delivery orders.
+## A guest still editing 25 seconds after host return loses queued solo hunt and social events (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2196"></a>
 
-## Guest pack sync treats an unperformed posse or UI addition as complete (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2189"></a>
+Record a guest kill with the host away. Keep the guest editing until a minute after
+the host returns. Its submission is discarded on both ends.
+See [BUG-2196](tickets/BUG-2196-a-guest-still-editing-25-seconds-after-host-retu.md) for evidence and controls.
 
-Deliver a guest pack binding while the first outside-frame addition lacks a UI or
-noun manager. Restore that service and refresh the same list. The missed call stays skipped.
-See [BUG-2189](tickets/BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u.md) for evidence and controls.
-## A fourth finisher can win a Rivals race when second place leaves before first (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2193"></a>
-
-Have three guests finish in order, disconnect second then first, and let the host finish. The remaining guest
-loses first place to a later finisher.
-See [BUG-2193](tickets/BUG-2193-a-fourth-finisher-can-win-a-rivals-race-when-sec.md) for evidence and controls.
-
-## Together scales partner poison clouds as NPC damage when friendly fire is enabled (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2200"></a>
-
-With friendly fire enabled in Together, compare one partner poison hit at 100 and 200 percent party difficulty.
-The multiplier applies even when the owner is correctly recorded.
-See [BUG-2200](tickets/BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) for evidence and controls.
 ## Guests can report a Chronicle tie after a decisive stage win leaves the 32-row history (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2197"></a>
 
@@ -755,6 +762,7 @@ See [BUG-2197](tickets/BUG-2197-guests-can-report-a-chronicle-tie-after-a-decisi
 Export a guest snapshot containing an unpaid Tribe draft reward, then restore it as host. A Creature-source
 request can consume the entire amount before a Tribe-source claim.
 See [BUG-2198](tickets/BUG-2198-guest-continue-loses-the-originating-stage-of-a.md) for evidence and controls.
+
 ## Paced replay can undo live terraforming and renames (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2199"></a>
 
@@ -762,12 +770,19 @@ Queue five planet records or names for a guest. Change the remaining item after 
 are sent. The older queued value arrives after the live update. See
 [BUG-2199](tickets/BUG-2199-queued-space-terraforming-replays-can-overwrite.md) for delivery controls.
 
-## A guest still editing 25 seconds after host return loses queued solo hunt and social events (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2196"></a>
+## Together scales partner poison clouds as NPC damage when friendly fire is enabled (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2200"></a>
 
-Record a guest kill with the host away. Keep the guest editing until a minute after
-the host returns. Its submission is discarded on both ends.
-See [BUG-2196](tickets/BUG-2196-a-guest-still-editing-25-seconds-after-host-retu.md) for evidence and controls.
+With friendly fire enabled in Together, compare one partner poison hit at 100 and 200 percent party difficulty.
+The multiplier applies even when the owner is correctly recorded.
+See [BUG-2200](tickets/BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) for evidence and controls.
+
+## Shared notices attribute prior spending to the next player in the same slot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2201"></a>
+
+Queue a second purchase, replace the player in the same slot during the ten-second notice window, then spend
+again. The last notice combines both players' spending under the new name.
+See [BUG-2201](tickets/BUG-2201-shared-spending-notices-charge-the-previous-occu.md) for evidence and controls.
 
 ## A full species snapshot silently loses a record when the host adds its missing home species (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2202"></a>
@@ -776,12 +791,40 @@ Generate 512 native species entries without the home species and append the host
 key last in sort order. The guest accepts a snapshot missing that key.
 See [BUG-2202](tickets/BUG-2202-a-full-species-snapshot-silently-loses-a-record.md) for evidence and controls.
 
-## Shared notices attribute prior spending to the next player in the same slot (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2201"></a>
+## A species line from the previous campaign can overwrite the next save after kStored (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2203"></a>
 
-Queue a second purchase, replace the player in the same slot during the ten-second notice window, then spend
-again. The last notice combines both players' spending under the new name.
-See [BUG-2201](tickets/BUG-2201-shared-spending-notices-charge-the-previous-occu.md) for evidence and controls.
+Use two campaigns with distinct guest designs. Switch to B, issue its stored line, then save before the guest
+replies. B's design can be replaced by A's.
+See [BUG-2203](tickets/BUG-2203-a-species-line-from-the-previous-campaign-can-ov.md) for evidence and controls.
+
+## A stored creature can block all guest design updates in Space (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2204"></a>
+
+Load Space with a saved guest Creature and edit a local design. The guest accepts the change but publication can
+wait indefinitely for a planet stage.
+See [BUG-2204](tickets/BUG-2204-a-stored-creature-can-block-all-guest-design-upd.md) for evidence and controls.
+
+## Avatar FX sends a keyed start without its matching stop once 64 keys are tracked (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2205"></a>
+
+Send 65 distinct tracked starts at 10 per second, then stop the last one.
+That start reaches the wire but its stop is filtered out.
+See [BUG-2205](tickets/BUG-2205-avatar-fx-sends-a-keyed-start-without-its-matchi.md) for evidence and controls.
+
+## A Core visitor leaving can cost a partner the Staff of Life (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2206"></a>
+
+In Together, let one guest enter the Core while another is busy or restoring cargo away from
+the gate. Have the visitor leave before the reward tick can schedule the gift. The remaining
+player can miss the Staff. See [BUG-2206](tickets/BUG-2206-space-finale-loses-the-pending-staff-of-life-if.md) for controls.
+
+## A burst of queued one-shot effects can discard an avatar stop before relay (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2207"></a>
+
+Start one avatar effect and queue 255 hit effects before its stop in the next
+drain interval. The ring drops the stop before the sender can apply its exemption.
+See [BUG-2207](tickets/BUG-2207-a-burst-of-queued-one-shot-effects-can-discard-a.md) for evidence and controls.
 
 ## Two food totals before guest bundle creation can report a purchase that never happened (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2208"></a>
@@ -797,39 +840,6 @@ On an empty host stock, schedule +20 from a guest. Run bundle creation in an edi
 The outgoing total can acknowledge the contribution without including it.
 See [BUG-2209](tickets/BUG-2209-host-can-acknowledge-a-food-contribution-then-di.md) for evidence and controls.
 
-## A species line from the previous campaign can overwrite the next save after kStored (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2203"></a>
-
-Use two campaigns with distinct guest designs. Switch to B, issue its stored line, then save before the guest
-replies. B's design can be replaced by A's.
-See [BUG-2203](tickets/BUG-2203-a-species-line-from-the-previous-campaign-can-ov.md) for evidence and controls.
-
-## A stored creature can block all guest design updates in Space (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2204"></a>
-
-Load Space with a saved guest Creature and edit a local design. The guest accepts the change but publication can
-wait indefinitely for a planet stage.
-See [BUG-2204](tickets/BUG-2204-a-stored-creature-can-block-all-guest-design-upd.md) for evidence and controls.
-## Avatar FX sends a keyed start without its matching stop once 64 keys are tracked (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2205"></a>
-
-Send 65 distinct tracked starts at 10 per second, then stop the last one.
-That start reaches the wire but its stop is filtered out.
-See [BUG-2205](tickets/BUG-2205-avatar-fx-sends-a-keyed-start-without-its-matchi.md) for evidence and controls.
-## A Core visitor leaving can cost a partner the Staff of Life (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2206"></a>
-
-In Together, let one guest enter the Core while another is busy or restoring cargo away from
-the gate. Have the visitor leave before the reward tick can schedule the gift. The remaining
-player can miss the Staff. See [BUG-2206](tickets/BUG-2206-space-finale-loses-the-pending-staff-of-life-if.md) for controls.
-
-## A burst of queued one-shot effects can discard an avatar stop before relay (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2207"></a>
-
-Start one avatar effect and queue 255 hit effects before its stop in the next
-drain interval. The ring drops the stop before the sender can apply its exemption.
-See [BUG-2207](tickets/BUG-2207-a-burst-of-queued-one-shot-effects-can-discard-a.md) for evidence and controls.
-
 ## Pending pack rebinds can apply guest stance changes to a recycled creature (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2210"></a>
 
@@ -843,12 +853,14 @@ See [BUG-2210](tickets/BUG-2210-pending-pack-rebinds-can-apply-guest-stance-chan
 Reach a Civ majority and reload during wrap-up with one unranked player. The normal 20-second timer can restart
 at 300 seconds.
 See [BUG-2211](tickets/BUG-2211-reloading-a-decided-civ-rivals-majority-restores.md) for evidence and controls.
+
 ## A delayed Give can target the new occupant of a slot (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2212"></a>
 
 Defer the F9 Give button, replace the displayed partner in the same player slot and run the
 action. The sender spends charges on the replacement. See
 [BUG-2212](tickets/BUG-2212-a-deferred-space-give-action-can-send-tool-charg.md) for the slot controls.
+
 ## Out-of-order guest poses change pack stance and reset Space emigration before rejection (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2213"></a>
 
