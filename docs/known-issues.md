@@ -629,3 +629,10 @@ See [BUG-2180](tickets/BUG-2180-setup-loses-an-explicit-version-choice-while-wai
 Start a local downgrade while release discovery runs. Refresh the automatic choice before accepting the prompt.
 The retry can use the new selection instead of the version named in the question.
 See [BUG-2183](tickets/BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) for evidence and controls.
+
+## An unavailable latest redirect lets setup promote a preview from the fallback feed (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2184"></a>
+
+Feed setup an Atom list led by a release candidate while both API and latest redirect are unavailable. The
+preview becomes the default even with a stable entry present.
+See [BUG-2184](tickets/BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) for evidence and controls.
