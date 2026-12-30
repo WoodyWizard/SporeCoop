@@ -37,6 +37,8 @@ entries for slot `id` (both pending attribution totals and 10 s throttling times
 vacant-slot wire causes are also retired before a replacement occupant acts.
 
 ## Verification
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan compiling production shared.cpp (`tests/tribe_tests.cpp`); live Wine lab (`res_cause_floor`, `dna_notice_shared`) queued for integration pass.
+switch: none (slot-retirement cleanup invariant for shared spending notice attribution)
 - Pre-fix FAIL (`341c9ab0`, ASan+UBSan `build/host/asan-ubsan/tribe_tests` `test_bug2201_shared_notice_slot_reuse`
   compiling production `mods/coop/shared.cpp`): 6 FAILED across same-slot reuse within 10 s (delayed by A's
   throttle and merged into `"Second spent 100 money (shared)"`), stale host wire `r.causes` for a departed

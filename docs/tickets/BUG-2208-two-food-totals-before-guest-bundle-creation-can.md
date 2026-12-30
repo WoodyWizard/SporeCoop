@@ -39,6 +39,8 @@ superseded pending guest targets inside `apply_food_impl` whenever a newer `MSG_
 pending guest creation across same-world editor visits (re-queued on the next Tribe tick).
 
 ## Verification
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan compiling production shared.cpp (`tests/tribe_tests.cpp`); live Wine lab (`tribe_food_zero`, `res_away_tribe`) queued for integration pass.
+switch: none (deferred guest food accounting invariant, no behavior toggle)
 - Pre-fix FAIL (`3eba21a5`, ASan+UBSan `build/host/asan-ubsan/tribe_tests` `test_bug2208_guest_batched_food_totals`
   compiling production `mods/coop/shared.cpp`): 17 FAILED across batched `20 -> 25` (food 5, phantom `-20`
   spend), batched `20 -> 0` (stale bundle with 20 left behind), batched `20 -> 12`, unsent and in-flight real

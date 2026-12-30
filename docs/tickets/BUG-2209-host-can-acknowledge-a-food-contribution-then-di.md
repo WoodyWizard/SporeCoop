@@ -38,6 +38,8 @@ is out of stage mode or already holding `r.owed` through `add_host_owed`, suspen
 completes), and cancelled pending/owed food deliberately on true world or stage-epoch changes.
 
 ## Verification
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan compiling production shared.cpp (`tests/tribe_tests.cpp`); live Wine lab (`res_away_tribe`, `tribe_food_zero`) queued for integration pass.
+switch: none (deferred host food accounting invariant across editor visits)
 - Pre-fix FAIL (`29df65b7`, ASan+UBSan `build/host/asan-ubsan/tribe_tests` `test_bug2209_host_food_editor_suspend`
   compiling production `mods/coop/shared.cpp`): 8 FAILED across editor suspension and retry (`s.sent_res.empty()`,
   `bundle.value == 20`, broadcast `v == 20`), concurrent and in-editor extra contributions (`bundle.value == 45`,
