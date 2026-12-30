@@ -16,6 +16,7 @@
 #include <map>
 
 #include "adapters.h"
+#include "adventure.h"
 #include "modes.h"
 #include "mouse.h"
 #include "net/fixes.h"
@@ -485,6 +486,7 @@ struct Dialog {
     Win dd_catch = nullptr, dd_bg = nullptr;
     Win dd_opt[kDropdownMax] = {};
     int dd_vals[kDropdownMax] = {};
+    uint8_t dd_adv_sources[kDropdownMax] = {};
     std::vector<SavedWorld> dd_worlds;
     int dd_game0_idx = -1;
     int dd_count = 0;
@@ -566,10 +568,11 @@ static void apply_footer_layout()
 }
 static bool g_dd_open = false;
 static bool g_dd_want_close = false;
-static int g_dd_mode = 0; // 0 none, 1 setting, 2 saved co-op worlds
+static int g_dd_mode = 0; // 0 none, 1 setting, 2 saved co-op worlds, 3 adventure invitations
 static int g_dd_row = -1;
 static int g_dd_id = -1;
 static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worlds, const std::string& non_default_slot);
+static void open_adv_invites_dropdown(Win anchor, const std::vector<adventure::InviteChoice>& offers);
 static std::map<std::string, Win> g_named; // for tests (coop.uistate)
 static bool g_row_creation; // BUG-1289: the row shows the creature choice (in Civ too, where the arrows pick a role)
 static bool g_creation_starter_warn = false; // BUG-2021: Guest picked an over-tier creature/cell in Lobby
@@ -1877,6 +1880,12 @@ static void build_dialog()
     {
         std::vector<Win> more_dyn;
         D.share_more = add_button(more_dyn, "sharemore", {446, 510, 480, 550}, "v", [] {
+            if (g_share_mode == ShareBtnMode::JoinAdventure) {
+                auto offers = adventure::host_invites();
+                if (offers.size() > 1)
+                    open_adv_invites_dropdown(D.share_btn, offers);
+                return;
+            }
             auto worlds = A.coop_worlds ? A.coop_worlds() : std::vector<SavedWorld>{};
             std::string cur_slot;
             bool non_def = A.non_default_slot && A.non_default_slot(cur_slot);
@@ -2662,7 +2671,8 @@ static void refresh_lobby()
     show(D.share_btn, vote_now ? can_start : host || join_adv);
     std::string resume; // BUG-1434: a host in the galaxy menu continues the co-op world it played last
     bool can_resume = host && !join_adv && share_why == 1 && A.resume && A.resume(resume);
-    bool show_more = false;
+    auto adv_offers = join_adv ? adventure::host_invites() : std::vector<adventure::InviteChoice>{};
+    bool show_more = join_adv && adv_offers.size() > 1;
     if (can_resume) {
         auto worlds = A.coop_worlds ? A.coop_worlds() : std::vector<SavedWorld>{};
         std::string cur_slot;
@@ -2745,7 +2755,16 @@ static void refresh_lobby()
         share_cap = T("Send my world");
     }
     text(D.share_btn, share_cap);
-    g_locked_click.set_binding(D.share_btn, "share:" + std::to_string((int)g_share_mode) + "\n" + share_cap);
+    std::string share_bind = "share:" + std::to_string((int)g_share_mode) + "\n" + share_cap;
+    if (join_adv) {
+        for (const auto& o : adv_offers) {
+            if (o.selected) {
+                share_bind += "\n" + std::to_string((unsigned)o.source) + ":" + o.title;
+                break;
+            }
+        }
+    }
+    g_locked_click.set_binding(D.share_btn, share_bind);
     text(D.leave_btn, host ? T("Close session") : T("Leave"));
     std::string vm_label;
     bool show_vm = host && rivals::enabled() && A.vote_next_stage_mode && A.vote_next_stage_mode(vm_label);
@@ -3213,6 +3232,86 @@ static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worl
     }
 }
 
+static void open_adv_invites_dropdown(Win anchor, const std::vector<adventure::InviteChoice>& offers)
+{
+    if (!anchor || !D.dd_bg || !D.dd_catch) {
+        close_dropdown();
+        return;
+    }
+    int n = std::min((int)offers.size(), Dialog::kDropdownMax);
+    if (n <= 1) {
+        close_dropdown();
+        return;
+    }
+    g_chat_wrap.reset();
+    g_chat_scroll = 0;
+    tooltip_clear();
+    if (D.tip_bg)
+        sui::set_visible(D.tip_bg, false);
+    if (D.tip_win)
+        sui::set_visible(D.tip_win, false);
+    std::vector<std::string> labels;
+    labels.reserve(n);
+    for (int i = 0; i < n; i++) {
+        D.dd_adv_sources[i] = offers[i].source;
+        std::string ttl = offers[i].title.empty() ? std::string(T("Adventure")) : offers[i].title;
+        if (utf8::count(ttl) > 26)
+            ttl = utf8::head(ttl, 25) + ".";
+        std::string partner = offers[i].partner;
+        if (utf8::count(partner) > 14)
+            partner = utf8::head(partner, 13) + ".";
+        std::string lb = (offers[i].selected ? "* " : "") + (partner.empty() ? ttl : (partner + ": " + ttl));
+        labels.push_back(std::move(lb));
+    }
+    Rect br = sui::area(anchor);
+    float pad = i18n::lang() == i18n::Lang::En ? 68.f : 78.f;
+    float max_w = br.x2 - br.x1;
+    for (const auto& lb : labels)
+        max_w = std::max(max_w, std::round(caption_width(lb) + pad));
+    float bw = std::min(420.f, std::max(220.f, max_w));
+    float pw = bw + 12.f;
+    constexpr float kItemH = 26.f;
+    constexpr float kStepH = 28.f;
+    float ph = (float)n * kStepH + 10.f;
+    const float dlg_h = g_dlg_h > 100.f ? g_dlg_h : kH;
+    float px1 = std::max(24.f, std::min(kW - 24.f - pw, br.x1));
+    float py1 = br.y2 + 2.f;
+    if (py1 + ph > dlg_h - 18.f)
+        py1 = std::max(44.f, br.y1 - ph - 2.f);
+    if (py1 + ph > dlg_h - 12.f)
+        py1 = std::max(44.f, dlg_h - 12.f - ph);
+    g_dd_open = true;
+    g_dd_want_close = false;
+    g_dd_mode = 3;
+    g_dd_row = -1;
+    g_dd_id = -1;
+    D.dd_count = n;
+    sui::set_area(D.dd_catch, {0, 0, kW, dlg_h});
+    sui::bring_to_front(D.root, D.dd_catch);
+    sui::set_visible(D.dd_catch, true);
+    sui::set_area(D.dd_bg, {px1, py1, px1 + pw, py1 + ph});
+    sui::bring_to_front(D.root, D.dd_bg);
+    sui::set_visible(D.dd_bg, true);
+    for (int i = 0; i < Dialog::kDropdownMax; i++) {
+        if (!D.dd_opt[i])
+            continue;
+        if (i < n) {
+            D.dd_vals[i] = i;
+            float iy1 = py1 + 6.f + (float)i * kStepH;
+            sui::set_area(D.dd_opt[i], {px1 + 6.f, iy1, px1 + 6.f + bw, iy1 + kItemH});
+            text(D.dd_opt[i], labels[i]);
+            enable(D.dd_opt[i], true);
+            sui::bring_to_front(D.root, D.dd_opt[i]);
+            show(D.dd_opt[i], true);
+            g_locked_click.set_binding(
+                D.dd_opt[i], "dd:adv:" + std::to_string((unsigned)D.dd_adv_sources[i]) + "\n" + labels[i]);
+        } else {
+            show(D.dd_opt[i], false);
+            g_locked_click.set_binding(D.dd_opt[i], "");
+        }
+    }
+}
+
 static void do_dropdown_pick(int idx)
 {
     if (!g_dd_open || idx < 0 || idx >= D.dd_count) {
@@ -3233,6 +3332,13 @@ static void do_dropdown_pick(int idx)
             set_status(ok ? std::string(T("Loading ")) + picked.planet + "..." : said,
                        ok ? kYellow : kRed, 8);
         }
+        g_dirty = true;
+        return;
+    }
+    if (g_dd_mode == 3) {
+        const uint8_t src = D.dd_adv_sources[idx];
+        close_dropdown();
+        adventure::select_host_invite(src);
         g_dirty = true;
         return;
     }
@@ -4391,7 +4497,8 @@ static void refresh()
         g_settings_page = false;
     bool sett = lobby && g_settings_page && !g_space_page && !g_rivals_page;
     bool rpage = lobby && g_rivals_page && !g_space_page && !sett;
-    if (g_dd_open && ((g_dd_mode == 1 && !sett) || (g_dd_mode == 2 && (!in_menu() || sett || g_space_page || rpage))))
+    if (g_dd_open && ((g_dd_mode == 1 && !sett) ||
+                      ((g_dd_mode == 2 || g_dd_mode == 3) && (!in_menu() || sett || g_space_page || rpage))))
         close_dropdown();
     if (D.saves_btn && (lobby || g_step != kStepChoose || !in_menu()))
         show(D.saves_btn, false);

@@ -4019,8 +4019,148 @@ static void test_bug2167_vehicle_streaming_rotation_and_coalescing()
     }
 }
 
+static void test_bug2172_multi_source_adventure_invites()
+{
+    printf("adventure: BUG-2172 per-source adventure invitations, stable selection, and withdrawal\n");
+    using namespace adventure;
+
+    auto decode_presence = [](const ext::Presence& in) {
+        net::Writer w;
+        in.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        ext::Presence out;
+        CHECK(out.read(r) && r.ok());
+        return out;
+    };
+
+    struct HostHarness {
+        InviteBook book;
+        DeferredAdventureJoin join;
+        std::deque<std::string> feed;
+        int notices = 0;
+
+        void push_feed(const std::string& msg)
+        {
+            feed.push_back(msg);
+            if (feed.size() > 8)
+                feed.pop_front();
+        }
+
+        InviteUpdate on_presence(uint8_t peer, const ext::Presence& wire_msg)
+        {
+            InviteUpdate upd;
+            if (wire_msg.offers_invite())
+                upd = book.upsert(peer, wire_msg.raw_key, wire_msg.mission, wire_msg.title, true);
+            else
+                upd = book.withdraw(peer);
+            if (upd.selection_changed)
+                join.cancel();
+            if (upd.should_announce) {
+                notices++;
+                push_feed("invite:" + std::to_string((unsigned)peer) + ":" + wire_msg.title);
+            }
+            return upd;
+        }
+    };
+
+    const ext::Presence pA{1, 3, {{11, 2, 3}}, {{11, 4, 5}}, "A"};
+    const ext::Presence pB{1, 3, {{22, 2, 3}}, {{22, 4, 5}}, "B"};
+    const ext::Presence pC{1, 3, {{33, 2, 3}}, {{33, 4, 5}}, "C"};
+    const ext::Presence pOff{0, 0, {}, {}, ""};
+
+    // 1. Regression (BUG-2172): two guests repeat two distinct unchanged offers 5 times each.
+    // Displayed F9 selection must remain stable ("AAAAAAAAAA"), emit only 2 notices (once per distinct mission),
+    // preserve unrelated feed history, and not spam a 3rd guest's relayed offer.
+    {
+        HostHarness h;
+        h.push_feed("previous message");
+        std::string shown;
+        for (int i = 0; i < 5; i++) {
+            auto u1 = h.on_presence(1, decode_presence(pA));
+            CHECK(i == 0 ? (u1.offer_changed && u1.should_announce && u1.selection_changed)
+                         : (!u1.offer_changed && !u1.should_announce && !u1.selection_changed));
+            CHECK(h.book.selected() != nullptr);
+            shown += h.book.selected()->title;
+
+            auto u2 = h.on_presence(2, decode_presence(pB));
+            CHECK(i == 0 ? (u2.offer_changed && u2.should_announce && !u2.selection_changed)
+                         : (!u2.offer_changed && !u2.should_announce && !u2.selection_changed));
+            CHECK(h.book.selected() != nullptr);
+            shown += h.book.selected()->title;
+        }
+        CHECK(shown == "AAAAAAAAAA");
+        CHECK(h.notices == 2);
+        CHECK(!h.feed.empty() && h.feed.front() == "previous message");
+        CHECK(h.book.size() == 2);
+
+        // Relayed offer for 3rd guest (peer 3) stays pinned to selected source 1 (A), while peer 1 gets B and peer 2 gets A.
+        CHECK(h.book.offer_for_peer(3) && h.book.offer_for_peer(3)->source == 1 && h.book.offer_for_peer(3)->title == "A");
+        CHECK(h.book.offer_for_peer(1) && h.book.offer_for_peer(1)->source == 2 && h.book.offer_for_peer(1)->title == "B");
+        CHECK(h.book.offer_for_peer(2) && h.book.offer_for_peer(2)->source == 1 && h.book.offer_for_peer(2)->title == "A");
+
+        // Deliberate switching moves selection to source 2 (B) and updates peer 3's preferred offer.
+        CHECK(h.book.select(2));
+        CHECK(h.book.selected() && h.book.selected()->source == 2 && h.book.selected()->title == "B");
+        CHECK(h.book.offer_for_peer(3) && h.book.offer_for_peer(3)->source == 2);
+
+        // Queued join on source 2 (B) survives an unchanged refresh from source 1 (A).
+        void* tokB = h.join.queue_offer(7, *h.book.selected(), {{9, 1, 2}});
+        h.on_presence(1, decode_presence(pA));
+        CHECK(h.book.selected() && h.book.selected()->source == 2);
+        CHECK(h.join.take_offer(tokB, 7, true, h.book));
+
+        // Mission change on source 2 (B -> C) announces ONCE and cancels any queued join for old mission B;
+        // repeated C does not re-announce.
+        void* tokB2 = h.join.queue_offer(7, *h.book.selected(), {});
+        auto uC1 = h.on_presence(2, decode_presence(pC));
+        CHECK(uC1.offer_changed && uC1.should_announce && uC1.selection_changed);
+        CHECK(h.notices == 3);
+        CHECK(!h.join.take_offer(tokB2, 7, true, h.book));
+        auto uC2 = h.on_presence(2, decode_presence(pC));
+        CHECK(!uC2.offer_changed && !uC2.should_announce && !uC2.selection_changed);
+        CHECK(h.notices == 3);
+
+        // Withdrawal of source 2 cancels queued join on source 2, advances selection to valid source 1 (A),
+        // and launching the remaining valid offer A succeeds.
+        void* tokC = h.join.queue_offer(7, *h.book.selected(), {});
+        auto uW = h.on_presence(2, decode_presence(pOff));
+        CHECK(uW.offer_changed && uW.selection_changed);
+        CHECK(!h.join.take_offer(tokC, 7, true, h.book));
+        CHECK(h.book.selected() && h.book.selected()->source == 1 && h.book.selected()->title == "A");
+        void* tokA = h.join.queue_offer(7, *h.book.selected(), {{5, 6, 7}});
+        CHECK(h.join.take_offer(tokA, 7, true, h.book));
+        // Revalidates session generation and connection state.
+        void* tokSess = h.join.queue_offer(7, *h.book.selected(), {});
+        CHECK(!h.join.take_offer(tokSess, 8, true, h.book));
+        void* tokDisc = h.join.queue_offer(8, *h.book.selected(), {});
+        CHECK(!h.join.take_offer(tokDisc, 8, false, h.book));
+    }
+
+    // 2. Adjacent controls: two guests announcing the SAME mission produce one notice, and withdrawing the
+    // queued source still cancels its queued click even when the other source offers the same mission.
+    {
+        HostHarness h;
+        for (int i = 0; i < 5; i++) {
+            h.on_presence(1, decode_presence(pA));
+            h.on_presence(2, decode_presence(pA));
+        }
+        CHECK(h.notices == 1);
+        CHECK(h.book.size() == 2 && h.book.selected_source() == 1);
+        CHECK(h.book.cycle() && h.book.selected_source() == 2);
+        CHECK(h.book.cycle() && h.book.selected_source() == 1);
+
+        void* tok1 = h.join.queue_offer(10, *h.book.selected(), {});
+        h.on_presence(1, decode_presence(pOff));
+        CHECK(!h.join.take_offer(tok1, 10, true, h.book)); // source 1 withdrew
+        CHECK(h.book.selected() && h.book.selected()->source == 2);
+        void* tok2 = h.join.queue_offer(10, *h.book.selected(), {});
+        CHECK(h.join.take_offer(tok2, 10, true, h.book)); // source 2 remains launchable
+    }
+}
+
 int main()
 {
+    test_bug2172_multi_source_adventure_invites();
     test_bug2167_vehicle_streaming_rotation_and_coalescing();
     test_bug2154_departed_captain_rescue_filter();
     test_bug2158_paused_collect_handoff();

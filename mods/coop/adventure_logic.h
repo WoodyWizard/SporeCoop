@@ -743,18 +743,180 @@ inline bool should_sync_vehicle_hp(float local_hp, float remote_hp)
            std::fabs(local_hp - remote_hp) > 0.05f;
 }
 
+// Per-source Quick Play adventure invitation book (BUG-2172):
+// Tracks active offers by source peer, preserves a stable displayed selection while its source stays unchanged,
+// supports deliberate switching when multiple missions are active, and validates queued launches against
+// source, mission, session generation, and withdrawal.
+static constexpr uint8_t kNoInviteSource = 0xFF;
+
+struct InviteOffer {
+    uint8_t source = kNoInviteSource;
+    wire::Key3 raw_key;
+    wire::Key3 mission;
+    std::string title;
+    bool have_local = false;
+
+    bool active() const { return source != kNoInviteSource && raw_key.v[0] != 0; }
+    bool same_target(const InviteOffer& o) const { return raw_key == o.raw_key && mission == o.mission; }
+    bool same_content(const InviteOffer& o) const { return same_target(o) && title == o.title; }
+};
+
+struct InviteUpdate {
+    bool offer_changed = false;     // source added, removed, or changed (raw_key/mission/title)
+    bool should_announce = false;   // announce once in feed/log (suppressed on unchanged repeats or identical live offer)
+    bool selection_changed = false; // selected offer's (source, raw_key, mission) changed or was withdrawn
+};
+
+class InviteBook {
+  public:
+    void clear()
+    {
+        offers_.clear();
+        selected_source_ = kNoInviteSource;
+    }
+
+    bool empty() const { return offers_.empty(); }
+    size_t size() const { return offers_.size(); }
+    uint8_t selected_source() const { return selected_source_; }
+
+    const InviteOffer* find(uint8_t source) const
+    {
+        auto it = offers_.find(source);
+        return it == offers_.end() ? nullptr : &it->second;
+    }
+
+    const InviteOffer* selected() const
+    {
+        if (selected_source_ == kNoInviteSource)
+            return nullptr;
+        return find(selected_source_);
+    }
+
+    std::vector<InviteOffer> list() const
+    {
+        std::vector<InviteOffer> out;
+        out.reserve(offers_.size());
+        for (const auto& [src, offer] : offers_)
+            out.push_back(offer);
+        return out;
+    }
+
+    InviteUpdate upsert(uint8_t source, wire::Key3 raw_key, wire::Key3 mission, const std::string& title, bool have_local)
+    {
+        if (source == kNoInviteSource || raw_key.v[0] == 0)
+            return withdraw(source);
+
+        InviteOffer incoming;
+        incoming.source = source;
+        incoming.raw_key = raw_key;
+        incoming.mission = mission;
+        incoming.title = title;
+        incoming.have_local = have_local;
+
+        auto it = offers_.find(source);
+        const bool had = (it != offers_.end());
+        if (had && it->second.same_content(incoming)) {
+            it->second.have_local = have_local;
+            return {};
+        }
+
+        bool duplicate_elsewhere = false;
+        for (const auto& [other_src, other] : offers_) {
+            if (other_src != source && other.same_content(incoming)) {
+                duplicate_elsewhere = true;
+                break;
+            }
+        }
+
+        const bool sel_target_changed = (selected_source_ == source) && (!had || !it->second.same_target(incoming));
+        offers_[source] = std::move(incoming);
+
+        InviteUpdate res;
+        res.offer_changed = true;
+        res.should_announce = !duplicate_elsewhere;
+        if (selected_source_ == kNoInviteSource || !offers_.count(selected_source_)) {
+            selected_source_ = source;
+            res.selection_changed = true;
+        } else if (sel_target_changed) {
+            res.selection_changed = true;
+        }
+        return res;
+    }
+
+    InviteUpdate withdraw(uint8_t source)
+    {
+        auto it = offers_.find(source);
+        if (it == offers_.end())
+            return {};
+        offers_.erase(it);
+        InviteUpdate res;
+        res.offer_changed = true;
+        if (selected_source_ == source) {
+            selected_source_ = offers_.empty() ? kNoInviteSource : offers_.begin()->first;
+            res.selection_changed = true;
+        }
+        return res;
+    }
+
+    bool select(uint8_t source)
+    {
+        if (source == selected_source_ || !offers_.count(source))
+            return false;
+        selected_source_ = source;
+        return true;
+    }
+
+    bool cycle()
+    {
+        if (offers_.size() <= 1)
+            return false;
+        auto it = offers_.find(selected_source_);
+        if (it == offers_.end()) {
+            selected_source_ = offers_.begin()->first;
+            return true;
+        }
+        ++it;
+        if (it == offers_.end())
+            it = offers_.begin();
+        selected_source_ = it->first;
+        return true;
+    }
+
+    // Offer the host should relay to guest `peer_id` (prefers the host's selected source when it is not peer_id).
+    const InviteOffer* offer_for_peer(uint8_t peer_id) const
+    {
+        if (selected_source_ != kNoInviteSource && selected_source_ != peer_id) {
+            if (const auto* sel = find(selected_source_))
+                return sel;
+        }
+        for (const auto& [src, offer] : offers_) {
+            if (src != peer_id)
+                return &offer;
+        }
+        return nullptr;
+    }
+
+  private:
+    std::map<uint8_t, InviteOffer> offers_;
+    uint8_t selected_source_ = kNoInviteSource;
+};
+
 // A callback can outlive its invite, even across reconnects to the same mission.
 // A superseded callback must not consume a newer click.
 struct DeferredAdventureJoin {
     bool queued = false;
     uintptr_t ticket = 0;
     uint32_t session = 0;
+    uint8_t source = kNoInviteSource;
     wire::Key3 raw_key, mission, captain;
+
+    void cancel() { queued = false; }
 
     void* queue(uint32_t generation, const auto& invite, wire::Key3 chosen)
     {
         queued = true;
         session = generation;
+        source = kNoInviteSource;
         raw_key = invite.raw_key;
         mission = invite.mission;
         captain = chosen;
@@ -768,6 +930,30 @@ struct DeferredAdventureJoin {
         queued = false;
         return session == generation && connected && invite.active &&
                invite.raw_key == raw_key && invite.mission == mission;
+    }
+
+    void* queue_offer(uint32_t generation, const InviteOffer& offer, wire::Key3 chosen)
+    {
+        queued = true;
+        session = generation;
+        source = offer.source;
+        raw_key = offer.raw_key;
+        mission = offer.mission;
+        captain = chosen;
+        return reinterpret_cast<void*>(++ticket);
+    }
+
+    bool take_offer(void* token, uint32_t generation, bool connected, const InviteBook& book)
+    {
+        if (!queued || reinterpret_cast<uintptr_t>(token) != ticket)
+            return false;
+        queued = false;
+        if (session != generation || !connected)
+            return false;
+        const InviteOffer* cur = book.selected();
+        if (!cur || !cur->active())
+            return false;
+        return cur->source == source && cur->raw_key == raw_key && cur->mission == mission;
     }
 };
 
