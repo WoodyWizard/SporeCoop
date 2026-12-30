@@ -654,3 +654,10 @@ See [BUG-2178](tickets/BUG-2178-an-elected-guest-run-leader-cannot-send-scenario
 Report a Cell diet, then switch planets while connected. With no prior history on the second planet the guest
 can lose the Cell choice or suppress a matching diet report.
 See [BUG-2181](tickets/BUG-2181-a-guest-cell-card-from-a-previous-planet-blocks.md) for evidence and controls.
+
+## Armada can inherit progress from the previous contract (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2182"></a>
+
+Finish a local raid or cancel a delegated one. Start another Armada and have a third crew member
+accept before the first wave. The host can reject the request or keep the old guest leader and
+skip delegation. See [BUG-2182](tickets/BUG-2182-space-armada-carries-ship-progress-and-delegated.md) for controls.

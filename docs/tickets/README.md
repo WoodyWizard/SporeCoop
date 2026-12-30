@@ -2155,3 +2155,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2177](BUG-2177-space-armada-drops-a-delegated-wave-when-start-a.md) | open | bug | Space | 2026-12-29 |  | Space Armada drops a delegated wave when START and the matching state arrive before the game callback |
 | [BUG-2178](BUG-2178-an-elected-guest-run-leader-cannot-send-scenario.md) | open | desync | Adventure | 2026-12-29 |  | An elected guest Run Leader cannot send scenario NPC effects, sneak or sprint changes |
 | [BUG-2181](BUG-2181-a-guest-cell-card-from-a-previous-planet-blocks.md) | open | bug | Cell, Creature | 2026-12-29 |  | A guest Cell card from a previous planet blocks reporting or picking it in a new campaign |
+| [BUG-2182](BUG-2182-space-armada-carries-ship-progress-and-delegated.md) | open | bug | Space | 2026-12-29 |  | Space Armada carries ship progress and delegated leadership into the next contract |
