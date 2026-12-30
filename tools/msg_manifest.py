@@ -58,6 +58,14 @@ def parse(root):
                 bad.append(f'messages.def: expected codec dependencies after their family: {ln!r}')
                 continue
             fams[-1]['files'].extend(m[2].split())
+        elif ln.startswith('STAGE_USE('):
+            m = re.fullmatch(r'STAGE_USE\((\w+),\s*([^)]+)\)', ln)
+            if not m or not fams or m[1] != fams[-1]['name']:
+                bad.append(f'messages.def: expected stage-use extensions after their family: {ln!r}')
+                continue
+            for s in (x.strip() for x in m[2].split('|')):
+                if s not in fams[-1]['stages']:
+                    fams[-1]['stages'].append(s)
         elif ln.startswith('FAMILY('):
             m = FAM_RE.match(ln)
             if not m:
@@ -94,10 +102,13 @@ def parse(root):
             fam_msg_counts[m['family']] = fam_msg_counts.get(m['family'], 0) + 1
         if m['dir'] not in SENDER:
             bad.append(f'MSG_{m["name"]}: direction {m["dir"]}')
+    stage_order = list(STAGES.keys())
     for f in fams:
         for s in f['stages']:
             if s not in STAGES:
                 bad.append(f'family {f["name"]}: stage {s}')
+        if all(s in STAGES for s in f['stages']):
+            f['stages'] = sorted(f['stages'], key=stage_order.index)
         if fam_msg_counts.get(f['name'], 0) > 0 and not f['files']:
             bad.append(f'family {f["name"]}: owns {fam_msg_counts[f["name"]]} message(s) but declares no wire codec files')
         for rel in f['files']:
@@ -228,7 +239,7 @@ def tables(parsed):
                    f'{m["family"]} | {what} |')
     out += ['', '| Family | Id | Rev | Used in | Covers |', '|---|---|---|---|---|']
     for f in fams:
-        stages = ', '.join(STAGES[s] for s in f['stages'])
+        stages = ', '.join(STAGES.get(s, s) for s in f['stages'])
         covers = ', '.join(f'`{m["name"]}`' for m in msgs if m['family'] == f['name'])
         out.append(f'| {f["name"]} ({fam_title[f["name"]]}) | {f["id"]} | {f["rev"]}.{f["minor"]} | {stages} | {covers} |')
     out += ['', '| `MSG_SPACE` kind | Feature | Name | Sent by |', '|---|---|---|---|']
@@ -380,6 +391,11 @@ def self_test():
             open(p, 'w', encoding='utf-8').write(orig + '\n// gameplay-only edit for BUG-2228 self-test\nstatic int bug2228_nop = 0;\n')
             expect(True, f'gameplay-only edit in {cpp}')
             open(p, 'w', encoding='utf-8').write(orig)
+        # BUG-2224: STAGE_USE extensions must validate stage tokens and stay synchronized with docs.
+        edit(f'{NET}/messages.def', 'STAGE_USE(npc, STAGE_CELL | STAGE_SPACE)', 'STAGE_USE(npc, STAGE_BOGUS)')
+        expect(False, 'invalid stage token in STAGE_USE')
+        edit(f'{NET}/messages.def', 'STAGE_USE(npc, STAGE_BOGUS)', 'STAGE_USE(npc, STAGE_CELL | STAGE_SPACE)')
+        expect(True, 'STAGE_USE restored')
         edit(DOCS, '| `HELLO` |', '| `HELLO ` |')
         expect(False, 'a docs table edited by hand')
     print('msg_manifest self-test: ' + ('OK' if not bad else f'{bad} FAILED'))

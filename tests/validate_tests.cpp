@@ -1811,21 +1811,53 @@ static void test_compat()
     };
     // a family of one stage: a conflict only there (an adventure counts as Creature)
     auto sp = bump(Family::space, 2);
-    CHECK(conflict(sp, mine, true, kSpace).any && !conflict(sp, mine, true, kCreature).any && !conflict(sp, mine, true, kMenu).any);
+    CHECK(conflict(sp, mine, true, kSpace).any && !conflict(sp, mine, true, kCell).any &&
+          !conflict(sp, mine, true, kCreature).any && !conflict(sp, mine, true, kTribe).any &&
+          !conflict(sp, mine, true, kCiv).any && !conflict(sp, mine, true, kMenu).any);
     Conflict c = conflict(sp, mine, true, kSpace);
     CHECK(c.family == (uint8_t)Family::space && c.mine == 2 && c.theirs == 1);
+    auto ce = bump(Family::cell, 2);
+    CHECK(conflict(ce, mine, true, kCell).any && !conflict(ce, mine, true, kCreature).any &&
+          !conflict(ce, mine, true, kTribe).any && !conflict(ce, mine, true, kCiv).any &&
+          !conflict(ce, mine, true, kSpace).any && !conflict(ce, mine, true, kMenu).any);
+    auto tr = bump(Family::tribe, 2);
+    CHECK(conflict(tr, mine, true, kTribe).any && !conflict(tr, mine, true, kCell).any &&
+          !conflict(tr, mine, true, kCreature).any && !conflict(tr, mine, true, kCiv).any &&
+          !conflict(tr, mine, true, kSpace).any && !conflict(tr, mine, true, kMenu).any);
+    auto sh = bump(Family::shared, 2);
+    CHECK(!conflict(sh, mine, true, kCell).any && !conflict(sh, mine, true, kCreature).any &&
+          conflict(sh, mine, true, kTribe).any && conflict(sh, mine, true, kCiv).any &&
+          conflict(sh, mine, true, kSpace).any && !conflict(sh, mine, true, kMenu).any);
+    // BUG-2224: cross-stage gameplay families cover every stage where their messages actively fire
+    // (creature: VOTE/PROGRESS/EFFECT/WORLD_TIME; npc: WSTATE/RIVALS_FACTION/WOBJ), while menus stay exempt.
     auto cr = bump(Family::creature, 3);
-    CHECK(conflict(cr, mine, true, kCreature).any && conflict(cr, mine, true, kScenario).any && !conflict(cr, mine, true, kCell).any);
+    CHECK(conflict(cr, mine, true, kCell).any && conflict(cr, mine, true, kCreature).any &&
+          conflict(cr, mine, true, kScenario).any && conflict(cr, mine, true, kTribe).any &&
+          conflict(cr, mine, true, kCiv).any && conflict(cr, mine, true, kSpace).any &&
+          !conflict(cr, mine, true, kMenu).any && !conflict(cr, mine, true, 0).any);
+    auto np = bump(Family::npc, 2);
+    CHECK(conflict(np, mine, true, kCell).any && conflict(np, mine, true, kCreature).any &&
+          conflict(np, mine, true, kScenario).any && conflict(np, mine, true, kTribe).any &&
+          conflict(np, mine, true, kCiv).any && conflict(np, mine, true, kSpace).any &&
+          !conflict(np, mine, true, kMenu).any && !conflict(np, mine, true, 0).any);
     auto civ = bump(Family::civ, 2); // Civilization's messages run in Space too (the planner)
-    CHECK(conflict(civ, mine, true, kCiv).any && conflict(civ, mine, true, kSpace).any && !conflict(civ, mine, true, kTribe).any);
-    // an always-used family: in every stage and in the menus
+    CHECK(conflict(civ, mine, true, kCiv).any && conflict(civ, mine, true, kSpace).any &&
+          !conflict(civ, mine, true, kCell).any && !conflict(civ, mine, true, kCreature).any &&
+          !conflict(civ, mine, true, kTribe).any && !conflict(civ, mine, true, kMenu).any);
+    // an always-used family (including READY in session): in every stage and in the menus
     auto se = bump(Family::session, 2);
-    CHECK(conflict(se, mine, true, kMenu).any && conflict(se, mine, true, 0).any && conflict(se, mine, true, kCell).any);
+    CHECK(conflict(se, mine, true, kMenu).any && conflict(se, mine, true, 0).any &&
+          conflict(se, mine, true, kCell).any && conflict(se, mine, true, kSpace).any);
     // an older peer (no revisions): rev 1 of the base families; a minor never conflicts
-    CHECK(conflict(cr, {}, false, kCreature).any && !conflict(mine, {}, false, kCreature).any);
+    CHECK(conflict(cr, {}, false, kCreature).any && conflict(cr, {}, false, kCell).any &&
+          conflict(np, {}, false, kCell).any && conflict(np, {}, false, kSpace).any &&
+          !conflict(mine, {}, false, kCreature).any);
     auto mn = mine;
-    mn[0].minor = 7;
-    CHECK(!conflict(mn, mine, true, kMenu).any);
+    for (auto& x : mn)
+        if (x.family == (uint8_t)Family::session || x.family == (uint8_t)Family::creature || x.family == (uint8_t)Family::npc)
+            x.minor += 7;
+    CHECK(!conflict(mn, mine, true, kMenu).any && !conflict(mn, mine, true, kCell).any &&
+          !conflict(mn, mine, true, kSpace).any);
     // a family one side does not know is no conflict (new types the other side ignores)
     std::vector<FamilyRev> fewer(mine.begin() + 1, mine.end()), extra = mine;
     extra.push_back({200, 9, 0});

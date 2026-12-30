@@ -5287,6 +5287,56 @@ static void test_family_check()
     }
 }
 
+// BUG-2224: cross-stage active messages (WSTATE / RIVALS_FACTION in npc; VOTE in creature) must enforce
+// major-revision compatibility in Cell and Space joins while keeping unrelated stage families, menus, and
+// minor-version differences interoperable.
+static void test_bug2224_cross_stage_family_compat()
+{
+    printf("cross-stage family compatibility in Cell and Space joins (BUG-2224)\n");
+    constexpr uint32_t kCell = 0x1654C00, kSpace = 0x1654C05;
+    auto plant_rev = [](Session& s, Family fam, uint16_t rev) {
+        for (auto& f : s.families)
+            if (f.family == (uint8_t)fam)
+                f.rev = rev;
+    };
+    auto plant_minor = [](Session& s, Family fam, uint16_t minor) {
+        for (auto& f : s.families)
+            if (f.family == (uint8_t)fam)
+                f.minor = minor;
+    };
+    auto try_join = [&](uint32_t host_mode, Family fam, uint16_t rev, uint16_t minor, bool expect_connect) {
+        Session h, g;
+        h.mode = host_mode;
+        if (rev)
+            plant_rev(h, fam, rev);
+        if (minor)
+            plant_minor(h, fam, minor);
+        std::string err;
+        CHECK(h.host(0, "Alice", err));
+        CHECK(g.join("127.0.0.1:" + std::to_string(h.port()), "Bob", err));
+        tick({&h, &g}, 400);
+        CHECK(g.connected() == expect_connect);
+        if (!expect_connect)
+            CHECK(h.compat_refused() == 1);
+        h.leave();
+        g.leave();
+    };
+    // Active cross-stage mismatches MUST be refused:
+    try_join(kCell, Family::npc, 2, 0, false);      // MSG_WSTATE cell_spent/cell_spend_ack + RIVALS_FACTION Cell
+    try_join(kSpace, Family::npc, 2, 0, false);     // MSG_WSTATE civ_design + RIVALS_FACTION Space
+    try_join(kCell, Family::creature, 2, 0, false); // MSG_VOTE Cell->Creature transition + MSG_PROGRESS Cell
+    // Passing controls: unrelated families, menu joins, and minor-version differences MUST remain allowed:
+    try_join(kCell, Family::tribe, 2, 0, true);
+    try_join(kCell, Family::civ, 2, 0, true);
+    try_join(kCell, Family::space, 2, 0, true);
+    try_join(kSpace, Family::cell, 2, 0, true);
+    try_join(0, Family::npc, 2, 0, true);
+    try_join(0, Family::creature, 2, 0, true);
+    try_join(kCell, Family::npc, 0, 99, true);
+    try_join(kSpace, Family::npc, 0, 99, true);
+    try_join(kCell, Family::creature, 0, 99, true);
+}
+
 // BUG-1282 / BUG-1283 (lab run 20261119-104136): the guest's gate "does the host relay its drama events and send the
 // nest alpha bit" (net/compat.h host_relays_world_events) asked peer_families(0), which answers only on the host, so a
 // guest of a 0.7.16 host never took the host's events or alpha bits. host_families() is the guest's view of the host's
@@ -8524,6 +8574,7 @@ int main(int argc, char** argv)
         {"test_dir_gate", test_dir_gate},
         {"test_families_wire", test_families_wire},
         {"test_family_check", test_family_check},
+        {"test_bug2224_cross_stage_family_compat", test_bug2224_cross_stage_family_compat},
         {"test_host_families", test_host_families},
         {"test_welcome_split", test_welcome_split},
         {"test_recv_skip_big", test_recv_skip_big},
