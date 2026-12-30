@@ -6,7 +6,12 @@
 // rows of the space features, space_ext.h). docs/08-ui.md.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace coop_ui {
 
@@ -87,6 +92,169 @@ struct DialogState {
             return;
         name_pending = false;
         reset_name();
+    }
+};
+
+// Portable F9 input-lock fallback click controller (BUG-0273, BUG-1962, BUG-1965, BUG-2235, BUG-2234).
+struct LockedClickRect {
+    float x1 = 0.f, y1 = 0.f, x2 = 0.f, y2 = 0.f;
+    bool contains(int cx, int cy) const
+    {
+        return (float)cx >= x1 && (float)cx < x2 && (float)cy >= y1 && (float)cy < y2;
+    }
+};
+
+struct LockedClickRequest {
+    void* widget = nullptr;
+    std::function<void()> fn;
+    double clicked_at = 0.0;
+    uint64_t dialog_gen = 0;
+    bool voting = false;
+    unsigned vote_generation = 0;
+    bool check_recipient_caption = false;
+    std::string recipient_caption;
+};
+
+struct LockedClickController {
+    static constexpr double kWaitSeconds = 0.5;
+
+    void* pending_btn = nullptr;
+    double pending_at = 0.0;
+    uint64_t pending_dialog_gen = 0;
+    bool pending_voting = false;
+    unsigned pending_vote_gen = 0;
+    bool pending_check_recipient = false;
+    std::string pending_recipient_caption;
+
+    uint64_t dialog_gen = 1;
+    unsigned vote_generation = 0;
+    unsigned shown_vote_generation = 0;
+    unsigned locked_clicks = 0;
+    unsigned locked_native = 0;
+
+    bool has_pending() const { return pending_btn != nullptr; }
+
+    void clear_pending()
+    {
+        pending_btn = nullptr;
+        pending_at = 0.0;
+        pending_dialog_gen = 0;
+        pending_voting = false;
+        pending_vote_gen = 0;
+        pending_check_recipient = false;
+        pending_recipient_caption.clear();
+    }
+
+    void cancel_dialog()
+    {
+        ++dialog_gen;
+        clear_pending();
+    }
+
+    template <class IsVoteFn>
+    void on_vote_changed(IsVoteFn&& is_vote_btn)
+    {
+        ++vote_generation;
+        if (pending_btn && (pending_voting || is_vote_btn(pending_btn)))
+            clear_pending();
+    }
+
+    void mark_vote_shown() { shown_vote_generation = vote_generation; }
+
+    template <class Env>
+    bool execute(const LockedClickRequest& req, Env& env)
+    {
+        if (!req.widget || !req.fn)
+            return false;
+        if (req.dialog_gen != dialog_gen)
+            return false;
+        if (!env.dialog_open() || !env.root_visible())
+            return false;
+        double nat = env.native_click_at(req.widget);
+        if (nat >= 0.0 && nat >= req.clicked_at - 0.05) {
+            locked_native++;
+            return false;
+        }
+        if (!env.has_button(req.widget) || !env.widget_visible(req.widget) || !env.widget_enabled(req.widget))
+            return false;
+        if (req.voting && req.vote_generation != vote_generation)
+            return false;
+        if (req.check_recipient_caption && req.recipient_caption != env.widget_caption(req.widget))
+            return false;
+        locked_clicks++;
+        req.fn();
+        return true;
+    }
+
+    template <class Env>
+    void tick(bool clicked, double now, Env& env)
+    {
+        if (pending_btn && now - pending_at >= kWaitSeconds) {
+            void* w = pending_btn;
+            double at = pending_at;
+            uint64_t dgen = pending_dialog_gen;
+            bool voting = pending_voting;
+            unsigned vgen = pending_vote_gen;
+            bool check_recip = pending_check_recipient;
+            std::string cap = std::move(pending_recipient_caption);
+            clear_pending();
+
+            double nat = env.native_click_at(w);
+            if (nat >= 0.0 && nat >= at - 0.05) {
+                locked_native++;
+            } else if (dgen == dialog_gen && (!voting || vgen == vote_generation) && env.has_button(w) &&
+                       env.dialog_open() && env.root_visible() && env.widget_visible(w) && env.widget_enabled(w)) {
+                if (check_recip && cap != env.widget_caption(w))
+                    return;
+                std::function<void()> fn = env.button_action(w);
+                if (fn) {
+                    env.on_fallback_log(w);
+                    LockedClickRequest req;
+                    req.widget = w;
+                    req.fn = std::move(fn);
+                    req.clicked_at = at;
+                    req.dialog_gen = dgen;
+                    req.voting = voting;
+                    req.vote_generation = vgen;
+                    req.check_recipient_caption = check_recip;
+                    req.recipient_caption = std::move(cap);
+                    env.post_click_request(std::move(req));
+                }
+            }
+        }
+        if (!clicked || !env.mouse_fix() || !env.dialog_open() || !env.root_visible() || pending_btn ||
+            !env.clicks_locked())
+            return;
+        int cx = 0, cy = 0;
+        env.last_click(cx, cy);
+        if (env.modal_occludes(cx, cy))
+            return;
+        if (env.dropdown_open()) {
+            void* hit = env.hit_dropdown_option(cx, cy);
+            if (hit) {
+                pending_btn = hit;
+                pending_at = now;
+                pending_dialog_gen = dialog_gen;
+                pending_voting = false;
+                pending_vote_gen = vote_generation;
+                pending_check_recipient = false;
+                pending_recipient_caption.clear();
+                return;
+            }
+            if (!env.dropdown_bg_contains(cx, cy))
+                env.request_close_dropdown();
+            return;
+        }
+        void* hit = env.hit_button(cx, cy, vote_generation != shown_vote_generation);
+        if (hit) {
+            pending_btn = hit;
+            pending_at = now;
+            pending_dialog_gen = dialog_gen;
+            pending_voting = env.is_vote_button(hit);
+            pending_vote_gen = vote_generation;
+            pending_check_recipient = env.is_recipient_button(hit);
+            pending_recipient_caption = env.widget_caption(hit);
+        }
     }
 };
 
