@@ -2467,6 +2467,163 @@ static void test_setup_explicit_version_gui()
     g_setup = orig_setup;
 }
 
+// BUG-2183: downgrade confirmation retry stays bound to the confirmed job's root, exact target, and installed version
+static void test_downgrade_confirmation_binding()
+{
+    printf("setup: downgrade confirmation ignores concurrent WM_INFO refresh and revalidates state (BUG-2183)\n");
+    if (g_gh_port == 0 && !gh_start()) {
+        printf("  FAIL no local server\n");
+        g_fail++;
+        return;
+    }
+    auto apply_retry_opts = [](const inst::Options& base, const inst::DowngradeOptions& d) {
+        inst::Options out = base;
+        out.pack = d.pack;
+        out.version = d.version;
+        out.downgrade = d.downgrade;
+        out.expected_version = d.expected_version;
+        out.expected_installed = d.expected_installed;
+        out.has_pinned_release = d.has_pinned_release;
+        out.pinned_release = d.pinned_release;
+        return out;
+    };
+
+    // 1. Exact reported scenario: 0.8.15 installed, local 0.8.13 beside setup; WM_INFO delivers 0.8.14
+    //    between Job 1 (Older 0.8.13) and Yes -> retry MUST install 0.8.13, never 0.8.14
+    for (bool inject_refresh : {false, true}) {
+        std::wstring g = fake_game(inject_refresh ? L"bug2183_ref1" : L"bug2183_ref0");
+        std::wstring dir = fresh_dir(inject_refresh ? L"bug2183_dl1" : L"bug2183_dl0");
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        put_bytes(dir + L"\\init.pack", upd::write_pack(make_pack("0.8.15")));
+        gh_set_list({{"0.8.14", false, false}}, 200);
+        upd::ReleaseBox box;
+        std::string msg;
+        {
+            inst::Options init;
+            init.pack = dir + L"\\init.pack";
+            CHECK(inst::do_install(g, init, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.15"));
+        }
+        inst::VersionPickerState picker;
+        inst::rebuild_version_picker(picker, box.get(), inst::local_pack_versions(dir), "", true);
+        CHECK(picker.effective_version == "0.8.13");
+
+        inst::Options j1_opt;
+        j1_opt.pack_dir = dir;
+        j1_opt.api = gh_api();
+        std::string block_reason;
+        CHECK(inst::build_gui_install_options("", picker, true, j1_opt.pack, j1_opt.version, block_reason));
+        std::string older, have;
+        inst::ResolvedTarget target;
+        CHECK(inst::do_install(g, j1_opt, box, msg, {}, &older, &have, &target) == inst::Result::Older);
+        CHECK(older == "0.8.13" && have == "0.8.15" && target.pack_path == dir + L"\\SporeCoop-0.8.13.pack");
+
+        if (inject_refresh) {
+            upd::ReleaseInfo info;
+            info.done = true;
+            std::string lerr;
+            CHECK(upd::list_releases(gh_api(), info.releases, lerr));
+            const upd::Release* def = inst::default_release(info.releases);
+            CHECK(def && def->version == "0.8.14");
+            info.rel = *def;
+            info.ok = true;
+            box.merge(info);
+            inst::rebuild_version_picker(picker, box.get(), inst::local_pack_versions(dir), "", true);
+            CHECK(picker.effective_version == "0.8.14");
+        }
+
+        inst::DowngradeConfirmation conf{g, {j1_opt.pack, j1_opt.version, j1_opt.downgrade, {}, {}, false, {}}, target};
+        inst::DowngradeOptions retry_d;
+        std::string reason;
+        CHECK(inst::prepare_downgrade_retry(conf, g, upd::installed_version(g), retry_d, reason) ==
+              inst::DowngradeRetryAction::Proceed);
+        inst::Options retry_opt = apply_retry_opts(j1_opt, retry_d);
+        CHECK(inst::do_install(g, retry_opt, box, msg) == inst::Result::Ok);
+        CHECK(all_of_version(g, "0.8.13"));
+    }
+
+    // 2. Online release 0.8.13 confirmed while server/box refresh to 0.8.14 -> pinned release applies 0.8.13
+    {
+        std::wstring g = fake_game(L"bug2183_remote");
+        std::wstring dir = fresh_dir(L"bug2183_remote_dl");
+        put_bytes(dir + L"\\init.pack", upd::write_pack(make_pack("0.8.15")));
+        upd::ReleaseBox box;
+        std::string msg;
+        {
+            inst::Options init;
+            init.pack = dir + L"\\init.pack";
+            CHECK(inst::do_install(g, init, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.15"));
+        }
+        gh_set_list({{"0.8.13", false, false}}, 200);
+        inst::Options j1_opt;
+        j1_opt.pack_dir = fresh_dir(L"bug2183_empty");
+        j1_opt.api = gh_api();
+        std::string older, have;
+        inst::ResolvedTarget target;
+        CHECK(inst::do_install(g, j1_opt, box, msg, {}, &older, &have, &target) == inst::Result::Older);
+        CHECK(older == "0.8.13" && target.has_release && target.release.version == "0.8.13");
+        // Refresh box to 0.8.14 while keeping 0.8.13 asset downloadable
+        gh_set_list({{"0.8.14", false, false}, {"0.8.13", false, false}}, 200);
+        upd::ReleaseInfo info;
+        info.done = info.ok = true;
+        std::string lerr;
+        CHECK(upd::list_releases(gh_api(), info.releases, lerr));
+        info.rel = *inst::default_release(info.releases);
+        box.merge(info);
+        inst::DowngradeConfirmation conf{g, {j1_opt.pack, j1_opt.version, false, {}, {}, false, {}}, target};
+        inst::DowngradeOptions retry_d;
+        std::string reason;
+        CHECK(inst::prepare_downgrade_retry(conf, g, upd::installed_version(g), retry_d, reason) ==
+              inst::DowngradeRetryAction::Proceed);
+        inst::Options retry_opt = apply_retry_opts(j1_opt, retry_d);
+        CHECK(inst::do_install(g, retry_opt, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.13"));
+    }
+
+    // 3. Revalidation catches pack substitution, installed-version drift, and root change
+    {
+        std::wstring g = fake_game(L"bug2183_drift");
+        std::wstring g_other = fake_game(L"bug2183_other");
+        std::wstring dir = fresh_dir(L"bug2183_drift_dl");
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        put_bytes(dir + L"\\init.pack", upd::write_pack(make_pack("0.8.15")));
+        upd::ReleaseBox box;
+        std::string msg;
+        {
+            inst::Options init;
+            init.pack = dir + L"\\init.pack";
+            CHECK(inst::do_install(g, init, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.15"));
+        }
+        inst::Options j1_opt;
+        j1_opt.pack_dir = dir;
+        j1_opt.api = "http://127.0.0.1:9/";
+        std::string older, have;
+        inst::ResolvedTarget target;
+        CHECK(inst::do_install(g, j1_opt, box, msg, {}, &older, &have, &target) == inst::Result::Older);
+        inst::DowngradeConfirmation conf{g, {j1_opt.pack, j1_opt.version, false, {}, {}, false, {}}, target};
+        inst::DowngradeOptions retry_d;
+        std::string reason;
+        // Root changed -> Cancel
+        CHECK(inst::prepare_downgrade_retry(conf, g_other, upd::installed_version(g), retry_d, reason) ==
+              inst::DowngradeRetryAction::Cancel);
+        // Proceed prepares pinned retry_opt, then simulate on-disk drift before worker applies:
+        CHECK(inst::prepare_downgrade_retry(conf, g, upd::installed_version(g), retry_d, reason) ==
+              inst::DowngradeRetryAction::Proceed);
+        inst::Options retry_opt = apply_retry_opts(j1_opt, retry_d);
+        // (a) Pack file swapped to 0.8.14 on disk -> refused, 0.8.15 stays intact
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.14")));
+        CHECK(inst::do_install(g, retry_opt, box, msg) == inst::Result::Failed && all_of_version(g, "0.8.15"));
+        // Restore valid 0.8.13 pack, then upgrade installed version on disk to 0.8.16 -> returns Older (reconfirm)
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        put(g + L"\\SporebinEP1\\mods\\sporecoop.version", "0.8.16\n");
+        std::string older2, have2;
+        CHECK(inst::do_install(g, retry_opt, box, msg, {}, &older2, &have2) == inst::Result::Older &&
+              older2 == "0.8.13" && have2 == "0.8.16");
+        CHECK(upd::installed_version(g) == "0.8.16");
+        // Remove installed version on disk -> returns Failed safely (does not apply under stale consent)
+        DeleteFileW((g + L"\\SporebinEP1\\mods\\sporecoop.version").c_str());
+        CHECK(inst::do_install(g, retry_opt, box, msg) == inst::Result::Failed && upd::installed_version(g).empty());
+    }
+}
+
 // ---------------- BUG-0851: the uninstaller ----------------
 
 // a fake game with SporeCoop 0.9.0 installed by do_install, the release's symbol file names and a
@@ -2945,6 +3102,7 @@ int main(int argc, char** argv)
     test_atom_unverified_default();
     test_offline_version_pack_selection();
     test_setup_explicit_version_gui();
+    test_downgrade_confirmation_binding();
     test_loader_cyrillic_spaces_and_security();
     test_native_win_stack_and_unicode_paths();
     rmtree(g_tmp);

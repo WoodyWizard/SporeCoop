@@ -226,6 +226,59 @@ int main(int argc, char** argv)
         printf("BUG-2180 picker state: %s\n", b2180 ? "ok" : "FAILED");
         ok &= b2180;
     }
+    // BUG-2183: downgrade confirmation stays bound to original job's root, exact target and installed version
+    {
+        bool b2183 = true;
+        // 1. Local 0.8.13 confirmed over 0.8.15 while WM_INFO refreshes picker to 0.8.14
+        inst::VersionPickerState picker;
+        upd::ReleaseInfo before_info;
+        inst::rebuild_version_picker(picker, before_info, {"0.8.13"}, "", true);
+        b2183 &= picker.effective_version == "0.8.13";
+        inst::DowngradeConfirmation conf;
+        conf.root = L"C:\\Games\\Spore";
+        conf.orig_opt.version = picker.effective_version;
+        conf.target.version = "0.8.13";
+        conf.target.installed = "0.8.15";
+        conf.target.pack_path = L"C:\\Setup\\SporeCoop-0.8.13.pack";
+        // Async WM_INFO refreshes picker to 0.8.14
+        upd::ReleaseInfo refresh;
+        refresh.done = refresh.ok = true;
+        refresh.rel.version = "0.8.14";
+        refresh.releases.push_back(refresh.rel);
+        inst::rebuild_version_picker(picker, refresh, {"0.8.13"}, "", true);
+        b2183 &= picker.effective_version == "0.8.14";
+        inst::DowngradeOptions retry;
+        std::string reason;
+        b2183 &= inst::prepare_downgrade_retry(conf, L"c:/Games/Spore\\", "0.8.15", retry, reason) ==
+                 inst::DowngradeRetryAction::Proceed;
+        b2183 &= retry.downgrade && retry.version == "0.8.13" && retry.pack == L"C:\\Setup\\SporeCoop-0.8.13.pack" &&
+                 retry.expected_version == "0.8.13" && retry.expected_installed == "0.8.15" &&
+                 !retry.has_pinned_release;
+        // 2. Remote release 0.8.13 stays pinned even after list refreshes to 0.8.14
+        inst::DowngradeConfirmation remote_conf;
+        remote_conf.root = L"C:\\Games\\Spore";
+        remote_conf.target.version = "0.8.13";
+        remote_conf.target.installed = "0.8.15";
+        remote_conf.target.has_release = true;
+        remote_conf.target.release.version = "0.8.13";
+        remote_conf.target.release.tag = "v0.8.13";
+        b2183 &= inst::prepare_downgrade_retry(remote_conf, L"C:\\Games\\Spore", "0.8.15", retry, reason) ==
+                 inst::DowngradeRetryAction::Proceed;
+        b2183 &= retry.has_pinned_release && retry.pinned_release.version == "0.8.13" && retry.pack.empty();
+        // 3. Root changed during confirmation -> Cancel
+        b2183 &= inst::prepare_downgrade_retry(conf, L"D:\\Other\\Spore", "0.8.15", retry, reason) ==
+                 inst::DowngradeRetryAction::Cancel && !reason.empty();
+        // 4. Installed version changed to 0.8.16 (still newer than 0.8.13) -> Reconfirm
+        b2183 &= inst::prepare_downgrade_retry(conf, L"C:\\Games\\Spore", "0.8.16", retry, reason) ==
+                 inst::DowngradeRetryAction::Reconfirm;
+        // 5. Installed version changed to 0.8.12 or uninstalled -> Cancel
+        b2183 &= inst::prepare_downgrade_retry(conf, L"C:\\Games\\Spore", "0.8.12", retry, reason) ==
+                 inst::DowngradeRetryAction::Cancel;
+        b2183 &= inst::prepare_downgrade_retry(conf, L"C:\\Games\\Spore", "", retry, reason) ==
+                 inst::DowngradeRetryAction::Cancel;
+        printf("BUG-2183 downgrade binding: %s\n", b2183 ? "ok" : "FAILED");
+        ok &= b2183;
+    }
     printf("%s (read %zu chars)\n", ok ? "ALL OK" : "FAILED", seen);
     return ok ? 0 : 1;
 }

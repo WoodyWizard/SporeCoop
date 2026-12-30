@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../updater/winupdate.h"
+#include "setup_logic.h"
 
 namespace inst {
 
@@ -16,6 +17,11 @@ struct Options {
     std::string api = upd::kLatestUrl;
     std::string version;        // /version: specific version to install (BUG-1545; empty = newest)
     bool downgrade = false;     // /downgrade or the player said yes: a version older than the installed one is fine
+    // BUG-2183: immutable downgrade confirmation constraints (populated only on confirmed retry)
+    std::string expected_version;
+    std::string expected_installed;
+    bool has_pinned_release = false;
+    upd::Release pinned_release;
 };
 
 // BUG-1125 / BUG-1766: the GOG 2016 build is no longer supported (enforced in both GUI and /S)
@@ -65,7 +71,7 @@ enum class Result { Ok, Failed, Older };
 // none yet, do_install asks GitHub itself into its own copy and stores it there (BUG-0077).
 Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox& rel, std::string& msg,
                   const upd::Progress& progress = {}, std::string* older_version = nullptr,
-                  std::string* installed = nullptr);
+                  std::string* installed = nullptr, ResolvedTarget* resolved = nullptr);
 // BUG-0851: refuses a folder that is not a game and a folder whose update lock another update holds or
 // that still has an in-game update waiting (nothing changed); puts the game's steam_api.dll back from
 // steam_api_orig.dll when the current one is the loader or missing (refuses when the backup is

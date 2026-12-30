@@ -244,4 +244,97 @@ inline bool build_gui_install_options(const std::string& explicit_pack_ver, cons
     return true;
 }
 
+// BUG-2183: immutable target resolved by do_install when returning Result::Older, so downgrade
+// confirmation and retry remain bound to the exact version, pack/release, and installed version.
+struct ResolvedTarget {
+    std::string version;
+    std::string installed;
+    std::wstring pack_path;
+    bool has_release = false;
+    upd::Release release;
+};
+
+struct DowngradeOptions {
+    std::wstring pack;
+    std::string version;
+    bool downgrade = false;
+    std::string expected_version;
+    std::string expected_installed;
+    bool has_pinned_release = false;
+    upd::Release pinned_release;
+};
+
+struct DowngradeConfirmation {
+    std::wstring root;
+    DowngradeOptions orig_opt;
+    ResolvedTarget target;
+};
+
+enum class DowngradeRetryAction {
+    Proceed,   // root and installed version still match: retry with exact pinned target
+    Reconfirm, // installed version changed and target is still older: ask again with fresh installed version
+    Cancel,    // root changed, target invalid, or installed version no longer older: abort safely
+};
+
+inline bool same_root_path(std::wstring a, std::wstring b)
+{
+    auto norm = [](std::wstring s) {
+        for (wchar_t& c : s) {
+            if (c == L'/')
+                c = L'\\';
+            else if (c >= L'A' && c <= L'Z')
+                c = (wchar_t)(c + (L'a' - L'A'));
+        }
+        while (s.size() > 3 && s.back() == L'\\')
+            s.pop_back();
+        return s;
+    };
+    return norm(std::move(a)) == norm(std::move(b));
+}
+
+inline DowngradeRetryAction prepare_downgrade_retry(const DowngradeConfirmation& conf,
+                                                    const std::wstring& current_root,
+                                                    const std::string& current_installed,
+                                                    DowngradeOptions& retry_opt, std::string& reason)
+{
+    reason.clear();
+    retry_opt = conf.orig_opt;
+    if (conf.root.empty() || conf.target.version.empty()) {
+        reason = "The downgrade target is no longer valid: nothing changed.";
+        return DowngradeRetryAction::Cancel;
+    }
+    if (!same_root_path(current_root, conf.root)) {
+        reason = "The game folder changed during confirmation: nothing changed. Press Install again to confirm.";
+        return DowngradeRetryAction::Cancel;
+    }
+    bool inst_matches = (current_installed.empty() && conf.target.installed.empty()) ||
+                        (!current_installed.empty() && !conf.target.installed.empty() &&
+                         upd::version_matches(current_installed, conf.target.installed));
+    if (!inst_matches) {
+        if (!current_installed.empty() && upd::compare_versions(conf.target.version, current_installed) < 0) {
+            reason = "The installed SporeCoop version changed to " + current_installed + ".";
+            return DowngradeRetryAction::Reconfirm;
+        }
+        reason = "The installed SporeCoop version changed during confirmation: nothing changed. Press Install again.";
+        return DowngradeRetryAction::Cancel;
+    }
+    retry_opt.downgrade = true;
+    retry_opt.version = conf.target.version;
+    retry_opt.expected_version = conf.target.version;
+    retry_opt.expected_installed = conf.target.installed;
+    if (!conf.target.pack_path.empty()) {
+        retry_opt.pack = conf.target.pack_path;
+        retry_opt.has_pinned_release = false;
+        retry_opt.pinned_release = upd::Release{};
+    } else if (conf.target.has_release) {
+        retry_opt.pack.clear();
+        retry_opt.has_pinned_release = true;
+        retry_opt.pinned_release = conf.target.release;
+    } else {
+        retry_opt.has_pinned_release = false;
+        retry_opt.pinned_release = upd::Release{};
+    }
+    return DowngradeRetryAction::Proceed;
+}
+
 } // namespace inst

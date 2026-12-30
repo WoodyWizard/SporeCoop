@@ -448,6 +448,7 @@ struct Job {
     bool ok = false;
     inst::Result res = inst::Result::Failed;
     std::string older, installed; // res == Older
+    inst::ResolvedTarget target;  // BUG-2183: immutable target resolved during first attempt
 };
 
 int g_done_delay_ms; // SPORECOOP_SETUP_TEST_DONE_DELAY (tests, BUG-0853)
@@ -467,7 +468,7 @@ DWORD WINAPI job_thread(void* p)
                     PostMessageW(wnd, WM_PROGRESS, (WPARAM)pct, 0);
                 }
             },
-            &j->older, &j->installed);
+            &j->older, &j->installed, &j->target);
         j->ok = j->res == inst::Result::Ok;
     }
     if (g_done_delay_ms > 0) // tests (BUG-0853): the files are in place, the window hears of it later
@@ -477,6 +478,28 @@ DWORD WINAPI job_thread(void* p)
 }
 
 bool g_test_mode; // SPORECOOP_SETUP_TEST_DELAY set: no "Spore is running" question (tests)
+
+void launch_job(bool uninstall, std::wstring root, inst::Options job_opt)
+{
+    if (g_busy)
+        return;
+    g_busy = true;
+    SetWindowTextW(g_status, uninstall ? L"Removing SporeCoop..." : L"Installing SporeCoop...");
+    refresh();
+    auto* j = new Job{uninstall, std::move(root), std::move(job_opt), g_rel, g_wnd, {}, false};
+    if (g_job) {
+        CloseHandle(g_job);
+        g_job = nullptr;
+    }
+    g_job = CreateThread(nullptr, 0, job_thread, j, 0, nullptr);
+    if (!g_job) {
+        // BUG-1767: recover cleanly if CreateThread fails instead of freezing the window and leaking j
+        delete j;
+        g_busy = false;
+        SetWindowTextW(g_status, L"Cannot start the installer thread.");
+        refresh();
+    }
+}
 
 void start_job(bool uninstall, bool downgrade = false, bool skip_running_check = false)
 {
@@ -496,22 +519,7 @@ void start_job(bool uninstall, bool downgrade = false, bool skip_running_check =
         MessageBoxW(g_wnd, L"Spore is running. Close it first for a clean install.\n\nContinue anyway?",
                     L"SporeCoop Setup", MB_YESNO | MB_ICONWARNING) != IDYES)
         return;
-    g_busy = true;
-    SetWindowTextW(g_status, uninstall ? L"Removing SporeCoop..." : L"Installing SporeCoop...");
-    refresh();
-    auto* j = new Job{uninstall, chosen_root(), std::move(job_opt), g_rel, g_wnd, {}, false};
-    if (g_job) {
-        CloseHandle(g_job);
-        g_job = nullptr;
-    }
-    g_job = CreateThread(nullptr, 0, job_thread, j, 0, nullptr);
-    if (!g_job) {
-        // BUG-1767: recover cleanly if CreateThread fails instead of freezing the window and leaking j
-        delete j;
-        g_busy = false;
-        SetWindowTextW(g_status, L"Cannot start the installer thread.");
-        refresh();
-    }
+    launch_job(uninstall, chosen_root(), std::move(job_opt));
 }
 
 // Win32 CommandLineToArgvW-compatible argument quoting (BUG-1767: doubles trailing backslashes before ")
@@ -694,14 +702,58 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         bool denied = !j->ok && j->msg.find("administrator") != std::string::npos;
         refresh();
         if (j->res == inst::Result::Older && !g_opt.silent) {
-            // BUG-0094: the setup only has an older version than the installed one
-            std::wstring q = upd::widen("SporeCoop " + j->installed + " is installed. This setup has the older version " +
-                                        j->older + ".\n\nEvery player needs the same version. Install " + j->older +
-                                        " anyway?");
-            bool yes = MessageBoxW(w, q.c_str(), L"SporeCoop Setup", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+            // BUG-0094 / BUG-2183: bind downgrade confirmation to the original job's immutable root,
+            // exact resolved target (pack or release), and installed version; revalidate before retry.
+            inst::DowngradeConfirmation conf;
+            conf.root = j->root;
+            conf.orig_opt = {j->opt.pack, j->opt.version, j->opt.downgrade, j->opt.expected_version,
+                             j->opt.expected_installed, j->opt.has_pinned_release, j->opt.pinned_release};
+            conf.target = j->target;
+            if (conf.target.version.empty())
+                conf.target.version = j->older;
+            if (conf.target.installed.empty())
+                conf.target.installed = j->installed;
+            inst::Options base_opt = j->opt;
             delete j;
-            if (yes)
-                start_job(false, true, true);
+
+            for (int tries = 0; tries < 3; tries++) {
+                std::wstring q = upd::widen("SporeCoop " + conf.target.installed +
+                                            " is installed. This setup has the older version " + conf.target.version +
+                                            ".\n\nEvery player needs the same version. Install " + conf.target.version +
+                                            " anyway?");
+                bool yes =
+                    MessageBoxW(w, q.c_str(), L"SporeCoop Setup", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+                if (!yes)
+                    return 0;
+                std::wstring cur_root = chosen_root();
+                std::string cur_installed = is_game(conf.root) ? upd::installed_version(conf.root) : "";
+                inst::DowngradeOptions retry_dopt;
+                std::string reason;
+                inst::DowngradeRetryAction act =
+                    inst::prepare_downgrade_retry(conf, cur_root, cur_installed, retry_dopt, reason);
+                if (act == inst::DowngradeRetryAction::Proceed) {
+                    inst::Options retry_opt = base_opt;
+                    retry_opt.pack = retry_dopt.pack;
+                    retry_opt.version = retry_dopt.version;
+                    retry_opt.downgrade = retry_dopt.downgrade;
+                    retry_opt.expected_version = retry_dopt.expected_version;
+                    retry_opt.expected_installed = retry_dopt.expected_installed;
+                    retry_opt.has_pinned_release = retry_dopt.has_pinned_release;
+                    retry_opt.pinned_release = retry_dopt.pinned_release;
+                    launch_job(false, conf.root, std::move(retry_opt));
+                    return 0;
+                }
+                if (act == inst::DowngradeRetryAction::Reconfirm && tries + 1 < 3) {
+                    conf.target.installed = cur_installed;
+                    continue;
+                }
+                SetWindowTextW(g_status,
+                               upd::widen(reason.empty() ? std::string("Downgrade cancelled: target state changed.")
+                                                         : reason)
+                                   .c_str());
+                refresh();
+                return 0;
+            }
             return 0;
         }
         if (!j->ok && !g_test_mode && !g_opt.silent && j->msg.find(inst::kManualInstall) != std::string::npos)
