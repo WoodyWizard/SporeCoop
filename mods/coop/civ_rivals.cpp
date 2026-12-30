@@ -1,4 +1,5 @@
 // Civilization Rivals mode runtime implementation (WP-R5 of 0.8.0, BUG-1549, docs/11-rivals.md 11.3.4, 11.4-11.9).
+#ifndef CIV_RIVALS_STORE_ONLY
 #include "civ_rivals.h"
 #include "pause_guard_rt.h"
 
@@ -323,6 +324,7 @@ static std::array<PlayerNation, kMaxPlayers> g_nations{};
 static std::string g_slot_key[kMaxPlayers]; // host: stable player key currently assigned to each slot
 static NationMemory g_saved_nations;        // host: player_key -> original nation across disconnects/reloads (BUG-1581)
 static uint32_t g_saved_store_serial = 0;
+static void reset_saved_nations_store_authority(bool clear_world);
 static NpcRelationTable g_npc_rels;
 static std::map<uint32_t, float> g_guest_npc_rels; // guest's received per-player NPC relations
 static bool g_swap_applied = false;
@@ -2087,7 +2089,7 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
     }
     for (int i = 0; i < kMaxPlayers; i++)
         g_last_city_counts[i] = 0;
-    g_saved_store_serial = 0;
+    reset_saved_nations_store_authority(!keep_draft);
     g_npc_rels.clear();
     g_guest_npc_rels.clear();
     g_spec_hint_shown = false;
@@ -2290,20 +2292,51 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
 
 LIFECYCLE_HOOK("civ_rivals.lifecycle", lifecycle::kSessionEnd | lifecycle::kWorldChange | lifecycle::kPlayerLeave, -20,
                on_lifecycle_event, true);
+#endif // CIV_RIVALS_STORE_ONLY
 
-// BUG-1581: store persistence for player_key -> rival nation pol_id across host saves/reloads.
+// BUG-1581 / BUG-2232: store persistence for player_key -> rival nation pol_id across host saves/reloads.
+// Only a host bound to this exact verified store (after decoding any existing v1 record cleanly) has
+// authority to replace persisted rival nation claims.
+static std::string g_saved_store_world;
+static bool g_saved_nations_authorized = false;
+
+static void reset_saved_nations_store_authority(bool clear_world)
+{
+    g_saved_store_serial = 0;
+    g_saved_nations_authorized = false;
+    if (clear_world)
+        g_saved_store_world.clear();
+}
+
 static void load_saved_nations_from_store()
 {
     if (!g_fix_civ_rejoin_nation || !is_host())
         return;
     pstore::Store* w = store::world();
-    if (!w || store::serial() == g_saved_store_serial)
+    const uint32_t ser = store::serial();
+    if (!w || !ser)
         return;
-    g_saved_store_serial = store::serial();
-    if (const pstore::Record* r = w->get_world("civ.rivals_nations"); r && r->ver == 1 && !r->data.empty()) {
-        net::Reader rd(r->data.data(), r->data.size());
-        NationMemory loaded;
-        if (read_saved_nations(rd, loaded)) {
+    const std::string cur_world = store::world_name();
+    if (cur_world.empty())
+        return;
+    if (ser == g_saved_store_serial && cur_world == g_saved_store_world)
+        return;
+
+    if (!g_saved_store_world.empty() && g_saved_store_world != cur_world)
+        g_saved_nations.clear();
+
+    g_saved_store_serial = ser;
+    g_saved_store_world = cur_world;
+    g_saved_nations_authorized = false;
+
+    if (const pstore::Record* r = w->get_world("civ.rivals_nations")) {
+        if (r->ver != 1)
+            return; // Unknown record version: keep untouched on disk.
+        if (!r->data.empty()) {
+            net::Reader rd(r->data.data(), r->data.size());
+            NationMemory loaded;
+            if (!read_saved_nations(rd, loaded))
+                return; // Undecodable payload: refuse to overwrite persisted claims.
             for (const auto& [k, sv] : loaded.by_key)
                 if (!g_saved_nations.has(k))
                     g_saved_nations.by_key[k] = sv;
@@ -2312,15 +2345,17 @@ static void load_saved_nations_from_store()
                        (unsigned)loaded.by_key.size());
         }
     }
+    g_saved_nations_authorized = true;
 }
 
 static void save_nations_to_store(pstore::Store& s, int64_t now)
 {
-    if (!g_fix_civ_rejoin_nation || &s != store::world())
+    // BUG-2232: never replace persisted claims from a cold, solo, client, or slot-mismatched cache.
+    // BUG-2005: once authorized for this verified store, Save & Quit may flush even after mode_id() leaves kCiv.
+    if (!g_fix_civ_rejoin_nation || !is_host() || !g_saved_nations_authorized)
         return;
-    // BUG-2005: Save & Quit can flush the world store after mode_id() has already left kCiv.
-    if (game::mode_id() != modes::kCiv &&
-        (g_saved_nations.by_key.empty() || !g_saved_store_serial || g_saved_store_serial != store::serial()))
+    if (&s != store::world() || !g_saved_store_serial || g_saved_store_serial != store::serial() ||
+        g_saved_store_world.empty() || g_saved_store_world != s.world)
         return;
     if (g_saved_nations.by_key.empty() && !s.get_world("civ.rivals_nations"))
         return;
@@ -2335,9 +2370,11 @@ static void save_nations_to_store(pstore::Store& s, int64_t now)
     store::mark_owners(s, "civ.rivals_nation", keys, now);
 }
 
+#ifndef CIV_RIVALS_STORE_ONLY
 static bool g_rivals_store_reg = store::add(
     {"civ.rivals_nations", save_nations_to_store,
      [](const std::string& from, const std::string& to) {
+         load_saved_nations_from_store();
          g_saved_nations.adopt(from, to);
          if (g_drafts.host.owner == from)
              g_drafts.host.owner = to;
@@ -7243,3 +7280,4 @@ std::string debug(const std::vector<std::string>& a)
 }
 
 } // namespace civ_rivals
+#endif // CIV_RIVALS_STORE_ONLY

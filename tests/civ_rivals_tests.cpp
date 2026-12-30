@@ -9,6 +9,7 @@
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
 #include "notify_text.h"
+#include "player_store.h"
 #include "swap_ledger.h"
 #include "lifecycle.h"
 
@@ -2520,6 +2521,291 @@ static void test_pass4_ver_game_01_swap_ledger_borrow_unwind()
     }
 }
 
+// Exercise the actual civ_rivals.cpp store callbacks (load_saved_nations_from_store, save_nations_to_store)
+// with production StoreHost, NationMemory codec, and owner marker updates.
+namespace civ_rivals_store_harness {
+namespace net {
+using ::net::Reader;
+using ::net::Writer;
+enum class Role { None, Host, Client };
+} // namespace net
+struct FakePlayer {
+    uint8_t id = 0;
+    std::string name;
+};
+struct FakeSession {
+    net::Role current = net::Role::Host;
+    std::vector<FakePlayer> roster{{0, "Host"}, {1, "Guest"}};
+    net::Role role() const { return current; }
+    const std::vector<FakePlayer>& players() const { return roster; }
+};
+static FakeSession g_sess;
+struct {
+    FakeSession* sess = &g_sess;
+} C;
+struct FakeHost {
+    void log(int, int, const char*, ...) {}
+};
+static FakeHost g_log, *H = &g_log;
+static constexpr int M = 1, SK_INFO = 0;
+namespace modes {
+static constexpr uint32_t kCiv = 4;
+static constexpr uint32_t kMenu = 1;
+} // namespace modes
+namespace game {
+static uint32_t g_mode = modes::kCiv;
+[[maybe_unused]] static uint32_t mode_id() { return g_mode; }
+} // namespace game
+static const std::string kGuestKey = "s:fffffffffffffffe";
+static bool is_host() { return C.sess && C.sess->role() == net::Role::Host; }
+namespace store {
+static pstore::StoreHost active;
+static pstore::Store* world() { return active.open ? &active.cur : nullptr; }
+static uint32_t serial() { return active.serial; }
+static std::string world_name() { return active.open ? active.cur.world : ""; }
+static std::string key_of(uint8_t id) { return id ? kGuestKey : "host"; }
+static void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::string>& keys, int64_t now)
+{
+    std::map<std::string, std::string> owners;
+    for (const auto& k : keys)
+        if (pstore::key_ok(k) && k != "host")
+            owners[k] = "";
+    if (C.sess && is_host())
+        for (const auto& p : C.sess->players())
+            if (auto it = owners.find(key_of(p.id)); it != owners.end())
+                it->second = p.name;
+    s.mark_owners(marker, owners, now);
+}
+} // namespace store
+static bool g_fix_civ_rejoin_nation = true;
+static NationMemory g_saved_nations;
+static uint32_t g_saved_store_serial = 0;
+#define CIV_RIVALS_STORE_ONLY
+#include "civ_rivals.cpp"
+#undef CIV_RIVALS_STORE_ONLY
+} // namespace civ_rivals_store_harness
+
+// BUG-2232: saving a Civ campaign outside a host session (or with a cold/unauthorized cache) must not erase
+// persisted rival nation claims or owner markers; authorized empty snapshots and host Save & Quit still persist.
+static void test_saved_nations_store_authority_bug2232()
+{
+    using namespace civ_rivals_store_harness;
+    namespace st = civ_rivals_store_harness::store;
+    namespace gm = civ_rivals_store_harness::game;
+
+    int fail = 0;
+    auto ck = [&](bool cond, const char* desc) {
+        if (!cond) {
+            printf("  FAIL BUG-2232: %s\n", desc);
+            ++fail;
+        }
+    };
+
+    const std::string slot_a = "game1/planet.spo";
+    const std::string slot_b = "game2/planet.spo";
+    std::map<std::string, std::string> disk;
+    auto noop = [](auto&&...) {};
+    auto read_fn = [&](const std::string& w, std::string& out) {
+        auto it = disk.find(w);
+        if (it == disk.end())
+            return pstore::Got::Missing;
+        out = it->second;
+        return pstore::Got::Text;
+    };
+    auto save_as = [&](const std::string& slot, civ_rivals_store_harness::net::Role role, bool run_opened = true,
+                       bool reset_host = true) {
+        auto& h = st::active;
+        if (reset_host) {
+            h = {};
+            reset_saved_nations_store_authority(true);
+        }
+        g_sess.current = role;
+        bool ok = h.after_save(
+            slot, "planet.spo", role == civ_rivals_store_harness::net::Role::Client, false, 3.0, true, read_fn, noop,
+            noop, noop, noop,
+            [&]() {
+                if (run_opened)
+                    load_saved_nations_from_store();
+            },
+            [&]() { save_nations_to_store(h.cur, 3); },
+            [&]() {
+                std::string text;
+                auto prep = h.prepare_write(false, disk.count(h.cur.world) != 0, 3, text);
+                if (prep != pstore::StoreHost::WritePrep::Ready)
+                    return prep == pstore::StoreHost::WritePrep::SkipEmpty;
+                return h.write_sync(text, [&](const std::string& dst, const std::string& data) {
+                    disk[dst] = data;
+                    return true;
+                });
+            });
+        ck(ok == (role != civ_rivals_store_harness::net::Role::Client), "after_save return matches client/non-client");
+    };
+    auto inspect = [&](const std::string& slot, size_t& claims_out, bool& has_guest_out, bool& has_marker_out,
+                       uint16_t* ver_out = nullptr) -> bool {
+        auto it = disk.find(slot);
+        if (it == disk.end())
+            return false;
+        pstore::Store parsed;
+        if (parsed.parse(it->second, slot) != pstore::Parsed::Ok)
+            return false;
+        const pstore::Record* r = parsed.get_world("civ.rivals_nations");
+        if (!r) {
+            claims_out = 0;
+            has_guest_out = false;
+            has_marker_out = parsed.get(kGuestKey, "civ.rivals_nation") != nullptr;
+            if (ver_out)
+                *ver_out = 0;
+            return true;
+        }
+        if (ver_out)
+            *ver_out = r->ver;
+        has_marker_out = parsed.get(kGuestKey, "civ.rivals_nation") != nullptr;
+        if (r->ver != 1)
+            return true;
+        ::net::Reader rd(r->data.data(), r->data.size());
+        NationMemory loaded;
+        if (!read_saved_nations(rd, loaded))
+            return false;
+        claims_out = loaded.by_key.size();
+        has_guest_out = loaded.has(kGuestKey);
+        return true;
+    };
+
+    // Baseline: Host saves co-op Civ with 1 guest claim + owner marker.
+    disk.clear();
+    gm::g_mode = modes::kCiv;
+    g_saved_nations.clear();
+    g_saved_nations.remember(kGuestKey, 64, {1, 2, 3}, 1, true, true);
+    save_as(slot_a, civ_rivals_store_harness::net::Role::Host);
+    const std::string baseline = disk[slot_a];
+    size_t claims = 99;
+    bool has_guest = false, has_marker = false;
+    ck(inspect(slot_a, claims, has_guest, has_marker) && claims == 1 && has_guest && has_marker,
+       "baseline host save persists claim and marker");
+
+    // 1. Solo (Role::None) fresh reload in kCiv and save: MUST preserve claim and marker!
+    disk[slot_a] = baseline;
+    gm::g_mode = modes::kCiv;
+    g_saved_nations.clear();
+    save_as(slot_a, civ_rivals_store_harness::net::Role::None);
+    ck(inspect(slot_a, claims, has_guest, has_marker) && claims == 1 && has_guest && has_marker,
+       "solo save in kCiv preserves persisted claim and owner marker");
+
+    // 2. Host (Role::Host) fresh reload in kCiv and save: retains claim and marker.
+    disk[slot_a] = baseline;
+    gm::g_mode = modes::kCiv;
+    g_saved_nations.clear();
+    save_as(slot_a, civ_rivals_store_harness::net::Role::Host);
+    ck(inspect(slot_a, claims, has_guest, has_marker) && claims == 1 && has_guest && has_marker,
+       "host reload preserves persisted claim and owner marker");
+
+    // 3. Client (Role::Client) save: skipped, claim and marker survive.
+    disk[slot_a] = baseline;
+    gm::g_mode = modes::kCiv;
+    g_saved_nations.clear();
+    save_as(slot_a, civ_rivals_store_harness::net::Role::Client);
+    ck(inspect(slot_a, claims, has_guest, has_marker) && claims == 1 && has_guest && has_marker,
+       "client save is skipped and preserves persisted claim and marker");
+
+    // 4. Cold unauthorized host cache (opened callback skipped) in kCiv: MUST NOT erase persisted claim!
+    disk[slot_a] = baseline;
+    gm::g_mode = modes::kCiv;
+    g_saved_nations.clear();
+    save_as(slot_a, civ_rivals_store_harness::net::Role::Host, /*run_opened=*/false);
+    ck(inspect(slot_a, claims, has_guest, has_marker) && claims == 1 && has_guest && has_marker,
+       "cold unauthorized host cache does not overwrite persisted claim");
+
+    // 5. Authorized host explicit deletion in kCiv: writes 0 claims and clears owner marker.
+    disk[slot_a] = baseline;
+    gm::g_mode = modes::kCiv;
+    g_saved_nations.clear();
+    save_as(slot_a, civ_rivals_store_harness::net::Role::Host);
+    g_saved_nations.clear(); // Intentional deletion while authorized on the open store.
+    save_as(slot_a, civ_rivals_store_harness::net::Role::Host, true, /*reset_host=*/false);
+    ck(inspect(slot_a, claims, has_guest, has_marker) && claims == 0 && !has_guest && !has_marker,
+       "authorized explicit deletion in kCiv clears claim and marker");
+
+    // 6. Host Save & Quit AFTER mode change (kCiv -> kMenu): both non-empty claim AND explicit deletion persist!
+    disk[slot_a] = baseline;
+    gm::g_mode = modes::kCiv;
+    g_saved_nations.clear();
+    save_as(slot_a, civ_rivals_store_harness::net::Role::Host);
+    // Add second claim, switch mode to kMenu, Save & Quit on the already-open store.
+    const std::string kGuest2 = "s:fffffffffffffffd";
+    g_saved_nations.remember(kGuest2, 65, {4, 5, 6}, 2, true, true);
+    gm::g_mode = modes::kMenu;
+    save_as(slot_a, civ_rivals_store_harness::net::Role::Host, true, /*reset_host=*/false);
+    ck(inspect(slot_a, claims, has_guest, has_marker) && claims == 2 && has_guest && has_marker,
+       "host Save & Quit after mode change persists updated claims");
+
+    // Explicit deletion followed by Save & Quit after mode change.
+    g_saved_nations.clear();
+    gm::g_mode = modes::kMenu;
+    save_as(slot_a, civ_rivals_store_harness::net::Role::Host, true, /*reset_host=*/false);
+    ck(inspect(slot_a, claims, has_guest, has_marker) && claims == 0 && !has_guest && !has_marker,
+       "host Save & Quit after mode change persists authorized empty deletion");
+
+    // 7. Future-version (ver=2) and undecodable v1 records on disk must not be overwritten by host reload.
+    {
+        pstore::Store fut;
+        fut.reset(slot_a);
+        fut.put_world("civ.rivals_nations", 2, {1, 2, 3, 4});
+        fut.mark_owners("civ.rivals_nation", {{kGuestKey, "Guest"}}, 1);
+        disk[slot_a] = fut.text();
+        gm::g_mode = modes::kCiv;
+        g_saved_nations.clear();
+        save_as(slot_a, civ_rivals_store_harness::net::Role::Host);
+        uint16_t ver = 0;
+        ck(inspect(slot_a, claims, has_guest, has_marker, &ver) && ver == 2 && has_marker,
+           "unknown record version is preserved untouched");
+    }
+    {
+        pstore::Store bad;
+        bad.reset(slot_a);
+        bad.put_world("civ.rivals_nations", 1, {0xFF, 0xFF});
+        bad.mark_owners("civ.rivals_nation", {{kGuestKey, "Guest"}}, 1);
+        disk[slot_a] = bad.text();
+        gm::g_mode = modes::kCiv;
+        g_saved_nations.clear();
+        save_as(slot_a, civ_rivals_store_harness::net::Role::Host);
+        pstore::Store parsed;
+        ck(parsed.parse(disk[slot_a], slot_a) == pstore::Parsed::Ok &&
+           parsed.get_world("civ.rivals_nations") &&
+           parsed.get_world("civ.rivals_nations")->data == std::vector<uint8_t>({0xFF, 0xFF}) &&
+           parsed.get(kGuestKey, "civ.rivals_nation") != nullptr,
+           "undecodable v1 record is preserved untouched");
+    }
+
+    // 7b. Ending a host session then saving solo in the same open Civ campaign preserves persisted claims.
+    {
+        disk[slot_a] = baseline;
+        gm::g_mode = modes::kCiv;
+        g_saved_nations.clear();
+        save_as(slot_a, civ_rivals_store_harness::net::Role::Host);
+        g_saved_nations.clear();
+        reset_saved_nations_store_authority(true);
+        save_as(slot_a, civ_rivals_store_harness::net::Role::None, true, /*reset_host=*/false);
+        ck(inspect(slot_a, claims, has_guest, has_marker) && claims == 1 && has_guest && has_marker,
+           "solo save after ending host session preserves persisted claim and marker");
+    }
+
+    // 8. Switching slots A -> B (same planet name) must not leak A's rival nation claims into B.
+    {
+        disk.clear();
+        disk[slot_a] = baseline;
+        gm::g_mode = modes::kCiv;
+        g_saved_nations.clear();
+        save_as(slot_a, civ_rivals_store_harness::net::Role::Host);
+        // Save opens B without reset_state firing first.
+        save_as(slot_b, civ_rivals_store_harness::net::Role::Host, true, /*reset_host=*/false);
+        // B had no nation claims; must remain absent (not inherit A's guest claim).
+        ck(disk.count(slot_b) == 0 || (inspect(slot_b, claims, has_guest, has_marker) && claims == 0 && !has_guest && !has_marker),
+           "slot switch A -> B does not copy A's rival nation claims into B");
+    }
+
+    assert(fail == 0);
+}
+
 int main()
 {
     for (int n = 0; n < (int)i18n::Lang::Count; ++n) {
@@ -2581,6 +2867,7 @@ int main()
     test_pass2_civ_and_rivals_fixes();
     test_pass3_civ_and_rivals_fixes();
     test_pass4_ver_game_01_swap_ledger_borrow_unwind();
+    test_saved_nations_store_authority_bug2232();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }
