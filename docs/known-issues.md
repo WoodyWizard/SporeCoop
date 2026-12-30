@@ -941,3 +941,10 @@ See [BUG-2220](tickets/BUG-2220-a-disconnect-clears-creature-cocoon-effects-befo
 Reserve an away gift for slot 2, then process leave and reuse of slot 2 before the lifecycle pump. The
 reservation and prompt survive even though the recipient departed.
 See [BUG-2222](tickets/BUG-2222-same-pass-civ-slot-reuse-cancels-the-leave-clean.md) for reproduction details.
+
+## Same-pass slot reuse can preserve a departed Creature cocoon while a new puppet is pending (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2223"></a>
+
+Start a silent puppet rebuild while the guest is in a cocoon. Let that guest leave and replace it in the same
+slot before pumping. Check the surviving active entry and the next wrap request.
+See [BUG-2223](tickets/BUG-2223-same-pass-slot-reuse-can-preserve-a-departed-cre.md) for reproduction details.

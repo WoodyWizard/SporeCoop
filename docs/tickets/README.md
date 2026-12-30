@@ -2196,3 +2196,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2218](BUG-2218-the-session-lifecycle-log-gate-loses-residual-ow.md) | open | test | Tools | 2026-12-29 |  | The session lifecycle log gate loses residual owners after the first line |
 | [BUG-2220](BUG-2220-a-disconnect-clears-creature-cocoon-effects-befo.md) | open | bug | Creature | 2026-12-29 |  | A disconnect clears Creature cocoon effects before deferred teardown can stop them |
 | [BUG-2222](BUG-2222-same-pass-civ-slot-reuse-cancels-the-leave-clean.md) | open | bug | Civ | 2026-12-29 |  | Same-pass Civ slot reuse cancels the leave cleanup that returns reserved gifts and clears prompts |
+| [BUG-2223](BUG-2223-same-pass-slot-reuse-can-preserve-a-departed-cre.md) | open | bug | Creature | 2026-12-29 |  | Same-pass slot reuse can preserve a departed Creature cocoon while a new puppet is pending |
