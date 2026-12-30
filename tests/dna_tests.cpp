@@ -13,6 +13,7 @@
 #define GAME_PURE_HELPERS_ONLY
 #include "game.h"
 #include "own_progress_logic.h"
+#include "player_store.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                  \
@@ -546,9 +547,232 @@ static void shared_wallet_and_legacy_cache()
     CHECK(!away_total_matches(cache_away_total(live, 1), 1, 1));
 }
 
+// Exercise the actual dna.cpp wallet store callbacks (book_load, book_save) with StoreHost.
+namespace dna_store_book_harness {
+namespace net {
+enum class Role { None, Host, Client };
+}
+struct FakePlayer {
+    uint8_t id = 0;
+    std::string name;
+};
+struct FakeSession {
+    net::Role r = net::Role::Host;
+    std::vector<FakePlayer> roster{{0, "Host"}, {1, "Guest"}, {2, "Guest2"}};
+    net::Role role() const { return r; }
+    const std::vector<FakePlayer>& players() const { return roster; }
+};
+static FakeSession g_sess;
+#define LOG(...) do {} while (0)
+namespace store {
+static pstore::StoreHost active;
+static pstore::Store* world() { return active.open ? &active.cur : nullptr; }
+static std::string world_name() { return active.open ? active.cur.world : ""; }
+static uint32_t serial() { return active.serial; }
+static std::string key_of(uint8_t id)
+{
+    if (id == 0)
+        return "host";
+    if (id == 1)
+        return "s:0000000000000001";
+    if (id == 2)
+        return "s:0000000000000002";
+    return "";
+}
+} // namespace store
+namespace coop_core {
+static dna_own::Book g_book;
+static uint32_t g_book_serial = 0;
+static uint32_t g_own_loaded = 0;
+static bool g_own_dna_store_fix = true;
+static uint32_t g_wallet_world = 27;
+static uint32_t wallet_world() { return g_wallet_world; }
+#define DNA_STORE_BOOK_ONLY
+#include "dna.cpp"
+#undef DNA_STORE_BOOK_ONLY
+} // namespace coop_core
+#undef LOG
+} // namespace dna_store_book_harness
+
+// BUG-2226: guest DNA wallets must never cross save slots with identical planet names when the next campaign lacks
+// a wallet for that player; unbound writes are rejected while same-slot and proven first-binding entries survive.
+static void wallet_book_slot_binding_bug2226()
+{
+    using namespace dna_store_book_harness;
+    using namespace dna_store_book_harness::coop_core;
+    namespace st = dna_store_book_harness::store;
+
+    const std::string slot_a = "game1/planet.spo";
+    const std::string slot_b = "game2/planet.spo"; // Same planet name, different slot folder.
+    const std::string k = st::key_of(1);
+    auto noop = [](auto&&...) {};
+    std::map<std::string, std::string> disk;
+    auto read_fn = [&](const std::string& w, std::string& out) {
+        auto it = disk.find(w);
+        if (it == disk.end())
+            return pstore::Got::Missing;
+        out = it->second;
+        return pstore::Got::Text;
+    };
+    auto reset_all = [&]() {
+        disk.clear();
+        st::active = {};
+        g_sess.r = dna_store_book_harness::net::Role::Host;
+        g_own_dna_store_fix = true;
+        g_wallet_world = 27;
+        book_reset_session();
+        g_own_loaded = 0;
+    };
+    auto tick_slot = [&](const std::string& slot) {
+        st::active.tick(slot, "planet.spo", false, false, 1.0, true, read_fn, noop, noop, noop, noop);
+        book_load();
+    };
+    auto save_slot = [&](const std::string& dest) -> pstore::Store {
+        auto& h = st::active;
+        bool ok = h.after_save(
+            dest, "planet.spo", false, false, 3.0, true, read_fn, noop, noop, noop, noop,
+            []() { book_load(); },
+            [&]() {
+                book_save(h.cur, 3);
+                h.cur.put_world("other", 1, {23});
+            },
+            [&]() {
+                std::string text;
+                if (h.prepare_write(false, true, 3, text) != pstore::StoreHost::WritePrep::Ready)
+                    return false;
+                return h.write_sync(text, [&](const std::string& w, const std::string& data) {
+                    disk[w] = data;
+                    return true;
+                });
+            });
+        CHECK(ok);
+        pstore::Store parsed;
+        CHECK(parsed.parse(disk[dest], dest) == pstore::Parsed::Ok);
+        return parsed;
+    };
+
+    // 1. Repro (exact binding.py scenario): A has 345 DNA and 55 Cell spent; close through an unresolved tick;
+    //    save B (same planet name, same place ID 27, B lacks guest k). B must NOT copy A's wallet; B initializes
+    //    k to 80 and 2, and A reloads unchanged with 345 and 55!
+    {
+        reset_all();
+        tick_slot(slot_a);
+        CHECK(near(g_book.budget(k, wallet_world(), 345.f), 345.f));
+        CHECK(g_book.spent(k, wallet_world(), 55) == 55);
+        save_slot(slot_a);
+
+        // Unresolved tick closes A, then save opens B.
+        tick_slot("");
+        pstore::Store saved_b = save_slot(slot_b);
+        CHECK(saved_b.get(k, dna_own::kStoreFeature) == nullptr);
+        CHECK(near(g_book.budget(k, wallet_world(), 80.f), 80.f));
+        CHECK(g_book.spent(k, wallet_world(), 2) == 2);
+
+        // Reopen A: A still has 345 and 55 unchanged.
+        tick_slot(slot_a);
+        CHECK(near(g_book.budget(k, wallet_world(), 80.f), 345.f));
+        CHECK(g_book.spent(k, wallet_world(), 2) == 55);
+    }
+
+    // 2. Adjacent control: clean start on B creates no copied record and initializes to 80 and 2.
+    {
+        reset_all();
+        pstore::Store saved_b = save_slot(slot_b);
+        CHECK(saved_b.get(k, dna_own::kStoreFeature) == nullptr);
+        CHECK(near(g_book.budget(k, wallet_world(), 80.f), 80.f));
+        CHECK(g_book.spent(k, wallet_world(), 2) == 2);
+    }
+
+    // 3. Direct slot switch A -> B (without unresolved tick) also clears both purses.
+    {
+        reset_all();
+        tick_slot(slot_a);
+        g_book.budget(k, wallet_world(), 345.f);
+        g_book.spent(k, wallet_world(), 55);
+        save_slot(slot_a);
+        pstore::Store saved_b = save_slot(slot_b);
+        CHECK(saved_b.get(k, dna_own::kStoreFeature) == nullptr);
+        CHECK(near(g_book.budget(k, wallet_world(), 80.f), 80.f));
+        CHECK(g_book.spent(k, wallet_world(), 2) == 2);
+    }
+
+    // 4. Unbound book_save refuses to flush before binding or into a mismatched store.
+    {
+        reset_all();
+        g_book.budget(k, wallet_world(), 345.f);
+        book_note_mutation(k);
+        pstore::Store foreign;
+        foreign.reset(slot_b);
+        book_save(foreign, 5);
+        CHECK(foreign.get(k, dna_own::kStoreFeature) == nullptr);
+    }
+
+    // 5. Proven first binding (both first save and first tick) preserves provisional 345/55;
+    //    quitting unsaved world 1 via world change discards 345/55 before binding slot B!
+    for (bool via_tick : {false, true}) {
+        reset_all();
+        g_book.budget(k, wallet_world(), 345.f);
+        g_book.spent(k, wallet_world(), 55);
+        book_note_mutation(k);
+        if (via_tick)
+            tick_slot(slot_a);
+        pstore::Store saved_a = save_slot(slot_a);
+        const pstore::Record* r = saved_a.get(k, dna_own::kStoreFeature);
+        dna_own::Wallet dec;
+        CHECK(r && dna_own::decode(r->data, dec) && near(dec.creature.value, 345.f) && dec.cell.value == 55.f);
+    }
+    {
+        reset_all();
+        g_book.budget(k, wallet_world(), 345.f);
+        g_book.spent(k, wallet_world(), 55);
+        book_note_mutation(k);
+        book_reset_world(); // Quit unsaved world 1 before slot B opens.
+        pstore::Store saved_b = save_slot(slot_b);
+        CHECK(saved_b.get(k, dna_own::kStoreFeature) == nullptr);
+        CHECK(near(g_book.budget(k, wallet_world(), 80.f), 80.f));
+        CHECK(g_book.spent(k, wallet_world(), 2) == 2);
+    }
+
+    // 6. Session end clears wallet book and binding; same-slot hold/reopen preserves live updates; adopt migrates key.
+    {
+        reset_all();
+        tick_slot(slot_a);
+        g_book.budget(k, wallet_world(), 345.f);
+        g_book.spent(k, wallet_world(), 55);
+        save_slot(slot_a);
+
+        // Same-slot hold + live spend -> reopen preserves 295 instead of reverting to 345.
+        st::active.set_hold(true);
+        g_book.add(k, wallet_world(), -50.f, 80.f);
+        book_note_mutation(k);
+        pstore::Store saved_a2 = save_slot(slot_a);
+        dna_own::Wallet dec;
+        CHECK(saved_a2.get(k, dna_own::kStoreFeature) &&
+              dna_own::decode(saved_a2.get(k, dna_own::kStoreFeature)->data, dec) && near(dec.creature.value, 295.f));
+
+        // Session end clears memory; reopening B cannot inherit anything from A.
+        book_reset_session();
+        CHECK(g_book.w.empty());
+        pstore::Store saved_b = save_slot(slot_b);
+        CHECK(saved_b.get(k, dna_own::kStoreFeature) == nullptr);
+
+        // Adopt migrates provisional key cleanly.
+        reset_all();
+        const std::string k2 = st::key_of(2);
+        g_book.budget(k, wallet_world(), 345.f);
+        book_note_mutation(k);
+        book_adopt(k, k2);
+        book_sync_before_mutation();
+        pstore::Store saved_ad = save_slot(slot_a);
+        CHECK(saved_ad.get(k, dna_own::kStoreFeature) == nullptr);
+        CHECK(saved_ad.get(k2, dna_own::kStoreFeature) != nullptr);
+    }
+}
+
 int main()
 {
     shared_wallet_and_legacy_cache();
+    wallet_book_slot_binding_bug2226();
     who();
     income_and_spends();
     cell();
