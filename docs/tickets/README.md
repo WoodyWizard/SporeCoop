@@ -2123,10 +2123,10 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2149](BUG-2149-undoing-the-first-act-deletion-puts-new-guest-ma.md) | fixed | bug | Adventure | 2026-12-29 | 0.8.15 | Undoing the first act deletion puts new guest markers in the restored act |
 | [BUG-2150](BUG-2150-console-adoption-can-write-the-previous-slot-bef.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Console adoption can write the previous slot before the next store tick |
 | [BUG-2151](BUG-2151-a-delayed-player-pose-can-attach-to-the-replacem.md) | fixed | desync | All | 2026-12-29 | 0.8.15 | A delayed player pose can attach to the replacement before its first fresh pose |
-| [BUG-2152](BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals credits the host for guest conquests after a session restart |
+| [BUG-2152](BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) | fixed | bug | Tribe | 2026-12-29 | 0.8.15 | Tribe Rivals credits the host for guest conquests after a session restart |
 | [BUG-2153](BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) | fixed | bug | All | 2026-12-29 | unreleased | A temporary settings read failure can replace a saved world preset with defaults |
 | [BUG-2154](BUG-2154-adventure-a-departed-captain-can-revive-the-lead.md) | fixed | bug | Adventure | 2026-12-29 | 0.8.15 | A departed Adventure captain can revive the leader through a lingering puppet |
-| [BUG-2155](BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) | open | desync | Tribe | 2026-12-29 |  | Tribe Rivals drops earned guest totem segments during a pending save |
+| [BUG-2155](BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) | fixed | desync | Tribe | 2026-12-29 | 0.8.15 | Tribe Rivals drops earned guest totem segments during a pending save |
 | [BUG-2156](BUG-2156-party-difficulty-tooltips-advertise-the-wrong-au.md) | fixed | bug | UI | 2026-12-29 | 0.8.15 | Party difficulty tooltips advertise the wrong auto scaling in Adventures |
 | [BUG-2157](BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) | fixed | bug | UI | 2026-12-29 | 0.8.15 | Guests can lose the next mode from the vote banner across different languages |
 | [BUG-2158](BUG-2158-adventure-leader-handoff-drops-confirmed-collect.md) | fixed | desync | Adventure | 2026-12-29 | 0.8.15 | Adventure leader handoff drops confirmed Collect credit while the new leader is paused |
@@ -2158,18 +2158,18 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2184](BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) | fixed | bug | Tools | 2026-12-29 | unreleased | An unavailable latest redirect lets setup promote a preview from the fallback feed |
 | [BUG-2185](BUG-2185-a-queued-solo-species-event-can-outlive-its-gues.md) | fixed | desync | Creature | 2026-12-29 | 0.8.15 | A queued solo species event can outlive its guest slot in Creature Rivals |
 | [BUG-2186](BUG-2186-rivals-carries-influence-and-pending-draft-rewar.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Rivals carries Influence and pending draft rewards into an unrelated campaign |
-| [BUG-2187](BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) | open | bug | All | 2026-12-29 |  | Rivals extends active NPC protection whenever another player joins |
+| [BUG-2187](BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Rivals extends active NPC protection whenever another player joins |
 | [BUG-2188](BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) | fixed | desync | Creature | 2026-12-29 | 0.8.15 | A replacement guest can inherit the departed reporter exception on a delayed DNA goal |
 | [BUG-2189](BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u.md) | fixed | desync | Creature | 2026-12-29 | 0.8.15 | Guest pack sync treats an unperformed posse or UI addition as complete |
 | [BUG-2190](BUG-2190-rivals-loads-an-old-alliance-breakup-into-a-diff.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Rivals loads an old alliance breakup into a different saved campaign |
 | [BUG-2191](BUG-2191-space-diplomacy-replays-an-older-host-snapshot-a.md) | fixed | bug | Space | 2026-12-29 | 0.8.15 | Space diplomacy replays an older host snapshot after newer war and peace updates in the same receive pass |
 | [BUG-2192](BUG-2192-turning-borderless-off-cannot-restore-the-window.md) | fixed | bug | Tools | 2026-12-29 | 0.8.15 | Turning borderless off cannot restore the window after a failed placement snapshot |
-| [BUG-2193](BUG-2193-a-fourth-finisher-can-win-a-rivals-race-when-sec.md) | open | bug | All | 2026-12-29 |  | A fourth finisher can win a Rivals race when second place leaves before first |
+| [BUG-2193](BUG-2193-a-fourth-finisher-can-win-a-rivals-race-when-sec.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | A fourth finisher can win a Rivals race when second place leaves before first |
 | [BUG-2194](BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Repeated co-op warnings can stay invisible indefinitely after their first card is evicted |
 | [BUG-2195](BUG-2195-a-covered-notification-expires-during-a-long-gap.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | A covered notification expires during a long gap between frames |
 | [BUG-2196](BUG-2196-a-guest-still-editing-25-seconds-after-host-retu.md) | fixed | desync | Creature | 2026-12-29 | 0.8.15 | A guest still editing 25 seconds after host return loses queued solo hunt and social events |
-| [BUG-2197](BUG-2197-guests-can-report-a-chronicle-tie-after-a-decisi.md) | open | desync | All | 2026-12-29 |  | Guests can report a Chronicle tie after a decisive stage win leaves the 32-row history |
-| [BUG-2198](BUG-2198-guest-continue-loses-the-originating-stage-of-a.md) | open | desync | All | 2026-12-29 |  | Guest Continue loses the originating stage of a pending Rivals draft payout |
+| [BUG-2197](BUG-2197-guests-can-report-a-chronicle-tie-after-a-decisi.md) | fixed | desync | All | 2026-12-29 | 0.8.15 | Guests can report a Chronicle tie after a decisive stage win leaves the 32-row history |
+| [BUG-2198](BUG-2198-guest-continue-loses-the-originating-stage-of-a.md) | fixed | desync | All | 2026-12-29 | 0.8.15 | Guest Continue loses the originating stage of a pending Rivals draft payout |
 | [BUG-2199](BUG-2199-queued-space-terraforming-replays-can-overwrite.md) | fixed | desync | Space | 2026-12-29 | 0.8.15 | Paced Space replay can overwrite newer terraforming records and star or planet names |
 | [BUG-2200](BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) | fixed | bug | Cell | 2026-12-29 | 0.8.15 | Together scales partner poison clouds as NPC damage when friendly fire is enabled |
 | [BUG-2201](BUG-2201-shared-spending-notices-charge-the-previous-occu.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Shared notices attribute prior spending to the next player in the same slot |
@@ -2182,7 +2182,7 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2208](BUG-2208-two-food-totals-before-guest-bundle-creation-can.md) | fixed | desync | Tribe | 2026-12-29 | 0.8.15 | Two food totals before guest bundle creation can report a purchase that never happened |
 | [BUG-2209](BUG-2209-host-can-acknowledge-a-food-contribution-then-di.md) | fixed | bug | Tribe | 2026-12-29 | 0.8.15 | Host can acknowledge a food contribution then discard it during an editor visit |
 | [BUG-2210](BUG-2210-pending-pack-rebinds-can-apply-guest-stance-chan.md) | fixed | desync | Creature | 2026-12-29 | 0.8.15 | Pending pack rebinds can apply guest stance changes to a recycled creature |
-| [BUG-2211](BUG-2211-reloading-a-decided-civ-rivals-majority-restores.md) | open | bug | Civ | 2026-12-29 |  | Reloading a decided Civ Rivals majority restores a full catch-up timer |
+| [BUG-2211](BUG-2211-reloading-a-decided-civ-rivals-majority-restores.md) | fixed | bug | Civ | 2026-12-29 | 0.8.15 | Reloading a decided Civ Rivals majority restores a full catch-up timer |
 | [BUG-2212](BUG-2212-a-deferred-space-give-action-can-send-tool-charg.md) | fixed | bug | Space | 2026-12-29 | 0.8.15 | A deferred Space Give action can send tool charges to a different player in the same slot |
 | [BUG-2213](BUG-2213-out-of-order-guest-poses-change-pack-stance-and.md) | fixed | desync | Creature, Space | 2026-12-29 | 0.8.15 | Out-of-order guest poses change pack stance and reset Space emigration before rejection |
 | [BUG-2214](BUG-2214-deferred-lifecycle-observers-reorder-nested-even.md) | fixed | bug | All | 2026-12-29 | unreleased | Deferred lifecycle observers reorder nested events ahead of earlier queued transitions |
