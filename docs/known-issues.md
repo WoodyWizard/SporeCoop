@@ -748,3 +748,10 @@ See [BUG-2200](tickets/BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d
 Tie two players on total points, retaining one extra stage win for one player. Fill the last 32 rows with equal
 colony scores. F9 can label the game a tie only on guests.
 See [BUG-2197](tickets/BUG-2197-guests-can-report-a-chronicle-tie-after-a-decisi.md) for evidence and controls.
+
+## Guest Continue loses the originating stage of a pending Rivals draft payout (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2198"></a>
+
+Export a guest snapshot containing an unpaid Tribe draft reward, then restore it as host. A Creature-source
+request can consume the entire amount before a Tribe-source claim.
+See [BUG-2198](tickets/BUG-2198-guest-continue-loses-the-originating-stage-of-a.md) for evidence and controls.
