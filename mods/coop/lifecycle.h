@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,6 +38,7 @@ struct Entry {
     void (*reset)();
     size_t (*held)();
     uint32_t (*digest)(); // D2: a small digest of the entry's state (null: held() is its digest)
+    uint32_t faults = 0;  // BUG-2216: reset / held / digest exceptions caught for this owner
 };
 
 struct State {
@@ -61,14 +63,42 @@ struct Reg {
 
 inline int slot(Scope s) { return s == kSession ? 0 : 1; }
 
+// BUG-2216: defined after Fanout; records per-owner and dispatcher fault counters without throwing.
+inline void record_state_fault(Entry& e, const char* op) noexcept;
+
+inline bool call_reset(Entry& e) noexcept
+{
+    if (!e.reset)
+        return true;
+    try {
+        e.reset();
+        return true;
+    } catch (...) {
+        record_state_fault(e, "reset");
+        return false;
+    }
+}
+
+inline size_t call_held(Entry& e) noexcept
+{
+    if (!e.held)
+        return 0;
+    try {
+        return e.held();
+    } catch (...) {
+        record_state_fault(e, "held");
+        return 1; // non-zero sentinel so a throwing held() cannot silently appear clean
+    }
+}
+
 // "<name> <n>\n" for every entry of `scope` (0: all) that holds something now
 inline std::string held(uint8_t scope = 0)
 {
     std::string out;
     for (auto& e : table())
         if (!scope || (e.scope & scope))
-            if (size_t n = e.held()) {
-                out += e.name;
+            if (size_t n = call_held(e)) {
+                out += e.name ? e.name : "?";
                 out += ' ';
                 out += std::to_string(n);
                 out += '\n';
@@ -79,10 +109,31 @@ inline std::string held(uint8_t scope = 0)
 // every entry of scope `s` is reset (when `on` and its own switch are on); then what is still held is kept in left()
 inline void reset(Scope s, bool on)
 {
-    for (auto& e : table())
-        if ((e.scope & s) && on && (!e.fix || *e.fix))
-            e.reset();
-    state().left[slot(s)] = held(s);
+    auto& t = table();
+    std::vector<uint8_t> failed(t.size(), 0);
+    for (size_t i = 0; i < t.size(); i++) {
+        auto& e = t[i];
+        if ((e.scope & s) && on && (!e.fix || *e.fix)) {
+            if (!call_reset(e))
+                failed[i] = 1;
+        }
+    }
+    std::string out;
+    for (size_t i = 0; i < t.size(); i++) {
+        auto& e = t[i];
+        if (!(e.scope & s))
+            continue;
+        size_t n = call_held(e);
+        if (i < failed.size() && failed[i] && n == 0)
+            n = 1; // BUG-2216: a throwing reset cannot silently look clean in residual accounting
+        if (n) {
+            out += e.name ? e.name : "?";
+            out += ' ';
+            out += std::to_string(n);
+            out += '\n';
+        }
+    }
+    state().left[slot(s)] = std::move(out);
     state().resets[slot(s)]++;
 }
 
@@ -124,9 +175,9 @@ inline std::vector<Residual> residual(Scope s)
     for (auto& e : table()) {
         if (!(e.scope & s))
             continue;
-        size_t n = e.held();
+        size_t n = call_held(e);
         if (n)
-            out.push_back({e.name, n});
+            out.push_back({e.name ? e.name : "?", n});
     }
     return out;
 }
@@ -138,7 +189,18 @@ inline std::vector<Residual> residual(Scope s)
 // whose resets just ran must hold the same. The lab (tools/tests/twoinst.py) compares a warm game's fingerprint after
 // `coop.testreset` (reset_all, then fingerprint) with a cold start's and starts the games again on a difference,
 // naming the entries (docs/06-testing.md#testing-warm-fingerprint).
-inline uint32_t digest_of(const Entry& e) { return e.digest ? e.digest() : (uint32_t)e.held(); }
+inline uint32_t digest_of(Entry& e) noexcept
+{
+    if (e.digest) {
+        try {
+            return e.digest();
+        } catch (...) {
+            record_state_fault(e, "digest");
+            return 0xFFFFFFFFu; // BUG-2216: a throwing digest() cannot silently report clean
+        }
+    }
+    return (uint32_t)call_held(e);
+}
 
 struct Fingerprint {
     std::string lines; // "<name> <digest hex>\n" per entry with a digest
@@ -220,6 +282,7 @@ struct Ctx {
     uint32_t to_world = 0;
     int8_t from_stage = -1, to_stage = -1;
     uint8_t why = 0;              // kWorldChange: world_id::Why (the log, coop.lifecycle)
+    uint32_t join_serial = 0;     // kPlayerJoin / kPlayerLeave: local slot incarnation (Remote::join_serial)
 };
 
 using HookFn = void (*)(const Ctx&);
@@ -238,7 +301,7 @@ struct Hook {
 struct Fanout {
     std::vector<Hook> hooks;
     std::vector<std::pair<size_t, Ctx>> game_queue; // needs_game hooks waiting for pump_game (hook index, ctx)
-    std::vector<std::pair<Ctx, bool>> pending;      // fire() calls made inside a fan-out (ctx, game_ok)
+    std::deque<std::pair<Ctx, bool>> pending;       // fire() calls made inside a fan-out (ctx, game_ok)
     bool running = false;
     Runner runner = nullptr;
     bool state_resets = true; // the LIFECYCLE_STATE resets at order 0 (the `on` argument of reset())
@@ -251,6 +314,27 @@ inline Fanout& fanout()
 {
     static Fanout f;
     return f;
+}
+
+// BUG-2216: RAII scope guard so fanout().running is always restored even if an unexpected exception escapes.
+struct RunGuard {
+    bool& flag;
+    explicit RunGuard(bool& r) noexcept : flag(r) { flag = true; }
+    ~RunGuard() noexcept { flag = false; }
+    RunGuard(const RunGuard&) = delete;
+    RunGuard& operator=(const RunGuard&) = delete;
+};
+
+inline void record_state_fault(Entry& e, const char* op) noexcept
+{
+    e.faults++;
+    Fanout& f = fanout();
+    f.faults++;
+    try {
+        const char* nm = e.name ? e.name : "?";
+        f.last_fault = std::string(nm) + ":" + (op ? op : "state");
+    } catch (...) {
+    }
 }
 
 struct HookReg {
@@ -267,18 +351,23 @@ inline int event_slot(uint8_t e) { return e == kSessionEnd ? 0 : e == kWorldChan
 inline void call_hook(size_t i, const Ctx& c)
 {
     Fanout& f = fanout();
+    if (i >= f.hooks.size())
+        return;
     Hook& h = f.hooks[i];
     h.calls++;
     bool ok = true;
     try {
-        ok = f.runner ? f.runner(h.fn, c) : (h.fn(c), true);
+        ok = f.runner ? f.runner(h.fn, c) : (h.fn ? (h.fn(c), true) : true);
     } catch (...) {
         ok = false;
     }
     if (!ok) {
         h.faults++;
         f.faults++;
-        f.last_fault = h.name;
+        try {
+            f.last_fault = h.name ? h.name : "?";
+        } catch (...) {
+        }
     }
 }
 
@@ -343,6 +432,18 @@ inline void run_event(const Ctx& c, bool game_ok)
         reset((Scope)scope, f.state_resets);
 }
 
+// BUG-2214: single FIFO pending queue drain shared by fire() and pump_game(). Must run while fanout().running
+// is true so nested fire() calls append behind previously queued events and preserve each event's game_ok flag.
+inline void drain_pending()
+{
+    Fanout& f = fanout();
+    while (!f.pending.empty()) {
+        auto p = f.pending.front();
+        f.pending.pop_front();
+        run_event(p.first, p.second);
+    }
+}
+
 // one event for every hook of it (see above). Inside a fan-out it is queued and runs after it.
 inline void fire(const Ctx& c, bool game_ok)
 {
@@ -352,26 +453,22 @@ inline void fire(const Ctx& c, bool game_ok)
         f.nested++;
         return;
     }
-    f.running = true;
-    run_event(c, game_ok);
-    for (size_t k = 0; k < f.pending.size(); k++) { // (a hook may fire again: the list grows while it is read)
-        auto p = f.pending[k];
-        run_event(p.first, p.second);
-    }
-    f.pending.clear();
-    f.running = false;
+    RunGuard guard(f.running);
+    f.pending.push_back({c, game_ok});
+    drain_pending();
 }
 
 // BUG-1533: kPlayerJoin / kPlayerLeave were declared and listed but never fired (a hook on them was never called). The
 // session glue's join / leave callbacks fire them for `id` (inside g_sess.update(): game_ok false). False when the
 // switch is off (`coop.fix core.player_events off`, 0.7.16.1): nothing fired, the caller makes the hand calls.
-inline bool fire_player(bool fix, uint8_t event, uint8_t id)
+inline bool fire_player(bool fix, uint8_t event, uint8_t id, uint32_t join_serial = 0)
 {
     if (!fix || (event != kPlayerJoin && event != kPlayerLeave))
         return false;
     Ctx c;
     c.event = event;
     c.player = id;
+    c.join_serial = join_serial;
     fire(c, false);
     return true;
 }
@@ -381,20 +478,14 @@ inline bool fire_player(bool fix, uint8_t event, uint8_t id)
 inline void pump_game()
 {
     Fanout& f = fanout();
-    if (f.running || f.game_queue.empty())
+    if (f.running || (f.game_queue.empty() && f.pending.empty()))
         return;
-    f.running = true;
+    RunGuard guard(f.running);
     auto q = std::move(f.game_queue);
     f.game_queue.clear();
     for (auto& [i, c] : q)
         call_hook(i, c);
-    f.running = false;
-    if (!f.pending.empty()) { // fire() calls of those hooks
-        auto p = std::move(f.pending);
-        f.pending.clear();
-        for (auto& [c, ok] : p)
-            fire(c, ok);
-    }
+    drain_pending();
 }
 
 // "<order> <name> <events> [game] calls=N faults=M\n" per hook, in the order of `event` (0: every hook)

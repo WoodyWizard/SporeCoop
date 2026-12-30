@@ -1469,6 +1469,28 @@ static void handle_player_join(const net::PlayerInfo& p)
     g_wstate.world_announced = 0; // BUG-0933: the newcomer's WELCOME may have named no world (the host in an editor)
     if (g_player_forget_fix && p.id != g_sess.my_id())
         player_life::forget_all(p.id); // BUG-0422: clear stale slot state before queuing new player's creations/species
+    // Establish the new slot incarnation (Remote::join_serial) before join observers run so observers and
+    // legacy core.player_events=off calls see the incoming occupant's incarnation (LIFE contract).
+    auto old = g_remotes.find(p.id);
+    if (g_id_reuse_fix && old != g_remotes.end() && !old->second.echo) {
+        // BUG-0109 / BUG-0076: an entry of an earlier player under this id (a ghost made by a
+        // late state): its puppet and its buffer are not the newcomer's (states of the new
+        // player's clock older than the ghost's newest were all dropped as old)
+        despawn(old->second);
+        g_remotes.erase(old);
+    }
+    uint32_t join_serial = ++g_join_serial;
+    if (!join_serial)
+        join_serial = ++g_join_serial;
+    {
+        auto& r = g_remotes[p.id];
+        r.id = p.id;
+        r.name = p.name;
+        r.join_serial = join_serial; // BUG-0231: the tag of this guest's shares and local slot incarnation
+        r.share_tries = 0;
+        r.share_try_key = 0;
+        r.retry_at = 0;
+    }
     host_busy_join(p.id); // C3 (BUG-1142): the host's busy state as last told
     creations::on_player_join(p.id);
     adventure::send_invite_to(p.id);
@@ -1478,7 +1500,7 @@ static void handle_player_join(const net::PlayerInfo& p)
         g_role_tracker.on_join(p.id, g_sess.player_key(p.id));
     }
     // BUG-1533 / BUG-1998: kPlayerJoin LIFECYCLE_HOOK fan-out (settings, pfind, wsync, npc, own_progress, ...)
-    if (!lifecycle::fire_player(g_fix_player_events, lifecycle::kPlayerJoin, p.id)) {
+    if (!lifecycle::fire_player(g_fix_player_events, lifecycle::kPlayerJoin, p.id, join_serial)) {
         settings::on_player_join(p.id);
         pfind::on_player_join(p.id);
         wsync::on_player_join();
@@ -1487,21 +1509,6 @@ static void handle_player_join(const net::PlayerInfo& p)
     }
     g_dna_sent = -1; // resend the DNA total to the newcomer
     g_dna_sent_to.erase(p.id); // WP-D: its own total too
-    auto old = g_remotes.find(p.id);
-    if (g_id_reuse_fix && old != g_remotes.end() && !old->second.echo) {
-        // BUG-0109 / BUG-0076: an entry of an earlier player under this id (a ghost made by a
-        // late state): its puppet and its buffer are not the newcomer's (states of the new
-        // player's clock older than the ghost's newest were all dropped as old)
-        despawn(old->second);
-        g_remotes.erase(old);
-    }
-    auto& r = g_remotes[p.id];
-    r.id = p.id;
-    r.name = p.name;
-    r.join_serial = ++g_join_serial; // BUG-0231: the tag of this guest's shares
-    r.share_tries = 0;
-    r.share_try_key = 0;
-    r.retry_at = 0;
     trace::line("session", "player %u '%s' joined (we are %s, %s, world %s): %s", p.id, p.name.c_str(), role_str(),
                 modes::mode_name(g_mode), trace::hex(g_world).c_str(),
                 p.version.empty() ? "version unknown (pre-0.7.4)" : p.version.c_str());
@@ -1520,7 +1527,8 @@ static void handle_player_join(const net::PlayerInfo& p)
         chat_log("* " + p.name + i18n::tr(" joined"));
     }
     g_lobby.dirty = true;
-    handle_world_transfer_on_join(p, r);
+    if (auto it = g_remotes.find(p.id); it != g_remotes.end())
+        handle_world_transfer_on_join(p, it->second);
 }
 
 struct PendingGuestDna : wire::dna::Total {
@@ -2087,8 +2095,11 @@ static void handle_player_leave(uint8_t id, uint8_t reason)
     views::forget(id);          // BUG-0280
     if (g_player_forget_fix)
         player_life::forget_all(id); // BUG-0422: every module's state of this id (player_life.h)
+    uint32_t leave_serial = 0;
+    if (auto rit = g_remotes.find(id); rit != g_remotes.end())
+        leave_serial = rit->second.join_serial;
     // BUG-1533 / BUG-1998: kPlayerLeave LIFECYCLE_HOOK fan-out (sreport, pfind, shared, creations, npc, own_progress, cellsync, revive, ...)
-    if (!lifecycle::fire_player(g_fix_player_events, lifecycle::kPlayerLeave, id)) {
+    if (!lifecycle::fire_player(g_fix_player_events, lifecycle::kPlayerLeave, id, leave_serial)) {
         sreport::on_player_leave(id);
         shared::on_player_leave(id);
         creations::on_player_leave(id);
