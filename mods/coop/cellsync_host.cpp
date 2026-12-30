@@ -4,6 +4,7 @@
 #include "cell_rivals_logic.h"
 #include "own_progress.h"
 #include "party_difficulty.h"
+#include "wire/cell.h"
 
 namespace cellsync {
 
@@ -76,14 +77,19 @@ void host_tick(double now)
             if (!due)
                 continue;
             tx = {food, plant, extra_plant, extra_meat, ack, now};
-            net::Writer w;
-            w.u32((uint32_t)food);
-            w.u32((uint32_t)plant);
-            w.u32(ack); // older guests read the two totals only
-            w.u8((uint8_t)(C.pace_announce ? C.pace_announce() : 1)); // BUG-0510: the party's pace divisor
+            wire::cell::FoodHost msg;
+            msg.food = food;
+            msg.plant = plant;
+            msg.has_ack = true;
+            msg.ack = ack; // older guests read the two totals only
+            msg.has_pace = true;
+            msg.pace = (uint8_t)(C.pace_announce ? C.pace_announce() : 1); // BUG-0510: the party's pace divisor
             // Pass 2C #6: optional trailing post-1000 diet overflow counters (S+0x24/S+0x28); older guests stop before them.
-            w.u32((uint32_t)extra_plant);
-            w.u32((uint32_t)extra_meat);
+            msg.has_extra = true;
+            msg.extra_plant = extra_plant;
+            msg.extra_meat = extra_meat;
+            net::Writer w;
+            msg.write(w);
             C.sess->send_reliable_to(pl.id, net::MSG_CELL_FOOD, w);
         }
         g_food_sent = food;
@@ -221,7 +227,7 @@ void set_fake_model(uint32_t idx, uint32_t inst)
 
 
 // one cell of a MSG_CELL_STATE chunk (63 bytes)
-static void write_cell(net::Writer& w, uint8_t* c, uint32_t idx, int dest)
+static wire::cell::StateCell make_state_cell(uint8_t* c, uint32_t idx, int dest)
 {
     void* ref = F<void*>(c, kRes);
     uint32_t inst = ref ? *(uint32_t*)ref : 0;
@@ -230,16 +236,17 @@ static void write_cell(net::Writer& w, uint8_t* c, uint32_t idx, int dest)
     auto* v = (float*)(c + kVel);
     net::Quat q;
     modes::mat_to_quat((float*)(c + kRot), q);
-    w.u32(idx);
-    w.u32(inst);
-    w.u32(g_fake_inst && idx == g_fake_idx ? g_fake_inst : key[0]); w.u32(key[1]); w.u32(key[2]);
-    const int lvl = F<int>(c, kLevel);
-    w.u8(lvl < 0 ? (uint8_t)0xFFu : (uint8_t)std::clamp(lvl, 0, 19)); // ERL-08: encode -1 as 0xFF, clamp [0, 19]
-    w.f32(F<float>(c, kSize));
-    w.f32(p.x); w.f32(p.y); w.f32(p.z);
-    w.f32(v[0]); w.f32(v[1]);
-    w.f32(q.x); w.f32(q.y); w.f32(q.z); w.f32(q.w);
-    w.u8(cell_logic::hp_byte(F<int>(c, kHp))); // a negative hp is 0, not 255 (BUG-0160)
+    wire::cell::StateCell sc;
+    sc.idx = idx;
+    sc.inst = inst;
+    sc.model_key = {{g_fake_inst && idx == g_fake_idx ? g_fake_inst : key[0], key[1], key[2]}};
+    sc.level = F<int>(c, kLevel);
+    sc.size = F<float>(c, kSize);
+    sc.pos = p;
+    sc.vel[0] = v[0];
+    sc.vel[1] = v[1];
+    sc.rot = q;
+    sc.hp = cell_logic::hp_byte(F<int>(c, kHp)); // a negative hp is 0, not 255 (BUG-0160)
     // flag 4 (BUG-0958): a player's product (+0x110, the clouds of a player's poison part; older guests ignore it)
     // flag 8 (BUG-1513): and the product is the receiver's own (a cloud the host made for its puppet)
     // flags 4..6 (BUG-1552): owner player ID (0..3) of a player's poison cloud for 3-4p Rivals PvP attribution
@@ -257,7 +264,8 @@ static void write_cell(net::Writer& w, uint8_t* c, uint32_t idx, int dest)
     uint8_t fl = cell_logic::state_flags(F<uint8_t>(c, kDying), F<uint8_t>(c, kDead), is_prod, own, is_mate);
     if (is_prod)
         fl = cell_rivals_logic::encode_cloud_owner_flags(fl, cloud_owner);
-    w.u8(fl);
+    sc.flags = fl;
+    return sc;
 }
 
 static void send_state(int dest, const std::vector<SendCell>& cells)
@@ -278,17 +286,20 @@ static void send_state(int dest, const std::vector<SendCell>& cells)
             f->second.sends++;
         }
     }
-    size_t per = 14, chunks = std::max<size_t>(1, (cells.size() + per - 1) / per);
+    size_t per = wire::cell::kMaxStateCellsPerChunk, chunks = std::max<size_t>(1, (cells.size() + per - 1) / per);
     for (size_t k = 0; k < chunks; k++) {
-        net::Writer w;
-        w.u16(g_cycle);
-        w.u8((uint8_t)k);
-        w.u8((uint8_t)chunks);
+        wire::cell::StateChunk msg;
+        msg.cycle = g_cycle;
+        msg.chunk = (uint8_t)k;
+        msg.chunks = (uint8_t)chunks;
         size_t from = k * per, to = std::min(cells.size(), from + per);
-        w.u8((uint8_t)(to - from));
+        msg.cells.reserve(to - from);
         for (size_t i = from; i < to; i++)
-            write_cell(w, cells[i].c, cells[i].idx, dest);
-        w.f32(world_scale()); // BUG-0511: the scale these poses are in (a guest without the field stops before it)
+            msg.cells.push_back(make_state_cell(cells[i].c, cells[i].idx, dest));
+        msg.has_scale = true;
+        msg.world_scale = world_scale(); // BUG-0511: the scale these poses are in (a guest without the field stops before it)
+        net::Writer w;
+        msg.write(w);
         C.sess->send_unreliable_to(dest, net::MSG_CELL_STATE, w);
     }
 }
@@ -345,14 +356,11 @@ static void send_paced(int dest, GuestPace& gp, const std::vector<SendCell>& lis
         gp.ticks_spread++; // a round over more than one tick
     while (gp.next < gp.chunks && gp.pace.may_send()) {
         size_t k = gp.next++;
-        net::Writer w;
-        w.data.reserve(9 + per * 63);
-        w.u16(gp.cycle);
-        w.u8((uint8_t)k);
-        w.u8((uint8_t)gp.chunks);
-        size_t at_n = w.size();
-        w.u8(0);
-        uint8_t n = 0;
+        wire::cell::StateChunk msg;
+        msg.cycle = gp.cycle;
+        msg.chunk = (uint8_t)k;
+        msg.chunks = (uint8_t)gp.chunks;
+        msg.cells.reserve(per);
         for (size_t i = k * per; i < std::min(gp.round.size(), k * per + per); i++) {
             uint32_t idx = gp.round[i];
             uint8_t* c = modes::cell_at(idx);
@@ -367,11 +375,13 @@ static void send_paced(int dest, GuestPace& gp, const std::vector<SendCell>& lis
                 f->second.pos = pos_of(c);
                 f->second.sends++;
             }
-            write_cell(w, c, idx, dest);
-            n++;
+            msg.cells.push_back(make_state_cell(c, idx, dest));
         }
-        w.data[at_n] = n;
-        w.f32(world_scale()); // BUG-0511
+        msg.has_scale = true;
+        msg.world_scale = world_scale(); // BUG-0511
+        net::Writer w;
+        w.data.reserve(9 + per * wire::cell::kStateCellBytes);
+        msg.write(w);
         C.sess->send_unreliable_to(dest, net::MSG_CELL_STATE, w);
         gp.cell_bytes += w.size() + 4; // + the message header
         gp.pace.spent(w.size() + 4);

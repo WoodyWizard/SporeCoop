@@ -1,19 +1,20 @@
 ---
 id: BUG-2224
 title: The stage compatibility table omits active world state and voting messages
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-29
 source: Local architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: unreleased
+branch: fix/l3-wire
+commits: 02a8454b
+tests: tests/validate_tests.cpp, tests/net_tests.cpp, tools/msg_manifest.py
+switch: net.family_check
 signature:
-docs:
+docs: docs/04-netcode.md
 related: BUG-1137, BUG-1249, BUG-1546, BUG-1550
 ---
 
@@ -31,16 +32,35 @@ outside the mask in the join check at net/session.cpp:906,929-937. tests/validat
 expects the Creature conflict to be ignored in Cell.
 
 ## Fix
-Open. Give cross-stage messages an explicit compatibility contract. Cover their actual consumers with the stage
-mask or a separately versioned shared envelope. Keep unrelated families optional and retain minor-version
-interoperability. Add tests based on real active rows and vote scenarios before changing join behavior.
+Added explicit cross-stage consumer declarations via `STAGE_USE` in `mods/coop/net/messages.def`, composed into
+`kFamilies[].stages` at compile time in `mods/coop/net/manifest.h` and exposed through `family_stages()` /
+`used()` in `mods/coop/net/compat.h` (gated by `coop.fix net.family_check`):
+- `npc` extends with `STAGE_CELL | STAGE_SPACE` (effective mask: all 5 gameplay stages, exempting menus),
+  covering `MSG_WSTATE` Cell spending rows (`cell_spent`, `cell_spend_ack`, `cell_spent_own`), Space `WSTATE`
+  rows (`stages`, `tod`, `civ_design`), `MSG_RIVALS_FACTION` in Cell and Space, and Space `MSG_WOBJ`.
+- `creature` extends with `STAGE_CELL | STAGE_TRIBE | STAGE_CIV | STAGE_SPACE` (effective mask: all 5 gameplay
+  stages, exempting menus), covering `MSG_VOTE` across gameplay stages (Cell transition/editor, Tribe
+  outfitter/graduation, Civ superweapon/launch/design, Space design), Cell `MSG_PROGRESS`, cross-stage
+  `MSG_EFFECT`, and `MSG_WORLD_TIME`.
+Unrelated stage families (`cell`, `tribe`, `civ`, `space`, `shared`), menu joins (only `STAGE_ALWAYS`), minor
+version interoperability, and session-wide `READY` remain unchanged, and wire bytes/family revisions do not
+change. Updated `tools/msg_manifest.py` to parse and validate `STAGE_USE`, regenerated `docs/04-netcode.md`,
+revised `test_compat` in `tests/validate_tests.cpp`, and added end-to-end join tests in
+`tests/net_tests.cpp` (`test_bug2224_cross_stage_family_compat`).
 
 ## Verification
-Compiled msg_info, my_families, conflict and the Cell and Space row predicates. Starting with identical tables
-produced no conflict. Incrementing only npc rev was detected for WSTATE in Civ but missed in Cell and Space. The
-Space faction case was also missed. Incrementing creature rev was detected for VOTE in Creature but missed in
-Cell. READY in Cell and all-family checks caught their respective changes. This tested decisions without opening
-a session.
+- Pre-fix FAIL (`d7cc4b05`, `stage_matrix.py` probe): `Cell WSTATE family=4 stage_conflict=0`, `Space WSTATE
+  family=4 stage_conflict=0`, `Space RIVALS_FACTION family=4 stage_conflict=0`, `Cell VOTE family=3
+  stage_conflict=0` (while `Civ WSTATE`, `Creature VOTE`, `Cell READY`, and `all_conflict` were 1).
+- Post-fix PASS (`02a8454b`): all active paths (`Cell WSTATE`, `Space WSTATE`, `Civ WSTATE`, `Space
+  RIVALS_FACTION`, `Cell VOTE`, `Creature VOTE`, `Cell READY`) report `stage_conflict=1`, while controls
+  (`Menu WSTATE`, `Menu VOTE`, `Cell TRIBE_STATE`, `Cell SPACE`, `Cell CIV_STATE`, `Space CELL_STATE`) remain
+  `stage_conflict=0`. `make unit-net` passes all 8 shards plus `fakepeer_check` (and `--nofix` fails all 3
+  active cross-stage mismatch cases in `test_bug2224_cross_stage_family_compat` with `net.family_check` off).
+  ASan+UBSan+LSan `validate_tests`, `wire_tests`, `wire_golden_tests`, `cell_tests`, `civ_tests`, `make -j$(nproc)
+  coop`, `msg_manifest.py check`, `msg_manifest.py --self-test`, `labimpact.py --check`, `ratchet_lint.py`,
+  `refactor_oracle.py --verify`, and `docs_lint.py` all pass.
 
 ## History
 - 2026-12-29: Opened during the architecture review of main at c4c41e0d.
+- 2026-12-30: Fixed in 02a8454b on fix/l3-wire; verified with stage-matrix check, `validate_tests`, and `net_tests`.

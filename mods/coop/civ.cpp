@@ -20,6 +20,7 @@ void notify_buy_city_blocked(void* city);
 #include "space_ext.h"
 #include "space_rivals.h"
 #include "species_line.h"
+#include "wire/civ.h"
 
 namespace civ {
 
@@ -132,13 +133,7 @@ static void write_entity_name(void* obj, const std::string& name)
         return;
     vcall<void>(ent, 0, u16.c_str()); // INameableEntity::SetName (vt+0x00, verified 0x005C071D)
 }
-struct AnthemBlob {
-    uint32_t drums = 0, bass = 0;
-    std::vector<int32_t> pitches;
-    std::vector<float> durs;
-    std::vector<int32_t> insts;
-    std::vector<uint32_t> extra;
-};
+using AnthemBlob = wire::civ::AnthemBlob;
 static uint32_t anthem_hash(const AnthemBlob& a)
 {
     uint32_t h = 2166136261u;
@@ -219,52 +214,8 @@ static bool apply_civ_anthem(void* civ, const AnthemBlob& in)
     *(const uint32_t**)(st + 0x5C) = xb + in.extra.size();
     return thiscall<uint8_t>(a_CityMusicLoadState, ant, (const void*)st) != 0;
 }
-static void write_anthem_blob(net::Writer& w, const AnthemBlob& a)
-{
-    w.u32(a.drums);
-    w.u32(a.bass);
-    w.u8((uint8_t)std::min<size_t>(a.pitches.size(), 64));
-    for (size_t i = 0; i < std::min<size_t>(a.pitches.size(), 64); i++) {
-        w.u32((uint32_t)a.pitches[i]);
-        w.f32(a.durs[i]);
-    }
-    w.u8((uint8_t)std::min<size_t>(a.insts.size(), 16));
-    for (size_t i = 0; i < std::min<size_t>(a.insts.size(), 16); i++)
-        w.u32((uint32_t)a.insts[i]);
-    w.u8((uint8_t)std::min<size_t>(a.extra.size(), 32));
-    for (size_t i = 0; i < std::min<size_t>(a.extra.size(), 32); i++)
-        w.u32(a.extra[i]);
-}
-static bool read_anthem_blob(net::Reader& r, AnthemBlob& a)
-{
-    a = AnthemBlob{};
-    a.drums = r.u32();
-    a.bass = r.u32();
-    uint8_t pn = r.u8();
-    if (!r.ok() || pn == 0 || pn > 64)
-        return false;
-    a.pitches.resize(pn);
-    a.durs.resize(pn);
-    for (uint8_t i = 0; i < pn; i++) {
-        a.pitches[i] = (int32_t)r.u32();
-        a.durs[i] = r.f32();
-        if (!std::isfinite(a.durs[i]) || a.durs[i] < 0.0f || a.durs[i] > 32.0f)
-            return false;
-    }
-    uint8_t in_n = r.u8();
-    if (!r.ok() || in_n > 16)
-        return false;
-    a.insts.resize(in_n);
-    for (uint8_t i = 0; i < in_n; i++)
-        a.insts[i] = (int32_t)r.u32();
-    uint8_t xn = r.u8();
-    if (!r.ok() || xn > 32)
-        return false;
-    a.extra.resize(xn);
-    for (uint8_t i = 0; i < xn; i++)
-        a.extra[i] = r.u32();
-    return r.ok();
-}
+static void write_anthem_blob(net::Writer& w, const AnthemBlob& a) { a.write(w); }
+static bool read_anthem_blob(net::Reader& r, AnthemBlob& a) { return a.read(r); }
 // BUG-1699: Key city metadata caches by stable uint32_t object serial (not raw void* city) with sane cap
 // so Space planet transitions / freed-address reuse never cause ABA collisions or unbounded growth.
 constexpr size_t kMaxCityMetaCache = 256;
@@ -1046,16 +997,14 @@ static Target encode_target(void* t)
 
 void write_target(net::Writer& w, const Target& t)
 {
-    w.u8(t.kind); w.u16(t.id); w.u32(t.noun);
-    w.f32(t.pos.x); w.f32(t.pos.y); w.f32(t.pos.z);
+    wire::civ::Target{t.kind, t.id, t.noun, t.pos}.write(w);
 }
 
 Target read_target(net::Reader& r)
 {
-    Target t;
-    t.kind = r.u8(); t.id = r.u16(); t.noun = r.u32();
-    t.pos.x = r.f32(); t.pos.y = r.f32(); t.pos.z = r.f32();
-    return t;
+    wire::civ::Target wt;
+    wt.read(r);
+    return {wt.kind, wt.id, wt.noun, wt.pos};
 }
 
 
@@ -1089,14 +1038,10 @@ static int SK_THISCALL h_SetOrder(void* v, void* target, int type, int flag)
                 civ_rivals::notify_attack_blocked(C.sess->my_id(), target);
                 return 0;
             }
-            net::Writer w;
-            w.u8(CMD_ORDER);
-            w.u16(it.id);
-            w.u32((uint32_t)type);
-            w.u32((uint32_t)flag);
             Target et = encode_target(target);
             g_last_order = {type, et.kind, et.id, et.noun}; // BUG-0648: what the guest's game ordered
-            write_target(w, et);
+            net::Writer w;
+            wire::civ::CmdOrder{it.id, type, flag, {et.kind, et.id, et.noun, et.pos}}.write(w);
             send_cmd(w);
             return 0;
         }
@@ -1154,10 +1099,7 @@ static int SK_THISCALL h_SetMoveOrder(void* v, float x, float y, float z, int fl
                     return h_SetOrder(v, partner_v, 1, flag);
             }
             net::Writer w;
-            w.u8(CMD_MOVE);
-            w.u16(it.id);
-            w.f32(x); w.f32(y); w.f32(z);
-            w.u32((uint32_t)flag);
+            wire::civ::CmdMove{it.id, {x, y, z}, flag}.write(w);
             send_cmd(w);
             return 0;
         }
@@ -1236,9 +1178,7 @@ void request_buy(void* city, int loco)
     if (host_holding_cmds())
         say_host_away("your purchase");
     net::Writer w;
-    w.u8(CMD_BUY);
-    w.u8((uint8_t)host_index_of_city(city));
-    w.u8((uint8_t)loco);
+    wire::civ::CmdBuy{(uint8_t)host_index_of_city(city), (uint8_t)loco}.write(w);
     send_cmd(w);
 }
 
@@ -1369,9 +1309,7 @@ static void broadcast_building(void* city, uint32_t noun, const net::Vec3& pos)
     if (ci < 0 || !type_for_noun(noun))
         return;
     net::Writer w;
-    w.u8((uint8_t)ci);
-    w.u32(noun);
-    w.f32(pos.x); w.f32(pos.y); w.f32(pos.z);
+    wire::civ::Build{(uint8_t)ci, noun, pos}.write(w);
     C.sess->broadcast_reliable(net::MSG_CIV_BUILD, w, g_build_from);
     g_n.builds_sent++;
 }
@@ -1699,11 +1637,7 @@ static void send_build_cmd(void* city, uint32_t noun, const net::Vec3& pos, floa
     if (ci < 0)
         return;
     net::Writer w;
-    w.u8(CMD_BUILD);
-    w.u8((uint8_t)ci);
-    w.u32(noun);
-    w.f32(pos.x); w.f32(pos.y); w.f32(pos.z);
-    w.f32(price); // BUG-0807: its price (GetCost), paid in this planner
+    wire::civ::CmdBuild{(uint8_t)ci, noun, pos, true, price}.write(w); // BUG-0807: its price (GetCost), paid in this planner
     send_cmd(w);
 }
 // a city whose planner building was sent a moment ago: the guest's reconciliation waits for the host's echo (the host's
@@ -1942,14 +1876,14 @@ static void planner_out_tick(double now)
                 bool civ_ch = !cur_civ_name.empty() && cur_civ_name != snap.start_civ_name;
                 bool ant_ch = has_ant && snap.start_anthem_hash != 0 && cur_ah != snap.start_anthem_hash;
                 if (city_ch || civ_ch || ant_ch) {
+                    wire::civ::CmdNameAnthemCiv msg;
+                    msg.city_idx = (uint8_t)ci;
+                    msg.mask = (uint8_t)((city_ch ? 1u : 0u) | (civ_ch ? 2u : 0u) | (ant_ch ? 4u : 0u));
+                    if (city_ch) msg.city_name = cur_city_name;
+                    if (civ_ch) msg.civ_name = cur_civ_name;
+                    if (ant_ch) msg.anthem = cur_ant;
                     net::Writer nw;
-                    nw.u8(kCmdNameAnthem);
-                    nw.u8(0); // sub 0: Civ city/civ/anthem
-                    nw.u8((uint8_t)ci);
-                    nw.u8((city_ch ? 1u : 0u) | (civ_ch ? 2u : 0u) | (ant_ch ? 4u : 0u));
-                    if (city_ch) nw.str8(cur_city_name);
-                    if (civ_ch) nw.str8(cur_civ_name);
-                    if (ant_ch) write_anthem_blob(nw, cur_ant);
+                    msg.write(nw);
                     send_cmd(nw);
                     g_planner_sent_at[snap.city] = now;
                 }
@@ -2094,9 +2028,7 @@ static bool SK_THISCALL h_SpawnNextCity(void* ex, int instant, void* who)
     bool r = o_SpawnNextCity(ex, instant, who);
     if (r && is_host() && game::mode_id() == modes::kCiv && !who && (!instant || g_instant_found_fix)) {
         net::Writer w;
-        w.u8(kNextCitySite);
-        w.u32(instant ? kFoundInstant : 0);
-        w.f32(0); w.f32(0); w.f32(0);
+        wire::civ::Build{kNextCitySite, instant ? kFoundInstant : 0u, {0.f, 0.f, 0.f}}.write(w);
         C.sess->broadcast_reliable(net::MSG_CIV_BUILD, w);
         g_n.cities_founded++;
     }
@@ -2167,13 +2099,7 @@ void host_send_roads(double now)
     g_roads_last = r;
     g_roads_sent_at = now;
     net::Writer w;
-    w.u8(kRoadList);
-    w.u8((uint8_t)r.size());
-    for (auto& x : r) {
-        w.u8(x[0]);
-        w.u8(x[1]);
-        w.u8(x[2]);
-    }
+    wire::civ::RoadList{r}.write(w);
     C.sess->broadcast_reliable(net::MSG_CIV_BUILD, w);
     g_n.roads_sent++;
 }
@@ -2195,14 +2121,10 @@ bool has_route(void* a, void* b)
 bool planner_holds(void* city);
 void guest_roads(net::Reader& r)
 {
-    uint8_t n = r.u8();
-    std::vector<std::array<uint8_t, 3>> list;
-    for (int i = 0; i < n && r.ok(); i++) {
-        std::array<uint8_t, 3> x{r.u8(), r.u8(), r.u8()};
-        list.push_back(x);
-    }
-    if (!r.ok())
+    wire::civ::RoadList rl;
+    if (!rl.read_body(r))
         return;
+    const auto& list = rl.routes;
     g_n.roads_in++;
     if (!a_AddTradeRoute || game::mode_id() != modes::kCiv)
         return;
@@ -2437,8 +2359,7 @@ static void SK_THISCALL h_VehicleRemove(void* v, int refund)
             if (host_holding_cmds())
                 say_host_away("selling your vehicle");
             net::Writer w;
-            w.u8(civ_rivals_logic::kCmdSellVehicle);
-            w.u16(it.id);
+            wire::civ::CmdSellVehicle{it.id}.write(w);
             send_cmd(w);
             H->log(M, SK_INFO, "civ: guest selling vehicle #%u (%s): sent to host (BUG-1581/1663/1690)",
                    (unsigned)it.id, from_planner_drop ? "planner" : "world-ui");
@@ -2463,9 +2384,7 @@ static void SK_THISCALL h_VehicleSetStance(void* v, int stance, bool silent)
     if (!g_applying && is_guest() && active() && v && (stance == 0 || stance == 1)) {
         if (GvRef it = gv_of(v); it && civlogic::owns(it.g->owner, C.sess->my_id())) {
             net::Writer w;
-            w.u8(civ_rivals_logic::kCmdVehicleStance);
-            w.u16(it.id);
-            w.u8((uint8_t)stance);
+            wire::civ::CmdVehicleStance{it.id, (uint8_t)stance}.write(w);
             send_cmd(w);
             H->log(M, SK_INFO, "civ: guest toggled vehicle #%u stance -> %d (BUG-1663)", (unsigned)it.id, stance);
         }
@@ -2723,9 +2642,7 @@ static void send_rivals_specialty_prompt(void* city, uint8_t pid, int type, int 
     if (uint32_t cser = game::object_serial(city))
         g_pending_spec_prompts[cser] = {pid, type, H->time_seconds() + 300.0};
     net::Writer w;
-    w.u8(kCmdSpecialty);
-    w.u8((uint8_t)ci);
-    w.u32((uint32_t)type);
+    wire::civ::CmdSpecialtyAsk{(uint8_t)ci, type}.write(w);
     C.sess->send_reliable_to(pid, net::MSG_CIV_CMD, w);
     g_n.spec_asked++;
     H->log(M, SK_INFO,
@@ -2849,9 +2766,7 @@ int SK_THISCALL h_Capture(void* city, uint32_t pol, int type, int a3, int a4, in
                     g_away_capture_sent.insert(city);
                     g_n.away_captures_sent++;
                     net::Writer w;
-                    w.u8(7 /* CMD_CAPTURE */);
-                    w.u8((uint8_t)ci);
-                    w.u8((uint8_t)type);
+                    wire::civ::CmdCapture{(uint8_t)ci, (uint8_t)type}.write(w);
                     H->log(M, SK_INFO, "civ: this game captured city %d while the host is away: sent to the host (BUG-0878)", ci);
                     send_cmd(w);
                 }
@@ -3017,9 +2932,7 @@ static void SK_THISCALL h_CityBuy(void* city, uint32_t pol, float price)
         if (host_holding_cmds())
             say_host_away("your purchase of the city");
         net::Writer w;
-        w.u8(6 /* CMD_BUYCITY */);
-        w.u8((uint8_t)ci);
-        w.f32(price);
+        wire::civ::CmdBuyCity{(uint8_t)ci, price}.write(w);
         send_cmd(w);
         g_n.city_buys_sent++;
         H->log(M, SK_INFO, "civ: this game buys city %d (price %.0f): sent to the host (BUG-0877)", ci, price);
@@ -3118,9 +3031,7 @@ static bool __cdecl h_NeedsSpecialty()
                 if (uint32_t cser = game::object_serial(city))
                     g_pending_spec_prompts[cser] = {owner, type, H->time_seconds() + 300.0};
                 net::Writer w;
-                w.u8(kCmdSpecialty);
-                w.u8((uint8_t)ci);
-                w.u32((uint32_t)type);
+                wire::civ::CmdSpecialtyAsk{(uint8_t)ci, type}.write(w);
                 C.sess->send_reliable_to(owner, net::MSG_CIV_CMD, w);
                 g_n.spec_asked++;
                 H->log(M, SK_INFO, "civ: the specialty question of city %d (specialty %d, taken as %d) goes to its owner, "
@@ -3195,10 +3106,7 @@ static uint32_t SK_THISCALL h_CityListener(void* self, uint32_t msg, void* data)
                 thiscall<int>(a_TimeResume, tm, kSpecialtyPause); // the box's own pause
             }
         net::Writer w;
-        w.u8(kCmdSpecialty);
-        w.u8(ci);
-        w.u8(take ? 1 : 0);
-        w.u32((uint32_t)type);
+        wire::civ::CmdSpecialtyAnswer{ci, take, type}.write(w);
         send_cmd(w);
         g_n.spec_answered++;
         H->log(M, SK_INFO, "civ: the specialty of city %u answered (%s): sent to the host (BUG-0982)", (unsigned)ci,
@@ -3229,19 +3137,20 @@ static uint32_t SK_THISCALL h_CityListener(void* self, uint32_t msg, void* data)
 
 static void guest_specialty_ask(net::Reader& r)
 {
-    uint8_t ci = r.u8();
-    int type = (int)r.u32();
-    if (!r.ok() || type < 0 || type > 2)
+    wire::civ::CmdSpecialtyAsk msg;
+    if (!msg.read_body(r))
         return;
-    g_spec_queue.push_back({ci, type});
+    g_spec_queue.push_back({msg.city_idx, msg.type});
     spec_show_next();
 }
 
 void host_specialty_answer(uint8_t from, net::Reader& r)
 {
-    uint8_t ci = r.u8();
-    bool take = r.u8() != 0;
-    int type = (int)r.u32();
+    wire::civ::CmdSpecialtyAnswer msg;
+    const bool ok = msg.read_body(r);
+    const uint8_t ci = msg.city_idx;
+    const bool take = msg.take;
+    const int type = msg.type;
     void* city = host_city(ci);
     bool riv = civ_rivals::active();
     void* pc = riv ? civ_rivals::civ_of_player(from) : player_civ();
@@ -3254,7 +3163,7 @@ void host_specialty_answer(uint8_t from, net::Reader& r)
                      H->time_seconds() <= pit->second.expires_at;
     bool cap_pending = city && g_capture_by.count(city) && g_capture_by[city].owner == from;
     bool pol_ok = city && pc && (pol_of(city) == pol_of(pc) || (prompt_ok && cap_pending));
-    if (!r.ok() || !city || !pc || !pol_ok || !(owned || (prompt_ok && cap_pending)) || !prompt_ok || type < 0 ||
+    if (!ok || !city || !pc || !pol_ok || !(owned || (prompt_ok && cap_pending)) || !prompt_ok || type < 0 ||
         type > 2) {
         g_n.spec_rejected++;
         H->log(M, SK_INFO, "civ: a specialty answer of player %u for city %u not taken (%s)", (unsigned)from,
@@ -3760,7 +3669,7 @@ void SK_THISCALL h_OnAttacked(void* city, int kind, uint32_t att)
     g_n.alarms++;
     int ci = host_index_of_city(city);
     net::Writer w;
-    w.u8((uint8_t)ci); w.u8((uint8_t)kind); w.u8(owner);
+    wire::civ::Alarm{(uint8_t)ci, (uint8_t)kind, owner}.write(w);
     C.sess->broadcast_reliable(net::MSG_CIV_ALARM, w);
     show_alarm(city, (uint8_t)kind, owner);
     if (C.notice) {
@@ -3914,9 +3823,7 @@ static bool fire_sw_impl(void* civ, int type, const float* target)
             if (!civ_rivals_logic::valid_superweapon_target(type, pos))
                 return false;
             net::Writer w;
-            w.u8(5 /* CMD_SUPER */);
-            w.u32((uint32_t)type);
-            w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+            wire::civ::CmdSuper{type, {pos[0], pos[1], pos[2]}}.write(w);
             send_cmd(w);
             return false;
         }
@@ -3935,9 +3842,7 @@ static bool fire_sw_impl(void* civ, int type, const float* target)
         return false;
     if (is_guest()) { // the host asks everybody
         net::Writer w;
-        w.u8(5 /* CMD_SUPER */);
-        w.u32((uint32_t)type);
-        w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+        wire::civ::CmdSuper{type, {pos[0], pos[1], pos[2]}}.write(w);
         send_cmd(w);
         return false;
     }
@@ -4002,11 +3907,13 @@ static void sw_fire_for(uint8_t from, void* pc, int type, const float* pos)
 }
 void host_superweapon_request(uint8_t from, net::Reader& r)
 {
-    int type = (int)r.u32();
-    float pos[3] = {r.f32(), r.f32(), r.f32()};
+    wire::civ::CmdSuper sw;
+    const bool ok = sw.read_body(r);
+    const int type = sw.type;
+    const float pos[3] = {sw.pos[0], sw.pos[1], sw.pos[2]};
     void* pc = civ_rivals::active() ? civ_rivals::civ_of_player(from) : player_civ();
     // the game's superweapon types are 0..11 (GetSuperweaponCost, docs/re/civ.md); BUG-1780 (CIV-03) rejects near-zero targeted pos
-    if (!r.ok() || !pc || !civ_rivals_logic::valid_superweapon_target(type, pos))
+    if (!ok || !pc || !civ_rivals_logic::valid_superweapon_target(type, pos))
         return;
     if (civ_rivals::active()) {
         if (civ_rivals::block_superweapon(from, type, pos)) {
@@ -4164,22 +4071,21 @@ void host_send_turrets(size_t ci, void* city, double now)
     if (last.first == h && now - last.second < 3.0)
         return;
     last = {h, now};
-    net::Writer w;
-    w.u16(0); w.u8(kTurretChunk); w.u8(0);
-    w.u8((uint8_t)ci);
-    w.u8((uint8_t)ts.size());
+    wire::civ::TurretChunk tc;
+    tc.city_idx = (uint8_t)ci;
+    tc.has_hp = true;
+    tc.positions.reserve(ts.size());
+    tc.hp.reserve(ts.size());
+    tc.ruined.reserve(ts.size());
     for (auto& [t, p] : ts) {
-        w.f32(p.x); w.f32(p.y); w.f32(p.z);
-    }
-    // BUG-1689: backward-compatible tail carrying turret HP + ruin state
-    w.u8(1);
-    for (auto& [t, p] : ts) {
-        (void)p;
+        tc.positions.push_back(p);
         float hp = skg::readable((uint8_t*)t + 0x588 + 0x38, 4) ? F<float>(t, 0x588 + 0x38) : 0.0f;
         uint8_t ruined = (skg::readable((uint8_t*)t + 0x588 + 0x34, 4) && F<int>(t, 0x588 + 0x34) == 2) ? 1u : 0u;
-        w.f32(std::isfinite(hp) ? hp : 0.0f);
-        w.u8(ruined);
+        tc.hp.push_back(hp);
+        tc.ruined.push_back(ruined);
     }
+    net::Writer w;
+    tc.write(w);
     for (auto& pl : C.sess->players())
         if (pl.id != 0)
             C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
@@ -4190,8 +4096,7 @@ void host_send_turrets(size_t ci, void* city, double now)
     auto orns = vec_of((uint8_t*)city + 0x308);
     uint32_t ws = (cid && g_wall_style_by_city.count(cid)) ? g_wall_style_by_city[cid] : 0u;
     uint32_t oh = 2166136261u ^ ws ^ (uint32_t)orns.size();
-    struct OEntry { uint32_t prop; net::Vec3 pos; };
-    std::vector<OEntry> olist;
+    std::vector<wire::civ::OrnamentEntry> olist;
     for (void* orn : orns) {
         net::Vec3 op{};
         if (orn && ornament_pos(orn, op)) {
@@ -4209,14 +4114,7 @@ void host_send_turrets(size_t ci, void* city, double now)
         if (olast.first != oh || now - olast.second >= 6.0) {
             olast = {oh, now};
             net::Writer ow;
-            ow.u16(0); ow.u8(kOrnamentChunk); ow.u8(0);
-            ow.u8((uint8_t)ci);
-            ow.u32(ws);
-            ow.u8((uint8_t)olist.size());
-            for (const auto& oe : olist) {
-                ow.u32(oe.prop);
-                ow.f32(oe.pos.x); ow.f32(oe.pos.y); ow.f32(oe.pos.z);
-            }
+            wire::civ::OrnamentChunk{(uint8_t)ci, ws, std::move(olist)}.write(ow);
             for (auto& pl : C.sess->players())
                 if (pl.id != 0)
                     C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, ow);
@@ -4240,14 +4138,7 @@ void host_send_turrets(size_t ci, void* city, double now)
         if ((!cname.empty() || !vname.empty() || has_ant) && (nlast.first != nh || now - nlast.second >= 8.0)) {
             nlast = {nh, now};
             net::Writer nw;
-            nw.u16(0); nw.u8(kNameAnthemChunk); nw.u8(0);
-            nw.u8((uint8_t)ci);
-            nw.u32(cpol);
-            nw.str8(cname);
-            nw.str8(vname);
-            nw.u8(has_ant ? 1u : 0u);
-            if (has_ant)
-                write_anthem_blob(nw, ab);
+            wire::civ::NameAnthemChunk{(uint8_t)ci, cpol, cname, vname, has_ant, ab}.write(nw);
             for (auto& pl : C.sess->players())
                 if (pl.id != 0)
                     C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, nw);
@@ -4259,16 +4150,15 @@ static void guest_name_anthem(net::Reader& r)
 {
     if (!g_fix_name_anthem_sync)
         return;
-    uint8_t ci = r.u8();
-    uint32_t cpol = r.u32();
-    std::string cname = r.str8();
-    std::string vname = r.str8();
-    uint8_t has_ant = r.u8();
-    AnthemBlob ab;
-    if (has_ant && !read_anthem_blob(r, ab))
+    wire::civ::NameAnthemChunk msg;
+    if (!msg.read_body(r) || game::mode_id() != modes::kCiv || local_play())
         return;
-    if (!r.ok() || game::mode_id() != modes::kCiv || local_play())
-        return;
+    const uint8_t ci = msg.city_idx;
+    const uint32_t cpol = msg.cpol;
+    const std::string& cname = msg.city_name;
+    const std::string& vname = msg.civ_name;
+    const bool has_ant = msg.has_anthem;
+    const AnthemBlob& ab = msg.anthem;
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
     if (!city || !city_listed(city) || planner_holds(city) || planner_send_holds(city))
         return;
@@ -4287,23 +4177,13 @@ static void guest_name_anthem(net::Reader& r)
 
 static void guest_ornaments(net::Reader& r)
 {
-    uint8_t ci = r.u8();
-    uint32_t ws = r.u32();
-    uint8_t n = r.u8();
-    struct OEntry { uint32_t prop; net::Vec3 pos; };
-    std::vector<OEntry> want;
-    if (!r.ok() || n > 32)
+    wire::civ::OrnamentChunk chunk;
+    if (!chunk.read_body(r))
         return;
-    want.resize(n);
-    for (uint8_t i = 0; i < n; i++) {
-        want[i].prop = r.u32();
-        want[i].pos.x = r.f32(); want[i].pos.y = r.f32(); want[i].pos.z = r.f32();
-        // BUG-1702: reject non-finite wire coordinates before any native spatial setter.
-        if (!std::isfinite(want[i].pos.x) || !std::isfinite(want[i].pos.y) || !std::isfinite(want[i].pos.z))
-            return;
-    }
-    if (!r.ok())
-        return;
+    const uint8_t ci = chunk.city_idx;
+    const uint32_t ws = chunk.wall_style;
+    using OEntry = wire::civ::OrnamentEntry;
+    std::vector<OEntry> want = std::move(chunk.entries);
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
     if (!city || !city_listed(city) || local_play() || planner_holds(city) || planner_send_holds(city) ||
         game::mode_id() != modes::kCiv)
@@ -4383,32 +4263,14 @@ static int find_free_turret_slot_near(void* city, const net::Vec3& p)
 
 static void guest_turrets(net::Reader& r)
 {
-    uint8_t ci = r.u8(), n = r.u8();
-    // BUG-1728: cap turret count to 40 and reject non-finite coordinates before queueing mutations.
-    if (!r.ok() || n > 40)
+    wire::civ::TurretChunk chunk;
+    if (!chunk.read_body(r))
         return;
-    std::vector<net::Vec3> hp(n);
-    for (auto& p : hp) {
-        p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
-            return;
-    }
-    if (!r.ok())
-        return;
-    // BUG-1689: optional backward-compatible turret HP & ruin state tail
-    bool have_hp = false;
-    std::vector<float> hhp;
-    std::vector<uint8_t> hruin;
-    if (r.left() >= 1 && r.u8() == 1) {
-        hhp.resize(n);
-        hruin.resize(n);
-        for (uint8_t i = 0; i < n; i++) {
-            hhp[i] = r.f32();
-            hruin[i] = r.u8();
-        }
-        if (r.ok())
-            have_hp = true;
-    }
+    const uint8_t ci = chunk.city_idx;
+    std::vector<net::Vec3> hp = std::move(chunk.positions);
+    const bool have_hp = chunk.has_hp;
+    std::vector<float> hhp = std::move(chunk.hp);
+    std::vector<uint8_t> hruin = std::move(chunk.ruined);
     g_n.turret_rx++;
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
     if (!a_AddTurret || !city || local_play() || planner_holds(city) || turret_send_holds(city) ||
@@ -4515,14 +4377,10 @@ static void guest_turrets(net::Reader& r)
 // BUG-1726: apply Host's authoritative per-city specialties (kSpecialtyChunk 0xF4, chunks=0) to all cities on Guest.
 static void guest_specialty_chunk(net::Reader& r)
 {
-    uint8_t n = r.u8();
-    if (!r.ok() || n > 250)
+    wire::civ::SpecialtyChunk chunk;
+    if (!chunk.read_body(r) || !is_guest() || local_play() || game::mode_id() != modes::kCiv || !a_SetSpecialty)
         return;
-    std::vector<uint8_t> specs(n);
-    for (uint8_t i = 0; i < n; i++)
-        specs[i] = r.u8();
-    if (!r.ok() || !is_guest() || local_play() || game::mode_id() != modes::kCiv || !a_SetSpecialty)
-        return;
+    std::vector<uint8_t> specs = std::move(chunk.specs);
     uint32_t epoch = game::stage_epoch(modes::kCiv);
     auto do_apply = [epoch, specs = std::move(specs)]() {
         if (!is_guest() || local_play() || game::mode_id() != modes::kCiv ||
@@ -4975,11 +4833,7 @@ static void send_space_build_to_host(uint32_t place, uint32_t noun, const net::V
     if (in_space_rivals() || (is_guest() && own_world::space_other()))
         return;
     net::Writer w;
-    w.u8(CMD_SPACE_BUILD);
-    w.u32(place);
-    w.u32(noun);
-    w.f32(cp.x); w.f32(cp.y); w.f32(cp.z);
-    w.f32(pos.x); w.f32(pos.y); w.f32(pos.z);
+    wire::civ::CmdSpaceBuild{place, noun, cp, pos}.write(w);
     C.sess->send_reliable_to(0, net::MSG_CIV_CMD, w);
     g_n.space_builds_sent++;
     H->log(M, SK_INFO, "civ: space planner: a building %08X in the city at (%.0f %.0f %.0f) on %08X sent to the host (BUG-0751)",
@@ -5307,11 +5161,7 @@ static void space_send(const SpaceBuild& sb, int except)
     if (in_space_rivals())
         return;
     net::Writer w;
-    w.u8(CMD_SPACE_BUILD);
-    w.u32(sb.place);
-    w.u32(sb.noun);
-    w.f32(sb.cp.x); w.f32(sb.cp.y); w.f32(sb.cp.z);
-    w.f32(sb.p.x); w.f32(sb.p.y); w.f32(sb.p.z);
+    wire::civ::CmdSpaceBuild{sb.place, sb.noun, sb.cp, sb.p}.write(w);
     C.sess->broadcast_reliable(net::MSG_CIV_CMD, w, except);
     g_n.space_relayed++;
 }
@@ -5340,16 +5190,18 @@ static void space_hold(const SpaceBuild& sb, uint32_t mine)
 
 static bool read_space_build(net::Reader& r, SpaceBuild& sb, int from)
 {
-    r.u8(); // CMD_SPACE_BUILD
+    wire::civ::CmdSpaceBuild msg;
+    if (!msg.read(r))
+        return false;
     sb.from = from;
-    sb.place = r.u32();
-    sb.noun = r.u32();
-    sb.cp.x = r.f32(); sb.cp.y = r.f32(); sb.cp.z = r.f32();
-    sb.p.x = r.f32(); sb.p.y = r.f32(); sb.p.z = r.f32();
+    sb.place = msg.place;
+    sb.noun = msg.noun;
+    sb.cp = msg.city_pos;
+    sb.p = msg.pos;
     sb.world = modes::current_world();
     sb.relayed = false;
     // BUG-1728: validate finite coordinates and whitelisted building noun before holding/building/relaying.
-    return r.ok() && type_for_noun(sb.noun) != 0 &&
+    return type_for_noun(sb.noun) != 0 &&
            std::isfinite(sb.cp.x) && std::isfinite(sb.cp.y) && std::isfinite(sb.cp.z) &&
            std::isfinite(sb.p.x) && std::isfinite(sb.p.y) && std::isfinite(sb.p.z);
 }
@@ -5459,11 +5311,7 @@ static void space_tick(double now)
                     std::string after_name = read_entity_name(snap.city);
                     if (!after_name.empty() && after_name != snap.start_city_name) {
                         net::Writer nw;
-                        nw.u8(kCmdNameAnthem);
-                        nw.u8(1); // sub 1: Space colony rename
-                        nw.u32(snap.place);
-                        nw.f32(snap.city_pos.x); nw.f32(snap.city_pos.y); nw.f32(snap.city_pos.z);
-                        nw.str8(after_name);
+                        wire::civ::CmdNameAnthemSpaceColony{snap.place, snap.city_pos, after_name}.write(nw);
                         if (is_host())
                             C.sess->broadcast_reliable(net::MSG_CIV_CMD, nw);
                         else if (is_guest())
@@ -5512,9 +5360,7 @@ static void space_tick(double now)
                     g_empire_name_sent = ename;
                     if (!first_guest_obs) {
                         net::Writer nw;
-                        nw.u8(kCmdNameAnthem);
-                        nw.u8(2); // sub 2: Space empire name
-                        nw.str8(ename);
+                        wire::civ::CmdNameAnthemSpaceEmpire{ename}.write(nw);
                         if (is_host())
                             C.sess->broadcast_reliable(net::MSG_CIV_CMD, nw);
                         else
@@ -6287,17 +6133,18 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
         uint8_t sub = r.u8();
         if (sub != 0 || !g_fix_name_anthem_sync)
             return true;
-        uint8_t ci = r.u8();
-        uint8_t mask = r.u8();
-        std::string cname = (mask & 1u) ? r.str8() : std::string{};
-        std::string vname = (mask & 2u) ? r.str8() : std::string{};
-        AnthemBlob ab;
-        if ((mask & 4u) && !read_anthem_blob(r, ab)) {
+        wire::civ::CmdNameAnthemCiv msg;
+        if (!msg.read_sub_body(r)) {
             g_n.cmds_rejected++;
             return true;
         }
+        const uint8_t ci = msg.city_idx;
+        uint8_t mask = msg.mask;
+        const std::string& cname = msg.city_name;
+        const std::string& vname = msg.civ_name;
+        const AnthemBlob& ab = msg.anthem;
         void* city = host_city(ci);
-        if (!r.ok() || !city || !city_listed(city)) {
+        if (!city || !city_listed(city)) {
             g_n.cmds_rejected++;
             return true;
         }
@@ -6337,9 +6184,11 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
 
     if (kind == civ_rivals_logic::kCmdSellVehicle) {
         r.u8();
-        uint16_t vid = r.u16();
+        wire::civ::CmdSellVehicle sv;
+        const bool ok = sv.read_body(r);
+        const uint16_t vid = sv.vid;
         HvRef x = hv_by_id(vid);
-        if (!r.ok() || !x || !hv_live(x) || !civlogic::owns(x.h->owner, from)) {
+        if (!ok || !x || !hv_live(x) || !civlogic::owns(x.h->owner, from)) {
             g_n.cmds_rejected++;
             return true;
         }
@@ -6359,10 +6208,12 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
 
     if (kind == civ_rivals_logic::kCmdVehicleStance) {
         r.u8();
-        uint16_t vid = r.u16();
-        uint8_t stance = r.u8();
+        wire::civ::CmdVehicleStance vs;
+        const bool ok = vs.read_body(r);
+        const uint16_t vid = vs.vid;
+        const uint8_t stance = vs.stance;
         HvRef x = hv_by_id(vid);
-        if (!r.ok() || stance > 1 || !x || !hv_live(x) || !civlogic::owns(x.h->owner, from)) {
+        if (!ok || stance > 1 || !x || !hv_live(x) || !civlogic::owns(x.h->owner, from)) {
             g_n.cmds_rejected++;
             return true;
         }
@@ -6533,9 +6384,11 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
 
     if (kind == civ_rivals_logic::kCmdCommSurrender) {
         r.u8();
-        uint32_t speaker_pol = r.u32();
+        wire::civ::CmdCommSurrender cs;
+        const bool ok = cs.read_body(r);
+        const uint32_t speaker_pol = cs.speaker_pol;
         // BUG-1723: reject kCmdCommSurrender unconditionally in Civ Rivals (prevents cross-mode Host annexation).
-        if (!r.ok() || !speaker_pol || !a_CityCaptureFromTalk || civ_rivals::active()) {
+        if (!ok || !speaker_pol || !a_CityCaptureFromTalk || civ_rivals::active()) {
             g_n.cmds_rejected++;
             return true;
         }
@@ -6606,34 +6459,28 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 (is_guest() && own_world::space_other()))
                 return;
             if (sub == 1 && ((is_host() && from != 0) || (is_guest() && from == 0))) { // Space colony rename
-                uint32_t place = r.u32();
-                net::Vec3 cp{r.f32(), r.f32(), r.f32()};
-                std::string nm_s = r.str8();
+                wire::civ::CmdNameAnthemSpaceColony msg;
                 // BUG-1702: validate wire coordinates are finite before caching/relaying.
-                if (!r.ok() || nm_s.empty() || !std::isfinite(cp.x) || !std::isfinite(cp.y) || !std::isfinite(cp.z))
+                if (!msg.read_sub_body(r))
                     return;
                 if (is_host() && from != 0) {
                     net::Writer rw;
-                    rw.u8(kCmdNameAnthem); rw.u8(1);
-                    rw.u32(place);
-                    rw.f32(cp.x); rw.f32(cp.y); rw.f32(cp.z);
-                    rw.str8(nm_s);
+                    msg.write(rw);
                     C.sess->broadcast_reliable(net::MSG_CIV_CMD, rw, from);
                 }
                 if (g_space_rename_held.size() >= 64)
                     g_space_rename_held.erase(g_space_rename_held.begin());
-                g_space_rename_held.push_back({modes::current_world(), place, cp, std::move(nm_s)});
+                g_space_rename_held.push_back({modes::current_world(), msg.place, msg.city_pos, std::move(msg.name)});
             } else if (sub == 2 && ((is_guest() && from == 0) || (is_host() && from != 0))) {
                 // BUG-1733 / BUG-1735: bidirectional Space Together empire rename, deferred out of Present.
-                std::string ename = r.str8();
-                if (r.ok() && !ename.empty() && ename.size() <= 64 && a_GetPlayerEmpire && a_StrAssign &&
+                wire::civ::CmdNameAnthemSpaceEmpire msg;
+                if (msg.read_sub_body(r) && a_GetPlayerEmpire && a_StrAssign &&
                     game::mode_id() == modes::kSpace) {
+                    std::string ename = std::move(msg.name);
                     g_empire_name_sent = ename;
                     if (is_host() && from != 0) {
                         net::Writer rw;
-                        rw.u8(kCmdNameAnthem);
-                        rw.u8(2);
-                        rw.str8(ename);
+                        wire::civ::CmdNameAnthemSpaceEmpire{ename}.write(rw);
                         C.sess->broadcast_reliable(net::MSG_CIV_CMD, rw, from);
                     }
                     uint32_t sp_epoch = game::stage_epoch(modes::kSpace);
@@ -6788,9 +6635,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     else if (type == net::MSG_CIV_BUILD && is_guest())
         guest_build(r);
     else if (type == net::MSG_CIV_ALARM && is_guest()) {
-        uint8_t ci = r.u8(), kind = r.u8(), owner = r.u8();
-        if (r.ok() && ci < g_host_cities.size())
-            show_alarm(g_host_cities[ci], kind, owner);
+        wire::civ::Alarm al;
+        if (al.read(r) && al.city_idx < g_host_cities.size())
+            show_alarm(g_host_cities[al.city_idx], al.kind, al.owner);
     }
 }
 
@@ -7422,22 +7269,20 @@ int give_selected(uint8_t to)
     own_selection(v, city);
     if (v.empty() && city < 0)
         return 0;
-    net::Writer w;
-    w.u8(CMD_GIVE);
-    w.u8(v.empty() ? 1 : 0);
-    w.u8(to);
+    wire::civ::CmdGive g;
+    g.what = v.empty() ? 1 : 0;
+    g.to = to;
     if (v.empty()) {
         auto ref = game::live_ref(g_ui_city, kCityNoun);
         if (!ref)
             return 0;
         g_local_gifts.pending[ref.p] = {ref, H->time_seconds()};
-        w.u8(1);
-        w.u16((uint16_t)city);
+        g.ids.push_back((uint16_t)city);
     } else {
-        w.u8((uint8_t)std::min<size_t>(v.size(), 64));
-        for (size_t i = 0; i < v.size() && i < 64; i++)
-            w.u16(v[i]);
+        g.ids.assign(v.begin(), v.begin() + std::min<size_t>(v.size(), wire::civ::CmdGive::kMaxIds));
     }
+    net::Writer w;
+    g.write(w);
     if (C.sess->role() == net::Role::Host) {
         net::Reader r(w.data.data(), w.data.size());
         if (v.empty() && (planner_open() || civlogic::city_order_waiting(g_held.q)))

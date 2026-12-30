@@ -1,4 +1,5 @@
 #include "cellsync_internal.h"
+#include "wire/cell.h"
 #include "cell_rivals_logic.h"
 #include "i18n.h"
 #include "own_progress.h"
@@ -767,11 +768,13 @@ static void send_ko(uint8_t state, float left, float hold)
 {
     if (!C.sess || !C.sess->connected())
         return;
+    wire::cell::Ko msg;
+    msg.player = (uint8_t)C.sess->my_id();
+    msg.state = state;
+    msg.left_tenths = (uint8_t)std::max(0.f, std::min(left * 10.f, 255.f));
+    msg.hold_byte = (uint8_t)std::max(0.f, std::min(hold * 255.f, 255.f));
     net::Writer w;
-    w.u8((uint8_t)C.sess->my_id());
-    w.u8(state);
-    w.u8((uint8_t)std::max(0.f, std::min(left * 10.f, 255.f)));
-    w.u8((uint8_t)std::max(0.f, std::min(hold * 255.f, 255.f)));
+    msg.write(w);
     if (C.sess->role() == net::Role::Host)
         C.sess->broadcast_reliable(net::MSG_CELL_KO, w);
     else
@@ -1987,12 +1990,16 @@ void spend_measure()
         return;
     }
     int send_d = std::clamp(d, cell_logic::kMinCellEditorSpend, cell_logic::kMaxCellEditorSpend - 1);
-    net::Writer w;
-    w.u32(0); // no food
-    w.u8(0);
     g_spend_meal = g_meals.sent(0);
-    w.u32(g_spend_meal);
-    w.u32((uint32_t)send_d);
+    wire::cell::FoodGuest fg;
+    fg.amount = 0; // no food
+    fg.plant = false;
+    fg.has_meal = true;
+    fg.meal = g_spend_meal;
+    fg.has_spent = true;
+    fg.spent = send_d;
+    net::Writer w;
+    fg.write(w);
     C.sess->send_reliable_to(0, net::MSG_CELL_FOOD, w);
     g_spend_pending += send_d;
     g_spends_sent++;
@@ -2154,16 +2161,16 @@ struct EatMsg {
 };
 static bool read_eat(net::Reader& r, EatMsg& m)
 {
-    m.idx = r.u32();
-    if (!r.ok())
+    wire::cell::Eat msg;
+    if (!msg.read(r))
         return false;
-    m.kind = r.u8(), m.arg = r.u8();
-    m.food = (int)r.u32();
-    m.plant = r.u8() != 0;
-    if (!r.ok()) // an older guest: the index only
-        m.kind = ACT_GONE, m.arg = 0, m.food = 0, m.plant = false;
-    m.meal = r.u32();
-    m.has_meal = r.ok();
+    m.idx = msg.idx;
+    m.kind = msg.has_detail ? msg.kind : ACT_GONE;
+    m.arg = msg.has_detail ? msg.arg : 0;
+    m.food = msg.has_detail ? msg.food : 0;
+    m.plant = msg.has_detail && msg.plant;
+    m.has_meal = msg.has_meal;
+    m.meal = msg.meal;
     return true;
 }
 struct FoodMsg {
@@ -2175,17 +2182,16 @@ struct FoodMsg {
 };
 static FoodMsg read_food(net::Reader& r)
 {
+    wire::cell::FoodGuest fg;
     FoodMsg m;
-    m.amount = (int)r.u32();
-    m.plant = r.u8() != 0;
-    m.valid = r.ok();
-    m.meal = r.u32();
-    m.has_meal = r.ok();
-    if (m.has_meal) {
-        m.spent = (int)r.u32();
-        // Pass 2C #10: accept bounded signed part-sale refunds (d < 0) in addition to positive spends.
-        m.has_spent = r.ok() && cell_logic::valid_cell_editor_spend(m.spent);
-    }
+    m.valid = fg.read(r);
+    m.amount = fg.amount;
+    m.plant = fg.plant;
+    m.has_meal = m.valid && fg.has_meal;
+    m.meal = fg.meal;
+    m.spent = fg.spent;
+    // Pass 2C #10: accept bounded signed part-sale refunds (d < 0) in addition to positive spends.
+    m.has_spent = m.has_meal && fg.has_spent && cell_logic::valid_cell_editor_spend(m.spent);
     return m;
 }
 
@@ -2353,13 +2359,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         !(type == net::MSG_CELL_MATE && is_host()))
         return;
     if (type == net::MSG_CELL_HIT && is_guest()) {
-        uint32_t idx = r.u32();
-        int dmg = r.u8(), t = r.u8();
-        if (r.ok() && idx == 0xFFFFFFFFu) {
-            const bool tagged = r.left() >= 1;
+        wire::cell::Hit hit;
+        if (hit.read(r) && hit.idx == wire::cell::kHostHitSentinel) {
+            const bool tagged = hit.has_attacker;
             const bool ff = cell_ff_on();
-            uint8_t att_id = tagged ? r.u8() : (ff ? 0 : 0xFF);
-            dmg = cell_logic::forwarded_hit_damage(dmg, tagged, ff, rivals_active());
+            uint8_t att_id = tagged ? hit.attacker : (ff ? 0 : 0xFF);
+            int dmg = cell_logic::forwarded_hit_damage(hit.dmg, tagged, ff, rivals_active());
             if (tagged && (!dmg || att_id >= 8 || att_id == C.sess->my_id())) {
                 g_n.pvp_refused++;
                 return;
@@ -2367,30 +2372,33 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             g_n.hurt_fwd++;
             if (ff)
                 g_n.pvp_in++;
-            hurt_avatar(dmg, t, att_id);
+            hurt_avatar(dmg, hit.type, att_id);
         }
         return;
     }
     if (type == net::MSG_CELL_KO) {
         if (g_kodrop_until > 0 && H->time_seconds() < g_kodrop_until)
             return; // tests: a refresh that comes late (coop.pool kodrop)
-        uint8_t id = r.u8(), state = r.u8(), left = r.u8(), hold = r.u8();
-        if (!r.ok() || !cell_logic::cell_ko_msg_valid(rivals_active(), is_host(), from, id, state, (uint8_t)net::kMaxPlayers))
+        wire::cell::Ko ko;
+        if (!ko.read(r) ||
+            !cell_logic::cell_ko_msg_valid(rivals_active(), is_host(), from, ko.player, ko.state, (uint8_t)net::kMaxPlayers))
             return; // BUG-1705: reject KO in Rivals, out-of-range id/state, or spoofed guest id
         if (is_host() && from != 0) { // relay to the other guests
             net::Writer w;
-            w.u8(id); w.u8(state); w.u8(left); w.u8(hold);
+            ko.write(w);
             C.sess->broadcast_reliable(net::MSG_CELL_KO, w, from);
         }
-        if (id != C.sess->my_id())
-            on_ko(id, state, left / 10.f, hold / 255.f);
+        if (ko.player != C.sess->my_id())
+            on_ko(ko.player, ko.state, ko.left_tenths / 10.f, ko.hold_byte / 255.f);
         return;
     }
     if (type == net::MSG_CELL_HIT && is_host()) {
-        uint32_t idx = r.u32();
-        int dmg = r.u8(), t = r.u8();
+        wire::cell::Hit hit;
+        const bool hit_ok = hit.read(r);
+        const uint32_t idx = hit.idx;
+        const int dmg = hit.dmg, t = hit.type;
         uint8_t pvp_target = 0;
-        if (r.ok() && cell_logic::decode_pvp_target(idx, &pvp_target)) { // BUG-0899 / BUG-1546: guest PvP hit
+        if (hit_ok && cell_logic::decode_pvp_target(idx, &pvp_target)) { // BUG-0899 / BUG-1546: guest PvP hit
             // BUG-1705 (CELL-03): Rivals PvP must route exclusively through SK_PVP_HIT (with meat drops & kill credit).
             if (rivals_active()) {
                 g_n.pvp_refused++;
@@ -2419,11 +2427,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 trace::ev("pvp", "applied", "from %u -> host dmg=%d type=%d", from, d, t);
             } else {
                 // Relay 3-4p Guest-to-Guest PvP even while Host is in Cell Editor
+                wire::cell::Hit relay;
+                relay.idx = wire::cell::kHostHitSentinel;
+                relay.dmg = (uint8_t)d;
+                relay.type = (uint8_t)t;
+                relay.has_attacker = true;
+                relay.attacker = from; // BUG-1685: carry attacker ID so victim excludes killer from auto-revive
                 net::Writer w;
-                w.u32(0xFFFFFFFFu);
-                w.u8((uint8_t)d);
-                w.u8((uint8_t)t);
-                w.u8(from); // BUG-1685: carry attacker ID so victim excludes killer from auto-revive
+                relay.write(w);
                 C.sess->send_reliable_to(pvp_target, net::MSG_CELL_HIT, w);
                 g_n.pvp_relayed++;
                 trace::ev("pvp", "relayed", "from %u -> %u dmg=%d type=%d", from, (unsigned)pvp_target, d, t);
@@ -2437,7 +2448,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         bool dead = c && g_fix_chunk_killer && F<uint8_t>(c, kDead);
         bool copy = mate_copy_refuse(c) || (idx != 0 && idx == mate_idx()); // BUG-1432 / BUG-1649: protect guest mate copies & host's own mate
         bool brk = c && !copy && breaking(c); // BUG-1511: the host's bite is breaking it
-        if (!r.ok() || !c || F<uint8_t>(c, kDying) || dead || c == avatar() || modes::cell_is_puppet(c) || copy || brk) {
+        if (!hit_ok || !c || F<uint8_t>(c, kDying) || dead || c == avatar() || modes::cell_is_puppet(c) || copy || brk) {
             if (brk)
                 g_breaking_refused++;
             trace::ev("bite", "refused", "from %u c%u refused: %s", from, idx,
@@ -2475,9 +2486,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         // our NPC bit a guest on the guest's machine: what DamageCell does for the attacker after a
         // bite on our own cell (0xE57930: AI type 0x1006 rests, its chase ends) - otherwise it
         // hunted the guest's puppet without a pause (docs/re/cell.md 9)
-        const uint32_t idx = r.u32();
-        uint8_t* c = modes::cell_action_target(idx);
-        if (!r.ok() || !c || F<uint8_t>(c, kDead) || F<uint8_t>(c, kDying))
+        wire::cell::Bitten msg;
+        if (!msg.read(r))
+            return;
+        uint8_t* c = modes::cell_action_target(msg.idx);
+        if (!c || F<uint8_t>(c, kDead) || F<uint8_t>(c, kDying))
             return;
         g_n.bitten_in++;
         if (a_Rest && ai_type(c) == 0x1006) {
@@ -2638,26 +2651,19 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             if (f.has_meal)
                 ack_meal(from, f.meal); // BUG-1431: after the food queued above
         } else if (is_guest()) {
-            int food = (int)r.u32(), plant = (int)r.u32();
+            wire::cell::FoodHost fh;
             uint8_t* s = S();
-            if (!r.ok() || !s)
+            if (!fh.read(r) || !s)
                 return;
-            uint32_t ack = r.u32(); // a host before 0.8 does not send it
-            bool has_ack = r.ok();
+            const int food = fh.food, plant = fh.plant;
+            const uint32_t ack = fh.ack; // a host before 0.8 does not send it
+            const bool has_ack = fh.has_ack;
             if (C.pace_heard) // BUG-0510: the host's pace divisor (an older host sends none: the full sum)
-                C.pace_heard(r.ok() && r.left() >= 1 ? r.u8() : 1);
+                C.pace_heard(fh.has_pace ? fh.pace : 1);
             // Pass 2C #6: optional trailing post-1000 diet overflow counters (S+0x24 mExtraPlantFood, S+0x28 mExtraMeatFood).
-            bool has_extra = false;
-            int32_t extra_plant = 0, extra_meat = 0;
-            if (r.ok() && r.left() >= 8) {
-                int32_t ep = (int32_t)r.u32();
-                int32_t em = (int32_t)r.u32();
-                if (r.ok()) {
-                    has_extra = true;
-                    extra_plant = cell_logic::clamp_extra_food_counter(ep);
-                    extra_meat = cell_logic::clamp_extra_food_counter(em);
-                }
-            }
+            const bool has_extra = fh.has_extra;
+            const int32_t extra_plant = has_extra ? cell_logic::clamp_extra_food_counter(fh.extra_plant) : 0;
+            const int32_t extra_meat = has_extra ? cell_logic::clamp_extra_food_counter(fh.extra_meat) : 0;
             if (own_progress::active() || rivals_active()) { // BUG-1469 / BUG-1546: our food is our own
                 g_meals.diff(food, has_ack, ack, 0, 0, g_fix_foodseq);
                 return;

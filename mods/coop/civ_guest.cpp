@@ -5,6 +5,7 @@
 #include "civ_rivals.h"
 #include "civ_rivals_logic.h"
 #include "designs.h"
+#include "wire/civ.h"
 
 namespace civ {
 extern uintptr_t a_GetAllVehicles;
@@ -186,9 +187,10 @@ static void reconcile_buildings(void* city, size_t n,
 // BUG-0529 / BUG-1782 (CIV-07) / BUG-1783 (CIV-15): host building hit points & optional orientations (chunk kHpChunk)
 void guest_building_hp(net::Reader& r)
 {
-    uint8_t ci = r.u8(), n = r.u8();
-    if (!r.ok() || n > 64)
+    wire::civ::BuildingHpChunk chunk;
+    if (!chunk.read_body(r))
         return;
+    const uint8_t ci = chunk.city_idx;
     struct Row {
         uint32_t noun;
         net::Vec3 p;
@@ -196,30 +198,19 @@ void guest_building_hp(net::Reader& r)
         civ_rivals_logic::Quat4 rot{};
         bool has_rot = false;
     };
-    std::vector<Row> rows(n);
-    for (auto& b : rows) {
-        b.noun = r.u32();
-        b.p.x = r.f32(); b.p.y = r.f32(); b.p.z = r.f32();
-        b.hp = r.f32();
-    }
-    if (!r.ok())
-        return;
-    // Optional backward-compatible building orientation tail (BUG-1782 / CIV-07: ROT1 + n * 4 * i16)
-    if (r.left() >= 4 + (size_t)n * 8) {
-        net::Reader peek = r;
-        if (peek.u32() == civ_rivals_logic::kPlannerRotMagic) {
-            r.u32();
-            for (auto& b : rows) {
-                int16_t qx = (int16_t)r.u16(), qy = (int16_t)r.u16(), qz = (int16_t)r.u16(), qw = (int16_t)r.u16();
-                if (!r.ok())
-                    break;
-                float x = (float)qx / 32767.0f, y = (float)qy / 32767.0f, z = (float)qz / 32767.0f,
-                      w = (float)qw / 32767.0f;
-                float norm = std::sqrt(x * x + y * y + z * z + w * w);
-                if (std::isfinite(norm) && norm > 0.5f) {
-                    b.rot = {x / norm, y / norm, z / norm, w / norm};
-                    b.has_rot = civ_rivals_logic::finite_quat(b.rot);
-                }
+    std::vector<Row> rows(chunk.rows.size());
+    for (size_t i = 0; i < chunk.rows.size(); i++) {
+        rows[i].noun = chunk.rows[i].noun;
+        rows[i].p = chunk.rows[i].pos;
+        rows[i].hp = chunk.rows[i].hp;
+        if (chunk.has_rots && i < chunk.rots.size()) {
+            const auto& rq = chunk.rots[i];
+            float x = (float)rq[0] / 32767.0f, y = (float)rq[1] / 32767.0f, z = (float)rq[2] / 32767.0f,
+                  w = (float)rq[3] / 32767.0f;
+            float norm = std::sqrt(x * x + y * y + z * z + w * w);
+            if (std::isfinite(norm) && norm > 0.5f) {
+                rows[i].rot = {x / norm, y / norm, z / norm, w / norm};
+                rows[i].has_rot = civ_rivals_logic::finite_quat(rows[i].rot);
             }
         }
     }
@@ -584,14 +575,14 @@ static bool guest_cities(net::Reader& r) // false: the list does not fit the mes
     if (g_host_cities.size() != total)
         g_host_cities.resize(total, nullptr);
     for (int i = 0; i < nc && r.ok(); i++) {
-        net::Vec3 p;
-        p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
-        uint32_t pol = r.u32();
-        uint8_t owner = r.u8();
-        float capture = r.f32();
-        uint32_t capture_by = r.u32();
-        if (!r.ok() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+        wire::civ::StateCity sc;
+        if (!sc.read(r))
             return false;
+        const net::Vec3 p = sc.pos;
+        const uint32_t pol = sc.pol;
+        const uint8_t owner = sc.owner;
+        const float capture = sc.capture;
+        const uint32_t capture_by = sc.capture_by;
         void* c = local_city_near(p);
         g_host_cities[c0 + i] = c;
         if (!c)
@@ -719,15 +710,25 @@ void guest_node_captures(net::Reader& r)
 {
     if (!g_fix_geyser_capture_ui || !is_guest() || local_play() || game::mode_id() != modes::kCiv)
         return;
-    uint8_t n = r.u8();
-    if (!r.ok() || n == 0 || n > 64)
+    wire::civ::NodeCaptureChunk chunk;
+    if (!chunk.read_body(r))
         return;
     std::vector<civlogic::GeyserCaptureRow> rows;
-    rows.reserve(n);
-    for (int i = 0; i < n; i++) {
+    rows.reserve(chunk.rows.size());
+    for (const auto& wr : chunk.rows) {
         civlogic::GeyserCaptureRow row{};
-        if (!civlogic::read_geyser_capture_row(r, row))
-            return;
+        row.node_idx = wr.node_idx;
+        row.x = wr.pos.x;
+        row.y = wr.pos.y;
+        row.z = wr.pos.z;
+        row.claiming_active = wr.claiming_active;
+        row.claiming_pol = wr.claiming_pol;
+        row.claiming_veh_id = wr.claiming_veh_id;
+        row.elapsed_ms = wr.elapsed_ms;
+        for (int k = 0; k < 3; k++) {
+            row.hostile_pol[k] = wr.hostile_pol[k];
+            row.hostile_prog[k] = wr.hostile_prog[k];
+        }
         rows.push_back(row);
     }
     uint32_t epoch = game::stage_epoch(modes::kCiv);
@@ -819,16 +820,12 @@ void guest_veh_roster_status(net::Reader& r)
 {
     if (!g_fix_roster_order_badges || !is_guest() || local_play() || game::mode_id() != modes::kCiv)
         return;
-    uint8_t n = r.u8();
-    if (!r.ok() || n > 240)
+    wire::civ::VehRosterChunk chunk;
+    if (!chunk.read_body(r))
         return;
     std::unordered_map<uint16_t, uint8_t> next;
-    next.reserve(n);
-    for (int i = 0; i < n; i++) {
-        uint16_t id = r.u16();
-        uint8_t packed = r.u8();
-        if (!r.ok())
-            return;
+    next.reserve(chunk.rows.size());
+    for (const auto& [id, packed] : chunk.rows) {
         next[id] = packed;
         if (void* mv = gv_live(id); mv && exists(mv) && skg::readable(mv, kVUnderAttack + 1))
             F<uint8_t>(mv, kVUnderAttack) = civlogic::unpack_veh_roster_alert(packed) ? 1u : 0u;
@@ -906,43 +903,33 @@ static void guest_nodes_and_buildings(net::Reader& r)
 {
     uint8_t nn = r.u8(); // spice node owners (a guest's derricks appear where the host's vehicles claimed)
     for (int i = 0; i < nn && r.ok(); i++) {
-        net::Vec3 p;
-        p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
-        uint32_t pol = r.u32();
-        if (!r.ok() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+        wire::civ::StateNode sn;
+        if (!sn.read(r))
             return;
-        void* node = game::find_object(kNodeNoun, p, 5.f);
-        if (!node || pol_of(node) == pol)
+        void* node = game::find_object(kNodeNoun, sn.pos, 5.f);
+        if (!node || pol_of(node) == sn.pol)
             continue;
         {
             callguard::Hold applying(g_applying);
-            if (pol == 0xFFFFFFFFu)
+            if (sn.pol == 0xFFFFFFFFu)
                 thiscall<void>(a_NodeUnclaim, node);
             else
-                thiscall<void>(a_NodeClaim, node, pol);
+                thiscall<void>(a_NodeClaim, node, sn.pol);
         }
         g_n.nodes_in++;
     }
     uint8_t ci = r.u8();
     if (!r.ok() || ci == 0xFF)
         return;
-    struct HB {
-        uint32_t noun;
-        net::Vec3 p;
-        bool ruin;
-    };
-    std::vector<HB> hb(r.u8());
+    std::vector<wire::civ::StateBuilding> hb(r.u8());
     for (auto& b : hb) {
-        b.noun = r.u32();
-        b.p.x = r.f32(); b.p.y = r.f32(); b.p.z = r.f32();
-        b.ruin = r.u8() != 0;
-        if (!r.ok() || !std::isfinite(b.p.x) || !std::isfinite(b.p.y) || !std::isfinite(b.p.z))
+        if (!b.read(r))
             return;
     }
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
     if (r.ok() && city)
         reconcile_buildings(city, hb.size(), [&](size_t i, uint32_t& noun, net::Vec3& p, bool& ruin) {
-            noun = hb[i].noun; p = hb[i].p; ruin = hb[i].ruin;
+            noun = hb[i].noun; p = hb[i].pos; ruin = hb[i].ruined;
         });
 }
 
@@ -1332,26 +1319,21 @@ static void note_burst_gap(uint16_t prev, uint16_t cur, bool& have, uint16_t& la
 
 void guest_veh_kin(net::Reader& r)
 {
-    uint16_t seq = r.u16();
-    uint8_t chunk = r.u8(), chunks = r.u8();
-    uint32_t ms = r.u32();
-    uint8_t n = r.u8();
-    if (!r.ok() || chunk != kVehKinChunk || chunks != 0 || n > 32)
+    wire::civ::VehKinChunk chunk;
+    if (!chunk.read(r))
         return;
     if (!g_veh_burst_fix)
         return;
     double now = H->time_seconds();
-    double sent = ms / 1000.0;
-    note_burst_gap(g_kin_seq, seq, g_have_kin_seq, g_kin_seq, now);
+    double sent = chunk.time_ms / 1000.0;
+    note_burst_gap(g_kin_seq, chunk.seq, g_have_kin_seq, g_kin_seq, now);
     g_n.kin_rx++;
-    for (int i = 0; i < n && r.ok(); i++) {
-        uint16_t id = r.u16();
-        net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-        net::Quat rot{r.f32(), r.f32(), r.f32(), r.f32()};
-        net::Vec3 vel{r.f32(), r.f32(), r.f32()};
-        float ht = r.f32();
-        if (!r.ok())
-            return;
+    for (const auto& row : chunk.rows) {
+        const uint16_t id = row.id;
+        const net::Vec3 pos = row.pos;
+        const net::Quat rot = row.rot;
+        const net::Vec3 vel = row.vel;
+        const float ht = row.top;
         if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) ||
             !std::isfinite(rot.x) || !std::isfinite(rot.y) || !std::isfinite(rot.z) || !std::isfinite(rot.w) ||
             !std::isfinite(vel.x) || !std::isfinite(vel.y) || !std::isfinite(vel.z))
@@ -1382,10 +1364,11 @@ void guest_veh_kin(net::Reader& r)
 
 void guest_state(net::Reader& r)
 {
-    uint16_t cycle = r.u16();
-    uint8_t chunk = r.u8(), chunks = r.u8();
-    if (!r.ok())
+    wire::civ::StateHeader hdr;
+    if (!hdr.read(r))
         return;
+    const uint16_t cycle = hdr.cycle;
+    const uint8_t chunk = hdr.chunk, chunks = hdr.chunks;
     g_rx.policy.keep_order = g_cycle_order_fix; // (the switch is read every chunk)
     if (!g_rx.begin(cycle, chunk, chunks))
         return; // a bad header, or a late chunk of an older cycle
@@ -1406,17 +1389,13 @@ void guest_state(net::Reader& r)
         tops = r.cur() + body + 4;
     }
     for (int i = 0; i < n && r.ok(); i++) {
-        uint16_t id = r.u16();
-        GV m;
-        m.owner = r.u8(); m.pol = r.u32(); m.purpose = r.u8(); m.loco = r.u8();
-        m.pos.x = r.f32(); m.pos.y = r.f32(); m.pos.z = r.f32();
-        m.rot.x = r.f32(); m.rot.y = r.f32(); m.rot.z = r.f32(); m.rot.w = r.f32();
-        m.hp = r.f32();
-        if (!r.ok() || m.purpose > 2 || m.loco > 2 ||
-            !std::isfinite(m.pos.x) || !std::isfinite(m.pos.y) || !std::isfinite(m.pos.z) ||
-            !std::isfinite(m.rot.x) || !std::isfinite(m.rot.y) || !std::isfinite(m.rot.z) || !std::isfinite(m.rot.w) ||
-            !std::isfinite(m.hp))
+        wire::civ::StateVehicle sv;
+        if (!sv.read(r))
             return;
+        const uint16_t id = sv.id;
+        GV m;
+        m.owner = sv.owner; m.pol = sv.pol; m.purpose = sv.purpose; m.loco = sv.loco;
+        m.pos = sv.pos; m.rot = sv.rot; m.hp = sv.hp;
         g_rx.saw(id);
         GvRef x = gv_at(id);
         GV& g = *x.g;
@@ -1682,27 +1661,28 @@ void guest_build(net::Reader& r)
         guest_roads(r);
         return;
     }
-    uint32_t noun = r.u32();
-    net::Vec3 p;
-    p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
-    if (r.ok() && ci == kNextCitySite && (noun == 0 || noun == kFoundInstant)) { // the host's planet grew a new city: the same site here
+    wire::civ::Build b;
+    const bool ok = b.read_body(ci, r);
+    const uint32_t noun = b.noun;
+    const net::Vec3 p = b.pos;
+    if (ok && ci == kNextCitySite && (noun == 0 || noun == kFoundInstant)) { // the host's planet grew a new city: the same site here
         if (local_play() || game::mode_id() != modes::kCiv)
             return;
         if (void* ex = skg::cdecl_call<void*>(a_ExpansionGet)) {
-            bool ok{};
+            bool spawned{};
             {
                 callguard::Hold applying(g_applying);
-                ok = o_SpawnNextCity(ex, noun == kFoundInstant ? 1 : 0, nullptr); // BUG-0624: as the host founded it
+                spawned = o_SpawnNextCity(ex, noun == kFoundInstant ? 1 : 0, nullptr); // BUG-0624: as the host founded it
             }
             g_n.cities_in++;
-            H->log(M, SK_INFO, "civ: the host founded a city: here %s (cities now %u)", ok ? "founded" : "NOT founded",
+            H->log(M, SK_INFO, "civ: the host founded a city: here %s (cities now %u)", spawned ? "founded" : "NOT founded",
                    (unsigned)all_cities().size());
             g_last_city_spawn = H->time_seconds();
         }
         return;
     }
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
-    if (!r.ok() || !city || !city_listed(city) || local_play() || game::mode_id() != modes::kCiv ||
+    if (!ok || !city || !city_listed(city) || local_play() || game::mode_id() != modes::kCiv ||
         type_for_noun(noun) == 0 || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
         return;
     if (planner_holds(city)) { // BUG-0493: the snapshots' reconciliation builds it after the planner

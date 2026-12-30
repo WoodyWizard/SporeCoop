@@ -78,6 +78,16 @@ inline bool dir_gate_drops(uint8_t type, bool gate = true) // not a lab switch: 
 }
 
 // ---- families (B6) ----
+// Additional active stage bits declared via STAGE_USE(...) in messages.def (BUG-2224).
+constexpr uint32_t family_extra_stages(Family id)
+{
+    uint32_t extra = 0;
+#define STAGE_USE(name, bits) \
+    if (id == Family::name)   \
+        extra |= (bits);
+#include "messages.def"
+    return extra;
+}
 struct FamilyInfo {
     Family id = Family::None;
     const char* name = "?";
@@ -86,7 +96,8 @@ struct FamilyInfo {
     const char* title = "?";
 };
 constexpr FamilyInfo kFamilies[] = {
-#define FAMILY(name, id, rev, minor, stages, title, files) {Family::name, #name, rev, minor, stages, title},
+#define FAMILY(name, id, rev, minor, stages, title, files) \
+    {Family::name, #name, rev, minor, (stages) | family_extra_stages(Family::name), title},
 #include "messages.def"
 };
 constexpr int kFamilyCount = (int)(sizeof kFamilies / sizeof kFamilies[0]);

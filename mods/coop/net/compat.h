@@ -69,11 +69,19 @@ inline uint32_t stage_bit(uint32_t mode)
     default: return 0;
     }
 }
-// is family `id` in use in `mode`? A family of every stage always; an unknown family never
-inline bool used(uint8_t id, uint32_t mode)
+// Effective stage mask of family `id` (FAMILY stages | STAGE_USE cross-stage consumers, BUG-2224).
+inline uint32_t family_stages(uint8_t id)
 {
     const FamilyInfo* f = family_info(id);
-    return f && ((f->stages & STAGE_ALWAYS) || (f->stages & stage_bit(mode)));
+    return f ? f->stages : 0;
+}
+// Is family `id` in use in `mode`? STAGE_ALWAYS applies in every stage and in menus; cross-stage gameplay families
+// (npc: WSTATE/RIVALS_FACTION/WOBJ; creature: VOTE/PROGRESS/EFFECT/WORLD_TIME) apply in every active play stage while
+// leaving menus and unrelated stage families unblocked (BUG-2224). An unknown family is never in use.
+inline bool used(uint8_t id, uint32_t mode)
+{
+    const uint32_t st = family_stages(id);
+    return (st & STAGE_ALWAYS) || (st & stage_bit(mode));
 }
 
 struct Conflict {

@@ -36,6 +36,7 @@
 #include "tribe.h"
 #include "tribe_rivals.h"
 #include "wire/rivals_faction.h"
+#include "wire/civ.h"
 
 namespace civ {
 extern void* g_buy_capture_city;
@@ -3873,8 +3874,7 @@ static void SK_CDECL h_CivCommAction(const uint32_t* action_id_ptr, void* speake
         o_CivCommAction(action_id_ptr, speaker, target);
         if (act == 0x3EF09234u && sp_pol) {
             net::Writer w;
-            w.u8(kCmdCommSurrender);
-            w.u32(sp_pol);
+            wire::civ::CmdCommSurrender{sp_pol}.write(w);
             C.sess->send_reliable_to(0, net::MSG_CIV_CMD, w);
         }
         return;
