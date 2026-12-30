@@ -55,6 +55,100 @@ struct Pending {
 
 inline uint8_t stop_pool_ns(uint8_t pool) { return pool == 3u ? 3u : 0u; }
 
+struct SentKey {
+    uint32_t key = 0;
+    uint8_t pool = 0; // 0 = pools 1/2, 3 = pool 3 attached effect (BUG-1846)
+    uint64_t seq = 0;
+};
+
+// BUG-2205: Bounded avatar sent-key table that guarantees stop capacity before any keyed start
+// is relayed: evicts the oldest tracked key with an explicit STOP when full, keeps pool 0 and
+// pool 3 namespaces independent, and retires old keys on avatar replacement.
+struct SentKeyTable {
+    static constexpr size_t kCap = 64;
+
+    SentKey entries[kCap]{};
+    size_t n = 0;
+    uint64_t seq = 0;
+    CreatureRef avatar{};
+
+    void clear()
+    {
+        n = 0;
+        avatar = {};
+    }
+
+    bool contains(uint32_t key, uint8_t pool) const
+    {
+        const uint8_t sp = stop_pool_ns(pool);
+        for (size_t i = 0; i < n; ++i)
+            if (entries[i].key == key && entries[i].pool == sp)
+                return true;
+        return false;
+    }
+
+    bool take(uint32_t key, uint8_t pool)
+    {
+        const uint8_t sp = stop_pool_ns(pool);
+        for (size_t i = 0; i < n; ++i) {
+            if (entries[i].key == key && entries[i].pool == sp) {
+                entries[i] = entries[--n];
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <class EmitStopFn>
+    size_t sync_avatar(void* cur_av, uint32_t cur_serial, bool prev_alive, EmitStopFn&& emit_stop)
+    {
+        if (avatar.p == cur_av && avatar.serial == cur_serial)
+            return 0;
+        if (!cur_av && avatar.p && prev_alive)
+            return 0;
+        size_t retired = 0;
+        if (avatar.p && n > 0) {
+            while (n > 0) {
+                size_t old = 0;
+                for (size_t i = 1; i < n; ++i)
+                    if (entries[i].seq < entries[old].seq)
+                        old = i;
+                const SentKey gone = entries[old];
+                entries[old] = entries[--n];
+                emit_stop(gone.key, gone.pool);
+                retired++;
+            }
+        }
+        avatar = {cur_av, cur_serial, 0u};
+        return retired;
+    }
+
+    template <class EmitStopFn>
+    bool track_start(uint32_t key, uint8_t pool, EmitStopFn&& emit_stop)
+    {
+        const uint8_t sp = stop_pool_ns(pool);
+        for (size_t i = 0; i < n; ++i) {
+            if (entries[i].key == key && entries[i].pool == sp) {
+                entries[i].seq = ++seq;
+                return false;
+            }
+        }
+        bool evicted = false;
+        if (n >= kCap) {
+            size_t old = 0;
+            for (size_t i = 1; i < n; ++i)
+                if (entries[i].seq < entries[old].seq)
+                    old = i;
+            const SentKey gone = entries[old];
+            entries[old] = entries[--n];
+            emit_stop(gone.key, gone.pool);
+            evicted = true;
+        }
+        entries[n++] = {key, sp, ++seq};
+        return evicted;
+    }
+};
+
 // BUG-2207: Fixed-capacity callback queue with zero dynamic allocation.
 // Keyed stops admit into a dedicated bounded table coalesced by (creature_ref.p, creature_ref.serial, pool_ns, key)
 // so hit/world bursts cannot discard stops; non-local hits/world refs are capped at kNonLocalCap out of kRingSlots
