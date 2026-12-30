@@ -2168,3 +2168,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2194](BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef.md) | open | bug | All | 2026-12-29 |  | Repeated co-op warnings can stay invisible indefinitely after their first card is evicted |
 | [BUG-2195](BUG-2195-a-covered-notification-expires-during-a-long-gap.md) | open | bug | All | 2026-12-29 |  | A covered notification expires during a long gap between frames |
 | [BUG-2200](BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) | open | bug | Cell | 2026-12-29 |  | Together scales partner poison clouds as NPC damage when friendly fire is enabled |
+| [BUG-2197](BUG-2197-guests-can-report-a-chronicle-tie-after-a-decisi.md) | open | desync | All | 2026-12-29 |  | Guests can report a Chronicle tie after a decisive stage win leaves the 32-row history |
