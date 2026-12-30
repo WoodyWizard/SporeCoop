@@ -508,3 +508,7 @@ See [BUG-2164](tickets/BUG-2164-a-returning-economic-governor-cannot-reclaim-the
 Open Esc while another captain collects the first of two items. Promote the paused follower before its queued
 credit runs. The second pickup can leave the shared count at one.
 See [BUG-2158](tickets/BUG-2158-adventure-leader-handoff-drops-confirmed-collect.md) for the controls and isolated reproduction.
+## Tribe Together can give a pending birth to the next player in the same slot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2160"></a>
+
+In Together, let a guest leave with a pending birth and no matched hut effect. Have someone else join in the same slot within four seconds. The host can give the original player's child to the newcomer. See [BUG-2160](tickets/BUG-2160-tribe-together-can-give-a-pending-birth-to-the-n.md) for the reproduction and controls.
