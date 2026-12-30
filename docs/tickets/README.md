@@ -2163,3 +2163,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2190](BUG-2190-rivals-loads-an-old-alliance-breakup-into-a-diff.md) | open | bug | All | 2026-12-29 |  | Rivals loads an old alliance breakup into a different saved campaign |
 | [BUG-2192](BUG-2192-turning-borderless-off-cannot-restore-the-window.md) | open | bug | Tools | 2026-12-29 |  | Turning borderless off cannot restore the window after a failed placement snapshot |
 | [BUG-2194](BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef.md) | open | bug | All | 2026-12-29 |  | Repeated co-op warnings can stay invisible indefinitely after their first card is evicted |
+| [BUG-2195](BUG-2195-a-covered-notification-expires-during-a-long-gap.md) | open | bug | All | 2026-12-29 |  | A covered notification expires during a long gap between frames |

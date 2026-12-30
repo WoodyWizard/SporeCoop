@@ -709,3 +709,10 @@ See [BUG-2190](tickets/BUG-2190-rivals-loads-an-old-alliance-breakup-into-a-diff
 Queue six messages before building cards and retry the first message every two seconds. It can remain suppressed
 indefinitely after the other cards disappear.
 See [BUG-2194](tickets/BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef.md) for evidence and controls.
+
+## A covered notification expires during a long gap between frames (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2195"></a>
+
+While a new info card is hidden by an overlay, skip animation callbacks for eight seconds. Resume under cover
+and then uncover. The card has already expired.
+See [BUG-2195](tickets/BUG-2195-a-covered-notification-expires-during-a-long-gap.md) for evidence and controls.
