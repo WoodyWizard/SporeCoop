@@ -595,6 +595,138 @@ static void lifecycle_hooks()
         CHECK(left_entries(kSession).empty());
         table() = saved_t;
     }
+    // BUG-2216: throwing state reset, held, or digest callbacks must never leave fanout().running stuck,
+    // wedge pending events, strand subsequent state owners, or report a broken owner as clean.
+    {
+        Fanout saved_f = fanout();
+        State saved_s = state();
+        static int s_inj = 0;
+        static int s_session_done = 0;
+        static int s_late_world = 0;
+        static int s_nested_join = 0;
+        static size_t s_good_held = 0;
+        auto run_case = [](int inj) {
+            fanout() = Fanout{};
+            state() = State{};
+            s_inj = inj;
+            s_session_done = 0;
+            s_late_world = 0;
+            s_nested_join = 0;
+            s_good_held = 4;
+            HookReg early("early", kWorldChange, -1,
+                          [](const Ctx&) {
+                              fire_player(true, kPlayerJoin, 7);
+                              if (s_inj == 1)
+                                  throw std::runtime_error("hook throw");
+                          },
+                          false);
+            HookReg late("late", kWorldChange, 1, [](const Ctx&) { s_late_world++; }, false);
+            HookReg on_join("on_join", kPlayerJoin, 0, [](const Ctx&) { s_nested_join++; }, false);
+            HookReg on_sess("on_sess", kSessionEnd, 1, [](const Ctx&) { s_session_done++; }, false);
+            lifecycle::Reg bad("owner.bad", kWorld, nullptr,
+                    [] {
+                        if (s_inj == 2)
+                            throw std::runtime_error("reset throw");
+                    },
+                    []() -> size_t {
+                        if (s_inj == 3)
+                            throw std::runtime_error("held throw");
+                        return 0;
+                    });
+            lifecycle::Reg good("owner.good", kWorld, nullptr, [] { s_good_held = 0; }, []() -> size_t { return s_good_held; });
+            bool threw = false;
+            try {
+                Ctx wc;
+                wc.event = kWorldChange;
+                fire(wc, true);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            s_inj = 0;
+            Ctx se;
+            se.event = kSessionEnd;
+            fire(se, true);
+            pump_game();
+            CHECK(!threw);
+            CHECK(!fanout().running);
+            CHECK(fanout().pending.empty());
+            CHECK(fanout().faults == 1);
+            CHECK(s_good_held == 0);
+            CHECK(s_late_world == 1);
+            CHECK(s_nested_join == 1);
+            CHECK(s_session_done == 1);
+            CHECK(resets(kWorld) == 1);
+            if (inj == 1) {
+                CHECK(fanout().last_fault == "early");
+                CHECK(left(kWorld).empty());
+                CHECK(table()[0].faults == 0 && table()[1].faults == 0);
+            } else {
+                CHECK(fanout().last_fault == (inj == 2 ? "owner.bad:reset" : "owner.bad:held"));
+                CHECK(left(kWorld).find("owner.bad 1\n") != std::string::npos);
+                CHECK((left_entries(kWorld) == std::vector<std::string>{"owner.bad 1"}));
+                CHECK(table()[0].faults == 1 && table()[1].faults == 0);
+            }
+        };
+        run_case(1); // adjacent control: ordinary throwing hook recovers cleanly
+        run_case(2); // regression: throwing state reset() must not wedge dispatcher or look clean
+        run_case(3); // regression: throwing state held() must not wedge dispatcher or look clean
+
+        // RAII RunGuard restores running=false on unexpected exception exit
+        {
+            bool running_flag = false;
+            bool escaped = false;
+            try {
+                RunGuard guard(running_flag);
+                CHECK(running_flag);
+                throw std::runtime_error("unexpected");
+            } catch (const std::runtime_error&) {
+                escaped = true;
+            }
+            CHECK(escaped && !running_flag);
+        }
+
+        // Direct held(), residual(), and fingerprint() calls must also isolate throwing held()/digest()
+        fanout() = Fanout{};
+        state() = State{};
+        s_inj = 3;
+        s_good_held = 5;
+        lifecycle::Reg bad_h("owner.bad_held", kWorld, nullptr, [] {},
+                  []() -> size_t {
+                      if (s_inj == 3)
+                          throw std::runtime_error("held throw");
+                      return 0;
+                  });
+        lifecycle::Reg bad_d("owner.bad_digest", kWorld, nullptr, [] {}, []() -> size_t { return 0; },
+                  []() -> uint32_t {
+                      if (s_inj == 3)
+                          throw std::runtime_error("digest throw");
+                      return 0;
+                  });
+        lifecycle::Reg good_h("owner.good_held", kWorld, nullptr, [] { s_good_held = 0; }, []() -> size_t { return s_good_held; });
+        bool direct_threw = false;
+        std::string h_out;
+        std::vector<Residual> r_out;
+        Fingerprint fp_out;
+        try {
+            h_out = held(kWorld);
+            r_out = residual(kWorld);
+            fp_out = fingerprint();
+        } catch (const std::runtime_error&) {
+            direct_threw = true;
+        }
+        CHECK(!direct_threw);
+        CHECK(h_out.find("owner.bad_held 1\n") != std::string::npos);
+        CHECK(h_out.find("owner.good_held 5\n") != std::string::npos);
+        CHECK(r_out.size() == 2);
+        CHECK(fp_out.holding == 3);
+        CHECK(fp_out.lines.find("owner.bad_held ") != std::string::npos);
+        CHECK(fp_out.lines.find("owner.bad_digest ") != std::string::npos);
+        CHECK(fp_out.lines.find("owner.good_held 00000005\n") != std::string::npos);
+        CHECK(fanout().faults == 4); // held() + residual() + fingerprint(bad_held) + fingerprint(bad_digest)
+        s_inj = 0;
+        fanout() = saved_f;
+        state() = saved_s;
+    }
     fanout() = saved;
     table() = saved_table;
 }
