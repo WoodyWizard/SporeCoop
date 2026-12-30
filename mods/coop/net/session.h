@@ -308,6 +308,7 @@ private:
     bool leave_pending_ = false;
     std::string pending_why_;  // leave() reason
     std::string pending_disc_; // cb.disconnected text after the deferred leave ("" = none)
+    std::vector<uint8_t> tx_pkt_; // reusable packet build buffer across flushes
     // BUG-0861: changes with every host(), join() and end of a session; a delivery or an update that sees it change
     // stops working for the old session. zombies_: the old session's peers while their packet is still parsed
     uint32_t gen_ = 0;

@@ -1492,7 +1492,6 @@ void Session::handle_packet(Peer& p, const uint8_t* data, size_t n, uint32_t now
 
 void Session::flush(uint32_t now)
 {
-    std::vector<uint8_t> pkt;
     for (auto& p : peers_) {
         if (role_ == Role::Host && p->welcome_pending && p->conn.rel_acked(p->welcome_lo, p->welcome_hi)) {
             p->welcome_pending = false;
@@ -1514,9 +1513,9 @@ void Session::flush(uint32_t now)
             // eligible reliable work so continuous unreliable snapshots cannot starve chat or events.
             // BUG-2130: pack reliable first while a joining peer's WELCOME has not been acknowledged.
             bool rel_first = (role_ == Role::Host && p->welcome_pending) || (i == 1 && i < burst);
-            if (p->conn.legacy_exhausted() || !p->conn.build_packet(now, pkt, rel_first))
+            if (p->conn.legacy_exhausted() || !p->conn.build_packet(now, tx_pkt_, rel_first))
                 break;
-            tr_->send_to(p->conn.remote, pkt.data(), pkt.size());
+            tr_->send_to(p->conn.remote, tx_pkt_.data(), tx_pkt_.size());
         }
         p->conn.drop_unreliable();
         auto& st = p->conn.stats; // BUG-0612: an unreliable message too big for any packet, said (the first, then 1 in 100)
@@ -1730,9 +1729,8 @@ void Session::update_receive()
         // BUG-0405: a world transfer brings hundreds of packets per frame to a guest that loads; one
         // ack at the end of the frame covers the last 128 only, the rest was sent again
         if (Peer* q = find_peer(from); q && !q->conn.legacy_exhausted() && q->conn.ack_urgent()) {
-            std::vector<uint8_t> ack;
-            if (q->conn.build_packet(now, ack))
-                tr_->send_to(q->conn.remote, ack.data(), ack.size());
+            if (q->conn.build_packet(now, tx_pkt_))
+                tr_->send_to(q->conn.remote, tx_pkt_.data(), tx_pkt_.size());
         }
     }
 

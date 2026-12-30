@@ -227,11 +227,27 @@ private:
     uint8_t frag_type_ = 0;
     bool frag_on_ = false, frag_drop_ = false;
     bool deliver_reliable(uint32_t seq, uint8_t type, uint8_t flags, const uint8_t* p, size_t len, const Deliver& deliver);
-    std::vector<std::pair<uint8_t, std::vector<uint8_t>>> unrel_out_;
+    std::deque<std::pair<uint8_t, std::vector<uint8_t>>> unrel_out_;
+    std::vector<std::vector<uint8_t>> unrel_pool_;
+    static constexpr size_t kUnrelPoolCap = 64;
+    static constexpr size_t kMaxUnrelPoolBuf = 1200;
+
+    void recycle_unrel_buf(std::vector<uint8_t>& buf)
+    {
+        if (unrel_pool_.size() < kUnrelPoolCap && buf.capacity() > 0 && buf.capacity() <= kMaxUnrelPoolBuf) {
+            buf.clear();
+            unrel_pool_.push_back(std::move(buf));
+        }
+    }
 
 public:
     // unreliable messages not sent by the end of a flush are stale by the next one
-    void drop_unreliable() { unrel_out_.clear(); }
+    void drop_unreliable()
+    {
+        for (auto& [type, buf] : unrel_out_)
+            recycle_unrel_buf(buf);
+        unrel_out_.clear();
+    }
     size_t unreliable_queued() const { return unrel_out_.size(); }
 
 private:

@@ -154,10 +154,16 @@ void Connection::send_unreliable(uint8_t type, const Writer& w, bool first)
         stats.unrel_too_big_size = (uint32_t)w.data.size();
         return;
     }
+    std::vector<uint8_t> buf;
+    if (!unrel_pool_.empty()) {
+        buf = std::move(unrel_pool_.back());
+        unrel_pool_.pop_back();
+    }
+    buf.assign(w.data.begin(), w.data.end());
     if (first)
-        unrel_out_.emplace(unrel_out_.begin(), type, w.data);
+        unrel_out_.emplace_front(type, std::move(buf));
     else
-        unrel_out_.emplace_back(type, w.data);
+        unrel_out_.emplace_back(type, std::move(buf));
 }
 
 bool Connection::legacy_exhausted() const
@@ -211,7 +217,12 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
     if (unrel_out_.empty() && !any_rel_due && !keepalive)
         return false;
 
+    // Reuse caller-supplied output buffer capacity to avoid per-packet heap reallocations.
     Writer w;
+    w.data.swap(out);
+    w.data.clear();
+    if (w.data.capacity() < kMaxPacket)
+        w.data.reserve(kMaxPacket);
     w.u32(kMagic);
     w.u16(kProtoVersion);
     w.u32(conn_id);
@@ -243,12 +254,15 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
         // unreliable first (latest state matters most); what does not fit goes into the next packet of
         // this flush (snapshots come in several chunks: dropping the rest froze those objects)
         size_t used = 0;
-        for (auto& [type, payload] : unrel_out_) {
+        while (!unrel_out_.empty()) {
             if (count == 255)
                 break;
+            auto& [type, payload] = unrel_out_.front();
             if (w.size() + 4 + payload.size() > kMaxPacket) {
-                if (count == 0 && used == 0)
-                    used++; // can never fit any packet: drop it
+                if (count == 0 && used == 0) {
+                    recycle_unrel_buf(payload);
+                    unrel_out_.pop_front(); // can never fit any packet: drop it
+                }
                 break;
             }
             w.u8(type);
@@ -257,8 +271,9 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
             w.raw(payload.data(), payload.size());
             count++;
             used++;
+            recycle_unrel_buf(payload);
+            unrel_out_.pop_front();
         }
-        unrel_out_.erase(unrel_out_.begin(), unrel_out_.begin() + used);
     };
     auto pack_reliable = [&]() {
         if (exhausted)
