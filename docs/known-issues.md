@@ -566,3 +566,7 @@ See [BUG-2167](tickets/BUG-2167-adventure-vehicle-streaming-can-permanently-skip
 <a id="issue-coop-2168"></a>
 
 Rejoin with a new identity, wait for a temporary village, then adopt the old player. A successful save can contain the temporary village twice. Reconnecting selects that village instead of the original. See [BUG-2168](tickets/BUG-2168-tribe-rivals-adoption-overwrites-the-old-village.md) for the reproduction and controls.
+## Repeated unconfirmed share saves can send an unchanged older world after retries (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2169"></a>
+
+Keep an existing planet file unchanged while four share saves are posted but never confirmed. After three retries the pending loop can select the old file, mark the guest as shared and request a Tribe host reload. See [BUG-2169](tickets/BUG-2169-repeated-unconfirmed-share-saves-can-send-an-unc.md) for the controls and limits.

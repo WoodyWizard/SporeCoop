@@ -2142,3 +2142,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2171](BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) | open | bug | Creature | 2026-12-29 |  | Expired revive cooldowns accumulate for departed guests until the world or host session changes |
 | [BUG-2167](BUG-2167-adventure-vehicle-streaming-can-permanently-skip.md) | open | desync | Adventure | 2026-12-29 |  | Adventure vehicle streaming can permanently skip every vehicle after the first sixteen |
 | [BUG-2168](BUG-2168-tribe-rivals-adoption-overwrites-the-old-village.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals adoption overwrites the old village with the temporary assignment |
+| [BUG-2169](BUG-2169-repeated-unconfirmed-share-saves-can-send-an-unc.md) | open | desync | All | 2026-12-29 |  | Repeated unconfirmed share saves can send an unchanged older world after retries |
