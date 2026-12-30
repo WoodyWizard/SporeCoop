@@ -2156,9 +2156,10 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2182](BUG-2182-space-armada-carries-ship-progress-and-delegated.md) | open | bug | Space | 2026-12-29 |  | Space Armada carries ship progress and delegated leadership into the next contract |
 | [BUG-2183](BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) | open | bug | Tools | 2026-12-29 |  | The downgrade confirmation can retry a different release after the setup list refreshes |
 | [BUG-2184](BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) | open | bug | Tools | 2026-12-29 |  | An unavailable latest redirect lets setup promote a preview from the fallback feed |
-| [BUG-2192](BUG-2192-turning-borderless-off-cannot-restore-the-window.md) | open | bug | Tools | 2026-12-29 |  | Turning borderless off cannot restore the window after a failed placement snapshot |
 | [BUG-2185](BUG-2185-a-queued-solo-species-event-can-outlive-its-gues.md) | open | desync | Creature | 2026-12-29 |  | A queued solo species event can outlive its guest slot in Creature Rivals |
-| [BUG-2188](BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) | open | desync | Creature | 2026-12-29 |  | A replacement guest can inherit the departed reporter exception on a delayed DNA goal |
 | [BUG-2186](BUG-2186-rivals-carries-influence-and-pending-draft-rewar.md) | open | bug | All | 2026-12-29 |  | Rivals carries Influence and pending draft rewards into an unrelated campaign |
 | [BUG-2187](BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) | open | bug | All | 2026-12-29 |  | Rivals extends active NPC protection whenever another player joins |
+| [BUG-2188](BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) | open | desync | Creature | 2026-12-29 |  | A replacement guest can inherit the departed reporter exception on a delayed DNA goal |
 | [BUG-2190](BUG-2190-rivals-loads-an-old-alliance-breakup-into-a-diff.md) | open | bug | All | 2026-12-29 |  | Rivals loads an old alliance breakup into a different saved campaign |
+| [BUG-2192](BUG-2192-turning-borderless-off-cannot-restore-the-window.md) | open | bug | Tools | 2026-12-29 |  | Turning borderless off cannot restore the window after a failed placement snapshot |
+| [BUG-2194](BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef.md) | open | bug | All | 2026-12-29 |  | Repeated co-op warnings can stay invisible indefinitely after their first card is evicted |

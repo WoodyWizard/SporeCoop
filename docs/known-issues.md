@@ -702,3 +702,10 @@ See [BUG-2187](tickets/BUG-2187-rivals-extends-active-npc-protection-whenever-an
 Start an alliance breakup, then switch within 60 seconds to another saved campaign where the same players are
 allies. The first campaign's countdown can start a war in the second.
 See [BUG-2190](tickets/BUG-2190-rivals-loads-an-old-alliance-breakup-into-a-diff.md) for evidence and controls.
+
+## Repeated co-op warnings can stay invisible indefinitely after their first card is evicted (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2194"></a>
+
+Queue six messages before building cards and retry the first message every two seconds. It can remain suppressed
+indefinitely after the other cards disappear.
+See [BUG-2194](tickets/BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef.md) for evidence and controls.
