@@ -535,3 +535,7 @@ See [BUG-2162](tickets/BUG-2162-adventure-leadership-changes-let-captains-count.
 <a id="issue-coop-2166"></a>
 
 Have a guest pay 10 food for a baby and deliver a second guest's +1 before the next host food sample. Starting at 60, the isolated host model produced one child but ended at 41 instead of 51. See [BUG-2166](tickets/BUG-2166-tribe-together-can-charge-twice-for-a-birth-when.md) for the reproduction and controls.
+## Paced creation relays survive the departure of their owner (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2165"></a>
+
+Queue a creature selection for an observer whose outgoing window is full. Let the sender leave and its slot be reused before the observer queue drains. The old selection still reaches the player apply callback. See [BUG-2165](tickets/BUG-2165-paced-creation-relays-survive-the-departure-of-t.md) for the controls and limits.
