@@ -12,6 +12,7 @@
 #include "player_store.h"
 #include "rejoin_kept.h"
 #include "rivals_logic.h"
+#include "settings_core.h"
 #include "space_kept.h"
 
 static int g_fail = 0;
@@ -194,6 +195,44 @@ static struct {
 } session;
 static struct { decltype(session)* sess = &session; } C;
 static pstore::StoreHost g_host;
+static bool g_unreadable_fix = true;
+static uint32_t g_read_error = 0;
+static uint32_t g_unreadable_n = 0;
+static bool g_fail_profile_lookup = false;
+static bool g_fail_disk_read = false;
+static int g_disk_reads = 0;
+static std::map<std::wstring, std::string> g_disk_files;
+static std::wstring file_of(const std::string& world, bool, uint32_t* err_out = nullptr)
+{
+    if (g_fail_profile_lookup) {
+        if (err_out)
+            *err_out = 0x80004005u; // E_FAIL
+        return L"";
+    }
+    std::string resolved = pstore::resolve_world_path("fixture/Spore/Games-sporecoop-store", world, '/');
+    if (resolved.empty()) {
+        if (err_out)
+            *err_out = 123u; // ERROR_INVALID_NAME
+        return L"";
+    }
+    return std::wstring(resolved.begin(), resolved.end());
+}
+static pstore::Got read_file(const std::wstring& path, std::string& text)
+{
+    g_disk_reads++;
+    text.clear();
+    if (g_fail_disk_read) {
+        g_read_error = 32u; // ERROR_SHARING_VIOLATION
+        if (g_unreadable_fix)
+            g_unreadable_n++;
+        return pstore::Got::Unreadable;
+    }
+    auto it = g_disk_files.find(path);
+    if (it == g_disk_files.end())
+        return pstore::Got::Missing;
+    text = it->second;
+    return pstore::Got::Text;
+}
 static bool g_owner_names_fix = true;
 static unsigned g_adopted;
 static int64_t now_unix() { return 50; }
@@ -595,7 +634,14 @@ static void test_rejoin_transient_read()
 
         void open_slot() {}
         bool has_slot() const { return slot_open; }
-        uint64_t read_slot(uint64_t pair) { return (slot_token && (!slot_pair || slot_pair == pair)) ? slot_token : 0; }
+        SlotResult read_slot(uint64_t pair, uint64_t legacy_pair = 0)
+        {
+            if (!slot_open || !slot_token)
+                return {SlotRead::Empty, 0};
+            if (!slot_pair || slot_pair == pair || (legacy_pair && slot_pair == legacy_pair))
+                return {SlotRead::Ok, slot_token};
+            return {SlotRead::Unrelated, 0};
+        }
         bool write_slot(uint64_t t, uint64_t pair)
         {
             slot_token = t;
@@ -618,12 +664,12 @@ static void test_rejoin_transient_read()
                 return DiskRead::Missing;
             return f.parse(file_text) ? DiskRead::Ok : DiskRead::Corrupt;
         }
-        void disk_put(const std::string& host, const std::string& name, uint64_t token)
+        bool disk_put(const std::string& host, const std::string& name, uint64_t token)
         {
             KeptFile f;
             DiskRead st = disk_load(f);
             if (!disk_put_may_write(st))
-                return;
+                return false;
             if (st == DiskRead::Corrupt)
                 bad_backup = file_text;
             f.ensure_salt(fresh());
@@ -631,6 +677,7 @@ static void test_rejoin_transient_read()
             file_text = f.text();
             file_exists = true;
             write_calls++;
+            return true;
         }
         uint64_t disk_peek(const std::string& host, const std::string& name) const
         {
@@ -1350,6 +1397,734 @@ static void test_atomic_limits_and_recovery_bug2123()
     }
 }
 
+// BUG-2215: a temporary profile folder lookup failure must never cache an empty bind or overwrite an existing store.
+static void test_profile_lookup_failure_bug2215()
+{
+    printf("profile folder lookup failure (BUG-2215)\n");
+    using namespace pstore;
+
+    // Path resolution helper differentiates unavailable profile root and malformed world keys from valid paths.
+    CHECK(resolve_world_path("", "game1/alpha.spo").empty());
+    CHECK(resolve_world_path("root", "").empty());
+    CHECK(resolve_world_path("root", "alpha.spo").empty());
+    CHECK(resolve_world_path("root", "/alpha.spo").empty());
+    CHECK(resolve_world_path("root", "game1/").empty());
+    CHECK(resolve_world_path("root", "game1/sub/alpha.spo").empty());
+    CHECK(resolve_world_path("root", "game1/alpha.spo", '/') == "root/game1/alpha.spo.txt");
+
+    // read_resolved_world never calls read_path_fn on an empty path and returns Got::Unreadable.
+    {
+        int calls = 0;
+        std::string txt = "stale";
+        Got g = read_resolved_world(std::string{}, txt, [&](const std::string&, std::string&) {
+            calls++;
+            return Got::Missing;
+        });
+        CHECK(g == Got::Unreadable && calls == 0 && txt.empty());
+    }
+
+    const std::string world = "game1/alpha.spo";
+    const std::string offline_key = "s:0000000000000001";
+
+    auto reset_env = [&]() {
+        store::g_unreadable_fix = true;
+        store::g_read_error = 0;
+        store::g_unreadable_n = 0;
+        store::g_fail_profile_lookup = false;
+        store::g_fail_disk_read = false;
+        store::g_disk_reads = 0;
+        store::g_disk_files.clear();
+    };
+    auto seed_world = [&](const std::string& w) {
+        Store initial;
+        initial.reset(w);
+        CHECK(initial.put(offline_key, "offline", "progress", 1, {42}, 7));
+        std::wstring path = store::file_of(w, false);
+        CHECK(!path.empty());
+        store::g_disk_files[path] = initial.text();
+        return path;
+    };
+    auto write_disk = [&](StoreHost& h) -> bool {
+        std::wstring path = store::file_of(h.cur.world, true);
+        if (path.empty())
+            return false;
+        std::string encoded;
+        auto prep = h.prepare_write(false, store::g_disk_files.count(path) != 0, 8, encoded);
+        if (prep != StoreHost::WritePrep::Ready)
+            return prep == StoreHost::WritePrep::SkipEmpty;
+        return h.write_sync(encoded, [&](const std::string&, const std::string& txt) {
+            store::g_disk_files[path] = txt;
+            h.writes++;
+            return true;
+        });
+    };
+
+    // 1. Transient profile lookup failure -> stays closed, retries after recovery, preserves offline record.
+    {
+        reset_env();
+        std::wstring path = seed_world(world);
+        StoreHost h;
+        int warn_n = 0, recov_n = 0, open_n = 0;
+        store::g_fail_profile_lookup = true;
+
+        auto act1 = h.tick(world, "alpha", false, false, 1.0, true, store::read_world_cb,
+                           [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
+                           [](const std::string&, Parsed) {}, [&](const std::string&, bool, Parsed) { open_n++; });
+        CHECK(act1 == StoreHost::TickAction::WaitingUnreadable);
+        CHECK(!h.open && h.is_unreadable() && h.serial == 0 && store::g_disk_reads == 0);
+        CHECK(warn_n == 1 && recov_n == 0 && open_n == 0 && store::g_read_error == 0x80004005u &&
+              store::g_unreadable_n == 1u);
+
+        // Save while profile lookup is still unavailable must NOT open empty, collect, or overwrite.
+        CHECK(!h.after_save(world, "alpha", false, false, 1.5, true, store::read_world_cb,
+                            [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
+                            [](const std::string&, Parsed) {}, [&](const std::string&, bool, Parsed) { open_n++; },
+                            []() { CHECK(false); }, []() { CHECK(false); }, [&]() { CHECK(false); return false; }));
+        CHECK(!h.open && store::g_disk_reads == 0);
+
+        // Restore profile folder availability: retry after backoff reads existing offline record and preserves it.
+        store::g_fail_profile_lookup = false;
+        auto act2 = h.tick(world, "alpha", false, false, 3.0, true, store::read_world_cb,
+                           [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
+                           [](const std::string&, Parsed) {}, [&](const std::string&, bool, Parsed) { open_n++; });
+        CHECK(act2 == StoreHost::TickAction::Opened && h.open && !h.is_unreadable());
+        CHECK(recov_n == 1 && open_n == 1 && store::g_disk_reads == 1);
+
+        CHECK(h.after_save(world, "alpha", false, false, 4.0, true, store::read_world_cb,
+                           [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                           [](const std::string&, bool, Parsed) {}, []() {},
+                           [&]() { h.cur.put_world("tribe.owners", 1, {7}); }, [&]() { return write_disk(h); }));
+        Store loaded;
+        CHECK(loaded.parse(store::g_disk_files[path], world) == Parsed::Ok);
+        CHECK(loaded.get_world("tribe.owners") != nullptr);
+        CHECK(loaded.get(offline_key, "progress") != nullptr &&
+              loaded.get(offline_key, "progress")->data == bytes({42}));
+    }
+
+    // 2. Profile lookup recovers right before after_save (before tick backoff expires): save opens & preserves offline row.
+    {
+        reset_env();
+        std::wstring path = seed_world(world);
+        StoreHost h;
+        int opened_by_save_cb = 0;
+        store::g_fail_profile_lookup = true;
+        CHECK(h.tick(world, "alpha", false, false, 1.0, true, store::read_world_cb,
+                     [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                     [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::WaitingUnreadable);
+        CHECK(!h.open);
+        store::g_fail_profile_lookup = false;
+        CHECK(h.after_save(world, "alpha", false, false, 1.4, true, store::read_world_cb,
+                           [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                           [](const std::string&, bool, Parsed) {}, [&]() { opened_by_save_cb++; },
+                           [&]() { h.cur.put_world("tribe.owners", 1, {9}); }, [&]() { return write_disk(h); }));
+        CHECK(opened_by_save_cb == 1 && h.open && store::g_disk_reads == 1);
+        Store loaded;
+        CHECK(loaded.parse(store::g_disk_files[path], world) == Parsed::Ok);
+        CHECK(loaded.get_world("tribe.owners") != nullptr && loaded.get(offline_key, "progress") != nullptr);
+    }
+
+    // 3. Adjacent controls: normal open and temporary file read error both preserve offline record.
+    for (bool file_err : {false, true}) {
+        reset_env();
+        std::wstring path = seed_world(world);
+        StoreHost h;
+        store::g_fail_disk_read = file_err;
+        h.tick(world, "alpha", false, false, 1.0, true, store::read_world_cb,
+               [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+               [](const std::string&, bool, Parsed) {});
+        CHECK(h.open == !file_err);
+        store::g_fail_disk_read = false;
+        h.tick(world, "alpha", false, false, 3.0, true, store::read_world_cb,
+               [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+               [](const std::string&, bool, Parsed) {});
+        CHECK(h.open);
+        CHECK(h.after_save(world, "alpha", false, false, 4.0, true, store::read_world_cb,
+                           [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                           [](const std::string&, bool, Parsed) {}, []() {},
+                           [&]() { h.cur.put_world("tribe.owners", 1, {7}); }, [&]() { return write_disk(h); }));
+        Store loaded;
+        CHECK(loaded.parse(store::g_disk_files[path], world) == Parsed::Ok);
+        CHECK(loaded.get_world("tribe.owners") != nullptr && loaded.get(offline_key, "progress") != nullptr);
+    }
+
+    // 4. Adjacent control: genuinely new slot (profile lookup succeeds, file confirmed absent) initializes and saves cleanly.
+    {
+        reset_env();
+        const std::string fresh_world = "game2/brandnew.spo";
+        std::wstring fresh_path = store::file_of(fresh_world, false);
+        StoreHost h;
+        CHECK(h.tick(fresh_world, "brandnew", false, false, 1.0, true, store::read_world_cb,
+                     [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                     [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::Opened);
+        CHECK(h.open && h.parsed == Parsed::Empty && store::g_disk_reads == 1);
+        CHECK(h.after_save(fresh_world, "brandnew", false, false, 2.0, true, store::read_world_cb,
+                           [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                           [](const std::string&, bool, Parsed) {}, []() {},
+                           [&]() { h.cur.put_world("tribe.owners", 1, {5}); }, [&]() { return write_disk(h); }));
+        Store loaded;
+        CHECK(store::g_disk_files.count(fresh_path) == 1 &&
+              loaded.parse(store::g_disk_files[fresh_path], fresh_world) == Parsed::Ok &&
+              loaded.get_world("tribe.owners") != nullptr);
+    }
+
+    // 5. Switching from an open slot A to slot B during profile lookup failure closes A and drops stale queued writes.
+    {
+        reset_env();
+        const std::string slot_b = "game2/beta.spo";
+        seed_world(world);
+        std::wstring path_b = seed_world(slot_b);
+        StoreHost h;
+        CHECK(h.tick(world, "alpha", false, false, 1.0, true, store::read_world_cb,
+                     [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                     [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::Opened);
+        std::string enc;
+        CHECK(h.prepare_write(true, true, 10, enc) == StoreHost::WritePrep::Ready && h.queue_pending(enc, 1));
+        store::g_fail_profile_lookup = true;
+        CHECK(h.tick(slot_b, "beta", false, false, 2.0, true, store::read_world_cb,
+                     [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                     [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::WaitingUnreadable);
+        CHECK(!h.open && !h.pending.active && h.is_unreadable());
+        store::g_fail_profile_lookup = false;
+        CHECK(h.tick(slot_b, "beta", false, false, 4.0, true, store::read_world_cb,
+                     [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                     [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::Opened);
+        CHECK(h.open && h.cur.world == slot_b && h.cur.get(offline_key, "progress") != nullptr);
+        CHECK(store::g_disk_files.count(path_b) == 1);
+    }
+}
+
+// BUG-2153: open failure, partial I/O read failure, and truncated settings input must preserve the previous preset
+// and pending lobby edits without overwriting disk or broadcasting fallback defaults, then recover on retry.
+static void test_settings_read_failure_bug2153()
+{
+    printf("settings read failure (BUG-2153)\n");
+    using namespace settings;
+
+    Values defaults, original, out;
+    original.v[kPlayerLimit] = 2;
+    original.v[kLateJoin] = 0;
+    const std::string full = format_file("planet.spo", original);
+
+    // 1. Parser contract: full round-trip, foreign world, legacy files, and every strict truncation prefix.
+    CHECK(parse_file_status(full, "planet.spo", defaults, out) == ParseFileStatus::Ok && out == original);
+    CHECK(parse_file(full, "planet.spo", defaults, out) && out == original);
+    CHECK(parse_file_status(full, "other.spo", defaults, out) == ParseFileStatus::Foreign && out == defaults);
+    CHECK(!parse_file(full, "other.spo", defaults, out) && out == defaults);
+    for (size_t cut = 0; cut < full.size(); cut++) {
+        out = original;
+        CHECK(parse_file_status(full.substr(0, cut), "planet.spo", defaults, out) == ParseFileStatus::Incomplete &&
+              out == defaults);
+    }
+    CHECK(parse_file_status(full + "extra 1\n", "planet.spo", defaults, out) == ParseFileStatus::Incomplete);
+    CHECK(parse_file_status("world planet.spo\ncount bad\nend\n", "planet.spo", defaults, out) ==
+          ParseFileStatus::Incomplete);
+    CHECK(parse_file_status("world planet.spo\n", "planet.spo", defaults, out) == ParseFileStatus::Incomplete);
+    CHECK(parse_file_status("world planet.spo\ncell.regen 0\nall.lat", "planet.spo", defaults, out) ==
+          ParseFileStatus::Incomplete);
+    CHECK(parse_file_status("world planet.spo\ncell.regen 0\ngarbage\n", "planet.spo", defaults, out) ==
+          ParseFileStatus::Incomplete);
+    // Legacy format (no count / end) with valid newline-terminated settings stays readable.
+    CHECK(parse_file_status("world planet.spo\r\ncell.regen 0\r\nnope 1\r\nall.dna_pace 9\r\n", "planet.spo", defaults,
+                            out) == ParseFileStatus::Ok &&
+          out.v[kCellRegen] == 0 && out.v[kDnaPace] == 1);
+
+    // 2. read_stream: partial 20-byte read + I/O error and oversized files return FileRead::Unreadable.
+    {
+        size_t pos = 0;
+        FileRead fr = read_stream("planet.spo", defaults, out, [&](char* buf, size_t cap, size_t& got) {
+            if (pos == 0) {
+                size_t n = std::min<size_t>(20, std::min(cap, full.size()));
+                memcpy(buf, full.data(), n);
+                pos = n;
+                got = n;
+                return true;
+            }
+            return false; // simulated EIO after 20 bytes
+        });
+        CHECK(fr == FileRead::Unreadable && out == defaults);
+    }
+    {
+        size_t sent = 0;
+        FileRead fr = read_stream("planet.spo", defaults, out, [&](char* buf, size_t cap, size_t& got) {
+            if (sent > kMaxFileBytes + 1024) {
+                got = 0;
+                return true;
+            }
+            memset(buf, 'a', cap);
+            sent += cap;
+            got = cap;
+            return true;
+        });
+        CHECK(fr == FileRead::Unreadable && out == defaults);
+    }
+
+    // Helper fake settings storage for HostState tests.
+    struct FakeSettingsDisk {
+        std::map<std::string, std::string> files;
+        bool fail_open_once = false;
+        bool fail_partial_once = false;
+        bool truncate_once = false;
+        int load_calls = 0;
+        int save_calls = 0;
+        int broadcasts = 0;
+        int unreadable_cb = 0;
+        int recovered_cb = 0;
+        int opened_cb = 0;
+
+        FileRead load(const std::string& w, const Values& defs, Values& out_v)
+        {
+            load_calls++;
+            if (fail_open_once) {
+                fail_open_once = false;
+                out_v = defs;
+                return FileRead::Unreadable;
+            }
+            auto it = files.find(w);
+            if (it == files.end()) {
+                out_v = defs;
+                return FileRead::Missing;
+            }
+            const std::string& blob = it->second;
+            if (truncate_once) {
+                truncate_once = false;
+                std::string prefix = blob.substr(0, std::min<size_t>(20, blob.size()));
+                size_t pos = 0;
+                return read_stream(w, defs, out_v, [&](char* buf, size_t cap, size_t& got) {
+                    size_t n = std::min(cap, prefix.size() - pos);
+                    if (n > 0)
+                        memcpy(buf, prefix.data() + pos, n);
+                    pos += n;
+                    got = n;
+                    return true;
+                });
+            }
+            size_t pos = 0;
+            bool injected_partial = fail_partial_once;
+            if (fail_partial_once)
+                fail_partial_once = false;
+            return read_stream(w, defs, out_v, [&](char* buf, size_t cap, size_t& got) {
+                if (injected_partial) {
+                    if (pos == 0) {
+                        size_t n = std::min<size_t>(20, std::min(cap, blob.size()));
+                        memcpy(buf, blob.data(), n);
+                        pos = n;
+                        got = n;
+                        return true;
+                    }
+                    return false;
+                }
+                size_t n = std::min(cap, blob.size() - pos);
+                if (n > 0)
+                    memcpy(buf, blob.data() + pos, n);
+                pos += n;
+                got = n;
+                return true;
+            });
+        }
+        void save(HostState& st)
+        {
+            if (st.open_world.empty())
+                return;
+            files[st.open_world] = format_file(st.open_world, st.cur);
+            st.saved++;
+            save_calls++;
+        }
+    };
+
+    auto tick_host = [](HostState& st, FakeSettingsDisk& d, const std::string& w, double now, bool holds = false) {
+        return st.tick(
+            w, false, true, holds, true, true, false, false, now,
+            [&](const std::string& key, Values& v) { return d.load(key, st.defaults, v); },
+            [&]() { d.save(st); },
+            [&]() {
+                st.sent_started = st.started_for(false, false, w, true, holds);
+                d.broadcasts++;
+            },
+            [&](const std::string&) { d.unreadable_cb++; },
+            [&](const std::string&) { d.recovered_cb++; },
+            [&](const std::string&, Opened) { d.opened_cb++; });
+    };
+
+    // 3. Open failure preserves previous preset + pending lobby edit, blocks overwrite/broadcast, then recovers once.
+    {
+        HostState st;
+        st.reset_defaults(defaults);
+        FakeSettingsDisk disk;
+        disk.files["planet.spo"] = format_file("planet.spo", original);
+        Values world2_orig = defaults;
+        world2_orig.v[kNameTags] = 1;
+        world2_orig.v[kPlayerLimit] = 3;
+        disk.files["world2.spo"] = format_file("world2.spo", world2_orig);
+
+        // Host had an earlier non-default preset in memory and makes one explicit lobby edit before opening planet.spo.
+        st.cur.v[kAutosave] = 5;
+        bool should_save = false, should_bcast = false;
+        st.record_edit(kNameTags, 0, true, should_save, should_bcast);
+        CHECK(!should_save && should_bcast && st.pending && st.pending_key[kNameTags]);
+
+        disk.fail_open_once = true;
+        auto a1 = tick_host(st, disk, "planet.spo", 1.0);
+        CHECK(a1 == HostState::TickAction::WaitingUnreadable && st.open_world.empty() && st.is_unreadable());
+        CHECK(st.cur.v[kAutosave] == 5 && st.cur.v[kNameTags] == 0); // previous preset + edit preserved
+        CHECK(st.pending && st.pending_key[kNameTags]);              // pending edit NOT consumed
+        CHECK(st.loaded == 0 && disk.save_calls == 0 && disk.broadcasts == 0 && disk.unreadable_cb == 1);
+        // Disk file untouched.
+        Values on_disk;
+        CHECK(parse_file(disk.files["planet.spo"], "planet.spo", defaults, on_disk) && on_disk == original);
+
+        // Inside retry backoff: no disk spam, still protected.
+        int loads_before = disk.load_calls;
+        CHECK(tick_host(st, disk, "planet.spo", 1.1) == HostState::TickAction::WaitingUnreadable);
+        CHECK(disk.load_calls == loads_before && disk.save_calls == 0 && disk.broadcasts == 0);
+
+        // After retry delay: read succeeds, overlays pending lobby edit ONCE onto stored preset, saves & broadcasts.
+        auto a2 = tick_host(st, disk, "planet.spo", 1.3);
+        CHECK(a2 == HostState::TickAction::Opened && st.open_world == "planet.spo" && !st.is_unreadable());
+        CHECK(disk.recovered_cb == 1 && disk.save_calls == 1 && disk.broadcasts == 1);
+        CHECK(!st.pending && !st.pending_key[kNameTags]);
+        CHECK(st.cur.v[kPlayerLimit] == 2 && st.cur.v[kLateJoin] == 0 && st.cur.v[kNameTags] == 0 &&
+              st.cur.v[kAutosave] == defaults.v[kAutosave]);
+        CHECK(parse_file(disk.files["planet.spo"], "planet.spo", defaults, on_disk) && on_disk == st.cur);
+
+        // Steady-state tick does not re-save or re-apply pending edits.
+        CHECK(tick_host(st, disk, "planet.spo", 2.0) == HostState::TickAction::FastUnchanged);
+        CHECK(disk.save_calls == 1 && disk.broadcasts == 1);
+
+        // Opening world2.spo does NOT receive the already-consumed kNameTags=0 pending edit a second time.
+        CHECK(tick_host(st, disk, "world2.spo", 3.0) == HostState::TickAction::Opened);
+        CHECK(st.cur.v[kNameTags] == 1 && st.cur.v[kPlayerLimit] == 3);
+    }
+
+    // 4. Partial 20-byte read error and truncated file on disk each preserve saved preset until recovery.
+    for (int mode : {0, 1}) {
+        HostState st;
+        st.reset_defaults(defaults);
+        FakeSettingsDisk disk;
+        disk.files["planet.spo"] = format_file("planet.spo", original);
+        if (mode == 0)
+            disk.fail_partial_once = true;
+        else
+            disk.truncate_once = true;
+
+        CHECK(tick_host(st, disk, "planet.spo", 10.0) == HostState::TickAction::WaitingUnreadable);
+        CHECK(st.open_world.empty() && st.loaded == 0 && disk.save_calls == 0 && disk.broadcasts == 0);
+        Values on_disk;
+        CHECK(parse_file(disk.files["planet.spo"], "planet.spo", defaults, on_disk) && on_disk == original);
+
+        CHECK(tick_host(st, disk, "planet.spo", 10.5) == HostState::TickAction::Opened);
+        CHECK(st.open_world == "planet.spo" && st.loaded == 1 && disk.save_calls == 1 && disk.broadcasts == 1);
+        CHECK(st.cur.v[kPlayerLimit] == 2 && st.cur.v[kLateJoin] == 0);
+        CHECK(parse_file(disk.files["planet.spo"], "planet.spo", defaults, on_disk) && on_disk == original);
+    }
+
+    // 5. Live edit during unreadable window does not pollute lobby defaults and applies once on recovery;
+    //    quitting to menu while unreadable clears unreadable_world without losing lobby edits.
+    {
+        HostState st;
+        st.reset_defaults(defaults);
+        FakeSettingsDisk disk;
+        disk.files["planet.spo"] = format_file("planet.spo", original);
+        disk.fail_open_once = true;
+        CHECK(tick_host(st, disk, "planet.spo", 1.0) == HostState::TickAction::WaitingUnreadable);
+        bool should_save = true, should_bcast = true;
+        st.record_edit(kAutosave, 4, true, should_save, should_bcast);
+        CHECK(!should_save && !should_bcast && !st.lobby_sticky && st.pending_key[kAutosave]);
+        CHECK(tick_host(st, disk, "planet.spo", 1.5) == HostState::TickAction::Opened);
+        CHECK(st.cur.v[kPlayerLimit] == 2 && st.cur.v[kLateJoin] == 0 && st.cur.v[kAutosave] == 4);
+
+        // Unreadable then return to menu before recovery.
+        disk.fail_open_once = true;
+        CHECK(tick_host(st, disk, "world2.spo", 2.0) == HostState::TickAction::WaitingUnreadable);
+        CHECK(st.open_world.empty() && st.unreadable_world == "world2.spo");
+        CHECK(tick_host(st, disk, "", 2.1) == HostState::TickAction::Closed);
+        CHECK(!st.is_unreadable() && st.open_world.empty());
+    }
+
+    // 6. Adjacent controls: clean open keeps 2/0; genuinely missing new world initializes defaults 4/1 and saves.
+    {
+        HostState st;
+        st.reset_defaults(defaults);
+        FakeSettingsDisk disk;
+        disk.files["planet.spo"] = format_file("planet.spo", original);
+        CHECK(tick_host(st, disk, "planet.spo", 1.0) == HostState::TickAction::Opened);
+        CHECK(st.loaded == 1 && st.cur.v[kPlayerLimit] == 2 && st.cur.v[kLateJoin] == 0);
+
+        CHECK(tick_host(st, disk, "fresh.spo", 2.0) == HostState::TickAction::Opened);
+        CHECK(st.cur == defaults && st.cur.v[kPlayerLimit] == 4 && st.cur.v[kLateJoin] == 1);
+        Values on_disk;
+        CHECK(parse_file(disk.files["fresh.spo"], "fresh.spo", defaults, on_disk) && on_disk == defaults);
+    }
+}
+
+// BUG-2135: first session without a persistent kept-file entry must not lose its progress link on a recovery-slot
+// read error or a clean-exit kept-file read/write failure.
+static void test_rejoin_first_session_recovery_bug2135()
+{
+    printf("rejoin first-session recovery (BUG-2135)\n");
+    using namespace rejoin;
+
+    struct RecoveryIo {
+        bool slot_open = true;
+        uint64_t slot_token = 0;
+        uint64_t slot_pair = 0;
+        bool file_exists = false;
+        std::string file_text;
+        int fail_slot_reads_remaining = 0;
+        bool fail_slot_reads_always = false;
+        int fail_disk_reads_remaining = 0;
+        bool fail_disk_write_once = false;
+        int slot_read_calls = 0;
+        int slot_write_calls = 0;
+        int disk_read_calls = 0;
+        uint64_t next_fresh = 5000;
+        int64_t now = 1'800'000'000;
+
+        void open_slot() {}
+        bool has_slot() const { return slot_open; }
+        SlotResult read_slot(uint64_t pair, uint64_t legacy_pair = 0)
+        {
+            slot_read_calls++;
+            if (fail_slot_reads_always || fail_slot_reads_remaining > 0) {
+                if (fail_slot_reads_remaining > 0)
+                    fail_slot_reads_remaining--;
+                return {SlotRead::Unreadable, 0};
+            }
+            if (!slot_open || !slot_token)
+                return {SlotRead::Empty, 0};
+            if (!slot_pair || slot_pair == pair || (legacy_pair && slot_pair == legacy_pair))
+                return {SlotRead::Ok, slot_token};
+            return {SlotRead::Unrelated, 0};
+        }
+        bool write_slot(uint64_t t, uint64_t pair)
+        {
+            slot_write_calls++;
+            slot_token = t;
+            slot_pair = t ? pair : 0;
+            return true;
+        }
+        uint64_t fresh() { return ++next_fresh; }
+        int64_t now_unix() const { return now; }
+        DiskRead disk_load(KeptFile& f)
+        {
+            disk_read_calls++;
+            f = KeptFile();
+            f.ttl = KeptFile::kTtlMonth;
+            if (fail_disk_reads_remaining > 0) {
+                fail_disk_reads_remaining--;
+                return DiskRead::Unreadable;
+            }
+            if (!file_exists)
+                return DiskRead::Missing;
+            return f.parse(file_text) ? DiskRead::Ok : DiskRead::Corrupt;
+        }
+        bool disk_put(const std::string& host, const std::string& name, uint64_t token)
+        {
+            KeptFile f;
+            DiskRead st = disk_load(f);
+            if (!disk_put_may_write(st))
+                return false;
+            if (fail_disk_write_once) {
+                fail_disk_write_once = false;
+                return false;
+            }
+            f.ensure_salt(fresh());
+            f.put(host, name, token, now);
+            file_text = f.text();
+            file_exists = true;
+            return true;
+        }
+        uint64_t disk_peek(const std::string& host, const std::string& name) const
+        {
+            if (!file_exists)
+                return 0;
+            KeptFile f;
+            f.ttl = KeptFile::kTtlMonth;
+            return f.parse(file_text) ? f.find(host, name, now) : 0;
+        }
+    };
+
+    const std::string host_a = "first.test:47810";
+    const std::string host_b = "second.test:47810";
+    const std::string name = "Player";
+
+    // 1. Adjacent control: crash restart without slot read error recovers original token; host_b unchanged.
+    {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok() && io.slot_token == first.token && io.disk_peek(host_a, name) == 0);
+        SessionState restart;
+        auto second = restart.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(second.ok() && second.token == first.token && second.source == TokenSource::Slot);
+        CHECK(restart.clear(io, true) && io.slot_token == 0);
+        CHECK(io.disk_peek(host_a, name) == first.token && io.disk_peek(host_b, name) == 2001);
+    }
+
+    // 2. Crash restart with one failed recovery-slot read: reports Unreadable, does NOT overwrite slot,
+    //    bounded retry recovers original token, and clean exit persists both hosts durably.
+    {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok() && io.slot_token == first.token && io.disk_peek(host_a, name) == 0);
+
+        SessionState restart;
+        io.fail_slot_reads_remaining = 1;
+        io.disk_read_calls = 0;
+        int writes_before = io.slot_write_calls;
+        auto r1 = restart.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r1.unreadable() && !r1.ok() && r1.token == 0 && r1.slot == SlotRead::Unreadable);
+        CHECK(io.slot_token == first.token && io.slot_write_calls == writes_before && io.disk_read_calls == 0);
+
+        PendingJoin pj;
+        pj.start(host_a, host_a, name, "prof1", 1.0);
+        CHECK(pj.poll(1.05, false, name, "prof1") == PendingJoin::Step::Wait);
+        CHECK(pj.poll(1.16, false, name, "prof1") == PendingJoin::Step::RetryNow);
+        auto r2 = restart.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r2.ok() && r2.token == first.token && r2.source == TokenSource::Slot && r2.slot == SlotRead::Ok);
+        pj.cancel();
+
+        CHECK(restart.clear(io, true) && io.slot_token == 0);
+        CHECK(io.disk_peek(host_a, name) == first.token && io.disk_peek(host_b, name) == 2001);
+        SessionState later;
+        auto r3 = later.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r3.ok() && r3.token == first.token && r3.source == TokenSource::Disk);
+    }
+
+    // 3. Persistent recovery-slot read failure: exhausts bounded retries without minting or wiping slot;
+    //    quitting via clear(true) leaves unrecovered slot intact so a later healthy launch still recovers.
+    {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok() && io.slot_token == first.token);
+
+        SessionState restart;
+        PendingJoin pj;
+        io.fail_slot_reads_always = true;
+        auto r0 = restart.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r0.unreadable() && r0.slot == SlotRead::Unreadable);
+        pj.start(host_a, host_a, name, "prof1", 1.0);
+        double t = 1.0;
+        int attempts = 0;
+        PendingJoin::Step step = PendingJoin::Step::Idle;
+        while (pj.active) {
+            t += PendingJoin::kRetryDelay + 0.01;
+            CHECK(pj.poll(t, false, name, "prof1") == PendingJoin::Step::RetryNow);
+            auto rr = restart.lookup_join(io, host_a, host_a, host_a, name, false, true);
+            CHECK(rr.unreadable() && rr.slot == SlotRead::Unreadable && io.slot_token == first.token);
+            attempts++;
+            step = pj.on_still_unreadable(t);
+        }
+        CHECK(attempts == PendingJoin::kMaxRetries && step == PendingJoin::Step::Exhausted);
+
+        // Exiting after failed lookup must NOT wipe the unrecovered slot!
+        io.fail_slot_reads_always = false;
+        restart.clear(io, true);
+        CHECK(io.slot_token == first.token && io.disk_peek(host_b, name) == 2001);
+
+        // Next healthy restart recovers first.token!
+        SessionState healthy;
+        auto ok = healthy.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(ok.ok() && ok.token == first.token && ok.source == TokenSource::Slot);
+    }
+
+    // 4. Clean exit with kept-file read failure AND separately kept-file write failure:
+    //    clear(io, true) returns false and preserves the recovery slot; next restart recovers and then confirms.
+    for (int exit_fault : {0, 1}) {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok() && io.slot_token == first.token && io.disk_peek(host_a, name) == 0);
+
+        if (exit_fault == 0)
+            io.fail_disk_reads_remaining = 1;
+        else
+            io.fail_disk_write_once = true;
+        CHECK(!first_sess.clear(io, true));
+        CHECK(io.slot_token == first.token && io.disk_peek(host_a, name) == 0 && io.disk_peek(host_b, name) == 2001);
+
+        // Next process recovers original token from the preserved recovery slot.
+        SessionState next_sess;
+        auto rec = next_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(rec.ok() && rec.token == first.token && rec.source == TokenSource::Slot);
+
+        // Durable clean exit now succeeds and clears the recovery slot.
+        CHECK(next_sess.clear(io, true));
+        CHECK(io.slot_token == 0 && io.disk_peek(host_a, name) == first.token && io.disk_peek(host_b, name) == 2001);
+
+        // Third process loads from kept-file cleanly.
+        SessionState third_sess;
+        auto third = third_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(third.ok() && third.token == first.token && third.source == TokenSource::Disk);
+    }
+
+    // 5. Unrelated slot pair (another host or different player name) is NOT unreadable and never leaks host_a's token.
+    {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok());
+        io.fail_disk_reads_remaining = 1;
+        CHECK(!first_sess.clear(io, true) && io.slot_token == first.token);
+
+        // Joining host_b sees SlotRead::Unrelated and loads host_b's own 2001 token cleanly.
+        SessionState other_host;
+        auto rb = other_host.lookup_join(io, host_b, host_b, host_b, name, false, true);
+        CHECK(rb.ok() && rb.token == 2001 && rb.source == TokenSource::Disk && rb.slot == SlotRead::Unrelated);
+
+        // Same host under a different player name sees SlotRead::Unrelated and mints a distinct token.
+        io.slot_token = first.token;
+        io.slot_pair = SlotLine::pair_of(host_a, name);
+        SessionState other_name;
+        auto rn = other_name.lookup_join(io, host_a, host_a, host_a, "OtherPlayer", false, true);
+        CHECK(rn.ok() && rn.token != first.token && rn.slot == SlotRead::Unrelated);
+    }
+
+    // 6. Explicit forget (keep == false), net.rejoin_disk off (disk_fix == false), and TTL retention rules preserved.
+    {
+        RecoveryIo io;
+        SessionState s1;
+        auto r1 = s1.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r1.ok() && io.slot_token == r1.token);
+        CHECK(s1.clear(io, false)); // explicit forget clears recovery slot without writing kept-file
+        CHECK(io.slot_token == 0 && io.disk_peek(host_a, name) == 0);
+        SessionState s2;
+        auto r2 = s2.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r2.ok() && r2.token != r1.token);
+
+        // disk_fix == false (net.rejoin_disk off): clean leave clears slot so restart starts fresh.
+        CHECK(s2.clear(io, true, false) && io.slot_token == 0 && io.disk_peek(host_a, name) == 0);
+
+        // Retention: confirmed clean exit clears slot; after TTL expires, a fresh token is minted.
+        SessionState s3;
+        auto r3 = s3.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r3.ok() && s3.clear(io, true) && io.slot_token == 0 && io.disk_peek(host_a, name) == r3.token);
+        io.now += KeptFile::kTtlMonth + 10;
+        SessionState s4;
+        auto r4 = s4.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r4.ok() && r4.token != r3.token && r4.source == TokenSource::FreshNoEntry);
+    }
+
+    // 7. Adjacent control: clean exit without error persists host_a, clears slot, and next restart recovers.
+    {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok() && first_sess.clear(io, true));
+        CHECK(io.slot_token == 0 && io.disk_peek(host_a, name) == first.token && io.disk_peek(host_b, name) == 2001);
+        SessionState later;
+        auto third = later.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(third.ok() && third.token == first.token && third.source == TokenSource::Disk);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -1371,6 +2146,9 @@ int main()
     test_rejoin_transient_read();
     test_slot_binding_bug2127();
     test_atomic_limits_and_recovery_bug2123();
+    test_profile_lookup_failure_bug2215();
+    test_settings_read_failure_bug2153();
+    test_rejoin_first_session_recovery_bug2135();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

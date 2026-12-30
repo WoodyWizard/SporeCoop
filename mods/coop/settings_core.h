@@ -376,42 +376,143 @@ inline bool read_msg(net::Reader& r, Values& got, bool (&sent)[kCount], bool& st
     return true;
 }
 
-// ---- the stored file of a world (<profile>/Spore/SporeCoop/settings/<crc>.txt): "world <name>", then
-// "<key> <value>" per setting. A key this build does not know is skipped; a missing one takes the default.
+// ---- the stored file of a world (<profile>/Spore/SporeCoop/settings/<crc>.txt): "world <name>",
+// "count <n>" (since BUG-2153; older builds skip unknown keys), "<key> <value>" per setting, and "end".
+// A key this build does not know is skipped; a missing one takes the default.
+constexpr size_t kMaxFileBytes = 16384;
+
+enum class FileRead : uint8_t { Ok, Missing, Foreign, Unreadable };
+enum class ParseFileStatus : uint8_t { Ok, Foreign, Incomplete };
+
 inline std::string format_file(const std::string& world, const Values& v)
 {
     std::string s = "world " + world + "\n";
+    s += "count " + std::to_string((int)kCount) + "\n";
     for (int i = 0; i < kCount; i++)
         s += std::string(kDefs[i].key) + " " + std::to_string(v.v[i]) + "\n";
+    s += "end\n";
     return s;
 }
 
-// false when the file names another world (a crc collision) or has no world line; `out` starts from `defaults`
-inline bool parse_file(const std::string& text, const std::string& world, const Values& defaults, Values& out)
+// Classify a settings file buffer into Ok, Foreign (complete file for another world / CRC collision),
+// or Incomplete (empty, truncated mid-line, header-only, missing "end" trailer, or wrong line count).
+// Backward-compatible with legacy files lacking "count"/"end" as long as they end with '\n', match
+// "world <name>", contain no malformed lines, and parse at least one known setting.
+inline ParseFileStatus parse_file_status(const std::string& text, const std::string& world,
+                                         const Values& defaults, Values& out)
 {
     out = defaults;
+    if (text.empty() || text.back() != '\n')
+        return ParseFileStatus::Incomplete;
+    bool has_world = false;
     bool same = false;
+    int expected_count = -1;
+    bool saw_end = false;
+    int setting_lines = 0;
+    int valid_settings = 0;
     size_t at = 0;
     while (at < text.size()) {
         size_t e = text.find('\n', at);
-        std::string l = text.substr(at, e == std::string::npos ? std::string::npos : e - at);
-        at = e == std::string::npos ? text.size() : e + 1;
+        if (e == std::string::npos) {
+            out = defaults;
+            return ParseFileStatus::Incomplete;
+        }
+        std::string l = text.substr(at, e - at);
+        at = e + 1;
         while (!l.empty() && (l.back() == '\r' || l.back() == ' '))
             l.pop_back();
+        if (l.empty())
+            continue;
+        if (saw_end) {
+            out = defaults;
+            return ParseFileStatus::Incomplete;
+        }
         if (l.rfind("world ", 0) == 0) {
+            has_world = true;
             same = l.substr(6) == world;
             continue;
         }
-        size_t sp = l.find(' ');
-        if (sp == std::string::npos)
+        if (l == "end") {
+            saw_end = true;
             continue;
-        int id = find(l.substr(0, sp)), v = 0;
-        if (id >= 0 && parse_value(id, l.substr(sp + 1), v))
+        }
+        size_t sp = l.find(' ');
+        if (sp == std::string::npos) {
+            out = defaults;
+            return ParseFileStatus::Incomplete;
+        }
+        std::string key = l.substr(0, sp);
+        std::string val_str = l.substr(sp + 1);
+        if (key == "count") {
+            char* endp = nullptr;
+            long c = strtol(val_str.c_str(), &endp, 10);
+            if (val_str.empty() || !endp || *endp || c <= 0 || c > 4096) {
+                out = defaults;
+                return ParseFileStatus::Incomplete;
+            }
+            expected_count = (int)c;
+            continue;
+        }
+        setting_lines++;
+        int id = find(key), v = 0;
+        if (id >= 0 && parse_value(id, val_str, v)) {
             out.v[id] = v;
+            valid_settings++;
+        }
     }
-    if (!same)
+    if (!has_world) {
         out = defaults;
-    return same;
+        return ParseFileStatus::Incomplete;
+    }
+    if (expected_count >= 0) {
+        if (!saw_end || setting_lines != expected_count) {
+            out = defaults;
+            return ParseFileStatus::Incomplete;
+        }
+    } else if (valid_settings == 0) {
+        out = defaults;
+        return ParseFileStatus::Incomplete;
+    }
+    if (!same) {
+        out = defaults;
+        return ParseFileStatus::Foreign;
+    }
+    return ParseFileStatus::Ok;
+}
+
+// false when the file names another world (a crc collision), has no world line, or is truncated/incomplete;
+// `out` starts from `defaults`
+inline bool parse_file(const std::string& text, const std::string& world, const Values& defaults, Values& out)
+{
+    return parse_file_status(text, world, defaults, out) == ParseFileStatus::Ok;
+}
+
+// Read an opened settings stream to true EOF with a hard size limit, distinguishing I/O errors and size
+// overflow from EOF, then validate and parse the complete text.
+// `read_chunk(char* buf, size_t cap, size_t& got) -> bool`: returns false on I/O error, true with got==0 on EOF.
+template <class ReadChunkFn>
+inline FileRead read_stream(const std::string& world, const Values& defaults, Values& out,
+                            ReadChunkFn&& read_chunk)
+{
+    out = defaults;
+    std::string text;
+    char b[512];
+    for (;;) {
+        size_t n = 0;
+        if (!read_chunk(b, sizeof b, n))
+            return FileRead::Unreadable;
+        if (n == 0)
+            break;
+        if (n > sizeof b || text.size() + n > kMaxFileBytes)
+            return FileRead::Unreadable;
+        text.append(b, n);
+    }
+    ParseFileStatus ps = parse_file_status(text, world, defaults, out);
+    if (ps == ParseFileStatus::Ok)
+        return FileRead::Ok;
+    if (ps == ParseFileStatus::Foreign)
+        return FileRead::Foreign;
+    return FileRead::Unreadable;
 }
 
 // What a world opened by the host (or a player alone) plays with. pending: the host changed settings while no world
@@ -551,5 +652,233 @@ inline int apply_mode_preset_values(Values& cur, const Values& together_defaults
     }
     return changed;
 }
+
+// BUG-2153: Portable host/alone settings lifecycle state machine (used by settings.cpp and tests/store_tests.cpp).
+// Preserves the previous preset and pending lobby edits through temporary open, read, and truncation failures,
+// avoids overwriting disk or broadcasting fallback defaults while unreadable, retries on recovery, applies pending
+// edits once, and keeps genuine missing-file default creation working.
+struct HostState {
+    static constexpr double kRetryDelay = 0.25;
+
+    enum class TickAction : uint8_t {
+        Client,
+        FastUnchanged,
+        Held,
+        Closed,
+        WaitingUnreadable,
+        Opened,
+    };
+
+    Values defaults;
+    Values cur;
+    Values lobby_defaults;
+    Values pending_vals;
+    bool pending_key[kCount] = {};
+    bool lobby_rivals = false;
+    bool lobby_edited = false;
+    bool lobby_sticky = false;
+    bool pending = false;
+    std::string open_world;
+    std::string unreadable_world;
+    double unreadable_retry_at = -1.0;
+    bool was_client = false;
+    bool sent_started = false;
+    uint32_t loaded = 0;
+    uint32_t saved = 0;
+    uint32_t kept_frames = 0;
+    uint32_t unreadable_reads = 0;
+
+    bool is_unreadable() const { return !unreadable_world.empty(); }
+
+    void reset_defaults(const Values& defs)
+    {
+        defaults = defs;
+        cur = defs;
+        lobby_defaults = defs;
+        pending_vals = defs;
+        memset(pending_key, 0, sizeof pending_key);
+        pending = false;
+        lobby_rivals = false;
+        lobby_edited = false;
+        lobby_sticky = false;
+        open_world.clear();
+        unreadable_world.clear();
+        unreadable_retry_at = -1.0;
+        was_client = false;
+        sent_started = false;
+    }
+
+    void reset_lobby()
+    {
+        lobby_defaults = defaults;
+        pending_vals = defaults;
+        memset(pending_key, 0, sizeof pending_key);
+        pending = false;
+        lobby_rivals = false;
+        lobby_edited = false;
+        lobby_sticky = false;
+    }
+
+    bool started_for(bool client, bool host_started, const std::string& world_key_now, bool world_kept_fix,
+                     bool holds_world) const
+    {
+        if (client)
+            return host_started;
+        if (world_kept_fix && (!open_world.empty() || !unreadable_world.empty()) && holds_world)
+            return true;
+        return !world_key_now.empty();
+    }
+
+    void record_edit(Id id, int value, bool sticky_preset_fix, bool& should_save, bool& should_broadcast)
+    {
+        cur.v[id] = value;
+        if (open_world.empty()) {
+            pending = true;
+            pending_key[id] = true;
+            pending_vals.v[id] = value;
+            if (unreadable_world.empty() && sticky_preset_fix) {
+                lobby_defaults.v[id] = value;
+                lobby_edited = true;
+                lobby_sticky = true;
+            }
+            should_save = false;
+            should_broadcast = unreadable_world.empty();
+        } else {
+            should_save = true;
+            should_broadcast = true;
+        }
+    }
+
+    int apply_preset(bool rivals_mode, bool sticky_preset_fix, bool& should_save, bool& should_broadcast)
+    {
+        should_save = false;
+        should_broadcast = false;
+        if (sticky_preset_fix && unreadable_world.empty()) {
+            lobby_rivals = rivals_mode;
+            apply_mode_preset_values(lobby_defaults, defaults, rivals_mode);
+            bool any_key = false;
+            bool any_non_preset_edit = false;
+            for (int i = 0; i < kCount; i++) {
+                if (rivals_preset_value((Id)i) >= 0)
+                    pending_key[i] = false;
+                else if (lobby_defaults.v[i] != defaults.v[i])
+                    any_non_preset_edit = true;
+                any_key |= pending_key[i];
+            }
+            pending = any_key;
+            lobby_edited = any_non_preset_edit;
+            lobby_sticky = lobby_rivals || lobby_edited;
+        }
+        int changed = apply_mode_preset_values(cur, defaults, rivals_mode);
+        if (changed > 0) {
+            if (open_world.empty()) {
+                if (!sticky_preset_fix)
+                    pending = true;
+                else if (!unreadable_world.empty()) {
+                    for (int i = 0; i < kCount; i++) {
+                        if (rivals_preset_value((Id)i) >= 0) {
+                            pending = true;
+                            pending_key[i] = true;
+                            pending_vals.v[i] = cur.v[i];
+                        }
+                    }
+                }
+            } else {
+                should_save = true;
+            }
+            should_broadcast = unreadable_world.empty();
+        }
+        return changed;
+    }
+
+    template <class LoadFn, class SaveFn, class BroadcastFn, class OnUnreadableFn, class OnRecoveredFn, class OnOpenedFn>
+    TickAction tick(const std::string& k, bool client, bool host, bool holds_world, bool world_kept_fix,
+                    bool sticky_preset_fix, bool rivals_lobby, bool rivals_all_preset, double now, LoadFn&& load_fn,
+                    SaveFn&& save_fn, BroadcastFn&& broadcast_fn, OnUnreadableFn&& on_unreadable,
+                    OnRecoveredFn&& on_recovered, OnOpenedFn&& on_opened)
+    {
+        if (client) {
+            was_client = true;
+            open_world.clear();
+            unreadable_world.clear();
+            unreadable_retry_at = -1.0;
+            return TickAction::Client;
+        }
+        if (was_client) {
+            was_client = false;
+            open_world.clear();
+            unreadable_world.clear();
+            unreadable_retry_at = -1.0;
+        }
+        if (k == open_world && unreadable_world.empty()) {
+            bool st = started_for(false, false, k, world_kept_fix, holds_world);
+            if (host && st != sent_started)
+                broadcast_fn();
+            return TickAction::FastUnchanged;
+        }
+        if (k.empty() && world_kept_fix && (!open_world.empty() || !unreadable_world.empty()) && holds_world) {
+            kept_frames++;
+            bool st = started_for(false, false, k, world_kept_fix, holds_world);
+            if (host && !open_world.empty() && st != sent_started)
+                broadcast_fn();
+            return TickAction::Held;
+        }
+        if (k.empty()) {
+            bool had_open = !open_world.empty();
+            Values before = cur;
+            open_world.clear();
+            unreadable_world.clear();
+            unreadable_retry_at = -1.0;
+            if (sticky_preset_fix && lobby_sticky && cur != lobby_defaults)
+                cur = lobby_defaults;
+            if (host && (had_open || sent_started || before != cur))
+                broadcast_fn();
+            return TickAction::Closed;
+        }
+        if (unreadable_world == k && unreadable_retry_at >= 0.0 && now < unreadable_retry_at)
+            return TickAction::WaitingUnreadable;
+
+        Values stored;
+        FileRead fr = load_fn(k, stored);
+        if (fr == FileRead::Unreadable) {
+            bool first = unreadable_world != k;
+            open_world.clear();
+            unreadable_world = k;
+            unreadable_retry_at = now + kRetryDelay;
+            unreadable_reads++;
+            if (first)
+                on_unreadable(k);
+            return TickAction::WaitingUnreadable;
+        }
+
+        if (unreadable_world == k)
+            on_recovered(k);
+        unreadable_world.clear();
+        unreadable_retry_at = -1.0;
+
+        Values before = cur;
+        bool has = (fr == FileRead::Ok);
+        Opened o;
+        if (sticky_preset_fix) {
+            bool sticky = lobby_sticky || rivals_lobby;
+            Values lobby_vals = lobby_defaults;
+            if (!lobby_rivals && rivals_all_preset)
+                apply_mode_preset_values(lobby_vals, defaults, true);
+            o = on_world_open_selective(pending_key, pending_vals, has, stored, defaults, sticky, lobby_vals, cur);
+        } else {
+            o = on_world_open(pending, has, stored, defaults, cur);
+        }
+        pending = false;
+        memset(pending_key, 0, sizeof pending_key);
+        open_world = k;
+        if (o == Opened::Stored)
+            loaded++;
+        on_opened(k, o);
+        save_fn();
+        if (host || before != cur)
+            broadcast_fn();
+        return TickAction::Opened;
+    }
+};
 
 } // namespace settings
