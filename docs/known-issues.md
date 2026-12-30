@@ -755,3 +755,9 @@ See [BUG-2197](tickets/BUG-2197-guests-can-report-a-chronicle-tie-after-a-decisi
 Export a guest snapshot containing an unpaid Tribe draft reward, then restore it as host. A Creature-source
 request can consume the entire amount before a Tribe-source claim.
 See [BUG-2198](tickets/BUG-2198-guest-continue-loses-the-originating-stage-of-a.md) for evidence and controls.
+## Paced replay can undo live terraforming and renames (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2199"></a>
+
+Queue five planet records or names for a guest. Change the remaining item after the first four
+are sent. The older queued value arrives after the live update. See
+[BUG-2199](tickets/BUG-2199-queued-space-terraforming-replays-can-overwrite.md) for delivery controls.

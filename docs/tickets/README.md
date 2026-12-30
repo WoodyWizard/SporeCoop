@@ -2170,3 +2170,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2200](BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) | open | bug | Cell | 2026-12-29 |  | Together scales partner poison clouds as NPC damage when friendly fire is enabled |
 | [BUG-2197](BUG-2197-guests-can-report-a-chronicle-tie-after-a-decisi.md) | open | desync | All | 2026-12-29 |  | Guests can report a Chronicle tie after a decisive stage win leaves the 32-row history |
 | [BUG-2198](BUG-2198-guest-continue-loses-the-originating-stage-of-a.md) | open | desync | All | 2026-12-29 |  | Guest Continue loses the originating stage of a pending Rivals draft payout |
+| [BUG-2199](BUG-2199-queued-space-terraforming-replays-can-overwrite.md) | open | desync | Space | 2026-12-29 |  | Paced Space replay can overwrite newer terraforming records and star or planet names |
