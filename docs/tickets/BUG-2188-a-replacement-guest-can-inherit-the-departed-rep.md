@@ -1,17 +1,17 @@
 ---
 id: BUG-2188
 title: A replacement guest can inherit the departed reporter exception on a delayed DNA goal
-status: open
+status: fixed
 kind: desync
 stage: Creature
 reported: 2026-12-29
 source: code review
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l5b-social
+commits: fa0c4d00
+tests: tests/social_tests.cpp (test_bug2188_owed_goal_reporter_exemption)
 signature:
 docs:
 related: BUG-0205, BUG-0422, BUG-1809, BUG-2185
@@ -34,18 +34,19 @@ This has a longer lifetime than the one-frame solo event in BUG-2185 and the
 team reward still belongs to the remaining eligible teammates.
 
 ## Fix
-Open. Bind the reporter exception to the original participant identity and verify it
-at payout. Preserve valid team credit and deduplication even when that participant
-has disconnected. Test both a new occupant and a legitimate rejoin.
+Bound each delayed `OwedGoal` in `mods/coop/social.cpp` to `social_logic::OwedGoalReporter` (original slot, `SlotToken` incarnation, and stable `Session::player_key`), with portable recipient resolution in `mods/coop/social_logic.h`.
+
+- `OwedGoalReporter::resolve_exempt_slot()` grants the unreported-peer exemption at delayed payout only if the same continuous incarnation still occupies the slot or a currently connected, same-world guest matches the original non-empty `player_key` (covering legitimate rejoin in the same or another slot).
+- `OwedGoalReporter::same_occupant_elsewhere()` checks `peer_elsewhere` only against the original continuous incarnation so an elsewhere replacement guest in the freed slot cannot suppress valid team payout.
+- `select_own_progress_goal_recipients()` filters out elsewhere peers while preserving ordinary `live_dna` team credit, host credit, and `host_goal_pay()` deduplication even after the reporter disconnects.
 
 ## Verification
-A native fixture ran the actual social player cleanup, owed-goal loop, world
-predicate, host_goal_pay and share_own_progress_goal. It seeded a valid 25 DNA
-alliance goal, applied leave and join cleanup for slot 1 and returned the host's
-avatar with the matching alliance. The gain sink recorded 25 for the unreported
-replacement, 25 for a live teammate and 0 for an unrelated unreported peer.
-Repeating the same goal sent no more DNA. This checks recipient selection only.
-Network delivery and final balances require a live test.
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan (`tests/social_tests.cpp`); live network delivery and final balance check (`dna_own_away_editor`) queued for integration pass.
+switch: core.away_goal (existing BUG-0205 switch; participant-identity binding on the reporter exemption is an unconditional invariant)
+- Pre-fix FAIL (ASan+UBSan `build/host/asan-ubsan/social_tests`): `test_bug2188_owed_goal_reporter_exemption()` aborted with `Assertion 'credited[1] == 0 && credited[2] == 25 && credited[3] == 0' failed` (exit 134) because unreported replacement B in slot 1 received 25 DNA.
+- Post-fix PASS (`fa0c4d00`, ASan+UBSan): `social_tests: OK`, verifying replacement B (with or without keys, and when elsewhere) gets 0 while valid live teammate gets 25 once, genuine rejoin of reporter A in slot 1 or slot 3 receives 25 once, disconnected reporter preserves team credit, same continuous reporter moving elsewhere is skipped, and repeated goal pays 0 additional DNA.
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `ratchet_lint.py` (0 problems), `re_lint.py` (0 problems), `docs_lint.py` (0 problems), `labimpact.py --check`, `msg_manifest.py check`, `refactor_oracle.py --verify` (PASS).
 
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
+- 2026-12-30: Fixed in `fa0c4d00` on `fix/l5b-social` and verified with ASan+UBSan `social_tests` and Windows cross-build.
