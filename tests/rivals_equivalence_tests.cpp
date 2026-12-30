@@ -573,6 +573,29 @@ static void test_shared_chronicle_eviction_and_slot_reuse()
     PersistedWorld::remap_history_ids(st.chronicle.history, {{"guest_alice", 3}});
     CHECK(st.chronicle.history[0].player_id == 3 && st.chronicle.history[1].player_id == 3,
           "remap_history_ids restores slot 3 for returning player_key");
+
+    // BUG-2197: Snapshot wire roundtrip preserves evicted stage_wins & core_finisher and clears explicit zeros
+    {
+        State host, guest;
+        host.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");
+        host.chronicle.add_points(1, Stage::Cell, kPtsSecond, "2nd place");
+        host.chronicle.add_points(1, Stage::Creature, kPtsWarWon, "war won");
+        for (int i = 0; i < 16; i++) {
+            host.chronicle.add_points(0, Stage::Space, kPtsSpaceColony, "colony");
+            host.chronicle.add_points(1, Stage::Space, kPtsSpaceColony, "colony");
+        }
+        auto sn = wire::rivals::Snapshot::from_state(host, 10.0);
+        net::Writer w;
+        sn.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::rivals::Snapshot dec;
+        CHECK(dec.read(r) && r.left() == 0 && dec.has_chronicle_tiebreak, "BUG-2197 equiv: trailer roundtrip");
+        guest.chronicle.core_finisher[1] = true; // stale flag that explicit zero must wipe
+        dec.apply_to(guest, 10.0);
+        CHECK(host.chronicle.leader() == 0 && guest.chronicle.leader() == 0 && !guest.chronicle.core_finisher[1] &&
+                  guest.chronicle.stage_wins[0] == 1 && guest.chronicle.stage_wins[1] == 0,
+              "BUG-2197 equiv: host and guest agree on evicted tie-break and clear stale zeros");
+    }
 }
 
 // ============================================================================

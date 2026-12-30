@@ -639,6 +639,44 @@ void test_wire_rivals()
         s2 = sn; s2.progress[0].primary = NAN;
         rejects<rv::Snapshot>("rivals::Snapshot NaN progress", enc(s2));
     }
+    // Optional BUG-2197 Chronicle tie-break trailer appended after unchanged v1 prefix.
+    {
+        const size_t v1_len = enc(sn).size();
+        rv::Snapshot sn_tb = sn;
+        sn_tb.has_chronicle_tiebreak = true;
+        sn_tb.chronicle_stage_wins[0] = 2;
+        sn_tb.chronicle_stage_wins[1] = 1;
+        sn_tb.chronicle_stage_wins[2] = 0;
+        sn_tb.chronicle_stage_wins[3] = 3;
+        sn_tb.chronicle_core_mask = 0x05u;
+        golden_opt("rivals::Snapshot(tiebreak)", sn_tb,
+                   "01 2b1a0000 0001010001 f000 03 02 "
+                   "000102010002 02 000101 020302 01 000202c701 "
+                   "78000000 0200 f1ffffff 0000 00000000 0500 5e010000 0100 "
+                   "02 01 0d0c0b0a 6b17 03 44332211 b004 "
+                   "02 01 02 03 d204 "
+                   "01 02 00009742 00004441 0400 0200 000000bf "
+                   "01 01 0000c842 0000f041 0500 0100 0000c03f "
+                   "01 00 00002942 0000c0bf 0200 0300 0000803e "
+                   "00 00 00000000 00000000 0000 0000 00000000 "
+                   "01 02 01 0600 fa000000 c201 "
+                   "02 22bb11aa 01 09537065617220e29885 44dd33cc 02 06d09cd0b5d187 "
+                   "01 00 01 22bb11aa 00000000 "
+                   "00 01 02 22bb11aa 44dd33cc fa000000 "
+                   "03 00 00 f6ffffff "
+                   "00 01 00 32000000 "
+                   "8c000000 e1000000 ecffffff 5f000000 "
+                   "02 00 01 64000000 0953746167652077696e 02 02 f1ffffff 0ad0a8d182d180d0b0d184 "
+                   "5652 01 01 0200 0100 0000 0300 05",
+                   v1_len);
+        auto b = enc(sn_tb);
+        auto bad_m = b; bad_m[v1_len] = 0;
+        rejects<rv::Snapshot>("rivals::Snapshot bad trailer magic", bad_m);
+        auto bad_c = b; bad_c.back() = 0x10u;
+        rejects<rv::Snapshot>("rivals::Snapshot bad core_mask", bad_c);
+        auto trunc_t = b; trunc_t.pop_back();
+        rejects<rv::Snapshot>("rivals::Snapshot truncated trailer", trunc_t);
+    }
 
     golden_strict("rivals::RelReq", rv::RelReq{7, 3}, "07 03");
     rejects<rv::RelReq>("rivals::RelReq action=0", {0, 1});

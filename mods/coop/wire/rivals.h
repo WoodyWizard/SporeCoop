@@ -17,7 +17,14 @@ namespace wire::rivals {
 
 constexpr uint8_t kFamily = 1;      // Family::session in net/messages.def
 constexpr uint16_t kMinor = 4;      // session 1.4 (0.8.0) adds MSG_RIVALS = 80
-constexpr uint8_t kWireVersion = 1; // Snapshot payload version
+constexpr uint8_t kWireVersion = 1; // Snapshot payload version (v1 prefix stays byte-identical for <= 0.8.15 readers)
+
+// Optional backward-compatible Snapshot trailer (BUG-2197): appended strictly after chronicle_history so <= 0.8.15
+// v1 readers stop after chronicle_history while newer readers decode authoritative fields.
+// Layout: u16 magic (0x5256 'RV'), u8 ext_ver (1), u8 ext_flags, followed by flagged extension sections in bit order.
+constexpr uint16_t kSnapTrailerMagic = 0x5256u;
+constexpr uint8_t kSnapTrailerVersion = 1;
+constexpr uint8_t kSnapExtChronicleTieBreak = 1; // 4 x u16 chronicle_stage_wins + u8 chronicle_core_mask (bits 0..3)
 
 enum Kind : uint8_t {
     K_SNAPSHOT = 1,  // host -> guests: authoritative full Rivals state
@@ -148,6 +155,11 @@ struct Snapshot {
     int32_t chronicle_totals[::rivals::kMaxPlayers] = {};
     std::vector<ChronEntry> chronicle_history;
 
+    // Optional trailing extension (BUG-2197): authoritative Chronicle tie-break inputs independent of 32-row history.
+    bool has_chronicle_tiebreak = false;
+    uint16_t chronicle_stage_wins[::rivals::kMaxPlayers] = {};
+    uint8_t chronicle_core_mask = 0; // bit i (0..3): core_finisher[i]
+
     static Snapshot from_state(const ::rivals::State& st, double now)
     {
         Snapshot sn;
@@ -232,6 +244,14 @@ struct Snapshot {
 
         for (int i = 0; i < ::rivals::kMaxPlayers; i++)
             sn.chronicle_totals[i] = st.chronicle.totals[i];
+        sn.has_chronicle_tiebreak = true;
+        sn.chronicle_core_mask = 0;
+        for (int i = 0; i < ::rivals::kMaxPlayers; i++) {
+            int32_t wins = st.chronicle.effective_stage_wins((uint8_t)i);
+            sn.chronicle_stage_wins[i] = (uint16_t)std::clamp<int32_t>(wins, 0, 65535);
+            if (st.chronicle.effective_core_finisher((uint8_t)i))
+                sn.chronicle_core_mask |= (uint8_t)(1u << i);
+        }
         for (const auto& e : st.chronicle.history) {
             // Detached rows stay in the host store for rejoin. Older v1 readers reject slot 255.
             if (e.player_id == 255)
@@ -318,6 +338,25 @@ struct Snapshot {
         st.chronicle.history.clear();
         for (const auto& e : chronicle_history)
             st.chronicle.history.push_back({(::rivals::Stage)e.stage, e.player_id, e.points, e.reason});
+        if (has_chronicle_tiebreak) {
+            for (int i = 0; i < ::rivals::kMaxPlayers; i++) {
+                st.chronicle.stage_wins[i] = (int32_t)chronicle_stage_wins[i];
+                st.chronicle.core_finisher[i] = (chronicle_core_mask & (1u << i)) != 0;
+            }
+        } else {
+            for (int i = 0; i < ::rivals::kMaxPlayers; i++) {
+                st.chronicle.stage_wins[i] = 0;
+                st.chronicle.core_finisher[i] = false;
+            }
+            for (const auto& e : st.chronicle.history) {
+                if (::rivals::valid_player(e.player_id)) {
+                    if (e.reason == "stage win")
+                        st.chronicle.stage_wins[e.player_id]++;
+                    if (::rivals::Chronicle::is_core_reason(e.stage, e.reason))
+                        st.chronicle.core_finisher[e.player_id] = true;
+                }
+            }
+        }
     }
 
     void write(net::Writer& w) const
@@ -409,6 +448,17 @@ struct Snapshot {
             w.u32((uint32_t)chronicle_history[i].points);
             std::string rs = chronicle_history[i].reason.substr(0, utf8::cut_bytes(chronicle_history[i].reason, ::rivals::kMaxReasonLen));
             w.str8(rs);
+        }
+        const uint8_t ext_flags = has_chronicle_tiebreak ? kSnapExtChronicleTieBreak : 0u;
+        if (ext_flags != 0) {
+            w.u16(kSnapTrailerMagic);
+            w.u8(kSnapTrailerVersion);
+            w.u8(ext_flags);
+            if (ext_flags & kSnapExtChronicleTieBreak) {
+                for (int i = 0; i < ::rivals::kMaxPlayers; i++)
+                    w.u16(chronicle_stage_wins[i]);
+                w.u8((uint8_t)(chronicle_core_mask & 0x0Fu));
+            }
         }
     }
 
@@ -559,6 +609,33 @@ struct Snapshot {
             // Older hosts include detached rows, which have no stable key on the wire.
             if (e.player_id != 255)
                 chronicle_history.push_back(std::move(e));
+        }
+        if (!r.ok())
+            return false;
+        if (r.left() > 0) {
+            if (r.left() < 4)
+                return false;
+            const uint16_t magic = r.u16();
+            const uint8_t ext_ver = r.u8();
+            const uint8_t ext_flags = r.u8();
+            if (!r.ok() || magic != kSnapTrailerMagic || ext_ver == 0)
+                return false;
+            if (ext_ver == kSnapTrailerVersion) {
+                if (ext_flags == 0)
+                    return false;
+                if (ext_flags & kSnapExtChronicleTieBreak) {
+                    if (r.left() < 9)
+                        return false;
+                    for (int i = 0; i < ::rivals::kMaxPlayers; i++)
+                        chronicle_stage_wins[i] = r.u16();
+                    chronicle_core_mask = r.u8();
+                    if (!r.ok() || (chronicle_core_mask & ~0x0Fu) != 0)
+                        return false;
+                    has_chronicle_tiebreak = true;
+                }
+                if ((ext_flags & ~kSnapExtChronicleTieBreak) == 0 && r.left() != 0)
+                    return false;
+            }
         }
         return r.ok();
     }

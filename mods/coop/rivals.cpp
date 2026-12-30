@@ -269,10 +269,12 @@ static void sync_persisted_from_state()
                 g_slot_keys[id_a] = ka;
                 if (g_state.chronicle.totals[id_a] != 0 || g_persisted.chronicle_by_key.count(ka))
                     g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id_a];
-                if (g_state.chronicle.stage_wins[id_a] > 0 || g_persisted.stage_wins_by_key.count(ka))
-                    g_persisted.stage_wins_by_key[ka] = g_state.chronicle.stage_wins[id_a];
-                if (g_state.chronicle.core_finisher[id_a] || g_persisted.core_finisher_by_key.count(ka))
-                    g_persisted.core_finisher_by_key[ka] = g_state.chronicle.core_finisher[id_a];
+                const int32_t eff_wins = g_state.chronicle.effective_stage_wins(id_a);
+                const bool eff_core = g_state.chronicle.effective_core_finisher(id_a);
+                if (eff_wins > 0 || g_persisted.stage_wins_by_key.count(ka))
+                    g_persisted.stage_wins_by_key[ka] = eff_wins;
+                if (eff_core || g_persisted.core_finisher_by_key.count(ka))
+                    g_persisted.core_finisher_by_key[ka] = eff_core;
                 // GD-17: persist Influence balance & buys (with stage), protections, finish rank, and draft payout.
                 if (g_state.inf.balance[id_a] != 0 || g_state.inf.buys[id_a] != 0)
                     g_persisted.inf_by_key[ka] = {g_state.inf.balance[id_a], g_state.inf.buys[id_a], cur_st};
@@ -379,10 +381,12 @@ static void persist_slot_before_leave(uint8_t id)
         }
         if (g_state.chronicle.totals[id] != 0 || g_persisted.chronicle_by_key.count(ka))
             g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id];
-        if (g_state.chronicle.stage_wins[id] > 0 || g_persisted.stage_wins_by_key.count(ka))
-            g_persisted.stage_wins_by_key[ka] = g_state.chronicle.stage_wins[id];
-        if (g_state.chronicle.core_finisher[id] || g_persisted.core_finisher_by_key.count(ka))
-            g_persisted.core_finisher_by_key[ka] = g_state.chronicle.core_finisher[id];
+        const int32_t eff_wins = g_state.chronicle.effective_stage_wins(id);
+        const bool eff_core = g_state.chronicle.effective_core_finisher(id);
+        if (eff_wins > 0 || g_persisted.stage_wins_by_key.count(ka))
+            g_persisted.stage_wins_by_key[ka] = eff_wins;
+        if (eff_core || g_persisted.core_finisher_by_key.count(ka))
+            g_persisted.core_finisher_by_key[ka] = eff_core;
         if (g_state.inf.balance[id] != 0 || g_state.inf.buys[id] != 0)
             g_persisted.inf_by_key[ka] = {g_state.inf.balance[id], g_state.inf.buys[id], cur_st};
         else
@@ -612,6 +616,23 @@ static void apply_persisted_for_present_players(int only_protection_owner = -1)
     }
     g_host_persisted_applied = true;
 }
+static void sanitize_snapshot_for_peer(const State& st, wire::rivals::Snapshot& peer_sn, uint8_t peer_id,
+                                       bool race_rivals)
+{
+    if (!valid_player(peer_id))
+        return;
+    for (int i = 0; i < kMaxPlayers; i++) {
+        // GD-35: break-notice pending immediately cuts allied economy/protection intel.
+        Relation eff_rel = st.rel.effective_allied_intel(peer_id, (uint8_t)i) ? Relation::Ally : Relation::Neutral;
+        peer_sn.progress[i].secondary =
+            mask_rival_progress_secondary(race_rivals, peer_id, (uint8_t)i, eff_rel, peer_sn.progress[i].secondary);
+    }
+    for (auto& pr : peer_sn.protections) {
+        Relation eff_rel = st.rel.effective_allied_intel(peer_id, pr.owner) ? Relation::Ally : Relation::Neutral;
+        if (!should_show_protection_timer(peer_id, pr.owner, eff_rel))
+            pr.remaining_tenths = 100; // constant 10.0 s sentinel (> 5 s broadcast cadence)
+    }
+}
 #ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static void host_broadcast(bool bump_rev = true, int only_peer = -1)
@@ -634,19 +655,7 @@ static void host_broadcast(bool bump_rev = true, int only_peer = -1)
         // BUG-1798 (DESIGN-07 / CIV-12): sanitize per-peer Snapshot so non-allied rivals never receive
         // enemy exact economy ($wealth / food / DNA) or exact NPC protection countdown seconds over the wire.
         wire::rivals::Snapshot peer_sn = base_sn;
-        if (valid_player(p.id)) {
-            for (int i = 0; i < kMaxPlayers; i++) {
-                // GD-35: break-notice pending immediately cuts allied economy/protection intel.
-                Relation eff_rel = g_state.rel.effective_allied_intel(p.id, (uint8_t)i) ? Relation::Ally : Relation::Neutral;
-                peer_sn.progress[i].secondary = mask_rival_progress_secondary(
-                    race_rivals, p.id, (uint8_t)i, eff_rel, peer_sn.progress[i].secondary);
-            }
-            for (auto& pr : peer_sn.protections) {
-                Relation eff_rel = g_state.rel.effective_allied_intel(p.id, pr.owner) ? Relation::Ally : Relation::Neutral;
-                if (!should_show_protection_timer(p.id, pr.owner, eff_rel))
-                    pr.remaining_tenths = 100; // constant 10.0 s sentinel (> 5 s broadcast cadence)
-            }
-        }
+        sanitize_snapshot_for_peer(g_state, peer_sn, p.id, race_rivals);
         net::Writer w;
         w.u8(wire::rivals::K_SNAPSHOT);
         peer_sn.write(w);
@@ -2422,6 +2431,7 @@ std::string draft_payout_label(Stage draft_stage, int32_t raw_payout)
 
 uint32_t handoff_rev() { return g_state.rev; }
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 std::vector<uint8_t> export_handoff_blob()
 {
     if (!g_rivals_core_fix)
@@ -2450,9 +2460,10 @@ std::vector<uint8_t> export_handoff_blob()
             std::string ka = key_for(id_a);
             if (g_state.chronicle.totals[id_a] != 0)
                 pw.chronicle_by_key[ka] = g_state.chronicle.totals[id_a];
-            if (g_state.chronicle.stage_wins[id_a] > 0)
-                pw.stage_wins_by_key[ka] = g_state.chronicle.stage_wins[id_a];
-            if (g_state.chronicle.core_finisher[id_a])
+            const int32_t eff_wins = g_state.chronicle.effective_stage_wins(id_a);
+            if (eff_wins > 0)
+                pw.stage_wins_by_key[ka] = eff_wins;
+            if (g_state.chronicle.effective_core_finisher(id_a))
                 pw.core_finisher_by_key[ka] = true;
             if (g_state.inf.balance[id_a] != 0 || g_state.inf.buys[id_a] != 0)
                 pw.inf_by_key[ka] = {g_state.inf.balance[id_a], g_state.inf.buys[id_a], cur_st};
@@ -2506,6 +2517,7 @@ std::vector<uint8_t> export_handoff_blob()
     }
     return pw.encode();
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 bool import_handoff_blob(const std::vector<uint8_t>& blob)
 {

@@ -453,11 +453,21 @@ static void test_wire_roundtrip_and_fuzz_rejection()
           "Snapshot preserves draft state");
     CHECK(st2.chronicle.totals[0] == 100 && st2.chronicle.history.size() == 1, "Snapshot preserves chronicle");
 
-    // Reject truncated prefixes of Snapshot
+    // Reject truncated prefixes of Snapshot (while verifying the exact v1 boundary without trailer remains valid)
+    auto sn_v1_only = sn;
+    sn_v1_only.has_chronicle_tiebreak = false;
+    net::Writer w_v1;
+    sn_v1_only.write(w_v1);
+    const size_t v1_len = w_v1.data.size();
+    CHECK(v1_len < w.data.size() && std::memcmp(w.data.data(), w_v1.data.data(), v1_len) == 0,
+          "Snapshot v1 prefix is byte-identical before optional trailer");
     for (size_t cut = 0; cut < w.data.size(); cut++) {
         net::Reader rc(w.data.data(), cut);
         wire::rivals::Snapshot bad;
-        CHECK(!bad.read(rc), "truncated Snapshot rejected");
+        if (cut == v1_len)
+            CHECK(bad.read(rc) && !bad.has_chronicle_tiebreak, "exact v1 Snapshot without trailer accepted");
+        else
+            CHECK(!bad.read(rc), "truncated Snapshot rejected");
     }
 
     // Reject wrong version
@@ -2051,10 +2061,13 @@ namespace store {
 static pstore::Store g_mem;
 static bool g_open = true;
 static uint32_t g_serial = 1;
+static bool g_key_of_enabled = true;
 static pstore::Store* world() { return g_open ? &g_mem : nullptr; }
 static uint32_t serial() { return g_serial; }
 static std::string key_of(uint8_t id)
 {
+    if (!g_key_of_enabled)
+        return "";
     if (id == 0)
         return "host";
     if (id == 1)
@@ -2088,6 +2101,7 @@ using ::rivals::kMaxProtections;
 using ::rivals::kPtsSecond;
 using ::rivals::kPtsStageWin;
 using ::rivals::kPtsThird;
+using ::rivals::mask_rival_progress_secondary;
 using ::rivals::PersistedWorld;
 using ::rivals::PlayerProgress;
 using ::rivals::Preset;
@@ -2098,6 +2112,7 @@ using ::rivals::RelAction;
 using ::rivals::Relation;
 using ::rivals::Relations;
 using ::rivals::should_apply_persisted_on_host_start;
+using ::rivals::should_show_protection_timer;
 using ::rivals::Stage;
 using ::rivals::stage_from_mode;
 using ::rivals::State;
@@ -2136,6 +2151,13 @@ static bool is_host() { return g_is_host; }
 static bool connected() { return true; }
 static double now_s() { return g_clock_now; }
 static uint8_t my_id() { return 0; }
+static std::string name_of(uint8_t id)
+{
+    for (const auto& p : g_sess.roster)
+        if (p.id == id && !p.name.empty())
+            return p.name;
+    return "P" + std::to_string(id);
+}
 static Stage current_stage() { return g_cur_stage; }
 static void sync_space_rivalry() {}
 static int g_race_end_calls = 0;
@@ -2156,6 +2178,7 @@ static void host_broadcast(bool bump_rev = true, int only_peer = -1);
 namespace wire::rivals {
 using ::wire::rivals::E_DRAFT;
 using ::wire::rivals::E_RACE;
+using ::wire::rivals::Snapshot;
 } // namespace wire::rivals
 
 #define RIVALS_WORLD_SWITCH_TEST_ONLY
@@ -2205,6 +2228,7 @@ static void reset_harness()
     store::g_mem = pstore::Store{};
     store::g_open = true;
     store::g_serial = 1;
+    store::g_key_of_enabled = true;
     g_race_end_calls = 0;
     g_last_race_end_winner = 255;
 }
@@ -2997,6 +3021,241 @@ static void test_bug2211_civ_majority_reload_catchup()
     }
 }
 
+static void test_bug2197_chronicle_tiebreak_replication()
+{
+    printf("rivals: BUG-2197 authoritative Chronicle tie-break replication across >32 eviction, Continue, slot reuse, v1\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto roundtrip_snapshot = [&](const State& src, State& dst) {
+        auto sn = ::wire::rivals::Snapshot::from_state(src, g_clock_now);
+        net::Writer w;
+        sn.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        ::wire::rivals::Snapshot dec;
+        CHECK(dec.read(r) && r.left() == 0, "BUG-2197: Snapshot wire round-trip succeeds");
+        dec.apply_to(dst, g_clock_now);
+    };
+
+    // 1. Regression: 260 vs 260 after earlier stage win evicted past 32 rows -> Host, Guest, and promoted Guest all pick P0!
+    reset_harness();
+    g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+    g_state.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win"); // 100, 1 win
+    g_state.chronicle.add_points(1, Stage::Cell, kPtsSecond, "2nd place");   // 60
+    g_state.chronicle.add_points(1, Stage::Creature, ::rivals::kPtsWarWon, "war won"); // 100, 0 wins
+    {
+        State guest_before;
+        roundtrip_snapshot(g_state, guest_before);
+        CHECK(g_state.chronicle.leader() == 0 && guest_before.chronicle.leader() == 0,
+              "BUG-2197 control (3 rows): host and guest agree on P0 at 100:100");
+    }
+    // Check boundary row counts 31, 32, and 33 (eviction happens at 33rd row)
+    for (int i = 0; i < 16; i++) {
+        g_state.chronicle.add_points(0, Stage::Space, ::rivals::kPtsSpaceColony, "colony");
+        g_state.chronicle.add_points(1, Stage::Space, ::rivals::kPtsSpaceColony, "colony");
+        const int total_rows = 3 + (i + 1) * 2;
+        if (total_rows == 31 || total_rows == 33 || total_rows == 35) {
+            State g_cur;
+            roundtrip_snapshot(g_state, g_cur);
+            CHECK(g_state.chronicle.leader() == 0 && g_cur.chronicle.leader() == 0 &&
+                      g_cur.chronicle.stage_wins[0] == 1 && g_cur.chronicle.stage_wins[1] == 0,
+                  "BUG-2197: host and guest agree across 31/33/35 row eviction boundaries");
+        }
+    }
+    // Also test exact 31, 32, 33 row boundary step-by-step on a clean Chronicle
+    {
+        State host_b;
+        host_b.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");
+        host_b.chronicle.add_points(1, Stage::Cell, kPtsStageWin, "bonus");
+        for (int row = 3; row <= 34; row++) {
+            host_b.chronicle.add_points(2, Stage::Space, 1, "minor");
+            if (row == 31 || row == 32 || row == 33) {
+                State guest_b;
+                roundtrip_snapshot(host_b, guest_b);
+                CHECK(host_b.chronicle.leader() == 0 && guest_b.chronicle.leader() == 0 &&
+                          guest_b.chronicle.stage_wins[0] == 1,
+                      "BUG-2197 boundary: 31, 32, and 33 total rows keep guest leader == 0");
+            }
+        }
+    }
+    // Guest Continue handoff at 260:260 after eviction -> promoted Guest as Host still picks original Host (now slot 1)!
+    CHECK(g_state.chronicle.totals[0] == 260 && g_state.chronicle.totals[1] == 260,
+          "BUG-2197: both players at 260 points");
+    State guest_after;
+    roundtrip_snapshot(g_state, guest_after);
+    CHECK(guest_after.chronicle.leader() == 0 && guest_after.chronicle.stage_wins[0] == 1,
+          "BUG-2197: guest picks P0 at 260:260 after decisive win evicted");
+
+    g_is_host = false;
+    store::g_key_of_enabled = false;
+    g_state = guest_after;
+    auto handoff_blob = export_handoff_blob();
+    PersistedWorld decoded_handoff;
+    CHECK(decoded_handoff.decode(handoff_blob), "BUG-2197: guest Continue handoff decodes");
+    CHECK(decoded_handoff.stage_wins_by_key.count(PersistedWorld::handoff_name_key("Host")) == 1 &&
+              decoded_handoff.stage_wins_by_key.at(PersistedWorld::handoff_name_key("Host")) == 1,
+          "BUG-2197: guest Continue handoff preserves evicted stage_wins for Host");
+
+    // Promoted Guest becomes slot 0 ("Guest"), original Host joins as slot 1 ("Host")
+    reset_harness();
+    g_sess.roster = {{0, "Guest"}, {1, "Host"}};
+    store::g_mem.reset("game2/continued.spo");
+    store::g_serial = 2;
+    apply_handoff_to_open_store(&store::g_mem, decoded_handoff, "Continue");
+    CHECK(g_state.chronicle.totals[0] == 260 && g_state.chronicle.totals[1] == 260 &&
+              g_state.chronicle.stage_wins[1] == 1 && g_state.chronicle.stage_wins[0] == 0 &&
+              g_state.chronicle.leader() == 1,
+          "BUG-2197: promoted Guest as Host still picks original Host (slot 1) at 260:260");
+
+    // 2. Regression: Galaxy Core finisher tie-break survives >32-row eviction across wire and Continue!
+    {
+        State host_c;
+        host_c.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");
+        host_c.chronicle.add_points(0, Stage::Tribe, 50, "bonus");
+        host_c.chronicle.add_points(1, Stage::Space, ::rivals::kPtsGalaxyCore, "Galaxy Core");
+        for (int i = 0; i < 35; i++)
+            host_c.chronicle.add_points(2, Stage::Space, 1, "filler");
+        State guest_c;
+        roundtrip_snapshot(host_c, guest_c);
+        CHECK(host_c.chronicle.leader() == 1 && guest_c.chronicle.leader() == 1 &&
+                  guest_c.chronicle.core_finisher[1] && !guest_c.chronicle.core_finisher[0] &&
+                  guest_c.chronicle.stage_wins[0] == 1,
+              "BUG-2197 core: evicted Galaxy Core finisher replicated to guest");
+    }
+
+    // 3. Regression: Explicit zeros clear stale guest tie-break counters on slot leave & reuse!
+    {
+        State host_r, guest_r;
+        host_r.chronicle.add_points(1, Stage::Space, ::rivals::kPtsGalaxyCore, "Galaxy Core");
+        host_r.chronicle.add_points(1, Stage::Cell, kPtsStageWin, "stage win");
+        for (int i = 0; i < 35; i++)
+            host_r.chronicle.add_points(2, Stage::Space, 1, "filler");
+        roundtrip_snapshot(host_r, guest_r);
+        CHECK(guest_r.chronicle.core_finisher[1] && guest_r.chronicle.stage_wins[1] == 1,
+              "BUG-2197 reuse: guest has slot 1 tie-break before departure");
+
+        // Slot 1 departs and a newcomer joins slot 1 earning 100 plain points tied with P0
+        host_r.clear_player_slot(1);
+        host_r.chronicle.add_points(0, Stage::Civ, 100, "allies");
+        host_r.chronicle.add_points(1, Stage::Civ, 100, "allies");
+        roundtrip_snapshot(host_r, guest_r);
+        CHECK(!guest_r.chronicle.core_finisher[1] && guest_r.chronicle.stage_wins[1] == 0 &&
+                  guest_r.chronicle.leader() == 255,
+              "BUG-2197 reuse: explicit zeros clear departed slot tie-breaks on guest so newcomer cannot steal tie");
+    }
+
+    // 4. Control: Legacy v1 host (no trailer) decodes cleanly, clears stale tie-breaks, and uses v1 history fallback.
+    {
+        State host_v1;
+        host_v1.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");
+        host_v1.chronicle.add_points(1, Stage::Cell, 100, "bonus");
+        auto sn_full = ::wire::rivals::Snapshot::from_state(host_v1, g_clock_now);
+        auto sn_v1_only = sn_full;
+        sn_v1_only.has_chronicle_tiebreak = false;
+        net::Writer w_full, w_v1;
+        sn_full.write(w_full);
+        sn_v1_only.write(w_v1);
+        CHECK(w_full.data[0] == ::wire::rivals::kWireVersion && w_v1.data.size() < w_full.data.size() &&
+                  std::memcmp(w_full.data.data(), w_v1.data.data(), w_v1.data.size()) == 0,
+              "BUG-2197 v1: wire version remains 1 and v1 prefix is byte-identical for 0.8.15 readers");
+
+        // Decode true trailer-free v1 wire payload on a guest that had stale counters on slot 1
+        net::Reader rv1(w_v1.data.data(), w_v1.data.size());
+        ::wire::rivals::Snapshot dec_v1;
+        CHECK(dec_v1.read(rv1) && rv1.left() == 0 && !dec_v1.has_chronicle_tiebreak,
+              "BUG-2197 v1: legacy v1 snapshot without trailer decodes cleanly");
+        State guest_v1;
+        guest_v1.chronicle.stage_wins[1] = 5;
+        guest_v1.chronicle.core_finisher[1] = true;
+        dec_v1.apply_to(guest_v1, g_clock_now);
+        CHECK(guest_v1.chronicle.leader() == 0 && !guest_v1.chronicle.core_finisher[1] &&
+                  guest_v1.chronicle.stage_wins[1] == 0 && guest_v1.chronicle.stage_wins[0] == 1,
+              "BUG-2197 v1: legacy snapshot clears stale slot 1 counters and rebuilds tie-break from v1 history");
+
+        // Malformed trailer rejection (bad magic, ext_ver=0, ext_flags=0, invalid core_mask bit, extra byte)
+        const size_t t_off = w_v1.data.size();
+        auto bad_magic = w_full.data;
+        bad_magic[t_off] ^= 0xFFu;
+        {
+            net::Reader rb(bad_magic.data(), bad_magic.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2197: bad trailer magic rejected");
+        }
+        auto bad_ver = w_full.data;
+        bad_ver[t_off + 2] = 0;
+        {
+            net::Reader rb(bad_ver.data(), bad_ver.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2197: trailer ext_ver=0 rejected");
+        }
+        auto bad_flags = w_full.data;
+        bad_flags[t_off + 3] = 0;
+        {
+            net::Reader rb(bad_flags.data(), bad_flags.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2197: trailer ext_flags=0 rejected");
+        }
+        auto bad_core = w_full.data;
+        bad_core.back() = 0x10u;
+        {
+            net::Reader rb(bad_core.data(), bad_core.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2197: trailer core_mask high bit rejected");
+        }
+        auto extra_garbage = w_full.data;
+        extra_garbage.push_back(0xAAu);
+        {
+            net::Reader rb(extra_garbage.data(), extra_garbage.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2197: trailer trailing garbage rejected");
+        }
+    }
+
+    // 5. Control: Per-recipient visibility preserved alongside tie-break trailer!
+    {
+        State host_vis;
+        host_vis.config.apply_preset(Preset::AllRivals);
+        host_vis.race.reset(Stage::Civ);
+        host_vis.race.players[0].present = host_vis.race.players[1].present = host_vis.race.players[2].present = true;
+        host_vis.race.players[0].secondary = 9500.0f;
+        host_vis.race.players[1].secondary = 4200.0f;
+        host_vis.rel.set(0, 2, Relation::Ally); // P2 allied with P0; P1 neutral to P0
+        host_vis.inf.earn(0, 100);
+        CHECK(host_vis.inf.spend_protect(0, 0xCAFEu, 100.0).empty(), "BUG-2197 vis: P0 protects NPC");
+        host_vis.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");
+        host_vis.chronicle.add_points(1, Stage::Cell, 100, "bonus");
+        for (int i = 0; i < 34; i++)
+            host_vis.chronicle.add_points(2, Stage::Space, 1, "minor");
+
+        auto base_sn = ::wire::rivals::Snapshot::from_state(host_vis, 110.0);
+        auto p1_sn = base_sn; // non-ally
+        sanitize_snapshot_for_peer(host_vis, p1_sn, 1, true);
+        auto p2_sn = base_sn; // ally of P0
+        sanitize_snapshot_for_peer(host_vis, p2_sn, 2, true);
+
+        State g1, g2;
+        {
+            net::Writer w1, w2;
+            p1_sn.write(w1);
+            p2_sn.write(w2);
+            net::Reader r1(w1.data.data(), w1.data.size()), r2(w2.data.data(), w2.data.size());
+            ::wire::rivals::Snapshot d1, d2;
+            CHECK(d1.read(r1) && r1.left() == 0 && d2.read(r2) && r2.left() == 0,
+                  "BUG-2197 vis: per-peer snapshots decode");
+            d1.apply_to(g1, 110.0);
+            d2.apply_to(g2, 110.0);
+        }
+        CHECK(g1.race.players[0].secondary == 0.0f && g1.inf.protections[0].remaining_secs == 10.0,
+              "BUG-2197 vis: non-ally P1 still has P0 economy and protection timer masked");
+        CHECK(std::fabs(g2.race.players[0].secondary - 9500.0f) < 1e-3f &&
+                  std::fabs(g2.inf.protections[0].remaining_secs - 590.0) < 0.2,
+              "BUG-2197 vis: ally P2 still receives P0 economy and protection timer");
+        CHECK(g1.chronicle.leader() == 0 && g2.chronicle.leader() == 0 &&
+                  g1.chronicle.stage_wins[0] == 1 && g2.chronicle.stage_wins[0] == 1,
+              "BUG-2197 vis: both non-ally and ally receive authoritative evicted tie-break");
+    }
+}
+
 int main()
 {
     test_handoff_names_and_unconfirmed_legacy_history();
@@ -3031,6 +3290,7 @@ int main()
     test_bug2187_npc_protection_unrelated_joins();
     test_bug2193_race_departure_order_rank1();
     test_bug2211_civ_majority_reload_catchup();
+    test_bug2197_chronicle_tiebreak_replication();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

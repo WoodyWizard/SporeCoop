@@ -1525,9 +1525,33 @@ struct Chronicle {
         }
     }
 
-    // GD-43 (BUG-1817) / CC-27: fair Chronicle tie-break: total points -> Galaxy Core finisher -> stage wins -> -1 (shared tie).
-    // Uses explicit stage_wins / core_finisher counters immune to kMaxChronicleHistory (32) FIFO eviction,
-    // with fallback to history entries for backward compatibility with older snapshots/saves.
+    bool effective_core_finisher(uint8_t pid) const
+    {
+        if (!valid_player(pid))
+            return false;
+        if (core_finisher[pid])
+            return true;
+        for (const auto& e : history) {
+            if (e.player_id == pid && is_core_reason(e.stage, e.reason))
+                return true;
+        }
+        return false;
+    }
+
+    int32_t effective_stage_wins(uint8_t pid) const
+    {
+        if (!valid_player(pid))
+            return 0;
+        int32_t n = 0;
+        for (const auto& e : history)
+            if (e.player_id == pid && e.reason == "stage win")
+                n++;
+        return std::max(stage_wins[pid], n);
+    }
+
+    // GD-43 (BUG-1817) / CC-27 / BUG-2197: fair Chronicle tie-break: total points -> Galaxy Core finisher -> stage
+    // wins -> -1 (shared tie). Scoreboard, wire replication, and handoff all read effective_core_finisher /
+    // effective_stage_wins so explicit counters stay authoritative past kMaxChronicleHistory (32) FIFO eviction.
     int leader_id() const
     {
         int32_t best_pts = 0;
@@ -1536,22 +1560,6 @@ struct Chronicle {
                 best_pts = totals[i];
         if (best_pts <= 0)
             return -1;
-        auto is_core_finisher = [&](uint8_t pid) -> bool {
-            if (core_finisher[pid])
-                return true;
-            for (const auto& e : history) {
-                if (e.player_id == pid && is_core_reason(e.stage, e.reason))
-                    return true;
-            }
-            return false;
-        };
-        auto wins_of = [&](uint8_t pid) -> int {
-            int n = 0;
-            for (const auto& e : history)
-                if (e.player_id == pid && e.reason == "stage win")
-                    n++;
-            return std::max<int>((int)stage_wins[pid], n);
-        };
         int best = -1;
         int best_core = -1;
         int best_wins = -1;
@@ -1559,8 +1567,8 @@ struct Chronicle {
         for (int i = 0; i < kMaxPlayers; i++) {
             if (totals[i] != best_pts)
                 continue;
-            int c = is_core_finisher((uint8_t)i) ? 1 : 0;
-            int w = wins_of((uint8_t)i);
+            int c = effective_core_finisher((uint8_t)i) ? 1 : 0;
+            int w = (int)effective_stage_wins((uint8_t)i);
             if (best < 0 || c > best_core || (c == best_core && w > best_wins)) {
                 best = i;
                 best_core = c;
