@@ -1,6 +1,7 @@
 #include "lifecycle.h"
 #include "spacecoop.h"
 #include "spacecoop_internal.h"
+#include "space_dispatch_internal.h"
 #include "call_guard.h"
 #include "player_life.h"
 
@@ -179,14 +180,12 @@ PLAYER_STATE("spacecoop.terra_partners", [](uint8_t id) { g_terra_partner_star.e
              [](uint8_t id) -> size_t { return g_terra_partner_star.count(id); });
 uint32_t g_terra_epoch, g_terra_pended, g_terra_pend_applied, g_terra_resent;
 double g_terra_late_last;
-constexpr size_t kTerraKeptMax = 64, kTerraPendingMax = 128;
+constexpr size_t kTerraPendingMax = 128;
 static void terra_keep(uint32_t planet, const float v[3])
 {
     if (!g_terra_late_fix || !spaceext::is_host() || !(planet & 0xFFFFFFu))
         return;
-    if (g_terra_kept.size() >= kTerraKeptMax && !g_terra_kept.count(planet))
-        g_terra_kept.erase(g_terra_kept.begin());
-    g_terra_kept[planet] = {{v[0], v[1], v[2]}};
+    g_paced_world_replay.put_terra(spaceext::world_epoch(), planet, TerraVals{{v[0], v[1], v[2]}}, g_terra_kept);
 }
 static void terra_rec_tick(double now)
 {

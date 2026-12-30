@@ -7157,6 +7157,233 @@ int main()
             CHECK(d.dropped == before_drop + kKeepMax && d.inbox.empty() && d.inbox.partial_snap.empty());
         }
     }
+    {
+        printf("Space paced terraforming and entity-rename replay send-time resolution (BUG-2199)\n");
+        struct SimTerra {
+            float v[3]{};
+        };
+        struct WireMsg {
+            bool is_rename = false;
+            uint8_t is_star = 0;
+            uint32_t id = 0;
+            SimTerra terra{};
+            std::string name;
+        };
+
+        auto run_live_vs_drain = [&](bool delayed) {
+            spacecoop::PacedWorldReplay r;
+            std::unordered_map<uint32_t, SimTerra> kept;
+            std::vector<WireMsg> tx;
+            uint32_t ep = 1u;
+
+            for (uint32_t i = 1; i <= 5; i++) {
+                r.put_terra(ep, i, SimTerra{{0.25f, 0.5f, 0.125f}}, kept);
+                r.put_rename(ep, 1u, i, "Old", kept);
+            }
+            r.enqueue_terra(ep, 1u, 0u, kept);
+            r.enqueue_renames(ep, 1u, kept);
+
+            // First paced tick sends 4 of each, leaving 1 queued (both first and last remaining).
+            auto drain_tick = [&]() {
+                r.drain_terra_peer(ep, 1u, kept, [&](uint32_t pid, const SimTerra& tv) {
+                    tx.push_back(WireMsg{false, 0u, pid, tv, {}});
+                });
+                r.drain_renames_peer(ep, 1u, kept, [&](uint8_t is_star, uint32_t id, const std::string& nm) {
+                    tx.push_back(WireMsg{true, is_star, id, {}, nm});
+                });
+            };
+            drain_tick();
+            CHECK(r.peers.at(1u).terra.size() == 1u && r.peers.at(1u).renames.size() == 1u);
+            const uint32_t rem_pid = r.peers.at(1u).terra.order.front();
+            const uint32_t rem_sid = spacecoop::PacedWorldReplay::rename_id(r.peers.at(1u).renames.order.front());
+
+            if (!delayed)
+                drain_tick();
+            // Live updates to remaining planet & star.
+            r.put_terra(ep, rem_pid, SimTerra{{0.75f, 0.5f, 0.125f}}, kept);
+            tx.push_back(WireMsg{false, 0u, rem_pid, SimTerra{{0.75f, 0.5f, 0.125f}}, {}});
+            r.put_rename(ep, 1u, rem_sid, "New", kept);
+            tx.push_back(WireMsg{true, 1u, rem_sid, {}, "New"});
+            if (delayed)
+                drain_tick();
+
+            // Apply wire stream in delivery order on off-planet guest.
+            std::map<uint32_t, float> guest_atmo;
+            std::map<std::pair<uint8_t, uint32_t>, std::string> guest_names;
+            for (const auto& m : tx) {
+                if (m.is_rename)
+                    guest_names[{m.is_star, m.id}] = m.name;
+                else
+                    guest_atmo[m.id] = m.terra.v[0];
+            }
+            CHECK(std::fabs(guest_atmo[rem_pid] - 0.75f) < 1e-6f);
+            CHECK((guest_names[{1u, rem_sid}] == "New"));
+        };
+        // 1. Adjacent control (drain before live) + regression (live before drain): neither rolls back.
+        run_live_vs_drain(false);
+        run_live_vs_drain(true);
+
+        // 2. Supersede BOTH the first AND the last queued entries across multiple paced batches.
+        {
+            spacecoop::PacedWorldReplay r;
+            std::unordered_map<uint32_t, SimTerra> kept;
+            std::vector<WireMsg> tx;
+            uint32_t ep = 1u;
+
+            for (uint32_t i = 1; i <= 10; i++) {
+                r.put_terra(ep, i, SimTerra{{0.1f, 0.2f, 0.3f}}, kept);
+                r.put_rename(ep, 1u, i, "Old_" + std::to_string(i), kept);
+            }
+            r.enqueue_terra(ep, 1u, 0u, kept);
+            r.enqueue_renames(ep, 1u, kept);
+            const uint32_t first_pid = r.peers.at(1u).terra.order.front();
+            const uint32_t last_pid = r.peers.at(1u).terra.order.back();
+            const uint32_t first_sid = spacecoop::PacedWorldReplay::rename_id(r.peers.at(1u).renames.order.front());
+            const uint32_t last_sid = spacecoop::PacedWorldReplay::rename_id(r.peers.at(1u).renames.order.back());
+            CHECK(first_pid != last_pid && first_sid != last_sid);
+
+            // Live update both first and last queued entries BEFORE draining.
+            r.put_terra(ep, first_pid, SimTerra{{0.81f, 0.2f, 0.3f}}, kept);
+            tx.push_back(WireMsg{false, 0u, first_pid, SimTerra{{0.81f, 0.2f, 0.3f}}, {}});
+            r.put_terra(ep, last_pid, SimTerra{{0.92f, 0.2f, 0.3f}}, kept);
+            tx.push_back(WireMsg{false, 0u, last_pid, SimTerra{{0.92f, 0.2f, 0.3f}}, {}});
+            r.put_rename(ep, 1u, first_sid, "FirstNew", kept);
+            tx.push_back(WireMsg{true, 1u, first_sid, {}, "FirstNew"});
+            r.put_rename(ep, 1u, last_sid, "LastNew", kept);
+            tx.push_back(WireMsg{true, 1u, last_sid, {}, "LastNew"});
+
+            while (!r.peers.at(1u).terra.empty() || !r.peers.at(1u).renames.empty()) {
+                r.drain_terra_peer(ep, 1u, kept, [&](uint32_t pid, const SimTerra& tv) {
+                    tx.push_back(WireMsg{false, 0u, pid, tv, {}});
+                });
+                r.drain_renames_peer(ep, 1u, kept, [&](uint8_t is_star, uint32_t id, const std::string& nm) {
+                    tx.push_back(WireMsg{true, is_star, id, {}, nm});
+                });
+            }
+            std::map<uint32_t, float> guest_atmo;
+            std::map<uint32_t, std::string> guest_star;
+            for (const auto& m : tx) {
+                if (m.is_rename)
+                    guest_star[m.id] = m.name;
+                else
+                    guest_atmo[m.id] = m.terra.v[0];
+            }
+            CHECK(std::fabs(guest_atmo[first_pid] - 0.81f) < 1e-6f);
+            CHECK(std::fabs(guest_atmo[last_pid] - 0.92f) < 1e-6f);
+            CHECK(guest_star[first_sid] == "FirstNew");
+            CHECK(guest_star[last_sid] == "LastNew");
+        }
+
+        // 3. Equal numeric star and planet IDs stay isolated by entity kind in rename keys.
+        {
+            spacecoop::PacedWorldReplay r;
+            std::unordered_map<uint32_t, SimTerra> kept;
+            uint32_t ep = 1u;
+            constexpr uint32_t kSharedNumericId = 0x00012345u;
+            r.put_rename(ep, 1u, kSharedNumericId, "StarOld", kept);
+            r.put_rename(ep, 0u, kSharedNumericId, "PlanetOld", kept);
+            r.enqueue_renames(ep, 1u, kept);
+            CHECK(r.peers.at(1u).renames.size() == 2u);
+
+            // Live-update only the star; planet with identical numeric ID must keep PlanetOld.
+            r.put_rename(ep, 1u, kSharedNumericId, "StarNew", kept);
+            std::map<std::pair<uint8_t, uint32_t>, std::string> got;
+            r.drain_renames_peer(ep, 1u, kept, [&](uint8_t is_star, uint32_t id, const std::string& nm) {
+                got[{is_star, id}] = nm;
+            });
+            CHECK(got.size() == 2u);
+            CHECK((got[{1u, kSharedNumericId}] == "StarNew"));
+            CHECK((got[{0u, kSharedNumericId}] == "PlanetOld"));
+        }
+
+        // 4. Over 256 rename entries + >64 terra entries: LRU eviction never revives obsolete values,
+        //    and live-updated entries cannot be rolled back even if subsequently evicted.
+        {
+            spacecoop::PacedWorldReplay r;
+            std::unordered_map<uint32_t, SimTerra> kept;
+            uint32_t ep = 1u;
+            for (uint32_t i = 1; i <= 256; i++)
+                r.put_rename(ep, 1u, i, "Old_" + std::to_string(i), kept);
+            for (uint32_t i = 1; i <= 64; i++)
+                r.put_terra(ep, i, SimTerra{{0.2f, 0.2f, 0.2f}}, kept);
+            CHECK(r.renames.size() == 256u && kept.size() == 64u);
+
+            r.enqueue_renames(ep, 1u, kept);
+            r.enqueue_terra(ep, 1u, 0u, kept);
+            CHECK(r.peers.at(1u).renames.size() == 256u && r.peers.at(1u).terra.size() == 64u);
+
+            // Live-update entry #1 to New_1 / 0.85, then push 260 more renames and 70 more terra records
+            // so even entry #1 is evicted after the live broadcast.
+            std::map<uint32_t, std::string> guest_star;
+            std::map<uint32_t, float> guest_atmo;
+            r.put_rename(ep, 1u, 1u, "New_1", kept);
+            guest_star[1u] = "New_1"; // live broadcast received by peer 1
+            r.put_terra(ep, 1u, SimTerra{{0.85f, 0.2f, 0.2f}}, kept);
+            guest_atmo[1u] = 0.85f;   // live broadcast received by peer 1
+
+            for (uint32_t i = 257; i <= 520; i++) {
+                uint64_t ev = r.put_rename(ep, 1u, i, "Fresh_" + std::to_string(i), kept);
+                CHECK(ev != 0u);
+                guest_star[i] = "Fresh_" + std::to_string(i);
+            }
+            for (uint32_t i = 65; i <= 140; i++) {
+                uint32_t ev = r.put_terra(ep, i, SimTerra{{0.6f, 0.6f, 0.6f}}, kept);
+                CHECK(ev != 0u);
+                guest_atmo[i] = 0.6f;
+            }
+            CHECK(r.renames.size() == 256u && kept.size() == 64u);
+
+            // Drain peer 1's remaining queues: evicted old entries must NOT be emitted or revive Old_1 / 0.2.
+            size_t emitted_ren = 0, emitted_ter = 0;
+            while (!r.peers.at(1u).renames.empty() || !r.peers.at(1u).terra.empty()) {
+                emitted_ren += r.drain_renames_peer(
+                    ep, 1u, kept, [&](uint8_t, uint32_t id, const std::string& nm) { guest_star[id] = nm; });
+                emitted_ter += r.drain_terra_peer(
+                    ep, 1u, kept, [&](uint32_t pid, const SimTerra& tv) { guest_atmo[pid] = tv.v[0]; });
+            }
+            CHECK(emitted_ren == 0u && emitted_ter == 0u);
+            CHECK(guest_star[1u] == "New_1");
+            CHECK(std::fabs(guest_atmo[1u] - 0.85f) < 1e-6f);
+
+            // A newly joining peer 2 receives the latest 256 renames (including 520) and 64 terra records (140).
+            r.enqueue_renames(ep, 2u, kept);
+            r.enqueue_terra(ep, 2u, 0u, kept);
+            CHECK(r.peers.at(2u).renames.size() == 256u && r.peers.at(2u).terra.size() == 64u);
+            std::map<uint32_t, std::string> p2_star;
+            std::map<uint32_t, float> p2_terra;
+            while (!r.peers.at(2u).renames.empty() || !r.peers.at(2u).terra.empty()) {
+                r.drain_renames_peer(ep, 2u, kept,
+                                     [&](uint8_t, uint32_t id, const std::string& nm) { p2_star[id] = nm; });
+                r.drain_terra_peer(ep, 2u, kept,
+                                   [&](uint32_t pid, const SimTerra& tv) { p2_terra[pid] = tv.v[0]; });
+            }
+            CHECK(p2_star.size() == 256u && p2_star[520u] == "Fresh_520" && !p2_star.count(1u));
+            CHECK(p2_terra.size() == 64u && std::fabs(p2_terra[140u] - 0.6f) < 1e-6f && !p2_terra.count(1u));
+        }
+
+        // 5. World reset (epoch change & clear_all) wipes retained caches and all queued peer replays.
+        {
+            spacecoop::PacedWorldReplay r;
+            std::unordered_map<uint32_t, SimTerra> kept;
+            r.put_terra(1u, 10u, SimTerra{{0.5f, 0.5f, 0.5f}}, kept);
+            r.put_rename(1u, 1u, 10u, "World1", kept);
+            r.enqueue_terra(1u, 1u, 0u, kept);
+            r.enqueue_renames(1u, 1u, kept);
+            CHECK(!kept.empty() && !r.renames.empty() && !r.peers.empty());
+
+            // Advancing epoch to 2 during drain drops everything without emitting a single stale packet.
+            size_t stale_sent = 0;
+            stale_sent += r.drain_terra_peer(2u, 1u, kept, [&](uint32_t, const SimTerra&) {});
+            stale_sent += r.drain_renames_peer(2u, 1u, kept, [&](uint8_t, uint32_t, const std::string&) {});
+            CHECK(stale_sent == 0u && kept.empty() && r.renames.empty() && r.peers.empty() && r.epoch == 2u);
+
+            // Explicit clear_all on world/session reset also resets epoch and state cleanly.
+            r.put_rename(2u, 0u, 20u, "World2", kept);
+            r.enqueue_renames(2u, 1u, kept);
+            r.clear_all(kept);
+            CHECK(kept.empty() && r.renames.empty() && r.peers.empty() && r.epoch == 0u);
+        }
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

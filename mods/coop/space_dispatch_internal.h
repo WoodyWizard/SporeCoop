@@ -16,6 +16,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -245,6 +246,276 @@ struct PartnerUfoFlagSync {
     bool empty() const { return peers.empty(); }
 };
 
+// Portable Space paced terraforming and entity-rename replay state (BUG-2199).
+// Queues deduplicated keys per peer (including entity kind in rename keys) and resolves
+// the current retained cache value immediately before sending, with deterministic LRU
+// eviction and world-epoch reset so live updates cannot be rolled back and evicted entries
+// cannot be revived.
+struct PacedWorldReplay {
+    static constexpr size_t kTerraKeptCap = 64u;
+    static constexpr size_t kCustomRenamesCap = 256u;
+    static constexpr size_t kBatchPerTick = 4u;
+
+    static constexpr uint64_t make_rename_key(uint8_t is_star, uint32_t id)
+    {
+        return (uint64_t(is_star ? 1u : 0u) << 32) | uint64_t(id);
+    }
+    static constexpr uint8_t rename_is_star(uint64_t key) { return (uint8_t)((key >> 32) ? 1u : 0u); }
+    static constexpr uint32_t rename_id(uint64_t key) { return (uint32_t)(key & 0xFFFFFFFFu); }
+
+    template <typename Key>
+    struct KeyQueue {
+        std::deque<Key> order;
+        std::unordered_set<Key> queued;
+
+        bool empty() const { return order.empty(); }
+        size_t size() const { return order.size(); }
+
+        void clear()
+        {
+            order.clear();
+            queued.clear();
+        }
+
+        bool push(Key k)
+        {
+            if (!queued.insert(k).second)
+                return false;
+            order.push_back(k);
+            return true;
+        }
+
+        bool erase(Key k)
+        {
+            if (!queued.erase(k))
+                return false;
+            auto it = std::find(order.begin(), order.end(), k);
+            if (it != order.end())
+                order.erase(it);
+            return true;
+        }
+    };
+
+    struct PeerQueues {
+        KeyQueue<uint32_t> terra;
+        KeyQueue<uint64_t> renames;
+        bool terra_queued = false;
+        bool renames_queued = false;
+    };
+
+    uint32_t epoch = 0;
+    std::deque<uint32_t> terra_order;
+    std::unordered_map<uint64_t, std::string> renames;
+    std::deque<uint64_t> rename_order;
+    std::unordered_map<uint8_t, PeerQueues> peers;
+
+    template <typename TerraMap>
+    bool sync_epoch(uint32_t cur_epoch, TerraMap& terra_kept)
+    {
+        if (epoch == cur_epoch)
+            return false;
+        terra_kept.clear();
+        terra_order.clear();
+        renames.clear();
+        rename_order.clear();
+        peers.clear();
+        epoch = cur_epoch;
+        return true;
+    }
+
+    template <typename TerraMap>
+    void clear_all(TerraMap& terra_kept)
+    {
+        terra_kept.clear();
+        terra_order.clear();
+        renames.clear();
+        rename_order.clear();
+        peers.clear();
+        epoch = 0;
+    }
+
+    void erase_peer(uint8_t peer) { peers.erase(peer); }
+    size_t held(uint8_t peer) const { return peers.count(peer); }
+
+    void prune_dead_peers(const std::unordered_set<uint8_t>& alive_peers)
+    {
+        for (auto it = peers.begin(); it != peers.end();) {
+            if (!alive_peers.count(it->first))
+                it = peers.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    template <typename TerraMap, typename TerraVal>
+    uint32_t put_terra(uint32_t cur_epoch, uint32_t planet, const TerraVal& val, TerraMap& terra_kept)
+    {
+        if (!cur_epoch || !(planet & 0xFFFFFFu))
+            return 0;
+        sync_epoch(cur_epoch, terra_kept);
+        uint32_t evicted = 0;
+        auto it = terra_kept.find(planet);
+        if (it != terra_kept.end()) {
+            it->second = val;
+            auto oit = std::find(terra_order.begin(), terra_order.end(), planet);
+            if (oit != terra_order.end())
+                terra_order.erase(oit);
+            terra_order.push_back(planet);
+            return 0;
+        }
+        while (terra_kept.size() >= kTerraKeptCap) {
+            uint32_t victim = 0;
+            while (!terra_order.empty()) {
+                uint32_t cand = terra_order.front();
+                terra_order.pop_front();
+                if (terra_kept.count(cand)) {
+                    victim = cand;
+                    break;
+                }
+            }
+            if (!victim && !terra_kept.empty())
+                victim = terra_kept.begin()->first;
+            if (!victim)
+                break;
+            terra_kept.erase(victim);
+            evicted = victim;
+            for (auto& [_, pq] : peers)
+                pq.terra.erase(victim);
+        }
+        terra_kept[planet] = val;
+        terra_order.push_back(planet);
+        return evicted;
+    }
+
+    template <typename TerraMap>
+    uint64_t put_rename(uint32_t cur_epoch, uint8_t is_star, uint32_t id, const std::string& name,
+                        TerraMap& terra_kept)
+    {
+        if (!cur_epoch || !id || name.empty())
+            return 0;
+        sync_epoch(cur_epoch, terra_kept);
+        const uint64_t k = make_rename_key(is_star, id);
+        uint64_t evicted = 0;
+        auto it = renames.find(k);
+        if (it != renames.end()) {
+            it->second = name;
+            auto oit = std::find(rename_order.begin(), rename_order.end(), k);
+            if (oit != rename_order.end())
+                rename_order.erase(oit);
+            rename_order.push_back(k);
+            return 0;
+        }
+        while (renames.size() >= kCustomRenamesCap) {
+            uint64_t victim = 0;
+            while (!rename_order.empty()) {
+                uint64_t cand = rename_order.front();
+                rename_order.pop_front();
+                if (renames.count(cand)) {
+                    victim = cand;
+                    break;
+                }
+            }
+            if (!victim && !renames.empty())
+                victim = renames.begin()->first;
+            if (!victim)
+                break;
+            renames.erase(victim);
+            evicted = victim;
+            for (auto& [_, pq] : peers)
+                pq.renames.erase(victim);
+        }
+        renames[k] = name;
+        rename_order.push_back(k);
+        return evicted;
+    }
+
+    template <typename TerraMap>
+    void enqueue_terra(uint32_t cur_epoch, uint8_t peer, uint32_t star_only, TerraMap& terra_kept)
+    {
+        if (!cur_epoch || peer == 0)
+            return;
+        sync_epoch(cur_epoch, terra_kept);
+        auto& pq = peers[peer];
+        if (!star_only) {
+            if (pq.terra_queued)
+                return;
+            pq.terra_queued = true;
+        }
+        for (uint32_t pid : terra_order) {
+            if (!terra_kept.count(pid))
+                continue;
+            if (!star_only || (pid & 0xFFFFFFu) == star_only)
+                pq.terra.push(pid);
+        }
+    }
+
+    template <typename TerraMap>
+    void enqueue_renames(uint32_t cur_epoch, uint8_t peer, TerraMap& terra_kept)
+    {
+        if (!cur_epoch || peer == 0)
+            return;
+        sync_epoch(cur_epoch, terra_kept);
+        auto& pq = peers[peer];
+        if (pq.renames_queued)
+            return;
+        pq.renames_queued = true;
+        for (uint64_t k : rename_order) {
+            if (renames.count(k))
+                pq.renames.push(k);
+        }
+    }
+
+    template <typename TerraMap, typename EmitTerra>
+    size_t drain_terra_peer(uint32_t cur_epoch, uint8_t peer, TerraMap& terra_kept, EmitTerra&& emit,
+                            size_t budget = kBatchPerTick)
+    {
+        if (!cur_epoch || peer == 0)
+            return 0;
+        sync_epoch(cur_epoch, terra_kept);
+        auto pit = peers.find(peer);
+        if (pit == peers.end())
+            return 0;
+        auto& q = pit->second.terra;
+        size_t sent = 0;
+        while (sent < budget && !q.empty()) {
+            const uint32_t pid = q.order.front();
+            q.order.pop_front();
+            q.queued.erase(pid);
+            auto it = terra_kept.find(pid);
+            if (it == terra_kept.end())
+                continue;
+            emit(pid, it->second);
+            ++sent;
+        }
+        return sent;
+    }
+
+    template <typename TerraMap, typename EmitRename>
+    size_t drain_renames_peer(uint32_t cur_epoch, uint8_t peer, TerraMap& terra_kept, EmitRename&& emit,
+                              size_t budget = kBatchPerTick)
+    {
+        if (!cur_epoch || peer == 0)
+            return 0;
+        sync_epoch(cur_epoch, terra_kept);
+        auto pit = peers.find(peer);
+        if (pit == peers.end())
+            return 0;
+        auto& q = pit->second.renames;
+        size_t sent = 0;
+        while (sent < budget && !q.empty()) {
+            const uint64_t k = q.order.front();
+            q.order.pop_front();
+            q.queued.erase(k);
+            auto it = renames.find(k);
+            if (it == renames.end() || it->second.empty())
+                continue;
+            emit(rename_is_star(k), rename_id(k), it->second);
+            ++sent;
+        }
+        return sent;
+    }
+};
+
 #ifndef SPACE_DISPATCH_PORTABLE_ONLY
 
 // ---------------- Events & Missions shared state (space_msg_events.cpp) ----------------
@@ -352,6 +623,7 @@ extern std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place
 extern std::unordered_map<uint32_t, PendingMonolith> g_pending_monoliths;
 extern std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames;
 extern uint32_t g_pending_planet_renames_epoch;
+extern PacedWorldReplay g_paced_world_replay;
 
 void* active_high_lod();
 void record_destroyed_planet(uint32_t pid);
