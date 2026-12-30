@@ -1,6 +1,7 @@
 // The host's shots copied on the guests (BUG-0477 and its class), the old Tribe-stage villages raided in Civ
 // (BUG-0539) and the damage of a mirror's weapon dropped; moved out of civ.cpp (C8 of 0.7.15, BUG-1164).
 #include "civ_internal.h"
+#include "wire/civ.h"
 #include "civ_rivals.h"
 #include "party_difficulty.h"
 
@@ -109,11 +110,14 @@ static void SK_THISCALL h_LaunchSuperweapon(void* city, int sw_type, const float
         if (!civ_rivals_logic::valid_superweapon_target(sw_type, ptf))
             return;
     }
+    wire::civ::SwFxChunk msg;
+    msg.city_idx = (uint8_t)ci;
+    msg.sw_type = (uint8_t)sw_type;
+    msg.pos[0] = pt.x;
+    msg.pos[1] = pt.y;
+    msg.pos[2] = pt.z;
     net::Writer w;
-    w.u16(0); w.u8(kSwFxChunk); w.u8(0);
-    w.u8((uint8_t)ci);
-    w.u8((uint8_t)sw_type);
-    w.f32(pt.x); w.f32(pt.y); w.f32(pt.z);
+    msg.write(w);
     for (auto& pl : C.sess->players())
         if (pl.id != 0)
             C.sess->send_reliable_to(pl.id, net::MSG_CIV_STATE, w);
@@ -262,15 +266,12 @@ void host_broadcast_trade_cash_vfx(const net::Vec3& pos, uint32_t trader_pol, ui
         return;
     if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
         return;
+    wire::civ::TradeCashVfxChunk msg;
+    msg.pos = pos;
+    msg.trader_pol = trader_pol;
+    msg.city_pol = city_pol;
     net::Writer w;
-    w.u16(0);
-    w.u8(kTradeCashVfxChunk);
-    w.u8(0);
-    w.f32(pos.x);
-    w.f32(pos.y);
-    w.f32(pos.z);
-    w.u32(trader_pol);
-    w.u32(city_pol);
+    msg.write(w);
     for (auto& pl : C.sess->players())
         if (pl.id != 0)
             C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
@@ -280,11 +281,12 @@ void guest_trade_cash_vfx(net::Reader& r)
 {
     if (!g_fix_trade_cash_vfx || !is_guest() || local_play() || !active())
         return;
-    net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-    uint32_t trader_pol = r.u32();
-    uint32_t city_pol = r.u32();
-    if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+    wire::civ::TradeCashVfxChunk msg;
+    if (!msg.read_body(r))
         return;
+    const net::Vec3 pos = msg.pos;
+    const uint32_t trader_pol = msg.trader_pol;
+    const uint32_t city_pol = msg.city_pol;
     if (civ_rivals::active()) {
         uint32_t mpol = civ_rivals::guest_my_pol();
         if (mpol != 0 && trader_pol != mpol && city_pol != mpol)
@@ -351,10 +353,11 @@ static void guest_start_together_sw_cooldown(void* civ, int sw_type)
 
 void guest_sw_fx(net::Reader& r)
 {
-    uint8_t ci = r.u8(), sw_type = r.u8();
-    float pt[3] = {r.f32(), r.f32(), r.f32()};
-    if (!r.ok() || !civ_rivals_logic::valid_superweapon_target((int)sw_type, pt))
+    wire::civ::SwFxChunk msg;
+    if (!msg.read_body(r) || !civ_rivals_logic::valid_superweapon_target((int)msg.sw_type, msg.pos))
         return;
+    const uint8_t ci = msg.city_idx, sw_type = msg.sw_type;
+    const float pt[3] = {msg.pos[0], msg.pos[1], msg.pos[2]};
     if (!is_guest() || local_play() || game::mode_id() != modes::kCiv)
         return;
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
@@ -775,21 +778,26 @@ void host_send_shots(double now)
     constexpr size_t kPerMsg = 22;
     for (size_t at = 0; at < list.size(); at += kPerMsg) {
         size_t n = std::min(kPerMsg, list.size() - at);
-        net::Writer w;
-        w.u16(0); w.u8(counted ? kShotChunkFired : kShotChunk); w.u8(0);
-        w.u8((uint8_t)n);
+        wire::civ::ShotChunk chunk;
+        chunk.counted = counted;
+        chunk.rows.reserve(n);
         for (size_t i = at; i < at + n; i++) {
             const Shot* s = list[i];
-            w.u8(s->kind); w.u16(s->id);
-            w.f32(s->at.x); w.f32(s->at.y); w.f32(s->at.z);
-            w.f32(s->aim.x); w.f32(s->aim.y); w.f32(s->aim.z);
-            w.u8(s->tkind); w.u16(s->tid); w.u32(s->tnoun);
-            w.f32(s->tpos.x); w.f32(s->tpos.y); w.f32(s->tpos.z);
-            if (counted) {
-                w.u8(s->count);
-                w.u8(s->stopped ? 1 : 0);
-            }
+            wire::civ::ShotRow row;
+            row.kind = s->kind;
+            row.id = s->id;
+            row.at = s->at;
+            row.aim = s->aim;
+            row.tkind = s->tkind;
+            row.tid = s->tid;
+            row.tnoun = s->tnoun;
+            row.tpos = s->tpos;
+            row.count = s->count;
+            row.stopped = s->stopped;
+            chunk.rows.push_back(row);
         }
+        net::Writer w;
+        chunk.write(w);
         for (auto& pl : C.sess->players())
             if (pl.id != 0)
                 C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
@@ -799,26 +807,19 @@ void host_send_shots(double now)
 
 void guest_shots(net::Reader& r, bool counted)
 {
-    uint8_t n = r.u8();
+    wire::civ::ShotChunk chunk;
+    if (!chunk.read_body(counted, r))
+        return;
     double now = H->time_seconds();
-    for (int i = 0; i < n && r.ok(); i++) {
+    for (const auto& row : chunk.rows) {
         Shot s;
-        s.kind = r.u8(); s.id = r.u16();
-        s.at.x = r.f32(); s.at.y = r.f32(); s.at.z = r.f32();
-        s.aim.x = r.f32(); s.aim.y = r.f32(); s.aim.z = r.f32();
-        s.tkind = r.u8(); s.tid = r.u16(); s.tnoun = r.u32();
-        s.tpos.x = r.f32(); s.tpos.y = r.f32(); s.tpos.z = r.f32();
-        uint8_t flags = 0;
-        if (counted) {
-            s.count = r.u8();
-            flags = r.u8();
-        }
-        s.stopped = (flags & 1) != 0;
-        if (!r.ok() || (s.kind != 1 && s.kind != 3) ||
-            !std::isfinite(s.aim.x) || !std::isfinite(s.aim.y) || !std::isfinite(s.aim.z) ||
-            !std::isfinite(s.at.x) || !std::isfinite(s.at.y) || !std::isfinite(s.at.z) ||
-            !std::isfinite(s.tpos.x) || !std::isfinite(s.tpos.y) || !std::isfinite(s.tpos.z))
-            return;
+        s.kind = row.kind; s.id = row.id;
+        s.at = row.at;
+        s.aim = row.aim;
+        s.tkind = row.tkind; s.tid = row.tid; s.tnoun = row.tnoun;
+        s.tpos = row.tpos;
+        s.count = row.count;
+        s.stopped = row.stopped;
         auto key = std::make_pair(s.id, s.kind == 3 ? pos_key(s.at) : 0u);
         auto found = g_shots_in.find(key);
         bool fresh = found == g_shots_in.end() || found->second.counted != counted;
@@ -902,12 +903,12 @@ void host_send_tribes(double now)
     auto ts = tribes_here();
     if (ts.size() > 80)
         ts.resize(80); // 80 x 12 bytes: one packet
+    wire::civ::TribeChunk chunk;
+    chunk.positions.reserve(ts.size());
+    for (auto& [t, p] : ts)
+        chunk.positions.push_back(p);
     net::Writer w;
-    w.u16(0); w.u8(kTribeChunk); w.u8(0);
-    w.u8((uint8_t)ts.size());
-    for (auto& [t, p] : ts) {
-        w.f32(p.x); w.f32(p.y); w.f32(p.z);
-    }
+    chunk.write(w);
     for (auto& pl : C.sess->players())
         if (pl.id != 0)
             C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
@@ -915,14 +916,10 @@ void host_send_tribes(double now)
 }
 void guest_tribes(net::Reader& r)
 {
-    std::vector<net::Vec3> hp(r.u8());
-    for (auto& p : hp) {
-        p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
-        if (!r.ok() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
-            return;
-    }
-    if (!r.ok())
+    wire::civ::TribeChunk chunk;
+    if (!chunk.read_body(r))
         return;
+    const auto& hp = chunk.positions;
     g_n.tribes_rx++;
     if (!a_DestroyInst || local_play() || game::mode_id() != modes::kCiv)
         return;

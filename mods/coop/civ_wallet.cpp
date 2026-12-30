@@ -7,6 +7,7 @@
 #include "i18n.h"
 #include "net/compat.h"
 #include "own_world.h"
+#include "wire/civ.h"
 
 #include <cstring>
 #include <map>
@@ -122,11 +123,7 @@ static void set_money(void* civ, double v)
 static void send(uint8_t to, uint8_t kind, uint32_t seq, double v)
 {
     net::Writer w;
-    w.u8(kind);
-    if (kind != K_ASK) {
-        w.u32(seq);
-        w.f64(v);
-    }
+    wire::civ::WalletOp{kind, seq, v}.write(w);
     C.sess->send_reliable_to(to, net::MSG_CIV_WALLET, w);
 }
 
@@ -258,9 +255,7 @@ bool transfer(uint8_t to, double amount, std::string* err)
         return false;
     }
     net::Writer w;
-    w.u8(K_TRANSFER);
-    w.u8(to);
-    w.f64(amount);
+    wire::civ::WalletTransfer{to, amount}.write(w);
     C.sess->send_reliable_to(0, net::MSG_CIV_WALLET, w);
     if (sends_request())
         g_n.requested++;
@@ -691,11 +686,11 @@ void on_message(uint8_t from, net::Reader& r)
         if (kind == K_ASK && r.ok()) {
             host_ask(from);
         } else if (kind == K_REPORT) {
-            uint32_t seq = r.u32();
-            double v = r.f64();
+            wire::civ::WalletOp op;
+            const bool ok = op.read_body(kind, r);
             auto it = g_guests.find(from);
-            double expected = (it != g_guests.end() && it->second.have) ? it->second.led.predicted(seq) : 0.0;
-            if (!r.ok() || it == g_guests.end() || !it->second.have || !it->second.led.report(seq, v)) {
+            double expected = (it != g_guests.end() && it->second.have) ? it->second.led.predicted(op.seq) : 0.0;
+            if (!ok || it == g_guests.end() || !it->second.have || !it->second.led.report(op.seq, op.v)) {
                 g_n.reports_bad++;
                 return;
             }
@@ -708,12 +703,12 @@ void on_message(uint8_t from, net::Reader& r)
             }
             keep(it->second);
         } else if (kind == K_TRANSFER) {
-            uint8_t to = r.u8();
-            double amount = r.f64();
+            wire::civ::WalletTransfer tr;
+            const bool ok = tr.read_body(r);
             std::string err;
-            if (!r.ok() || own_world::peer_elsewhere(from) || !host_apply_transfer(from, to, amount, &err)) {
+            if (!ok || own_world::peer_elsewhere(from) || !host_apply_transfer(from, tr.to, tr.amount, &err)) {
                 g_n.refused++;
-                if (r.ok() && g_transfer_feedback_fix) {
+                if (ok && g_transfer_feedback_fix) {
                     net::Writer reply;
                     reply.str8(err.empty() ? i18n::tr("Transfer failed") : err);
                     C.sess->send_reliable_to(from, net::MSG_NOTICE, reply);
@@ -724,10 +719,11 @@ void on_message(uint8_t from, net::Reader& r)
     }
     if (from != 0 || (kind != K_SET && kind != K_ADD) || !guest_runs())
         return;
-    uint32_t seq = r.u32();
-    double v = r.f64();
-    if (!r.ok())
+    wire::civ::WalletOp op;
+    if (!op.read_body(kind, r))
         return;
+    const uint32_t seq = op.seq;
+    const double v = op.v;
     const uint32_t epoch = game::stage_epoch(modes::kCiv);
     const bool elsewhere = own_world::elsewhere();
     const bool in_civ_mode = (game::mode_id() == modes::kCiv);

@@ -5,9 +5,9 @@ session 1 6 3407e6e64fe7b073
 world 1 2 3e76419e3af137f0
 creature 1 8 f770c41843b78d2d
 npc 1 3 ca69f9d05b7e505c
-cell 1 4 4d5fadf56a9c5360
+cell 1 4 86a8287fa0c466a6
 tribe 1 3 121d077db7f26ff8
-civ 1 4 e803fd08f81279f4
+civ 1 4 e84908103095f6ac
 space 1 14 1a6d919e4e64bccf
 shared 1 0 2063c751b801a9ef
 creations 1 3 56d59736df30ae84
@@ -65,3 +65,5 @@ creations 1 3 56d59736df30ae84
 # rebased creature: Track existing DNA cause values in the wire hash, no encoding change
 # rebased creations: Only host-side PNG queue scheduling moved into library_core.h. List and PNG codecs unchanged, all 157 golden vectors pass.
 # rebased creations: Refresh PNG relay progress and release orphaned wants. No change to List or PNG encoding, all 157 golden vectors pass.
+# rebased cell: extract byte-identical Cell and Civ payload codecs to wire/cell.h and wire/civ.h (BUG-2228); all golden vectors pass
+# rebased civ: extract byte-identical Cell and Civ payload codecs to wire/cell.h and wire/civ.h (BUG-2228); all golden vectors pass

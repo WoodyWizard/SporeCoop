@@ -104,8 +104,14 @@ WIRE_FILES(creature, "wire/dna.h dna_own.h dna_ledger.h")
 #endif
 FAMILY(npc,       4, 1, 3, STAGE_CREATURE | STAGE_TRIBE | STAGE_CIV, "mirrored creature and world state", "wire/rivals_faction.h fields_wire.h")
 FAMILY(cell,      5, 1, 4, STAGE_CELL, "Cell", "")
+#ifdef WIRE_FILES
+WIRE_FILES(cell, "wire/cell.h")
+#endif
 FAMILY(tribe,     6, 1, 3, STAGE_TRIBE, "Tribe", "wire/tribe_anim.h wire/tribe_cmd.h")
 FAMILY(civ,       7, 1, 4, STAGE_CIV | STAGE_SPACE, "Civilization", "")
+#ifdef WIRE_FILES
+WIRE_FILES(civ, "wire/civ.h")
+#endif
 // 0.8.6: space 1.10 adds space_allies kind 62 K_PLACE_COLONY (live Space Together same-planet colony pod placement; older peers ignore unknown kind).
 // 0.8.7: space 1.11 adds Guest-to-Guest Space sync kinds (ARMADA_WAVE, KEPT_MIRRORS, ESCORT_STATE, STAR_SPECIES Any, plus superweapons/buildings/combat/tools/badges/renames; older peers ignore unknown kinds).
 // 0.8.9 (BUG-1977): space 1.12 appends optional trailing raid announcement IDs to K_RAIDS and K_DEFENDED in wire/space_allies.h (older peers ignore the trailing fields).

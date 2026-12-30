@@ -1,6 +1,7 @@
 // coop.civ: the Civ module's console command (tests and diagnostics); moved out of civ.cpp (C8 of 0.7.15,
 // BUG-1164).
 #include "civ_internal.h"
+#include "wire/civ.h"
 #include "civ_rivals.h"
 #include "civ_rivals_logic.h"
 
@@ -682,11 +683,7 @@ std::string debug(const std::vector<std::string>& a)
             float paid = 0;
             auto send = [&] {
                 net::Writer w;
-                w.u8(CMD_BUILD);
-                w.u8((uint8_t)ci);
-                w.u32(noun);
-                w.f32(p.x); w.f32(p.y); w.f32(p.z);
-                w.f32(paid); // BUG-0807
+                wire::civ::CmdBuild{(uint8_t)ci, noun, p, true, paid}.write(w); // BUG-0807
                 send_cmd(w);
             };
             if (!g_fix_build_money) // BUG-0613 off: sent before the guest knows it can pay

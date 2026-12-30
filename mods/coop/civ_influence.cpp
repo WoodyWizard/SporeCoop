@@ -22,6 +22,7 @@
 // An older guest drops the chunk (chunks 0 is a bad snapshot header there); an older host sends none, and a guest
 // then keeps its own conversions (as 0.7.15).
 #include "civ_internal.h"
+#include "wire/civ.h"
 
 namespace civ {
 
@@ -103,12 +104,9 @@ void influence_host_tick(double now)
     std::vector<std::pair<uint32_t, float>> pri;
     size_t i = 0;
     while (i < n) {
-        net::Writer w;
-        w.u16(0); w.u8(kInfluenceChunk); w.u8(0);
-        size_t count_at = w.size();
-        w.u8(0);
-        uint8_t k = 0;
-        for (; i < n && w.size() < 900 && k < 255; i++) {
+        wire::civ::InfluenceChunk chunk;
+        size_t bytes = 5;
+        for (; i < n && bytes < 900 && chunk.rows.size() < 255; i++) {
             void* c = g_host_cities[i];
             if (!city_ok(c))
                 continue;
@@ -118,25 +116,22 @@ void influence_host_tick(double now)
                 fol.resize(kMaxEntries);
             if (pri.size() > kMaxEntries)
                 pri.resize(kMaxEntries);
-            w.u8((uint8_t)i);
-            w.u32(F<uint32_t>(c, kCityConvertId));
-            w.u8((uint8_t)fol.size());
-            for (auto& [p, v] : fol) {
-                w.u32(p);
-                w.u32((uint32_t)v);
-            }
-            w.f32(F<float>(c, kCityBuy));
-            w.u32(F<uint32_t>(c, kCityBuyer));
-            w.u8((uint8_t)pri.size());
-            for (auto& [p, v] : pri) {
-                w.u32(p);
-                w.f32(v);
-            }
-            k++;
+            wire::civ::InfluenceRow row;
+            row.city_idx = (uint8_t)i;
+            row.conv = F<uint32_t>(c, kCityConvertId);
+            row.followers.reserve(fol.size());
+            for (auto& [p, v] : fol)
+                row.followers.push_back({p, v});
+            row.buy = F<float>(c, kCityBuy);
+            row.buyer = F<uint32_t>(c, kCityBuyer);
+            row.prices = pri;
+            bytes += 15 + row.followers.size() * 8 + row.prices.size() * 8;
+            chunk.rows.push_back(std::move(row));
         }
-        if (!k)
+        if (chunk.rows.empty())
             break;
-        w.data[count_at] = k;
+        net::Writer w;
+        chunk.write(w);
         for (auto& pl : C.sess->players())
             if (pl.id != 0)
                 C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
@@ -206,43 +201,8 @@ static void map_apply(uintptr_t index, void* map, const std::vector<std::pair<ui
 
 void guest_influence(net::Reader& r)
 {
-    uint8_t n = r.u8();
-    struct Row {
-        uint8_t ci;
-        uint32_t conv;
-        std::vector<std::pair<uint32_t, int>> fol;
-        float buy;
-        uint32_t buyer;
-        std::vector<std::pair<uint32_t, float>> pri;
-    };
-    std::vector<Row> rows;
-    for (int k = 0; k < n && r.ok(); k++) {
-        Row x;
-        x.ci = r.u8();
-        x.conv = r.u32();
-        uint8_t nf = r.u8();
-        if (!r.ok() || nf > 64) { // BUG-1728: reject oversized follower count instead of desyncing Reader
-            g_in.bad++;
-            return;
-        }
-        for (int j = 0; j < nf && r.ok(); j++) {
-            uint32_t p = r.u32();
-            x.fol.push_back({p, (int)r.u32()});
-        }
-        x.buy = r.f32();
-        x.buyer = r.u32();
-        uint8_t np = r.u8();
-        if (!r.ok() || np > 64) { // BUG-1728: reject oversized price count instead of desyncing Reader
-            g_in.bad++;
-            return;
-        }
-        for (int j = 0; j < np && r.ok(); j++) {
-            uint32_t p = r.u32();
-            x.pri.push_back({p, r.f32()});
-        }
-        rows.push_back(std::move(x));
-    }
-    if (!r.ok()) {
+    wire::civ::InfluenceChunk chunk;
+    if (!chunk.read_body(r)) {
         g_in.bad++;
         return;
     }
@@ -251,19 +211,23 @@ void guest_influence(net::Reader& r)
     g_rx_at = H->time_seconds();
     if (local_play() || game::mode_id() != modes::kCiv)
         return;
-    for (auto& x : rows) {
-        void* c = x.ci < g_host_cities.size() ? g_host_cities[x.ci] : nullptr;
+    for (auto& x : chunk.rows) {
+        void* c = x.city_idx < g_host_cities.size() ? g_host_cities[x.city_idx] : nullptr;
         if (!city_ok(c) || planner_holds(c))
             continue;
         callguard::Hold applying(g_applying);
         if (g_religious_fix && a_FollowersIndex) {
-            map_apply<int>(a_FollowersIndex, (uint8_t*)c + kCityFollowers, x.fol);
+            std::vector<std::pair<uint32_t, int>> fol;
+            fol.reserve(x.followers.size());
+            for (const auto& [p, v] : x.followers)
+                fol.push_back({p, (int)v});
+            map_apply<int>(a_FollowersIndex, (uint8_t*)c + kCityFollowers, fol);
             F<uint32_t>(c, kCityConvertId) = x.conv;
             // BUG-1689: update +0x750 religious conversion meter directly from follower counts so Guest sees
             // live preach progress immediately without waiting for cCity::Update.
             int conv_cnt = 0, own_cnt = 0;
             uint32_t own_pol = pol_of(c);
-            for (const auto& [p, v] : x.fol) {
+            for (const auto& [p, v] : x.followers) {
                 if (p == x.conv && v > 0)
                     conv_cnt += v;
                 if (p == own_pol && v > 0)
@@ -277,7 +241,7 @@ void guest_influence(net::Reader& r)
             F<uint32_t>(c, kCityBuyer) = x.buyer;
             if (a_PricesIndex) {
                 std::vector<std::pair<uint32_t, float>> pri;
-                for (auto& p : x.pri)
+                for (auto& p : x.prices)
                     if (std::isfinite(p.second))
                         pri.push_back(p);
                 map_apply<float>(a_PricesIndex, (uint8_t*)c + kCityPrices, pri);

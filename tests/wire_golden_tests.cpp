@@ -23,6 +23,8 @@
 #include "space_allies.h"
 #include "wire/adv_editor.h"
 #include "wire/adventure.h"
+#include "wire/cell.h"
+#include "wire/civ.h"
 #include "wire/common.h"
 #include "wire/creature_social.h"
 #include "wire/dna.h"
@@ -1604,6 +1606,164 @@ void test_net_protocol()
     golden_strict("protocol::WorldChunk", wc, "0300 00040000 0600 0123456789ab");
 }
 
+// ---------------------------------------------------------------- wire/cell.h (BUG-2228)
+void test_wire_cell()
+{
+    namespace c = wire::cell;
+    c::StateCell sc;
+    sc.idx = 7;
+    sc.inst = 0x11223344u;
+    sc.model_key = {{0x01020304u, 0x05060708u, 0x090A0B0Cu}};
+    sc.level = -1;
+    sc.size = 1.5f;
+    sc.pos = {1.0f, -2.5f, 3.75f};
+    sc.vel[0] = 0.5f; sc.vel[1] = -0.5f;
+    sc.rot = {0.f, 0.f, 0.f, 1.f};
+    sc.hp = 80;
+    sc.flags = 0x15;
+    golden_strict("cell::StateCell", sc,
+                  "07000000 44332211 04030201 08070605 0c0b0a09 ff 0000c03f "
+                  "0000803f 000020c0 00007040 0000003f 000000bf "
+                  "00000000 00000000 00000000 0000803f 50 15");
+
+    c::StateChunk chunk;
+    chunk.cycle = 0x0123u; chunk.chunk = 0; chunk.chunks = 2;
+    chunk.cells = {sc};
+    chunk.has_scale = true; chunk.world_scale = 2.0f;
+    golden_opt("cell::StateChunk", chunk,
+               "2301 00 02 01 "
+               "07000000 44332211 04030201 08070605 0c0b0a09 ff 0000c03f "
+               "0000803f 000020c0 00007040 0000003f 000000bf "
+               "00000000 00000000 00000000 0000803f 50 15 "
+               "00000040",
+               5 + c::kStateCellBytes);
+
+    golden_opt("cell::Hit", c::Hit{c::kHostHitSentinel, 20u, 1u, true, 3u}, "ffffffff 14 01 03", 6);
+    golden_opt("cell::Eat", c::Eat{9u, true, 2u, 1u, 15, true, true, 0x44u},
+               "09000000 02 01 0f000000 01 44000000", 4);
+    golden_opt("cell::FoodHost", c::FoodHost{120, 30, true, 0x10203040u, true, 2u, true, 10, 5},
+               "78000000 1e000000 40302010 02 0a000000 05000000", 8);
+    golden_opt("cell::FoodGuest", c::FoodGuest{-15, false, true, 77u, true, 25},
+               "f1ffffff 00 4d000000 19000000", 5);
+    golden_strict("cell::Ko", c::Ko{2u, 1u, 150u, 80u}, "02 01 96 50");
+    golden_strict("cell::Bitten", c::Bitten{42u}, "2a000000");
+
+    c::MatePose mp{0xAABBCCDDu, {{1u, 2u, 3u}}, 4, 1.25f, {1.0f, 2.0f, -1.5f}, {0.25f, -0.5f}, {0.f, 0.f, 0.f, 1.f}, 1.5f};
+    golden_strict("cell::MatePose", mp,
+                  "00 ddccbbaa 01000000 02000000 03000000 04 0000a03f "
+                  "0000803f 00000040 0000c0bf 0000803e 000000bf "
+                  "00000000 00000000 00000000 0000803f 0000c03f");
+    golden_strict("cell::MateGone", c::MateGone{}, "01");
+    golden_strict("cell::MateCallWave", c::MateCallWave{2u}, "02 02");
+    golden_strict("cell::MateInteract",
+                  c::MateInteract{1u, 11u, 0x10u, 0x20u, {1.0f, 2.0f, 0.5f}, {0.f, 1.f, 0.f}, 1.5f},
+                  "03 01 0b000000 10000000 20000000 0000803f 00000040 0000003f 00000000 0000803f 00000000 0000c03f");
+    {
+        c::MatePose bad = mp;
+        bad.scale = -0.5f;
+        rejects<c::MatePose>("cell::MatePose neg scale", enc(bad));
+        rejects<c::MateGone>("cell::MateGone wrong kind", {0x02});
+        rejects<c::MateCallWave>("cell::MateCallWave wrong kind", {0x01, 0x02});
+    }
+}
+
+// ---------------------------------------------------------------- wire/civ.h (BUG-2228)
+void test_wire_civ()
+{
+    namespace v = wire::civ;
+    golden_strict("civ::WalletOp(ask)", v::WalletOp{v::K_WALLET_ASK, 0, 0.0}, "01");
+    golden_strict("civ::WalletOp(set)", v::WalletOp{v::K_WALLET_SET, 42u, 1250.5}, "02 2a000000 00000000008a9340");
+    golden_strict("civ::WalletOp(add)", v::WalletOp{v::K_WALLET_ADD, 43u, -300.25}, "03 2b000000 0000000000c472c0");
+    golden_strict("civ::WalletOp(report)", v::WalletOp{v::K_WALLET_REPORT, 44u, 2500.0}, "04 2c000000 000000000088a340");
+    golden_strict("civ::WalletTransfer", v::WalletTransfer{2u, 500.0}, "05 02 0000000000407f40");
+    golden_opt("civ::Role", v::Role{3u, true, 0x0102u}, "03 0201", 1);
+    rejects<v::Role>("civ::Role role>=4", {4u});
+    golden_strict("civ::Alarm", v::Alarm{1u, 2u, 3u}, "01 02 03");
+    golden_strict("civ::Build", v::Build{2u, 0x01020304u, {1.0f, -2.5f, 3.75f}},
+                  "02 04030201 0000803f 000020c0 00007040");
+    golden_strict("civ::RoadList", v::RoadList{{{0, 1, 2}, {1, 3, 1}}}, "fe 02 00 01 02 01 03 01");
+    golden_strict("civ::CmdOrder", v::CmdOrder{5u, 10, 1, {2u, 7u, 0xAABBCCDDu, {1.0f, 0.5f, -0.5f}}},
+                  "00 0500 0a000000 01000000 02 0700 ddccbbaa 0000803f 0000003f 000000bf");
+    golden_strict("civ::CmdMove", v::CmdMove{6u, {2.0f, 0.0f, 1.5f}, 3},
+                  "01 0600 00000040 00000000 0000c03f 03000000");
+    golden_strict("civ::CmdBuy", v::CmdBuy{1u, 2u}, "02 01 02");
+    golden_opt("civ::CmdBuild", v::CmdBuild{1u, 0x11223344u, {1.0f, 2.0f, 0.5f}, true, 1000.0f},
+               "03 01 44332211 0000803f 00000040 0000003f 00007a44", 18);
+    golden_strict("civ::CmdGive", v::CmdGive{0u, 2u, {11u, 12u}}, "04 00 02 02 0b00 0c00");
+    golden_strict("civ::CmdSuper", v::CmdSuper{2, {1.0f, 2.0f, 3.75f}}, "05 02000000 0000803f 00000040 00007040");
+    golden_strict("civ::CmdSpaceBuild",
+                  v::CmdSpaceBuild{0x02000042u, 0x55667788u, {1.0f, 0.f, 0.f}, {0.f, 2.0f, 0.f}},
+                  "05 42000002 88776655 0000803f 00000000 00000000 00000000 00000040 00000000");
+    golden_strict("civ::CmdBuyCity", v::CmdBuyCity{3u, 1500.0f}, "06 03 0080bb44");
+    golden_strict("civ::CmdCapture", v::CmdCapture{3u, 1u}, "07 03 01");
+    golden_strict("civ::CmdSpecialtyAsk", v::CmdSpecialtyAsk{2u, 1}, "08 02 01000000");
+    golden_strict("civ::CmdSpecialtyAnswer", v::CmdSpecialtyAnswer{2u, true, 1}, "08 02 01 01000000");
+    golden_strict("civ::CmdSellVehicle", v::CmdSellVehicle{17u}, "15 1100");
+    golden_strict("civ::CmdVehicleStance", v::CmdVehicleStance{17u, 2u}, "16 1100 02");
+    golden_strict("civ::CmdNameAnthemCiv",
+                  v::CmdNameAnthemCiv{1u, 7u, "Cap", "Emp", {1u, 2u, {60}, {0.5f}, {7}, {9u}}},
+                  "18 00 01 07 03 436170 03 456d70 01000000 02000000 01 3c000000 0000003f 01 07000000 01 09000000");
+    golden_strict("civ::CmdNameAnthemSpaceColony",
+                  v::CmdNameAnthemSpaceColony{0x02000042u, {1.0f, 0.0f, 0.0f}, "Col"},
+                  "18 01 42000002 0000803f 00000000 00000000 03 436f6c");
+    golden_strict("civ::CmdNameAnthemSpaceEmpire", v::CmdNameAnthemSpaceEmpire{"Star"}, "18 02 04 53746172");
+    golden_strict("civ::CmdCommSurrender", v::CmdCommSurrender{0x00112233u}, "19 33221100");
+
+    v::StateChunk st;
+    st.hdr = {9u, 0u, 1u};
+    st.total_cities = 1; st.city_start = 0;
+    st.cities = {{{1.0f, 0.0f, 0.0f}, 0x10u, 0u, 0.5f, 0x20u}};
+    st.nodes = {{{0.0f, 2.0f, 0.0f}, 0x10u}};
+    st.bld_city = 0;
+    st.buildings = {{0xAAu, {1.0f, 0.5f, 0.0f}, false}};
+    st.vehicles = {{3u, 0u, 0x10u, 1u, 0u, {2.0f, 0.0f, 0.0f}, {0.f, 0.f, 0.f, 1.f}, 50.0f}};
+    st.has_time = true; st.time_ms = 1000u;
+    st.has_tops = true; st.top_speeds = {12.5f};
+    golden_opt("civ::StateChunk", st,
+               "0900 00 01 01 00 01 0000803f 00000000 00000000 10000000 00 0000003f 20000000 "
+               "01 00000000 00000040 00000000 10000000 "
+               "00 01 aa000000 0000803f 0000003f 00000000 00 "
+               "01 0300 00 10000000 01 00 00000040 00000000 00000000 00000000 00000000 00000000 0000803f 00004842 "
+               "e8030000 00004841",
+               enc(st).size() - 8);
+    golden_strict("civ::ShotChunk",
+                  v::ShotChunk{true, {{1u, 5u, {1.0f, 0.f, 0.f}, {0.f, 1.0f, 0.f}, 2u, 7u, 0x33u, {2.0f, 0.f, 0.f}, 4u, true}}},
+                  "0000 fc 00 01 01 0500 0000803f 00000000 00000000 00000000 0000803f 00000000 "
+                  "02 0700 33000000 00000040 00000000 00000000 04 01");
+    golden_opt("civ::BuildingHpChunk",
+               v::BuildingHpChunk{2u, {{0x44u, {1.0f, 0.f, 0.f}, 75.5f}}, true, {{0, 0, 0, 32767}}},
+               "0000 fd 00 02 01 44000000 0000803f 00000000 00000000 00009742 524f5431 0000 0000 0000 ff7f",
+               6 + 20);
+    golden_opt("civ::TurretChunk",
+               v::TurretChunk{1u, {{1.0f, 0.f, 0.f}}, true, {100.0f}, {0u}},
+               "0000 fb 00 01 01 0000803f 00000000 00000000 01 0000c842 00",
+               6 + 12);
+    golden_strict("civ::TribeChunk", v::TribeChunk{{{1.0f, 2.0f, 0.f}}}, "0000 fa 00 01 0000803f 00000040 00000000");
+    golden_strict("civ::InfluenceChunk",
+                  v::InfluenceChunk{{{0u, 0x10u, {{0x10u, 5}}, 0.5f, 0x20u, {{0x20u, 1000.0f}}}}},
+                  "0000 f9 00 01 00 10000000 01 10000000 05000000 0000003f 20000000 01 20000000 00007a44");
+    golden_strict("civ::VehKinChunk",
+                  v::VehKinChunk{12u, 500u, {{3u, {1.0f, 0.f, 0.f}, {0.f, 0.f, 0.f, 1.f}, {0.5f, 0.f, 0.f}, 10.0f}}},
+                  "0c00 f8 00 f4010000 01 0300 0000803f 00000000 00000000 "
+                  "00000000 00000000 00000000 0000803f 0000003f 00000000 00000000 00002041");
+    golden_strict("civ::SwFxChunk", v::SwFxChunk{1u, 3u, {1.0f, 0.5f, 0.f}}, "0000 f7 00 01 03 0000803f 0000003f 00000000");
+    golden_strict("civ::OrnamentChunk", v::OrnamentChunk{2u, 0x55u, {{0x66u, {1.0f, 0.f, 0.f}}}},
+                  "0000 f6 00 02 55000000 01 66000000 0000803f 00000000 00000000");
+    golden_strict("civ::NameAnthemChunk", v::NameAnthemChunk{0u, 0x10u, "A", "B", false, {}},
+                  "0000 f5 00 00 10000000 01 41 01 42 00");
+    golden_strict("civ::SpecialtyChunk", v::SpecialtyChunk{{0u, 1u, 2u}}, "0000 f4 00 03 00 01 02");
+    v::NodeCaptureRow ncr;
+    ncr.node_idx = 1u; ncr.pos = {1.0f, 0.f, 0.f};
+    ncr.claiming_active = 1u; ncr.claiming_pol = 0x10u; ncr.claiming_veh_id = 7u; ncr.elapsed_ms = 2500u;
+    ncr.hostile_pol[0] = 0x20u; ncr.hostile_prog[0] = 0.5f;
+    golden_strict("civ::NodeCaptureChunk", v::NodeCaptureChunk{{ncr}},
+                  "0000 f3 00 01 01 0000803f 00000000 00000000 01 10000000 0700 c409 "
+                  "20000000 0000003f ffffffff 00000000 ffffffff 00000000");
+    golden_strict("civ::VehRosterChunk", v::VehRosterChunk{{{3u, 0x05u}, {4u, 0x82u}}}, "0000 f2 00 02 0300 05 0400 82");
+    golden_strict("civ::TradeCashVfxChunk", v::TradeCashVfxChunk{{1.0f, 2.0f, 0.f}, 0x10u, 0x20u},
+                  "0000 f1 00 0000803f 00000040 00000000 10000000 20000000");
+}
+
 } // namespace
 
 int main()
@@ -1611,6 +1771,8 @@ int main()
     test_wire_common();
     test_wire_adv_editor();
     test_wire_adventure();
+    test_wire_cell();
+    test_wire_civ();
     test_wire_history();
     test_wire_rivals();
     test_wire_rivals_faction();

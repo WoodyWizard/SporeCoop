@@ -9,6 +9,7 @@
 // meeting and the editor stay the owner's (its own game). Off: the mate is the caller's game's only (0.7.15).
 #include "cellsync_internal.h"
 #include "cell_rivals_logic.h"
+#include "wire/cell.h"
 
 namespace cellsync {
 
@@ -263,8 +264,7 @@ void mate_send_call_wave()
     if (is_guest() && not_host_world())
         return;
     net::Writer w;
-    w.u8(2);
-    w.u8(C.sess->my_id());
+    wire::cell::MateCallWave{C.sess->my_id()}.write(w);
     if (is_host())
         C.sess->broadcast_reliable(net::MSG_CELL_MATE, w);
     else
@@ -276,17 +276,18 @@ void send_cell_interact(uint8_t sub_kind, uint32_t hidx, uint32_t part_a, uint32
 {
     if (!is_guest() || !C.sess || !C.sess->connected() || !in_cell() || not_host_world())
         return;
+    wire::cell::MateInteract msg;
+    msg.sub_kind = sub_kind;
+    msg.hidx = hidx;
+    msg.part_a = part_a;
+    msg.part_b = part_b;
+    for (int i = 0; i < 3; i++)
+        msg.hit_pos[i] = hit_pos ? hit_pos[i] : 0.f;
+    for (int i = 0; i < 3; i++)
+        msg.normal[i] = normal ? normal[i] : 0.f;
+    msg.scale = world_scale();
     net::Writer w;
-    w.u8(3);
-    w.u8(sub_kind);
-    w.u32(hidx);
-    w.u32(part_a);
-    w.u32(part_b);
-    for (int i = 0; i < 3; i++)
-        w.f32(hit_pos && std::isfinite(hit_pos[i]) ? hit_pos[i] : 0.f);
-    for (int i = 0; i < 3; i++)
-        w.f32(normal && std::isfinite(normal[i]) ? normal[i] : 0.f);
-    w.f32(world_scale());
+    msg.write(w);
     C.sess->send_reliable_to(0, net::MSG_CELL_MATE, w);
 }
 
@@ -321,16 +322,16 @@ void mate_in(int from, net::Reader& r)
     uint8_t kind = r.u8();
     if (!r.ok())
         return;
-    if (kind == 2) { // BUG-1656: mating call acoustic heart wave
-        uint8_t pid = r.u8();
-        if (!r.ok())
+    if (kind == wire::cell::K_MATE_CALL_WAVE) { // BUG-1656: mating call acoustic heart wave
+        wire::cell::MateCallWave msg;
+        if (!msg.read_body(r))
             return;
+        const uint8_t pid = msg.player;
         if (is_host()) {
             if (from == 0 || pid != (uint8_t)from)
                 return;
             net::Writer w;
-            w.u8(2);
-            w.u8(pid);
+            msg.write(w);
             C.sess->broadcast_reliable(net::MSG_CELL_MATE, w, from);
             play_partner_call_wave(pid);
         } else if (is_guest() && from == 0 && C.sess && pid != C.sess->my_id()) {
@@ -338,21 +339,19 @@ void mate_in(int from, net::Reader& r)
         }
         return;
     }
-    if (kind == 3) { // BUG-1656: guest ExecuteInteraction relay (0x06 spike bud, 0x14 epic weak part, 0x15 special grab)
+    if (kind == wire::cell::K_MATE_INTERACT) { // BUG-1656: guest ExecuteInteraction relay (0x06 spike bud, 0x14 epic weak part, 0x15 special grab)
         if (!is_host() || from <= 0 || !in_cell() || guest_knocked_out((uint32_t)from))
             return;
-        uint8_t sub_kind = r.u8();
-        uint32_t hidx = r.u32();
-        uint32_t part_a = r.u32();
-        uint32_t part_b = r.u32();
-        float hit_pos[3], normal[3];
-        for (int i = 0; i < 3; i++)
-            hit_pos[i] = r.f32();
-        for (int i = 0; i < 3; i++)
-            normal[i] = r.f32();
-        float g_scale = r.f32();
-        if (!r.ok())
+        wire::cell::MateInteract msg;
+        if (!msg.read_body(r))
             return;
+        const uint8_t sub_kind = msg.sub_kind;
+        const uint32_t hidx = msg.hidx;
+        const uint32_t part_a = msg.part_a;
+        const uint32_t part_b = msg.part_b;
+        float hit_pos[3] = {msg.hit_pos[0], msg.hit_pos[1], msg.hit_pos[2]};
+        float normal[3] = {msg.normal[0], msg.normal[1], msg.normal[2]};
+        const float g_scale = msg.scale;
         if (g_fix_elsewhere_spend && own_world::peer_elsewhere((uint8_t)from))
             return;
         uint8_t* pc = puppet_cell(from);
@@ -439,18 +438,19 @@ void mate_in(int from, net::Reader& r)
         }
         return;
     }
+    wire::cell::MatePose mp;
+    if (!mp.read_body(r))
+        return;
     MateCopy n;
-    n.inst = r.u32();
-    n.key[0] = r.u32(); n.key[1] = r.u32(); n.key[2] = r.u32();
-    const uint8_t raw_level = r.u8();
-    n.level = (raw_level == 0xFFu) ? -1 : std::clamp<int>(raw_level, 0, 19); // ERL-08: clamp to [0, 19] / -1 sentinel
-    n.size = r.f32();
-    n.pos.x = r.f32(); n.pos.y = r.f32(); n.pos.z = r.f32();
-    n.vel.x = r.f32(); n.vel.y = r.f32();
-    n.rot.x = r.f32(); n.rot.y = r.f32(); n.rot.z = r.f32(); n.rot.w = r.f32();
-    n.scale = r.f32();
-    if (!r.ok() || !pose_finite(n.pos, n.vel.x, n.vel.y, n.size) || !std::isfinite(n.rot.x) || !std::isfinite(n.rot.y) ||
-        !std::isfinite(n.rot.z) || !std::isfinite(n.rot.w) || !std::isfinite(n.scale) || n.scale < 0.f)
+    n.inst = mp.inst;
+    n.key[0] = mp.model_key.v[0]; n.key[1] = mp.model_key.v[1]; n.key[2] = mp.model_key.v[2];
+    n.level = mp.level;
+    n.size = mp.size;
+    n.pos = mp.pos;
+    n.vel.x = mp.vel[0]; n.vel.y = mp.vel[1];
+    n.rot = mp.rot;
+    n.scale = mp.scale;
+    if (!pose_finite(n.pos, n.vel.x, n.vel.y, n.size))
         return;
     // EARLY-02: skip spawning/relaying mate copies when the guest's Cell world_scale has diverged
     // wildly from the host's (prevents 15000m soft-body mate copies in 3-4p Cell Rivals).
@@ -492,24 +492,25 @@ void mate_tick(double now)
             auto* v = (float*)(m + kVel);
             net::Quat q;
             modes::mat_to_quat((float*)(m + kRot), q);
+            wire::cell::MatePose mp;
+            mp.inst = ref ? *(uint32_t*)ref : 0;
+            mp.model_key = {{key[0], key[1], key[2]}};
+            mp.level = F<int>(m, kLevel);
+            mp.size = F<float>(m, kSize);
+            mp.pos = p;
+            mp.vel[0] = v[0];
+            mp.vel[1] = v[1];
+            mp.rot = q;
+            mp.scale = world_scale();
             net::Writer w;
-            w.u8(0);
-            w.u32(ref ? *(uint32_t*)ref : 0);
-            w.u32(key[0]); w.u32(key[1]); w.u32(key[2]);
-            const int lvl = F<int>(m, kLevel);
-            w.u8(lvl < 0 ? (uint8_t)0xFFu : (uint8_t)std::clamp(lvl, 0, 19)); // ERL-08: encode -1 as 0xFF, clamp [0, 19]
-            w.f32(F<float>(m, kSize));
-            w.f32(p.x); w.f32(p.y); w.f32(p.z);
-            w.f32(v[0]); w.f32(v[1]);
-            w.f32(q.x); w.f32(q.y); w.f32(q.z); w.f32(q.w);
-            w.f32(world_scale());
+            mp.write(w);
             C.sess->send_unreliable_to(0, net::MSG_CELL_MATE, w);
             g_mate_sent++;
             g_mate_was = true;
         } else if (!live && g_mate_was) {
             g_mate_was = false;
             net::Writer w;
-            w.u8(1);
+            wire::cell::MateGone{}.write(w);
             C.sess->send_reliable_to(0, net::MSG_CELL_MATE, w);
             g_mate_gone_sent++;
         }

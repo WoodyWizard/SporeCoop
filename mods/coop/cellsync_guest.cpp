@@ -5,6 +5,7 @@
 #include "cell_rivals_logic.h"
 #include "own_progress.h"
 #include "rivals.h"
+#include "wire/cell.h"
 
 namespace cellsync {
 
@@ -337,10 +338,11 @@ static void create_mirror(uint32_t hidx, uint32_t inst, int level, const uint32_
 
 void guest_state(net::Reader& r)
 {
-    uint16_t cycle = r.u16();
-    uint8_t chunk = r.u8(), chunks = r.u8(), n = r.u8();
-    if (!r.ok())
+    wire::cell::StateChunk msg;
+    if (!msg.read(r))
         return;
+    const uint16_t cycle = msg.cycle;
+    const uint8_t chunk = msg.chunk, chunks = msg.chunks;
     switch (g_rounds.on_chunk(cycle, chunk, g_fix_purge)) {
     case cell_logic::Rounds::OLD_CHUNK: // overtaken by a newer round: it would start that one again
         g_n.late_chunks++;
@@ -353,13 +355,9 @@ void guest_state(net::Reader& r)
     }
     double now = H->time_seconds();
     // BUG-0511: the host's world scale after the n cells (63 bytes each), when this host sends it
-    constexpr size_t kRec = 4 + 4 + 12 + 1 + 4 + 12 + 8 + 16 + 1 + 1;
     float host_scale = 0.f, own_scale = world_scale();
-    if (r.left() >= n * kRec + 4) {
-        memcpy(&host_scale, r.cur() + n * kRec, 4);
-        if (!std::isfinite(host_scale) || host_scale <= 1e-6f || host_scale > 1e9f)
-            host_scale = 0.f;
-    }
+    if (msg.has_scale && std::isfinite(msg.world_scale) && msg.world_scale > 1e-6f && msg.world_scale <= 1e9f)
+        host_scale = msg.world_scale;
     if (host_scale > 0.f)
         g_last_host_scale = host_scale;
     // BUG-1552: during Cell Rivals catch-up, extreme host_scale / own_scale divergence (> 3.5x or < 0.28x)
@@ -382,21 +380,16 @@ void guest_state(net::Reader& r)
     float k = host_scale > 0 && own_scale > 0 ? host_scale / own_scale : 1.f;
     if (k != 1.f)
         g_n.scale_conv++;
-    for (int i = 0; i < n && r.ok(); i++) {
-        uint32_t hidx = r.u32(), inst = r.u32(), key[3];
-        key[0] = r.u32(); key[1] = r.u32(); key[2] = r.u32();
-        const uint8_t raw_level = r.u8();
-        int level = (raw_level == 0xFFu) ? -1 : std::clamp<int>(raw_level, 0, 19); // ERL-08: clamp to [0, 19] / -1 sentinel
-        float size = r.f32();
-        net::Vec3 p, v;
-        p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
-        v.x = r.f32(); v.y = r.f32(); v.z = 0;
-        net::Quat q;
-        q.x = r.f32(); q.y = r.f32(); q.z = r.f32(); q.w = r.f32();
-        int hp = r.u8();
-        uint8_t flags = r.u8();
-        if (!r.ok())
-            return;
+    for (const auto& sc : msg.cells) {
+        const uint32_t hidx = sc.idx, inst = sc.inst;
+        const uint32_t key[3] = {sc.model_key.v[0], sc.model_key.v[1], sc.model_key.v[2]};
+        const int level = sc.level;
+        const float size = sc.size;
+        const net::Vec3 p = sc.pos;
+        const net::Vec3 v{sc.vel[0], sc.vel[1], 0.f};
+        const net::Quat q = sc.rot;
+        const int hp = sc.hp;
+        const uint8_t flags = sc.flags;
         if (g_fix_finite && (!pose_finite(p, v.x, v.y, size) || !std::isfinite(q.x) || !std::isfinite(q.y) ||
                              !std::isfinite(q.z) || !std::isfinite(q.w))) {
             if (!g_n.nonfinite_dropped++)
@@ -852,10 +845,13 @@ void solo_send()
         while (g_solo_food[k] > 0) {
             int n = std::min(g_solo_food[k], 999); // the host refuses one meal of 1000 or more
             g_solo_food[k] -= n;
+            wire::cell::FoodGuest fg;
+            fg.amount = n;
+            fg.plant = k != 0;
+            fg.has_meal = true;
+            fg.meal = g_meals.sent(n);
             net::Writer w;
-            w.u32((uint32_t)n);
-            w.u8((uint8_t)k);
-            w.u32(g_meals.sent(n));
+            fg.write(w);
             C.sess->send_reliable_to(0, net::MSG_CELL_FOOD, w);
             g_n.solo_sent += n;
             trace::ev("eat", "solo sent", "host back: food +%d %s eaten while it was away sent", n, k ? "plant" : "meat");

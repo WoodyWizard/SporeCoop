@@ -1,6 +1,7 @@
 // coop.pool: the Cell module's console command (tests and diagnostics) and its reports; moved out of cellsync.cpp
 // (C8 of 0.7.15, BUG-1183).
 #include "cellsync_internal.h"
+#include "wire/cell.h"
 
 namespace cellsync {
 
@@ -2182,10 +2183,12 @@ std::string debug(const std::vector<std::string>& a)
         return "act sent";
     }
     if (a.size() >= 3 && a[0] == "hurt") { // host: send a bite to player <id>
+        wire::cell::Hit msg;
+        msg.idx = wire::cell::kHostHitSentinel;
+        msg.dmg = (uint8_t)atoi(a[2].c_str());
+        msg.type = 4;
         net::Writer w;
-        w.u32(0xFFFFFFFFu);
-        w.u8((uint8_t)atoi(a[2].c_str()));
-        w.u8(4);
+        msg.write(w);
         C.sess->send_reliable_to((uint8_t)atoi(a[1].c_str()), net::MSG_CELL_HIT, w);
         return "bite sent";
     }

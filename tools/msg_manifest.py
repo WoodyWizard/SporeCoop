@@ -86,15 +86,23 @@ def parse(root):
                 bad.append(f'duplicate {what} {r[key]}')
             seen.add(r[key])
     names = {f['name'] for f in fams}
+    fam_msg_counts = {}
     for m in msgs:
         if m['family'] not in names:
             bad.append(f'MSG_{m["name"]}: no family {m["family"]}')
+        else:
+            fam_msg_counts[m['family']] = fam_msg_counts.get(m['family'], 0) + 1
         if m['dir'] not in SENDER:
             bad.append(f'MSG_{m["name"]}: direction {m["dir"]}')
     for f in fams:
         for s in f['stages']:
             if s not in STAGES:
                 bad.append(f'family {f["name"]}: stage {s}')
+        if fam_msg_counts.get(f['name'], 0) > 0 and not f['files']:
+            bad.append(f'family {f["name"]}: owns {fam_msg_counts[f["name"]]} message(s) but declares no wire codec files')
+        for rel in f['files']:
+            if not os.path.exists(os.path.join(root, 'mods/coop', rel)):
+                bad.append(f'family {f["name"]}: wire file mods/coop/{rel} does not exist')
     for k in kinds:
         if k['feature'] not in {f['name'] for f in feats}:
             bad.append(f'space kind {k["id"]}: no feature {k["feature"]}')
@@ -296,7 +304,8 @@ def self_test():
     with tempfile.TemporaryDirectory() as d:
         # every family's direct + transitive shared wire files (wire/common.h, net/buffer.h, etc.)
         wire = sorted({f'mods/coop/{f}' for fam in parse(ROOT)[1] for f in family_wire_files(ROOT, fam)})
-        wire = sorted(set(wire) | {'mods/coop/wire/dna.h', 'mods/coop/dna_own.h', 'mods/coop/dna_ledger.h'})
+        wire = sorted(set(wire) | {'mods/coop/wire/dna.h', 'mods/coop/dna_own.h', 'mods/coop/dna_ledger.h',
+                                   'mods/coop/cellsync_host.cpp', 'mods/coop/civ_wallet.cpp'})
         for rel in (f'{NET}/messages.def', f'{NET}/space_kinds.def', f'{NET}/protocol.h', LOCK, DOCS, *wire):
             os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, rel), os.path.join(d, rel))
@@ -350,6 +359,27 @@ def self_test():
         expect(False, 'DNA cause renumbered without a Creature bump')
         edit('mods/coop/dna_ledger.h', 'Hunt = 6,', 'Hunt = 2,')
         expect(True, 'DNA cause restored')
+        # BUG-2228: every family with messages must declare codec files; Cell/Civ field layout changes fail check;
+        # gameplay-only edits in .cpp implementation files must not trip the wire lock.
+        edit(f'{NET}/messages.def', 'WIRE_FILES(cell, "wire/cell.h")', '')
+        expect(False, 'cell family with empty wire codec list')
+        edit(f'{NET}/messages.def', '#ifdef WIRE_FILES\n\n#endif', '#ifdef WIRE_FILES\nWIRE_FILES(cell, "wire/cell.h")\n#endif')
+        expect(True, 'cell WIRE_FILES restored')
+        for path, old_s, new_s, label in [
+            ('mods/coop/wire/cell.h', 'w.u32(ack);', 'w.u16(ack);', 'Cell food ACK u32->u16 in wire/cell.h'),
+            ('mods/coop/wire/civ.h', 'w.f64(v);', 'w.f32(v);', 'Civ wallet f64->f32 in wire/civ.h'),
+            ('mods/coop/wire/shared_res.h', 'w.f64(v);', 'w.f32(v);', 'Shared resource f64->f32 in wire/shared_res.h'),
+        ]:
+            edit(path, old_s, new_s)
+            expect(False, f'{label} without a bump')
+            edit(path, new_s, old_s)
+            expect(True, f'{path} restored')
+        for cpp in ('mods/coop/cellsync_host.cpp', 'mods/coop/civ_wallet.cpp'):
+            p = os.path.join(d, cpp)
+            orig = open(p, encoding='utf-8').read()
+            open(p, 'w', encoding='utf-8').write(orig + '\n// gameplay-only edit for BUG-2228 self-test\nstatic int bug2228_nop = 0;\n')
+            expect(True, f'gameplay-only edit in {cpp}')
+            open(p, 'w', encoding='utf-8').write(orig)
         edit(DOCS, '| `HELLO` |', '| `HELLO ` |')
         expect(False, 'a docs table edited by hand')
     print('msg_manifest self-test: ' + ('OK' if not bad else f'{bad} FAILED'))

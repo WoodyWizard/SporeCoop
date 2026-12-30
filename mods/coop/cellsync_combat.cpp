@@ -2,6 +2,7 @@
 // bite, chunk, kill, break, destroy and eat hooks, the food that comes in, the own cell's finite probes, the
 // collision pairs); moved out of cellsync.cpp (C8 of 0.7.15, BUG-1183).
 #include "cellsync_internal.h"
+#include "wire/cell.h"
 #include "cell_rivals_logic.h"
 #include "own_progress.h"
 #include "party_difficulty.h"
@@ -64,14 +65,18 @@ namespace cellsync {
 // ---------------- guest -> host: what our avatar did to a cell of the host's pool ----------------
 void send_act(uint32_t hidx, uint8_t kind, uint8_t arg, int food, bool plant)
 {
-    net::Writer w;
-    w.u32(hidx);
-    w.u8(kind);
-    w.u8(arg);
-    w.u32((uint32_t)food);
-    w.u8(plant ? 1 : 0);
     uint32_t meal = (own_progress::active() || rivals_active()) ? 0 : g_meals.sent(food); // BUG-1707 (CELL-05)
-    w.u32(meal); // the meal number the host echoes in its total (BUG-0051)
+    wire::cell::Eat msg;
+    msg.idx = hidx;
+    msg.has_detail = true;
+    msg.kind = kind;
+    msg.arg = arg;
+    msg.food = food;
+    msg.plant = plant;
+    msg.has_meal = true;
+    msg.meal = meal; // the meal number the host echoes in its total (BUG-0051)
+    net::Writer w;
+    msg.write(w);
     C.sess->send_reliable_to(0, net::MSG_CELL_EAT, w);
     static const char* kinds[] = {"gone", "kill", "break", "shrink"};
     trace::ev("eat", kind == ACT_GONE ? "sent gone" : kind == ACT_SHRINK ? "sent shrink" : "sent kill", "sent %s c%u food=%d %s meal=%u", kinds[kind % 4], hidx,
@@ -83,11 +88,14 @@ void flush_food()
     if (!g_pend_food)
         return;
     if (is_guest() && !own_progress::active() && !rivals_active()) { // BUG-1707 (CELL-05)
-        net::Writer w;
-        w.u32((uint32_t)g_pend_food);
-        w.u8(g_pend_plant ? 1 : 0);
         uint32_t meal = g_meals.sent(g_pend_food);
-        w.u32(meal);
+        wire::cell::FoodGuest fg;
+        fg.amount = g_pend_food;
+        fg.plant = g_pend_plant;
+        fg.has_meal = true;
+        fg.meal = meal;
+        net::Writer w;
+        fg.write(w);
         C.sess->send_reliable_to(0, net::MSG_CELL_FOOD, w);
         trace::ev("eat", "sent food", "sent food +%d %s meal=%u (no host cell with it)", g_pend_food,
                   g_pend_plant ? "plant" : "meat", meal);
@@ -117,10 +125,12 @@ COOP_FIX("cell.chunk_killer", "BUG-1008", g_fix_chunk_killer, "cell: a guest's l
 // guest: our cell bit the host's cell <hidx> (its mirror here): the host applies it (MSG_CELL_HIT)
 void send_hit(uint32_t hidx, int dmg, int type)
 {
+    wire::cell::Hit msg;
+    msg.idx = hidx;
+    msg.dmg = (uint8_t)std::max(0, std::min(dmg, 255));
+    msg.type = (uint8_t)type;
     net::Writer w;
-    w.u32(hidx);
-    w.u8((uint8_t)std::max(0, std::min(dmg, 255)));
-    w.u8((uint8_t)type);
+    msg.write(w);
     C.sess->send_reliable_to(0, net::MSG_CELL_HIT, w);
     g_n.hits_sent++;
     trace::ev("bite", "sent", "sent c%u dmg=%d type=%d", hidx, dmg, type);
@@ -393,17 +403,19 @@ bool send_pvp_hit(int target_id, int dmg, int type)
     g_pvp_last_hit[target_id] = now;
     // BUG-1955: host hits bypass the relay, so apply the same Together cap at the sender.
     int d = cell_logic::pvp_ff_damage(dmg);
+    wire::cell::Hit msg;
+    msg.dmg = (uint8_t)d;
+    msg.type = (uint8_t)type;
     net::Writer w;
     if (is_host()) {
-        w.u32(0xFFFFFFFFu);
-        w.u8((uint8_t)d);
-        w.u8((uint8_t)type);
-        w.u8(0); // BUG-1685: attacker ID (host = 0) so victim excludes killer from proximity auto-revive
+        msg.idx = wire::cell::kHostHitSentinel;
+        msg.has_attacker = true;
+        msg.attacker = 0; // BUG-1685: attacker ID (host = 0) so victim excludes killer from proximity auto-revive
+        msg.write(w);
         C.sess->send_reliable_to((uint8_t)target_id, net::MSG_CELL_HIT, w);
     } else {
-        w.u32(cell_logic::encode_pvp_target((uint8_t)target_id));
-        w.u8((uint8_t)d);
-        w.u8((uint8_t)type);
+        msg.idx = cell_logic::encode_pvp_target((uint8_t)target_id);
+        msg.write(w);
         C.sess->send_reliable_to(0, net::MSG_CELL_HIT, w);
     }
     g_n.pvp_out++;
@@ -856,7 +868,7 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
             auto it = g_host_of.find(F<uint32_t>(attacker, 0));
             if (it != g_host_of.end()) {
                 net::Writer w;
-                w.u32(it->second);
+                wire::cell::Bitten{it->second}.write(w);
                 C.sess->send_reliable_to(0, net::MSG_CELL_BITTEN, w);
                 g_n.bitten_sent++;
             }
@@ -962,7 +974,7 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
                 if (at != g_host_of.end()) {
                     g_n.chunks_taken++;
                     net::Writer w;
-                    w.u32(at->second);
+                    wire::cell::Bitten{at->second}.write(w);
                     C.sess->send_reliable_to(0, net::MSG_CELL_BITTEN, w);
                     g_n.bitten_sent++;
                 }

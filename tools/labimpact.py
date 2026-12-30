@@ -56,6 +56,7 @@ FEATURES = ('ui', 'creations', 'editor', 'rivals', 'adventure', 'world_share', '
 STAGE_FILES = {
     'Cell': [
         'mods/coop/cellsync.*', 'mods/coop/cellsync_*', 'mods/coop/cell_logic.h',
+        'mods/coop/wire/cell.h',
         'mods/coop/cell_rivals.*', 'mods/coop/cell_rivals_logic.h',
         'mods/coop/lineage_cells.*', 'mods/coop/lineage_cells_logic.h',
         'mods/coop/own_progress.*', 'mods/coop/own_progress_logic.h',
@@ -77,7 +78,7 @@ STAGE_FILES = {
         'mods/coop/tribe.*', 'mods/coop/tribe_*', 'mods/coop/wire/tribe_*',
     ],
     'Civ': [
-        'mods/coop/civ.*', 'mods/coop/civ_*', 'mods/coop/role_logic.h',
+        'mods/coop/civ.*', 'mods/coop/civ_*', 'mods/coop/role_logic.h', 'mods/coop/wire/civ.h',
     ],
     'Space': [
         'mods/coop/space*', 'mods/coop/squadron.*', 'mods/coop/squadron_logic.h',
