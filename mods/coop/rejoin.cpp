@@ -18,6 +18,7 @@ namespace rejoin {
 
 static HANDLE g_slot = INVALID_HANDLE_VALUE;
 static bool g_tried = false;
+static bool g_path_unavailable = false;
 static SessionState g_state;
 
 // BUG-1135: the token of a clean leave is also kept on disk (rejoin-<instance>-<slot>-kept.txt, rejoin_kept.h: a salted
@@ -64,12 +65,17 @@ static uint64_t fresh()
 
 static void open_slot(int inst)
 {
-    if (g_tried)
+    if (g_slot != INVALID_HANDLE_VALUE)
+        return;
+    if (g_tried && !g_path_unavailable)
         return;
     g_tried = true;
-    wchar_t p[MAX_PATH];
-    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, p))) // profile-aware (hooked)
+    g_path_unavailable = false;
+    wchar_t p[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, p)) || !p[0]) { // profile-aware (hooked)
+        g_path_unavailable = true;
         return;
+    }
     std::wstring dir = std::wstring(p) + L"\\SporeCoop";
     CreateDirectoryW(dir.c_str(), nullptr);
     for (int slot = 1; slot <= 8; slot++) {
@@ -84,18 +90,25 @@ static void open_slot(int inst)
     }
 }
 
-// the slot's token if a join of `pair` may send it (BUG-1498), 0 none
-static uint64_t read_slot(uint64_t pair)
+// Read the crash-recovery slot once and distinguish I/O unavailability from empty or unrelated pairs (BUG-1498, BUG-2135).
+static SlotResult read_slot(uint64_t pair, uint64_t legacy_pair = 0)
 {
+    if (g_slot == INVALID_HANDLE_VALUE)
+        return {g_path_unavailable ? SlotRead::Unreadable : SlotRead::Empty, 0};
     char b[64] = {};
     DWORD n = 0;
     if (SetFilePointer(g_slot, 0, nullptr, FILE_BEGIN) == INVALID_SET_FILE_POINTER ||
         !ReadFile(g_slot, b, sizeof b - 1, &n, nullptr))
-        return 0;
+        return {SlotRead::Unreadable, 0};
+    if (n == 0)
+        return {SlotRead::Empty, 0};
     SlotLine l;
-    if (!l.parse(std::string(b, n)) || !l.usable_for(pair, g_slot_pair_fix))
-        return 0;
-    return l.token;
+    if (!l.parse(std::string(b, n)))
+        return {SlotRead::Empty, 0};
+    if (l.usable_for(pair, g_slot_pair_fix) ||
+        (legacy_pair && legacy_pair != pair && l.usable_for(legacy_pair, g_slot_pair_fix)))
+        return {SlotRead::Ok, l.token};
+    return {SlotRead::Unrelated, 0};
 }
 
 static bool write_slot(uint64_t v, uint64_t pair = 0)
@@ -116,7 +129,7 @@ static DiskRead disk_load(KeptFile& f)
     f = KeptFile();
     f.ttl = g_month_fix ? KeptFile::kTtlMonth : KeptFile::kTtl;
     if (g_kept_path.empty())
-        return DiskRead::Missing;
+        return g_path_unavailable ? DiskRead::Unreadable : DiskRead::Missing;
     HANDLE h = CreateFileW(g_kept_path.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -135,38 +148,45 @@ static DiskRead disk_load(KeptFile& f)
     return f.parse(std::string(b, n)) ? DiskRead::Ok : DiskRead::Corrupt;
 }
 
-static void disk_save(const KeptFile& f)
+static bool disk_save(const KeptFile& f)
 {
     if (g_kept_path.empty())
-        return;
+        return false;
     std::string t = f.text();
+    if (t.empty())
+        return false;
     std::wstring tmp = g_kept_path + L".tmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE)
-        return;
+        return false;
     DWORD n = 0;
     bool ok = WriteFile(h, t.data(), (DWORD)t.size(), &n, nullptr) && n == (DWORD)t.size();
     ok = ok && FlushFileBuffers(h);
     CloseHandle(h);
-    if (!ok || !MoveFileExW(tmp.c_str(), g_kept_path.c_str(), MOVEFILE_REPLACE_EXISTING))
+    if (!ok || !MoveFileExW(tmp.c_str(), g_kept_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
 }
 
 static int64_t now_unix() { return (int64_t)time(nullptr); }
 
-static void disk_put(const std::string& host, const std::string& name, uint64_t token)
+static bool disk_put(const std::string& host, const std::string& name, uint64_t token)
 {
-    if (!g_disk_fix || g_kept_path.empty())
-        return;
+    if (!g_disk_fix)
+        return true;
+    if (g_kept_path.empty())
+        return false;
     KeptFile f;
     DiskRead st = disk_load(f);
     if (!disk_put_may_write(st))
-        return; // transient read/sharing failure: keep existing saved hosts intact
+        return false; // transient read/sharing failure: keep existing saved hosts intact and retain recovery slot
     if (st == DiskRead::Corrupt)
         MoveFileExW(g_kept_path.c_str(), (g_kept_path + L".bad").c_str(), MOVEFILE_REPLACE_EXISTING);
     f.ensure_salt(fresh());
     f.put(host, name, token, now_unix());
-    disk_save(f);
+    return disk_save(f);
 }
 
 static std::string trim_addr(const std::string& raw)
@@ -199,12 +219,12 @@ struct WinIo {
     int instance = 0;
     void open_slot() { rejoin::open_slot(instance); }
     bool has_slot() const { return g_slot != INVALID_HANDLE_VALUE; }
-    uint64_t read_slot(uint64_t pair) { return rejoin::read_slot(pair); }
+    SlotResult read_slot(uint64_t pair, uint64_t legacy_pair = 0) { return rejoin::read_slot(pair, legacy_pair); }
     bool write_slot(uint64_t token, uint64_t pair) { return rejoin::write_slot(token, pair); }
     DiskRead disk_load(KeptFile& out) { return rejoin::disk_load(out); }
-    void disk_put(const std::string& host, const std::string& name, uint64_t token)
+    bool disk_put(const std::string& host, const std::string& name, uint64_t token)
     {
-        rejoin::disk_put(host, name, token);
+        return rejoin::disk_put(host, name, token);
     }
     uint64_t fresh() { return rejoin::fresh(); }
     int64_t now_unix() const { return rejoin::now_unix(); }
@@ -252,7 +272,7 @@ uint64_t token_for_join(int instance, const std::string& host, const std::string
 void clear(bool keep)
 {
     WinIo io{0};
-    g_state.clear(io, keep);
+    g_state.clear(io, keep, g_disk_fix);
 }
 
 void shutdown(bool keep)
@@ -264,6 +284,7 @@ void shutdown(bool keep)
     g_slot = INVALID_HANDLE_VALUE;
     g_kept_path.clear();
     g_tried = false;
+    g_path_unavailable = false;
 }
 
 } // namespace rejoin

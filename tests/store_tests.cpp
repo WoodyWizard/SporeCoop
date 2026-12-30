@@ -634,7 +634,14 @@ static void test_rejoin_transient_read()
 
         void open_slot() {}
         bool has_slot() const { return slot_open; }
-        uint64_t read_slot(uint64_t pair) { return (slot_token && (!slot_pair || slot_pair == pair)) ? slot_token : 0; }
+        SlotResult read_slot(uint64_t pair, uint64_t legacy_pair = 0)
+        {
+            if (!slot_open || !slot_token)
+                return {SlotRead::Empty, 0};
+            if (!slot_pair || slot_pair == pair || (legacy_pair && slot_pair == legacy_pair))
+                return {SlotRead::Ok, slot_token};
+            return {SlotRead::Unrelated, 0};
+        }
         bool write_slot(uint64_t t, uint64_t pair)
         {
             slot_token = t;
@@ -657,12 +664,12 @@ static void test_rejoin_transient_read()
                 return DiskRead::Missing;
             return f.parse(file_text) ? DiskRead::Ok : DiskRead::Corrupt;
         }
-        void disk_put(const std::string& host, const std::string& name, uint64_t token)
+        bool disk_put(const std::string& host, const std::string& name, uint64_t token)
         {
             KeptFile f;
             DiskRead st = disk_load(f);
             if (!disk_put_may_write(st))
-                return;
+                return false;
             if (st == DiskRead::Corrupt)
                 bad_backup = file_text;
             f.ensure_salt(fresh());
@@ -670,6 +677,7 @@ static void test_rejoin_transient_read()
             file_text = f.text();
             file_exists = true;
             write_calls++;
+            return true;
         }
         uint64_t disk_peek(const std::string& host, const std::string& name) const
         {
@@ -1848,6 +1856,275 @@ static void test_settings_read_failure_bug2153()
     }
 }
 
+// BUG-2135: first session without a persistent kept-file entry must not lose its progress link on a recovery-slot
+// read error or a clean-exit kept-file read/write failure.
+static void test_rejoin_first_session_recovery_bug2135()
+{
+    printf("rejoin first-session recovery (BUG-2135)\n");
+    using namespace rejoin;
+
+    struct RecoveryIo {
+        bool slot_open = true;
+        uint64_t slot_token = 0;
+        uint64_t slot_pair = 0;
+        bool file_exists = false;
+        std::string file_text;
+        int fail_slot_reads_remaining = 0;
+        bool fail_slot_reads_always = false;
+        int fail_disk_reads_remaining = 0;
+        bool fail_disk_write_once = false;
+        int slot_read_calls = 0;
+        int slot_write_calls = 0;
+        int disk_read_calls = 0;
+        uint64_t next_fresh = 5000;
+        int64_t now = 1'800'000'000;
+
+        void open_slot() {}
+        bool has_slot() const { return slot_open; }
+        SlotResult read_slot(uint64_t pair, uint64_t legacy_pair = 0)
+        {
+            slot_read_calls++;
+            if (fail_slot_reads_always || fail_slot_reads_remaining > 0) {
+                if (fail_slot_reads_remaining > 0)
+                    fail_slot_reads_remaining--;
+                return {SlotRead::Unreadable, 0};
+            }
+            if (!slot_open || !slot_token)
+                return {SlotRead::Empty, 0};
+            if (!slot_pair || slot_pair == pair || (legacy_pair && slot_pair == legacy_pair))
+                return {SlotRead::Ok, slot_token};
+            return {SlotRead::Unrelated, 0};
+        }
+        bool write_slot(uint64_t t, uint64_t pair)
+        {
+            slot_write_calls++;
+            slot_token = t;
+            slot_pair = t ? pair : 0;
+            return true;
+        }
+        uint64_t fresh() { return ++next_fresh; }
+        int64_t now_unix() const { return now; }
+        DiskRead disk_load(KeptFile& f)
+        {
+            disk_read_calls++;
+            f = KeptFile();
+            f.ttl = KeptFile::kTtlMonth;
+            if (fail_disk_reads_remaining > 0) {
+                fail_disk_reads_remaining--;
+                return DiskRead::Unreadable;
+            }
+            if (!file_exists)
+                return DiskRead::Missing;
+            return f.parse(file_text) ? DiskRead::Ok : DiskRead::Corrupt;
+        }
+        bool disk_put(const std::string& host, const std::string& name, uint64_t token)
+        {
+            KeptFile f;
+            DiskRead st = disk_load(f);
+            if (!disk_put_may_write(st))
+                return false;
+            if (fail_disk_write_once) {
+                fail_disk_write_once = false;
+                return false;
+            }
+            f.ensure_salt(fresh());
+            f.put(host, name, token, now);
+            file_text = f.text();
+            file_exists = true;
+            return true;
+        }
+        uint64_t disk_peek(const std::string& host, const std::string& name) const
+        {
+            if (!file_exists)
+                return 0;
+            KeptFile f;
+            f.ttl = KeptFile::kTtlMonth;
+            return f.parse(file_text) ? f.find(host, name, now) : 0;
+        }
+    };
+
+    const std::string host_a = "first.test:47810";
+    const std::string host_b = "second.test:47810";
+    const std::string name = "Player";
+
+    // 1. Adjacent control: crash restart without slot read error recovers original token; host_b unchanged.
+    {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok() && io.slot_token == first.token && io.disk_peek(host_a, name) == 0);
+        SessionState restart;
+        auto second = restart.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(second.ok() && second.token == first.token && second.source == TokenSource::Slot);
+        CHECK(restart.clear(io, true) && io.slot_token == 0);
+        CHECK(io.disk_peek(host_a, name) == first.token && io.disk_peek(host_b, name) == 2001);
+    }
+
+    // 2. Crash restart with one failed recovery-slot read: reports Unreadable, does NOT overwrite slot,
+    //    bounded retry recovers original token, and clean exit persists both hosts durably.
+    {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok() && io.slot_token == first.token && io.disk_peek(host_a, name) == 0);
+
+        SessionState restart;
+        io.fail_slot_reads_remaining = 1;
+        io.disk_read_calls = 0;
+        int writes_before = io.slot_write_calls;
+        auto r1 = restart.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r1.unreadable() && !r1.ok() && r1.token == 0 && r1.slot == SlotRead::Unreadable);
+        CHECK(io.slot_token == first.token && io.slot_write_calls == writes_before && io.disk_read_calls == 0);
+
+        PendingJoin pj;
+        pj.start(host_a, host_a, name, "prof1", 1.0);
+        CHECK(pj.poll(1.05, false, name, "prof1") == PendingJoin::Step::Wait);
+        CHECK(pj.poll(1.16, false, name, "prof1") == PendingJoin::Step::RetryNow);
+        auto r2 = restart.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r2.ok() && r2.token == first.token && r2.source == TokenSource::Slot && r2.slot == SlotRead::Ok);
+        pj.cancel();
+
+        CHECK(restart.clear(io, true) && io.slot_token == 0);
+        CHECK(io.disk_peek(host_a, name) == first.token && io.disk_peek(host_b, name) == 2001);
+        SessionState later;
+        auto r3 = later.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r3.ok() && r3.token == first.token && r3.source == TokenSource::Disk);
+    }
+
+    // 3. Persistent recovery-slot read failure: exhausts bounded retries without minting or wiping slot;
+    //    quitting via clear(true) leaves unrecovered slot intact so a later healthy launch still recovers.
+    {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok() && io.slot_token == first.token);
+
+        SessionState restart;
+        PendingJoin pj;
+        io.fail_slot_reads_always = true;
+        auto r0 = restart.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r0.unreadable() && r0.slot == SlotRead::Unreadable);
+        pj.start(host_a, host_a, name, "prof1", 1.0);
+        double t = 1.0;
+        int attempts = 0;
+        PendingJoin::Step step = PendingJoin::Step::Idle;
+        while (pj.active) {
+            t += PendingJoin::kRetryDelay + 0.01;
+            CHECK(pj.poll(t, false, name, "prof1") == PendingJoin::Step::RetryNow);
+            auto rr = restart.lookup_join(io, host_a, host_a, host_a, name, false, true);
+            CHECK(rr.unreadable() && rr.slot == SlotRead::Unreadable && io.slot_token == first.token);
+            attempts++;
+            step = pj.on_still_unreadable(t);
+        }
+        CHECK(attempts == PendingJoin::kMaxRetries && step == PendingJoin::Step::Exhausted);
+
+        // Exiting after failed lookup must NOT wipe the unrecovered slot!
+        io.fail_slot_reads_always = false;
+        restart.clear(io, true);
+        CHECK(io.slot_token == first.token && io.disk_peek(host_b, name) == 2001);
+
+        // Next healthy restart recovers first.token!
+        SessionState healthy;
+        auto ok = healthy.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(ok.ok() && ok.token == first.token && ok.source == TokenSource::Slot);
+    }
+
+    // 4. Clean exit with kept-file read failure AND separately kept-file write failure:
+    //    clear(io, true) returns false and preserves the recovery slot; next restart recovers and then confirms.
+    for (int exit_fault : {0, 1}) {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok() && io.slot_token == first.token && io.disk_peek(host_a, name) == 0);
+
+        if (exit_fault == 0)
+            io.fail_disk_reads_remaining = 1;
+        else
+            io.fail_disk_write_once = true;
+        CHECK(!first_sess.clear(io, true));
+        CHECK(io.slot_token == first.token && io.disk_peek(host_a, name) == 0 && io.disk_peek(host_b, name) == 2001);
+
+        // Next process recovers original token from the preserved recovery slot.
+        SessionState next_sess;
+        auto rec = next_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(rec.ok() && rec.token == first.token && rec.source == TokenSource::Slot);
+
+        // Durable clean exit now succeeds and clears the recovery slot.
+        CHECK(next_sess.clear(io, true));
+        CHECK(io.slot_token == 0 && io.disk_peek(host_a, name) == first.token && io.disk_peek(host_b, name) == 2001);
+
+        // Third process loads from kept-file cleanly.
+        SessionState third_sess;
+        auto third = third_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(third.ok() && third.token == first.token && third.source == TokenSource::Disk);
+    }
+
+    // 5. Unrelated slot pair (another host or different player name) is NOT unreadable and never leaks host_a's token.
+    {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok());
+        io.fail_disk_reads_remaining = 1;
+        CHECK(!first_sess.clear(io, true) && io.slot_token == first.token);
+
+        // Joining host_b sees SlotRead::Unrelated and loads host_b's own 2001 token cleanly.
+        SessionState other_host;
+        auto rb = other_host.lookup_join(io, host_b, host_b, host_b, name, false, true);
+        CHECK(rb.ok() && rb.token == 2001 && rb.source == TokenSource::Disk && rb.slot == SlotRead::Unrelated);
+
+        // Same host under a different player name sees SlotRead::Unrelated and mints a distinct token.
+        io.slot_token = first.token;
+        io.slot_pair = SlotLine::pair_of(host_a, name);
+        SessionState other_name;
+        auto rn = other_name.lookup_join(io, host_a, host_a, host_a, "OtherPlayer", false, true);
+        CHECK(rn.ok() && rn.token != first.token && rn.slot == SlotRead::Unrelated);
+    }
+
+    // 6. Explicit forget (keep == false), net.rejoin_disk off (disk_fix == false), and TTL retention rules preserved.
+    {
+        RecoveryIo io;
+        SessionState s1;
+        auto r1 = s1.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r1.ok() && io.slot_token == r1.token);
+        CHECK(s1.clear(io, false)); // explicit forget clears recovery slot without writing kept-file
+        CHECK(io.slot_token == 0 && io.disk_peek(host_a, name) == 0);
+        SessionState s2;
+        auto r2 = s2.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r2.ok() && r2.token != r1.token);
+
+        // disk_fix == false (net.rejoin_disk off): clean leave clears slot so restart starts fresh.
+        CHECK(s2.clear(io, true, false) && io.slot_token == 0 && io.disk_peek(host_a, name) == 0);
+
+        // Retention: confirmed clean exit clears slot; after TTL expires, a fresh token is minted.
+        SessionState s3;
+        auto r3 = s3.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r3.ok() && s3.clear(io, true) && io.slot_token == 0 && io.disk_peek(host_a, name) == r3.token);
+        io.now += KeptFile::kTtlMonth + 10;
+        SessionState s4;
+        auto r4 = s4.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r4.ok() && r4.token != r3.token && r4.source == TokenSource::FreshNoEntry);
+    }
+
+    // 7. Adjacent control: clean exit without error persists host_a, clears slot, and next restart recovers.
+    {
+        RecoveryIo io;
+        CHECK(io.disk_put(host_b, name, 2001));
+        SessionState first_sess;
+        auto first = first_sess.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(first.ok() && first_sess.clear(io, true));
+        CHECK(io.slot_token == 0 && io.disk_peek(host_a, name) == first.token && io.disk_peek(host_b, name) == 2001);
+        SessionState later;
+        auto third = later.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(third.ok() && third.token == first.token && third.source == TokenSource::Disk);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -1871,6 +2148,7 @@ int main()
     test_atomic_limits_and_recovery_bug2123();
     test_profile_lookup_failure_bug2215();
     test_settings_read_failure_bug2153();
+    test_rejoin_first_session_recovery_bug2135();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

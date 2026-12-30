@@ -26,6 +26,16 @@ namespace rejoin {
 // failure (Unreadable) must never cause disk_put() to overwrite previously saved hosts with one entry.
 enum class DiskRead : uint8_t { Ok, Missing, Unreadable, Corrupt };
 
+// Outcome of reading the crash-recovery slot file (BUG-2135): distinguish temporary I/O unavailability
+// from an empty, damaged, or unrelated-pair slot so lookup_join never mints and overwrites a recoverable
+// first-session token on a transient slot read error.
+enum class SlotRead : uint8_t { Ok, Empty, Unrelated, Unreadable };
+
+struct SlotResult {
+    SlotRead status = SlotRead::Empty;
+    uint64_t token = 0;
+};
+
 inline bool disk_put_may_write(DiskRead st) { return st != DiskRead::Unreadable; }
 
 class KeptFile {
@@ -247,8 +257,12 @@ struct JoinLookup {
     uint64_t token = 0;
     DiskRead disk = DiskRead::Ok;
     TokenSource source = TokenSource::None;
+    SlotRead slot = SlotRead::Empty;
     bool ok() const { return token != 0 && source != TokenSource::None; }
-    bool unreadable() const { return source == TokenSource::None && disk == DiskRead::Unreadable; }
+    bool unreadable() const
+    {
+        return source == TokenSource::None && (disk == DiskRead::Unreadable || slot == SlotRead::Unreadable);
+    }
 };
 
 inline uint64_t find_forms(const KeptFile& f, const std::string& canon, const std::string& trimmed,
@@ -275,6 +289,7 @@ struct SessionState {
     uint64_t cur = 0;
     std::string cur_host, cur_name;
     bool cur_other = false;
+    bool slot_owned = false; // true iff this active session owns the current recovery slot entry (BUG-2135)
     uint64_t mem = 0;
     std::string mem_host, mem_name;
     std::vector<KeptEntry> kept;
@@ -303,27 +318,34 @@ struct SessionState {
                            const std::string& name, bool test_other, bool disk_fix)
     {
         cur_other = test_other;
+        slot_owned = false;
         if (test_other) {
             cur = io.fresh();
             cur_host = canon;
             cur_name = name;
-            return {cur, DiskRead::Ok, TokenSource::TestOther};
+            return {cur, DiskRead::Ok, TokenSource::TestOther, SlotRead::Empty};
         }
         io.open_slot();
         const uint64_t pair = SlotLine::pair_of(canon, name);
         const uint64_t legacy_pair = (trimmed != canon) ? SlotLine::pair_of(trimmed, name) : 0;
 
-        // 1. Respect an existing crash-recovery / in-slot identity for this (host, name) pair.
-        if (io.has_slot()) {
-            uint64_t t = io.read_slot(pair);
-            if (!t && legacy_pair && legacy_pair != pair)
-                t = io.read_slot(legacy_pair);
-            if (t) {
-                cur = t;
-                cur_host = canon;
-                cur_name = name;
-                return {cur, DiskRead::Ok, TokenSource::Slot};
-            }
+        // 1. Respect an existing crash-recovery / in-slot identity for this (host, name) pair,
+        //    and distinguish temporary slot I/O unavailability from absent or unrelated entries (BUG-2135).
+        SlotResult sr = io.read_slot(pair, legacy_pair);
+        if (sr.status == SlotRead::Unreadable) {
+            cur = 0;
+            cur_host.clear();
+            cur_name.clear();
+            cur_other = false;
+            slot_owned = false;
+            return {0, DiskRead::Ok, TokenSource::None, SlotRead::Unreadable};
+        }
+        if (sr.status == SlotRead::Ok && sr.token) {
+            cur = sr.token;
+            cur_host = canon;
+            cur_name = name;
+            slot_owned = io.has_slot();
+            return {cur, DiskRead::Ok, TokenSource::Slot, SlotRead::Ok};
         }
 
         // 2. Respect an existing in-memory clean-leave identity from this process.
@@ -343,7 +365,8 @@ struct SessionState {
                     cur_host.clear();
                     cur_name.clear();
                     cur_other = false;
-                    return {0, DiskRead::Unreadable, TokenSource::None};
+                    slot_owned = false;
+                    return {0, DiskRead::Unreadable, TokenSource::None, sr.status};
                 }
                 if (disk_st == DiskRead::Ok) {
                     found = find_forms(f, canon, trimmed, raw, name, io.now_unix());
@@ -368,6 +391,7 @@ struct SessionState {
             mem_host = canon;
             mem_name = name;
             t = mem;
+            slot_owned = false;
         } else {
             if (!t)
                 t = io.fresh();
@@ -379,17 +403,25 @@ struct SessionState {
                 mem_host = canon;
                 mem_name = name;
                 t = mem;
+                slot_owned = false;
+            } else {
+                slot_owned = true;
             }
         }
         cur = t;
         cur_host = canon;
         cur_name = name;
-        return {cur, disk_st, src};
+        return {cur, disk_st, src, sr.status};
     }
 
+    // Clear the active session. When `keep` and `persist_disk` are enabled, only erase the recovery slot after
+    // durable persistence to the kept-tokens file is confirmed (BUG-2135); explicit forget (`keep == false`)
+    // always clears an owned slot, and a failed lookup (`slot_owned == false`) never erases an unrecovered slot.
     template <class Io>
-    void clear(Io& io, bool keep)
+    bool clear(Io& io, bool keep, bool persist_disk = true)
     {
+        bool persisted = true;
+        const bool owned = slot_owned;
         if (keep && cur && !cur_other) {
             auto it = kept.begin();
             while (it != kept.end() && !(it->host == cur_host && it->name == cur_name))
@@ -401,17 +433,29 @@ struct SessionState {
                     kept.erase(kept.begin());
                 kept.push_back({cur_host, cur_name, cur});
             }
-            io.disk_put(cur_host, cur_name, cur);
+            if (persist_disk)
+                persisted = io.disk_put(cur_host, cur_name, cur);
         }
+        const uint64_t prev_cur = cur;
+        const std::string prev_host = cur_host;
+        const std::string prev_name = cur_name;
+        const bool prev_other = cur_other;
         cur = 0;
         cur_host.clear();
         cur_name.clear();
         cur_other = false;
+        slot_owned = false;
         mem = 0;
         mem_host.clear();
         mem_name.clear();
-        if (io.has_slot())
-            io.write_slot(0, 0);
+        if (io.has_slot()) {
+            if (owned && persisted) {
+                io.write_slot(0, 0);
+            } else if (keep && prev_cur && !prev_other && !persisted && !owned) {
+                io.write_slot(prev_cur, SlotLine::pair_of(prev_host, prev_name));
+            }
+        }
+        return persisted;
     }
 
     void reset_process()
@@ -421,6 +465,7 @@ struct SessionState {
         cur_host.clear();
         cur_name.clear();
         cur_other = false;
+        slot_owned = false;
         mem = 0;
         mem_host.clear();
         mem_name.clear();
