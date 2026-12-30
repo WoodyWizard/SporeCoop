@@ -173,6 +173,50 @@ inline bool is_tribe_reserved_any(uint32_t pol, float x, float y, float z,
     return false;
 }
 
+struct VillagePickResult {
+    int site_index = -1;
+    bool reclaimed = false;
+    bool waiting = false;
+    bool reserved_blocked = false;
+};
+
+// BUG-2173: Resolve a guest's village assignment while keeping offline reservations effective even after
+// the automatic formation budget runs out. Reclaims the requester's persisted village first; otherwise picks
+// strictly from unreserved eligible sites and reports waiting=true when no free village remains.
+inline VillagePickResult select_guest_tribe_site(const std::vector<TribeSite>& sites,
+                                                 const std::vector<StoredTribeClaim>& claims,
+                                                 const std::string& pkey, float host_x, float host_y, float host_z,
+                                                 rivals::BaseDistance dist)
+{
+    VillagePickResult res;
+    if (!pkey.empty()) {
+        for (const auto& sa : claims) {
+            if (sa.key == pkey) {
+                int midx = match_persisted_tribe(sites, sa.pol, sa.x, sa.y, sa.z);
+                if (midx >= 0 && midx < (int)sites.size()) {
+                    res.site_index = midx;
+                    res.reclaimed = true;
+                    return res;
+                }
+            }
+        }
+    }
+    std::vector<TribeSite> unreserved = sites;
+    for (auto& s : unreserved) {
+        if (is_eligible_rival_tribe(s) && is_tribe_reserved_for_other(s, claims, pkey)) {
+            s.taken = true;
+            res.reserved_blocked = true;
+        }
+    }
+    int idx = pick_rival_tribe(unreserved, host_x, host_y, host_z, dist);
+    if (idx >= 0 && idx < (int)sites.size()) {
+        res.site_index = idx;
+        return res;
+    }
+    res.waiting = true;
+    return res;
+}
+
 // ---------------- R4: Per-player NPC tribe relations ----------------
 enum class NpcRel : uint8_t {
     Hostile = 0,

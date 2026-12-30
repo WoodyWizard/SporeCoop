@@ -3,8 +3,12 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <set>
+#include <string>
 #include <vector>
 
+#include "net/protocol.h"
+#include "player_store.h"
 #include "tribe_logic.h"
 #include "tribe_rivals_logic.h"
 #include "wire/tribe_anim.h"
@@ -1151,6 +1155,285 @@ static void test_wp_d3_softlock_slot_reuse_away_baby_and_wire_bounds()
     }
 }
 
+// Exercise the real production assignment, reservation, and store callbacks in mods/coop/tribe_rivals.cpp.
+namespace tribe_rivals_rt_harness {
+using namespace tribe_rivals;
+
+struct Village {
+    uint32_t pol = 0;
+    int food = 0;
+    uint32_t tier = 0;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    uint32_t buildings = 0;
+    bool alive = true;
+    uint32_t serial = 1;
+};
+
+struct OwnedTribe {
+    void* ptr = nullptr;
+    uint32_t serial = 0;
+    uint32_t pol = 0;
+    net::Vec3 pos{};
+};
+
+static struct {
+    void log(int, int, const char*, ...) const {}
+} g_host_stub, *H = &g_host_stub;
+static constexpr int M = 0, SK_INFO = 1;
+
+static bool g_rivals_tribe_fix = true;
+static bool g_tribe_polish_fix = true;
+static bool g_active = true;
+static bool g_is_host = true;
+static uint32_t g_auto_form_count = 0;
+static bool g_waiting_village[rivals::kMaxPlayers] = {};
+static OwnedTribe g_owned[rivals::kMaxPlayers]{};
+static std::string g_slot_key[rivals::kMaxPlayers];
+static PlayerWipeState g_wipe[rivals::kMaxPlayers]{};
+static StarterTools g_starter_tools;
+static NpcRelations g_npc_rels;
+static PackPetPlan g_pack_pets;
+static NpcInfluenceLimiter g_npc_inf_limiter;
+static std::set<std::pair<std::string, uint32_t>> g_chronicle_npc_awarded;
+using StoredAssign = StoredTribeClaim;
+static std::vector<StoredAssign> g_stored_assign;
+static uint32_t g_store_serial = 0;
+static pstore::Store g_test_store;
+static bool g_store_open = true;
+static uint32_t g_live_store_serial = 1;
+static std::string g_live_player_keys[rivals::kMaxPlayers];
+static std::string g_live_player_names[rivals::kMaxPlayers];
+
+inline bool active() { return g_active; }
+inline bool is_host() { return g_is_host; }
+
+namespace rivals {
+using ::rivals::BaseDistance;
+using ::rivals::kMaxPlayers;
+using ::rivals::Stage;
+inline bool enabled() { return true; }
+inline bool stage_is_rivals(Stage st) { return st == Stage::Tribe; }
+inline BaseDistance base_distance() { return BaseDistance::Near; }
+} // namespace rivals
+
+namespace game {
+inline uint32_t object_serial(void* t) { return t ? static_cast<Village*>(t)->serial : 0u; }
+} // namespace game
+
+namespace tribe {
+inline net::Vec3 tribe_pos(void* t)
+{
+    auto* v = static_cast<Village*>(t);
+    return v ? net::Vec3{v->x, v->y, v->z} : net::Vec3{};
+}
+} // namespace tribe
+
+namespace store {
+inline pstore::Store* world() { return g_store_open ? &g_test_store : nullptr; }
+inline uint32_t serial() { return g_live_store_serial; }
+inline std::string key_of(uint8_t pid) { return pid < rivals::kMaxPlayers ? g_live_player_keys[pid] : std::string(); }
+inline void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::string>& keys, int64_t now)
+{
+    std::map<std::string, std::string> owners;
+    for (const auto& k : keys)
+        if (pstore::key_ok(k) && k != "host")
+            owners[k] = "";
+    for (int p = 1; p < rivals::kMaxPlayers; p++) {
+        if (!g_live_player_keys[p].empty())
+            if (auto it = owners.find(g_live_player_keys[p]); it != owners.end())
+                it->second = g_live_player_names[p];
+    }
+    s.mark_owners(marker, owners, now);
+}
+} // namespace store
+
+inline uint32_t tribe_pol(void* t) { return t ? static_cast<Village*>(t)->pol : 0u; }
+inline bool tribe_alive(void* t, uint32_t ser)
+{
+    auto* v = static_cast<Village*>(t);
+    return v && v->alive && (!ser || v->serial == ser);
+}
+inline int tribe_food(void* t) { return t ? static_cast<Village*>(t)->food : 0; }
+inline void tribe_set_food(void* t, int v)
+{
+    if (t)
+        static_cast<Village*>(t)->food = v;
+}
+inline void sync_tribe_hut_tier(void* t, int, int sub, bool, bool down)
+{
+    if (!t)
+        return;
+    auto& tier = static_cast<Village*>(t)->tier;
+    tier = normalize_tribe_hut_tier(tier, sub, down);
+}
+
+#define TRIBE_RIVALS_TEST_ONLY
+#include "tribe_rivals.cpp"
+#undef TRIBE_RIVALS_TEST_ONLY
+
+static void reset_harness()
+{
+    g_rivals_tribe_fix = true;
+    g_tribe_polish_fix = true;
+    g_active = true;
+    g_is_host = true;
+    g_auto_form_count = 0;
+    g_stored_assign.clear();
+    g_store_serial = 0;
+    g_live_store_serial = 1;
+    g_store_open = true;
+    g_test_store.reset("game3/tribe.spo");
+    g_starter_tools = {};
+    g_npc_rels.clear();
+    g_pack_pets.clear_all();
+    g_npc_inf_limiter.clear();
+    g_chronicle_npc_awarded.clear();
+    for (int i = 0; i < rivals::kMaxPlayers; i++) {
+        g_waiting_village[i] = false;
+        g_owned[i] = {};
+        g_slot_key[i].clear();
+        g_wipe[i] = {};
+        g_live_player_keys[i].clear();
+        g_live_player_names[i].clear();
+    }
+}
+} // namespace tribe_rivals_rt_harness
+
+// BUG-2173: Offline village reservations must remain effective after the 6-formation budget runs out,
+// surfacing a waiting state when no free unreserved village exists and keeping village 101 intact for return.
+static void test_offline_reservation_budget_boundary_bug2173()
+{
+    printf("BUG-2173: offline village reservation past 6-formation budget\n");
+    namespace rt = tribe_rivals_rt_harness;
+
+    auto count_claims_for = [](uint32_t pol) {
+        int n = 0;
+        for (const auto& sa : rt::g_stored_assign)
+            if (sa.pol == pol)
+                n++;
+        return n;
+    };
+
+    // 1. Budgets 5, 6, and 7 with NO free site (only reserved village 101 + occupied 202):
+    //    newcomer must wait; no duplicate claim, food 264 and tier 2 intact, returning owner reclaims 101.
+    for (uint32_t budget : {5u, 6u, 7u}) {
+        rt::reset_harness();
+        rt::g_auto_form_count = budget;
+        rt::Village host{1, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village reserved{101, 264, 2, 200.f, 0.f, 0.f, 3, true, 2};
+        rt::Village occupied{202, 100, 0, 400.f, 0.f, 0.f, 0, true, 3};
+        rt::record_stored_assign("s:0000000000000101", reserved.pol, {reserved.x, 0.f, 0.f});
+
+        std::vector<void*> ts = {&host, &reserved, &occupied};
+        std::vector<TribeSite> sites = {
+            {1, 0.f, 0.f, 0.f, true, false, false, true, 100.f},
+            {101, 200.f, 0.f, 0.f, false, false, false, true, 100.f},
+            {202, 400.f, 0.f, 0.f, false, false, true, true, 100.f}, // occupied by another live player
+        };
+        bool need_guest_tribe = false;
+        bool reclaimed = false;
+        rt::OwnedTribe newcomer_ot{};
+        bool assigned = rt::assign_guest_tribe_from_sites(
+            1, "s:0000000000000999", &host, {0.f, 0.f, 0.f}, ts, sites, 10.0, newcomer_ot, need_guest_tribe, reclaimed);
+
+        CHECK(!assigned);
+        CHECK(need_guest_tribe && rt::g_waiting_village[1]);
+        CHECK(newcomer_ot.ptr == nullptr && newcomer_ot.pol == 0);
+        CHECK(count_claims_for(101) == 1);
+        CHECK(reserved.food == 264 && reserved.tier == 2);
+        sites[1].taken = (newcomer_ot.ptr == &reserved);
+        CHECK(match_persisted_tribe(sites, 101, 200.f, 0.f, 0.f) == 1);
+
+        auto pick_probe = select_guest_tribe_site(sites, rt::g_stored_assign, "s:0000000000000999", 0.f, 0.f, 0.f,
+                                                  rivals::BaseDistance::Near);
+        CHECK(pick_probe.site_index == -1 && pick_probe.waiting && pick_probe.reserved_blocked && !pick_probe.reclaimed);
+
+        // Returning owner arrives right after the blocked newcomer and reclaims village 101 with food & tier intact.
+        bool ret_need = false;
+        bool ret_reclaimed = false;
+        rt::OwnedTribe owner_ot{};
+        bool ret_assigned = rt::assign_guest_tribe_from_sites(
+            2, "s:0000000000000101", &host, {0.f, 0.f, 0.f}, ts, sites, 11.0, owner_ot, ret_need, ret_reclaimed);
+        CHECK(ret_assigned && ret_reclaimed && !ret_need && !rt::g_waiting_village[2]);
+        CHECK(owner_ot.ptr == &reserved && owner_ot.pol == 101);
+        CHECK(reserved.food == 264 && reserved.tier == 2);
+        CHECK(count_claims_for(101) == 1);
+    }
+
+    // 2. Budgets 5 and 6 WITH a free unreserved site 202 alongside reserved 101:
+    //    newcomer gets 202 (normalized to host food 40 and tier 0); 101 stays reserved with 264 food & tier 2;
+    //    returning owner then reclaims 101 intact.
+    for (uint32_t budget : {5u, 6u}) {
+        rt::reset_harness();
+        rt::g_auto_form_count = budget;
+        rt::Village host{1, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village reserved{101, 264, 2, 200.f, 0.f, 0.f, 3, true, 2};
+        rt::Village free_site{202, 100, 1, 400.f, 0.f, 0.f, 0, true, 3};
+        rt::record_stored_assign("s:0000000000000101", reserved.pol, {reserved.x, 0.f, 0.f});
+
+        std::vector<void*> ts = {&host, &reserved, &free_site};
+        std::vector<TribeSite> sites = {
+            {1, 0.f, 0.f, 0.f, true, false, false, true, 100.f},
+            {101, 200.f, 0.f, 0.f, false, false, false, true, 100.f},
+            {202, 400.f, 0.f, 0.f, false, false, false, true, 100.f},
+        };
+        bool need_guest_tribe = false;
+        bool reclaimed = false;
+        rt::OwnedTribe newcomer_ot{};
+        bool assigned = rt::assign_guest_tribe_from_sites(
+            1, "s:0000000000000999", &host, {0.f, 0.f, 0.f}, ts, sites, 10.0, newcomer_ot, need_guest_tribe, reclaimed);
+
+        CHECK(assigned && !reclaimed && !need_guest_tribe);
+        CHECK(newcomer_ot.ptr == &free_site && newcomer_ot.pol == 202);
+        CHECK(free_site.food == 40 && free_site.tier == 0);
+        CHECK(reserved.food == 264 && reserved.tier == 2);
+        CHECK(count_claims_for(101) == 1 && count_claims_for(202) == 1);
+
+        // Returning owner reclaims 101 intact while 202 is now occupied by newcomer.
+        sites[2].taken = true;
+        bool ret_need = false, ret_reclaimed = false;
+        rt::OwnedTribe owner_ot{};
+        bool ret_assigned = rt::assign_guest_tribe_from_sites(
+            2, "s:0000000000000101", &host, {0.f, 0.f, 0.f}, ts, sites, 12.0, owner_ot, ret_need, ret_reclaimed);
+        CHECK(ret_assigned && ret_reclaimed && !ret_need);
+        CHECK(owner_ot.ptr == &reserved && owner_ot.pol == 101);
+        CHECK(reserved.food == 264 && reserved.tier == 2 && count_claims_for(101) == 1);
+    }
+
+    // 3. Budget 6 position-based reservation (pol shifted on reload, same village coordinates within 45 units)
+    //    and recovery once a new free village 303 later appears.
+    {
+        rt::reset_harness();
+        rt::g_auto_form_count = 6;
+        rt::Village host{1, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village reserved_shifted{999, 264, 2, 202.f, 0.f, 0.f, 3, true, 2};
+        rt::record_stored_assign("s:0000000000000101", 101, {200.f, 0.f, 0.f});
+
+        std::vector<void*> ts = {&host, &reserved_shifted};
+        std::vector<TribeSite> sites = {
+            {1, 0.f, 0.f, 0.f, true, false, false, true, 100.f},
+            {999, 202.f, 0.f, 0.f, false, false, false, true, 100.f},
+        };
+        bool need_guest_tribe = false, reclaimed = false;
+        rt::OwnedTribe newcomer_ot{};
+        CHECK(!rt::assign_guest_tribe_from_sites(1, "s:0000000000000999", &host, {0.f, 0.f, 0.f}, ts, sites, 10.0,
+                                                 newcomer_ot, need_guest_tribe, reclaimed));
+        CHECK(need_guest_tribe && rt::g_waiting_village[1] && reserved_shifted.food == 264 &&
+              reserved_shifted.tier == 2);
+
+        // Once a genuinely free village 303 appears, the waiting newcomer claims 303 without disturbing 999.
+        rt::Village later_free{303, 95, 1, 500.f, 0.f, 0.f, 0, true, 4};
+        ts.push_back(&later_free);
+        sites.push_back({303, 500.f, 0.f, 0.f, false, false, false, true, 100.f});
+        need_guest_tribe = false;
+        CHECK(rt::assign_guest_tribe_from_sites(1, "s:0000000000000999", &host, {0.f, 0.f, 0.f}, ts, sites, 15.0,
+                                                newcomer_ot, need_guest_tribe, reclaimed));
+        CHECK(!need_guest_tribe && !rt::g_waiting_village[1] && !reclaimed && newcomer_ot.pol == 303 &&
+              later_free.food == 40 && later_free.tier == 0);
+        CHECK(reserved_shifted.food == 264 && reserved_shifted.tier == 2);
+    }
+}
+
 int main()
 {
     i18n::set_lang(i18n::Lang::Ru);
@@ -1732,6 +2015,7 @@ int main()
         CHECK(tr.slot_key.inst == orig_disk.inst && tr.citizens[0].sp_key.inst == orig_disk.inst &&
               tr.citizens[0].prof_id == 11);
     }
+    test_offline_reservation_budget_boundary_bug2173();
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;

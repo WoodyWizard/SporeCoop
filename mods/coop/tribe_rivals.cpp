@@ -1,4 +1,5 @@
 // Tribe Rivals runtime module (WP-R4 of 0.8.0, BUG-1548, docs/11-rivals.md 11.3.3, 11.4-11.9).
+#ifndef TRIBE_RIVALS_TEST_ONLY
 #include "tribe_rivals.h"
 
 #include <algorithm>
@@ -555,6 +556,7 @@ static double g_last_food_tx = 0.0;
 static double g_last_rel_tx = 0.0;
 static double g_last_auto_form = 0.0;
 static uint32_t g_auto_form_count = 0;
+static bool g_waiting_village[rivals::kMaxPlayers] = {};
 static double g_last_raid_at[rivals::kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0};
 static NpcInfluenceLimiter g_npc_inf_limiter; // GD-32 (BUG-1811): anti-farming Influence cap & cooldown
 static std::set<std::pair<std::string, uint32_t>> g_chronicle_npc_awarded; // GD-43 (BUG-1811): once per (player, npc_pol)
@@ -4466,6 +4468,8 @@ static bool host_has_connected_guest()
     return false;
 }
 
+#endif // !TRIBE_RIVALS_TEST_ONLY
+
 static void record_stored_assign(const std::string& pkey, uint32_t pol, const net::Vec3& pos)
 {
     if (pkey.empty())
@@ -4481,6 +4485,54 @@ static void record_stored_assign(const std::string& pkey, uint32_t pol, const ne
     }
     g_stored_assign.push_back({pkey, pol, pos.x, pos.y, pos.z});
 }
+
+static bool assign_guest_tribe_from_sites(uint8_t pid, const std::string& pkey, void* pt, const net::Vec3& hp,
+                                          const std::vector<void*>& ts, const std::vector<TribeSite>& sites,
+                                          double now, OwnedTribe& ot, bool& need_guest_tribe, bool& reclaimed)
+{
+    // BUG-2173: Reclaim by stable key first; otherwise pick strictly from unreserved sites even when
+    // g_auto_form_count >= 6, surfacing a waiting state whenever no free village remains.
+    const VillagePickResult pick =
+        select_guest_tribe_site(sites, g_stored_assign, pkey, hp.x, hp.y, hp.z, rivals::base_distance());
+    reclaimed = pick.reclaimed;
+    if (pick.site_index < 0 || pick.site_index >= (int)ts.size()) {
+        const bool was_waiting = pid < rivals::kMaxPlayers && g_waiting_village[pid];
+        if (pid < rivals::kMaxPlayers)
+            g_waiting_village[pid] = true;
+        need_guest_tribe = true;
+        if (!was_waiting && g_auto_form_count >= 6 && H && M)
+            H->log(M, SK_INFO,
+                   "tribe_rivals: player %u waiting for a free village (auto_form=%u, reserved_blocked=%d, BUG-2173)",
+                   (unsigned)pid, g_auto_form_count, (int)pick.reserved_blocked);
+        return false;
+    }
+    void* picked = ts[pick.site_index];
+    if (pid < rivals::kMaxPlayers)
+        g_waiting_village[pid] = false;
+    ot = OwnedTribe{};
+    ot.ptr = picked;
+    ot.serial = game::object_serial(picked);
+    ot.pol = tribe_pol(picked);
+    ot.pos = tribe::tribe_pos(picked);
+    g_slot_key[pid] = pkey;
+    arm_wipe_grace(g_wipe[pid], now); // BUG-1684: 10s grace after assignment / mode-switch / editor return
+    // H2-3: restore stashed NPC relations and pack pets by stable key (if rejoining); newcomer gets clean slot.
+    g_npc_rels.restore_player(pid, pkey);
+    g_pack_pets.restore_player(pid, pkey);
+    record_stored_assign(pkey, ot.pol, ot.pos); // BUG-1580: persist immediately on assignment
+    // RTS-04: preserve reclaimed tribe's saved food; only normalize food and hut tier on fresh takeover.
+    if (!reclaimed) {
+        int32_t target_food = starting_rival_food(tribe_food(picked), tribe_food(pt), g_tribe_polish_fix);
+        if (target_food != tribe_food(picked))
+            tribe_set_food(picked, target_food);
+        // EXP-02: normalize fresh NPC takeover hut tier (+0x38) down to initial tier 0 (pop cap 6) so
+        // 3rd/4th players do not start at tier 1 / cap 9.
+        sync_tribe_hut_tier(picked, pid, 0, false, true);
+    }
+    return true;
+}
+
+#ifndef TRIBE_RIVALS_TEST_ONLY
 
 static void host_try_auto_form_npc(double now, const char* reason)
 {
@@ -4547,6 +4599,7 @@ static void host_ensure_assignments(double now)
             g_pack_pets.stash_player(pid, g_slot_key[pid]);
             ot = OwnedTribe{};
             g_slot_key[pid].clear();
+            g_waiting_village[pid] = false;
             g_wipe[pid] = PlayerWipeState{};
             g_chief_ko_active[pid] = false;
             g_chief_ko_until[pid] = 0.0;
@@ -4557,6 +4610,7 @@ static void host_ensure_assignments(double now)
             changed = true;
         }
         if (ot.ptr && tribe_alive(ot.ptr, ot.serial) && !tribe_conquered(ot.ptr) && tribe_has_live_hut(ot.ptr)) {
+            g_waiting_village[pid] = false;
             ot.pol = tribe_pol(ot.ptr);
             ot.pos = tribe::tribe_pos(ot.ptr);
             if (g_slot_key[pid].empty() && !pkey.empty()) {
@@ -4586,58 +4640,10 @@ static void host_ensure_assignments(double now)
             if (is_eligible_rival_tribe(sites.back()))
                 sites.back().population = counted_tribe_members(t);
         }
-        // Try persisted assignment by stable player key first (matches pol first, then pos; rejects dead-hut/conquered).
-        void* picked = nullptr;
         bool reclaimed = false;
-        if (!pkey.empty()) {
-            for (const auto& sa : g_stored_assign) {
-                if (sa.key == pkey) {
-                    int midx = match_persisted_tribe(sites, sa.pol, sa.x, sa.y, sa.z);
-                    if (midx >= 0 && midx < (int)ts.size()) {
-                        picked = ts[midx];
-                        reclaimed = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (!picked) {
-            // RTS-03: exclude tribes reserved in g_stored_assign for other disconnected keys when picking a fresh tribe.
-            std::vector<TribeSite> unreserved = sites;
-            for (auto& s : unreserved) {
-                if (is_tribe_reserved_for_other(s, g_stored_assign, pkey))
-                    s.taken = true;
-            }
-            int idx = pick_rival_tribe(unreserved, hp.x, hp.y, hp.z, rivals::base_distance());
-            if (idx < 0 && g_auto_form_count >= 6)
-                idx = pick_rival_tribe(sites, hp.x, hp.y, hp.z, rivals::base_distance());
-            if (idx >= 0 && idx < (int)ts.size())
-                picked = ts[idx];
-        }
-        if (!picked) {
-            need_guest_tribe = true;
+        if (!assign_guest_tribe_from_sites(pid, pkey, pt, hp, ts, sites, now, ot, need_guest_tribe, reclaimed))
             continue;
-        }
-        ot = OwnedTribe{};
-        ot.ptr = picked;
-        ot.serial = game::object_serial(picked);
-        ot.pol = tribe_pol(picked);
-        ot.pos = tribe::tribe_pos(picked);
-        g_slot_key[pid] = pkey;
-        arm_wipe_grace(g_wipe[pid], now); // BUG-1684: 10s grace after assignment / mode-switch / editor return
-        // H2-3: restore stashed NPC relations and pack pets by stable key (if rejoining); newcomer gets clean slot.
-        g_npc_rels.restore_player(pid, pkey);
-        g_pack_pets.restore_player(pid, pkey);
-        record_stored_assign(pkey, ot.pol, ot.pos); // BUG-1580: persist immediately on assignment
-        // RTS-04: preserve reclaimed tribe's saved food; only normalize food and hut tier on fresh takeover.
-        if (!reclaimed) {
-            int32_t target_food = starting_rival_food(tribe_food(picked), tribe_food(pt), g_tribe_polish_fix);
-            if (target_food != tribe_food(picked))
-                tribe_set_food(picked, target_food);
-            // EXP-02: normalize fresh NPC takeover hut tier (+0x38) down to initial tier 0 (pop cap 6) so
-            // 3rd/4th players do not start at tier 1 / cap 9.
-            sync_tribe_hut_tier(picked, pid, 0, false, true);
-        }
+        void* picked = ot.ptr;
         creations::Key lk = species::key(pid, species::Stage::Tribe);
         if (void* prof = species_profile_of(lk))
             swap_tribe_species(ot, prof);
@@ -4831,6 +4837,10 @@ static void host_eval_tick(double now)
     }
 }
 
+#endif // !TRIBE_RIVALS_TEST_ONLY
+
+#if !defined(TRIBE_RIVALS_TEST_ONLY) || defined(TRIBE_RIVALS_STORE_TEST_ONLY)
+
 // ---- Persistence (store.cpp "tribe.rivals" v2: key + pol + pos; reads legacy v1 too) ----
 static void store_load_if_opened()
 {
@@ -4924,6 +4934,9 @@ static void store_adopt(const std::string& from, const std::string& to)
     }
 }
 
+#endif // !TRIBE_RIVALS_TEST_ONLY || TRIBE_RIVALS_STORE_TEST_ONLY
+
+#ifndef TRIBE_RIVALS_TEST_ONLY
 static bool g_tr_store_reg = store::add({"tribe.rivals", store_save, store_adopt, store_load_if_opened});
 
 // ---- Save-strip hooks (never corrupt vanilla save!) ----
@@ -5438,6 +5451,8 @@ static void reset_runtime(bool restore_game)
     g_last_guest_pvp_rel = 0.0;
     g_last_auto_form = 0.0;
     g_auto_form_count = 0;
+    for (int i = 0; i < rivals::kMaxPlayers; i++)
+        g_waiting_village[i] = false;
     g_guest_subjugated = 0;
     g_last_npc_count = 0;
     g_last_win_needed = 1;
@@ -5532,6 +5547,7 @@ LIFECYCLE_HOOK("tribe_rivals.leave", lifecycle::kPlayerLeave, -5,
                    gs = GuestSpeciesState{};
                    ot = OwnedTribe{};
                    g_slot_key[c.player].clear();
+                   g_waiting_village[c.player] = false;
                    g_wipe[c.player] = PlayerWipeState{};
                    g_chief_ko_active[c.player] = false;
                    g_chief_ko_until[c.player] = 0.0;
@@ -5899,8 +5915,13 @@ std::string status_summary()
     if (is_host() && active()) {
         for (int p = 0; p < rivals::kMaxPlayers; p++) {
             const auto& ot = g_owned[p];
-            if (!ot.ptr || !tribe_alive(ot.ptr, ot.serial))
+            if (!ot.ptr || !tribe_alive(ot.ptr, ot.serial)) {
+                if (p > 0 && g_waiting_village[p]) {
+                    snprintf(b, sizeof b, "  waiting pid=%d auto_form=%u\n", p, g_auto_form_count);
+                    out += b;
+                }
                 continue;
+            }
             uint32_t sp_key = 0;
             if (a_SpeciesSlot) {
                 void* sp = thiscall<void*>(a_SpeciesSlot, ot.ptr, 0);
@@ -6448,3 +6469,4 @@ std::string debug_cmd(const std::vector<std::string>& a)
 }
 
 } // namespace tribe_rivals
+#endif // !TRIBE_RIVALS_TEST_ONLY
