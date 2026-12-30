@@ -900,3 +900,9 @@ See [BUG-2230](tickets/BUG-2230-an-earlier-world-state-row-can-replace-a-newer-g
 
 A stable table of thirteen eligible Tribe markers omits the last one on every refresh, even without packet loss.
 See [BUG-2231](tickets/BUG-2231-the-world-state-marker-row-repeats-the-same-twel.md) for evidence and controls.
+## Deferred lifecycle observers reorder nested events ahead of earlier queued transitions (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2214"></a>
+
+Post two events from a deferred observer and a third from the first child. The third overtakes the second only
+on the deferred path.
+See [BUG-2214](tickets/BUG-2214-deferred-lifecycle-observers-reorder-nested-even.md) for reproduction details.
