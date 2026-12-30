@@ -205,25 +205,12 @@ void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, doubl
         if (op == TFX_UFO_FLAG) {
             uint32_t place = r.u32();
             uint8_t bit = r.u8(), on = r.u8();
-            if (!r.ok() || bit >= 10 || !o_UFOSetFlag)
+            if (!r.ok() || bit >= PartnerUfoFlagSync::kFlagBits || !o_UFOSetFlag)
                 break;
-            // BUG-1785 (VIS-16): track partner's active UFO flag bitmask so cloak/shield persists across
-            // puppet respawns and place transitions, and validate modes::space_puppet_ok before calling o_UFOSetFlag.
-            uint16_t& mask = g_partner_ufo_flags[origin];
-            if (on)
-                mask |= (uint16_t)(1u << bit);
-            else
-                mask &= (uint16_t)~(1u << bit);
-            defer_world_op([origin, place, bit, on]() {
-                if (!g_tools_sync_fix || !o_UFOSetFlag || !C.my_place || C.my_place() != place)
-                    return;
-                void* pup = squadron::puppet_of(origin);
-                if (modes::space_puppet_ok(pup)) {
-                    callguard::Hold g(g_applying_tool_fx);
-                    o_UFOSetFlag(pup, bit, on);
-                    g_partner_ufo_flags_applied[origin] = {pup, g_partner_ufo_flags[origin]};
-                }
-            });
+            // BUG-1785 / BUG-2136: track partner's active UFO flag bitmask and route application through
+            // one unified pending/confirmed outside-frame path validated against player and live ship identity.
+            if (g_partner_ufo_flags.on_flag_update(origin, bit, on != 0) && (!C.my_place || C.my_place() == place))
+                sync_partner_ufo_flags_peer(origin);
         } else if (op == TFX_SOOTHING_SONG) {
             uint32_t pid = r.u32();
             (void)pid;

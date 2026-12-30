@@ -151,6 +151,7 @@ PLAYER_STATE("spacecoop",
              [](uint8_t id) {
                  g_partner_down.erase(id);
                  g_last_star.erase(id);
+                 g_partner_ufo_flags.on_player_leave(id);
                  if (id < 64)
                      g_tut_last_peers &= ~(1ull << id);
                  for (auto it = g_partner_mission_claimed.begin(); it != g_partner_mission_claimed.end();)
@@ -159,7 +160,7 @@ PLAYER_STATE("spacecoop",
                      it = it->second.info.origin == id ? g_partner_events.erase(it) : std::next(it);
              },
              [](uint8_t id) -> size_t {
-                 size_t n = g_partner_down.count(id) + g_last_star.count(id);
+                 size_t n = g_partner_down.count(id) + g_last_star.count(id) + g_partner_ufo_flags.held(id);
                  for (const auto& [pl, cl] : g_partner_mission_claimed)
                      if (cl.origin == id)
                          n++;
@@ -2485,10 +2486,54 @@ static uint32_t g_custom_renames_epoch = 0;
 constexpr size_t kCustomRenamesMax = 256;
 std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames; // off-star planet renames awaiting generation
 uint32_t g_pending_planet_renames_epoch = 0;
-std::unordered_map<uint8_t, uint16_t> g_partner_ufo_flags; // BUG-1785 (VIS-16): peer -> active 10-bit UFO flag mask
-std::unordered_map<uint8_t, std::pair<void*, uint16_t>> g_partner_ufo_flags_applied;
+PartnerUfoFlagSync g_partner_ufo_flags; // BUG-1785 / BUG-2136: unified pending/confirmed partner UFO flags
 double g_rally_flag_until = 0.0; // BUG-1785 (SPACE-16): auto-expire Rally Call bit 3
 uint32_t g_rally_flag_epoch = 0;
+
+static game::LiveRef resolve_partner_ufo_ref(uint8_t peer_id)
+{
+    void* pup = squadron::puppet_of(peer_id);
+    if (!modes::space_puppet_ok(pup))
+        return {};
+    game::LiveRef ref = game::live_ref(pup, spacelogic::kUfoNoun);
+    if (!ref || !ref.serial)
+        return {};
+    return ref;
+}
+
+static void flush_partner_ufo_flags_task(void* user)
+{
+    const uint32_t token = (uint32_t)(uintptr_t)user;
+    const bool ready = g_tools_sync_fix && o_UFOSetFlag && in_space() && connected();
+    const uint32_t ep = spaceext::world_epoch();
+    g_partner_ufo_flags.flush(token, ready, ep, resolve_partner_ufo_ref, [](void* ship, uint32_t bit, uint8_t on) {
+        callguard::Hold g(g_applying_tool_fx);
+        o_UFOSetFlag(ship, bit, on);
+    });
+}
+
+static void post_partner_ufo_flags_flush(uint32_t token)
+{
+    if (H)
+        H->run_outside_frame(flush_partner_ufo_flags_task, (void*)(uintptr_t)token);
+    else
+        g_partner_ufo_flags.cancel_pending();
+}
+
+void sync_partner_ufo_flags_peer(uint8_t peer_id)
+{
+    if (!g_tools_sync_fix || !o_UFOSetFlag)
+        return;
+    g_partner_ufo_flags.sync_peer(peer_id, spaceext::world_epoch(), resolve_partner_ufo_ref,
+                                  post_partner_ufo_flags_flush);
+}
+
+void sync_partner_ufo_flags()
+{
+    if (!g_tools_sync_fix || !o_UFOSetFlag)
+        return;
+    g_partner_ufo_flags.sync_all(spaceext::world_epoch(), resolve_partner_ufo_ref, post_partner_ufo_flags_flush);
+}
 
 void record_destroyed_planet(uint32_t pid)
 {
@@ -4123,34 +4168,10 @@ static void world_tools_tick()
             });
         }
     }
-    // BUG-1785 (VIS-16): re-apply active partner UFO flags (cloak/shield) whenever their puppet spawns/transitions here.
-    if (g_tools_sync_fix && o_UFOSetFlag && !g_partner_ufo_flags.empty()) {
-        for (const auto& [peer_id, mask] : g_partner_ufo_flags) {
-            void* pup = squadron::puppet_of(peer_id);
-            if (!modes::space_puppet_ok(pup)) {
-                g_partner_ufo_flags_applied.erase(peer_id);
-                continue;
-            }
-            auto it = g_partner_ufo_flags_applied.find(peer_id);
-            if (it == g_partner_ufo_flags_applied.end() || it->second.first != pup || it->second.second != mask) {
-                uint16_t prev = (it != g_partner_ufo_flags_applied.end() && it->second.first == pup) ? it->second.second : 0u;
-                g_partner_ufo_flags_applied[peer_id] = {pup, mask};
-                defer_world_op([peer_id, mask, prev]() {
-                    if (!g_tools_sync_fix || !o_UFOSetFlag)
-                        return;
-                    void* p = squadron::puppet_of(peer_id);
-                    if (!modes::space_puppet_ok(p))
-                        return;
-                    callguard::Hold g(g_applying_tool_fx);
-                    for (uint32_t b = 0; b < 10; b++) {
-                        uint16_t bit = (uint16_t)(1u << b);
-                        if ((mask & bit) != (prev & bit))
-                            o_UFOSetFlag(p, b, (mask & bit) ? 1u : 0u);
-                    }
-                });
-            }
-        }
-    }
+    // BUG-1785 / BUG-2136: reconcile active partner UFO flags (cloak/shield) via one pending/confirmed path
+    // whenever puppets spawn, replace at the same address, or recover from a cancelled flush.
+    if (g_tools_sync_fix && o_UFOSetFlag && !g_partner_ufo_flags.empty())
+        sync_partner_ufo_flags();
     uint32_t pid = active_planet_id_now();
     if (!pid || !a_Context || cdecl_call<int>(a_Context) != 0)
         return;
@@ -5345,8 +5366,7 @@ void on_session_end()
     g_custom_renames_epoch = 0;
     g_pending_planet_renames.clear();
     g_pending_planet_renames_epoch = 0;
-    g_partner_ufo_flags.clear();
-    g_partner_ufo_flags_applied.clear();
+    g_partner_ufo_flags.on_session_end();
     g_rally_flag_until = 0.0;
     g_rally_flag_epoch = 0;
     {
@@ -5408,7 +5428,7 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    g_custom_renames_epoch = 0;
                    g_pending_planet_renames.clear();
                    g_pending_planet_renames_epoch = 0;
-                   g_partner_ufo_flags_applied.clear();
+                   g_partner_ufo_flags.on_world_change();
                    g_rally_flag_until = 0.0;
                    g_rally_flag_epoch = 0;
                    g_deferred_world_ops.clear();
@@ -5424,8 +5444,7 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
 LIFECYCLE_HOOK("spacecoop.star_gen_join", lifecycle::kPlayerJoin, 10,
                [](const lifecycle::Ctx& c) {
                    g_peer_replay.erase(c.player);
-                   g_partner_ufo_flags.erase(c.player);
-                   g_partner_ufo_flags_applied.erase(c.player);
+                   g_partner_ufo_flags.on_player_join(c.player);
                    replay_star_gen_to(c.player);
                    replay_star_species_to(c.player);
                    enqueue_buster_replay(c.player);
@@ -5433,8 +5452,7 @@ LIFECYCLE_HOOK("spacecoop.star_gen_join", lifecycle::kPlayerJoin, 10,
                }, false); // SP-14 / BUG-1626 / BUG-1736 / BUG-1785 / BUG-1787: paced unicast replay on guest join
 LIFECYCLE_HOOK("spacecoop.ufo_flags_leave", lifecycle::kPlayerLeave, 10,
                [](const lifecycle::Ctx& c) {
-                   g_partner_ufo_flags.erase(c.player);
-                   g_partner_ufo_flags_applied.erase(c.player);
+                   g_partner_ufo_flags.on_player_leave(c.player);
                    g_aoe_repair_rx_at.erase(c.player);
                    g_mind_erase_rx_at.erase(c.player);
                    g_adv_dbpf_tx.erase_peer(c.player);

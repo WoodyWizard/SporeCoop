@@ -19,6 +19,8 @@
 #include "ship_editor_logic.h"
 #include "space_allies.h"
 #include "space_contracts.h"
+#define SPACE_DISPATCH_PORTABLE_ONLY
+#include "space_dispatch_internal.h"
 #include "space_finale.h"
 #include "space_kept.h"
 #include "space_logic.h"
@@ -6716,6 +6718,207 @@ int main()
             CHECK(!h.q.empty());
             h.q.reset_session();
             CHECK(h.q.empty());
+        }
+    }
+    {
+        printf("Space partner ship UFO flags single path, LiveRef replacement, and cancellation (BUG-2136)\n");
+        struct SimShip {
+            uint32_t serial = 1;
+            uint16_t mask = 0;
+        };
+        struct SimHarness {
+            spacecoop::PartnerUfoFlagSync sync;
+            SimShip ship{};
+            bool present = true;
+            bool ready = true;
+            uint32_t epoch = 2;
+            uint32_t my_place = 22;
+            int setter_calls = 0;
+            std::vector<uint32_t> queued_tokens;
+
+            game::LiveRef resolve(uint8_t id)
+            {
+                if (id != 1u || !present)
+                    return {};
+                return game::LiveRef{&ship, ship.serial, spacelogic::kUfoNoun};
+            }
+
+            void post(uint32_t tok) { queued_tokens.push_back(tok); }
+
+            void on_msg(uint8_t peer, uint32_t place, uint8_t bit, bool on)
+            {
+                if (sync.on_flag_update(peer, bit, on) && place == my_place) {
+                    sync.sync_peer(
+                        peer, epoch, [&](uint8_t id) { return resolve(id); },
+                        [&](uint32_t tok) { post(tok); });
+                }
+            }
+
+            void tick()
+            {
+                sync.sync_all(
+                    epoch, [&](uint8_t id) { return resolve(id); },
+                    [&](uint32_t tok) { post(tok); });
+            }
+
+            size_t flush_all()
+            {
+                auto toks = std::move(queued_tokens);
+                queued_tokens.clear();
+                size_t total = 0;
+                for (uint32_t tok : toks) {
+                    total += sync.flush(
+                        tok, ready, epoch, [&](uint8_t id) { return resolve(id); },
+                        [&](void* p, uint32_t bit, uint8_t on) {
+                            auto* s = static_cast<SimShip*>(p);
+                            ++setter_calls;
+                            if (on)
+                                s->mask |= (uint16_t)(1u << bit);
+                            else
+                                s->mask &= (uint16_t)~(1u << bit);
+                        });
+                }
+                return total;
+            }
+        };
+
+        // 1. Single bit change + tick before flush gives exactly ONE setter call.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            h.tick();
+            CHECK(h.queued_tokens.size() == 1u);
+            CHECK(h.setter_calls == 0 && h.ship.mask == 0u);
+            CHECK(!h.sync.peers.at(1u).has_applied);
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+            CHECK(h.sync.peers.at(1u).has_applied && h.sync.peers.at(1u).applied_mask == 2u);
+            // Subsequent ticks do not re-apply.
+            h.tick();
+            CHECK(h.queued_tokens.empty());
+            CHECK(h.flush_all() == 0u && h.setter_calls == 1);
+
+            // 2. Replace ship at the SAME address with new serial and NO intervening empty frame -> receives mask 2 once.
+            h.setter_calls = 0;
+            h.ship.serial = 2u;
+            h.ship.mask = 0u;
+            h.tick();
+            CHECK(h.queued_tokens.size() == 1u);
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+            CHECK(h.sync.peers.at(1u).applied_ship.serial == 2u && h.sync.peers.at(1u).applied_mask == 2u);
+
+            // 3. Adjacent control: intervening empty frame resets applied state and re-applies once on return.
+            h.setter_calls = 0;
+            h.present = false;
+            h.tick();
+            CHECK(!h.sync.peers.at(1u).has_applied);
+            h.present = true;
+            h.ship.mask = 0u; // simulate freshly spawned puppet even if serial matches
+            h.tick();
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+
+            // Turning bit off applies once and commits confirmed mask 0.
+            h.setter_calls = 0;
+            h.on_msg(1u, 22u, 1u, false);
+            h.tick();
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 0u && h.sync.peers.at(1u).applied_mask == 0u);
+        }
+
+        // 4. Cancellation (brief !in_space() exit before flush) leaves confirmed unset and retries cleanly.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            h.tick();
+            h.ready = false;
+            CHECK(h.flush_all() == 0u);
+            CHECK(h.setter_calls == 0 && h.ship.mask == 0u);
+            CHECK(!h.sync.peers.at(1u).has_applied && !h.sync.peers.at(1u).pending);
+            h.ready = true;
+            h.tick();
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+        }
+
+        // 5. External cancellation (dropped callback + stale token ignored) retries cleanly.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            uint32_t stale_tok = h.queued_tokens.back();
+            h.sync.cancel_pending();
+            // Stale token executes late -> ignored, no write.
+            CHECK(h.sync.flush(
+                      stale_tok, true, h.epoch, [&](uint8_t id) { return h.resolve(id); },
+                      [&](void*, uint32_t, uint8_t) { ++h.setter_calls; }) == 0u);
+            CHECK(h.setter_calls == 0 && h.ship.mask == 0u);
+            h.queued_tokens.clear();
+            h.tick();
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+        }
+
+        // 6. Ship replaced BEFORE flush executes -> stale pending rejected, next tick retries on new ship once.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            h.ship.serial = 2u;
+            h.ship.mask = 0u;
+            CHECK(h.flush_all() == 0u);
+            CHECK(h.setter_calls == 0 && h.ship.mask == 0u && !h.sync.peers.at(1u).has_applied);
+            h.tick();
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+        }
+
+        // 7. Player slot reuse before flush: departed player's queued flag never touches replacement ship.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            h.tick();
+            h.sync.on_player_leave(1u);
+            CHECK(h.sync.held(1u) == 0u);
+            h.sync.on_player_join(1u);
+            h.ship.serial = 2u;
+            h.ship.mask = 0u;
+            CHECK(h.flush_all() == 0u);
+            CHECK(h.setter_calls == 0 && h.ship.mask == 0u);
+
+            // Replacement player toggling bit 2 before flush applies only bit 2 once.
+            h.on_msg(1u, 22u, 1u, true);
+            h.sync.on_player_leave(1u);
+            h.sync.on_player_join(1u);
+            h.ship.serial = 3u;
+            h.ship.mask = 0u;
+            h.on_msg(1u, 22u, 2u, true);
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 4u);
+        }
+
+        // 8. Coalescing before flush (toggle ON then OFF = 0 calls; two bits ON = 2 calls) + world/session reset.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            h.on_msg(1u, 22u, 1u, false);
+            CHECK(h.flush_all() == 0u && h.setter_calls == 0 && h.ship.mask == 0u);
+
+            h.on_msg(1u, 22u, 1u, true);
+            h.on_msg(1u, 22u, 2u, true);
+            CHECK(h.flush_all() == 2u && h.setter_calls == 2 && h.ship.mask == 6u);
+
+            // World change invalidates applied + old flush token, then re-applies on new epoch.
+            h.setter_calls = 0;
+            h.sync.on_world_change();
+            h.epoch = 3u;
+            h.ship.serial = 4u;
+            h.ship.mask = 0u;
+            h.tick();
+            CHECK(h.flush_all() == 2u && h.setter_calls == 2 && h.ship.mask == 6u);
+
+            // Session end clears all state.
+            h.sync.on_session_end();
+            CHECK(h.sync.empty() && h.sync.held(1u) == 0u);
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
