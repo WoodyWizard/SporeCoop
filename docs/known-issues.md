@@ -836,3 +836,10 @@ See [BUG-2207](tickets/BUG-2207-a-burst-of-queued-one-shot-effects-can-discard-a
 Keep a guest pack rebind pending, replace the object at its address with another
 serial and deliver a sneak state before reconciliation. The replacement gets the call.
 See [BUG-2210](tickets/BUG-2210-pending-pack-rebinds-can-apply-guest-stance-chan.md) for evidence and controls.
+
+## Reloading a decided Civ Rivals majority restores a full catch-up timer (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2211"></a>
+
+Reach a Civ majority and reload during wrap-up with one unranked player. The normal 20-second timer can restart
+at 300 seconds.
+See [BUG-2211](tickets/BUG-2211-reloading-a-decided-civ-rivals-majority-restores.md) for evidence and controls.
