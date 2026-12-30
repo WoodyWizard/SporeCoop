@@ -3491,6 +3491,115 @@ static void test_share_save_freshness_final_retry_bug2169()
     }
 }
 
+// BUG-2170: Unchanged collection writes and offline owner markers must not refresh `seen`,
+// and marker collection at the 64-player boundary must prune oldest offline entries once without
+// discarding unrelated features or evicting an active player in either key order.
+static void test_activity_vs_collection_bug2170()
+{
+    printf("activity vs collection and staged prune (BUG-2170)\n");
+    using namespace pstore;
+    auto make_key = [](int n) {
+        char b[32];
+        snprintf(b, sizeof b, "s:%016x", n);
+        return std::string(b);
+    };
+
+    // 1. Unchanged put / put_checked and offline mark_owners preserve original `seen`.
+    {
+        Store s;
+        s.reset("game0/seen.spo");
+        const std::string k1 = make_key(1);
+        const std::string k2 = make_key(2);
+        CHECK(s.put(k1, "Alice", "progress", 1, {1, 2, 3}, 100));
+        CHECK(s.players.at(k1).seen == 100);
+        CHECK(s.put_checked(k1, "", "progress", 1, {1, 2, 3}, 500) == Store::PutStatus::Unchanged);
+        CHECK(s.players.at(k1).seen == 100);
+        CHECK(s.put(k2, "Bob", "civ.owner", 1, {1}, 120));
+        CHECK(s.players.at(k2).seen == 120);
+        CHECK(!s.mark_owners("civ.owner", {{k2, ""}}, 600));
+        CHECK(s.players.at(k2).seen == 120);
+        // Adding a new marker for an existing offline player also preserves its historical `seen`.
+        CHECK(s.mark_owners("tribe.owner", {{k1, ""}}, 700));
+        CHECK(s.players.at(k1).seen == 100);
+    }
+
+    // 2. mark_owners at the 64-player cap (63 offline + host + 1 new active owner sorting first or last):
+    //    must keep the active owner, evict only the oldest offline owner, keep all 62 surviving "other" records,
+    //    and never refresh offline `seen`.
+    for (const std::string& active_k : {std::string("s:0000000000000001"), std::string("s:fffffffffffffffe")}) {
+        for (bool reverse_ages : {false, true}) {
+            Store s;
+            s.reset("game0/cap.spo");
+            CHECK(s.put("host", "Host", "progress", 1, {9}, 50));
+            std::map<std::string, std::string> owners;
+            std::map<std::string, int64_t> orig_seen;
+            for (int i = 1; i <= 63; i++) {
+                std::string k = make_key(100 + i);
+                int64_t t = reverse_ages ? (100 + 64 - i) : (100 + i);
+                CHECK(s.put(k, "Off" + std::to_string(i), "other", 1, {(uint8_t)i}, t));
+                CHECK(s.put(k, "Off" + std::to_string(i), "civ.owner", 1, {1}, t));
+                owners[k] = "";
+                orig_seen[k] = t;
+            }
+            owners[active_k] = "Active";
+            CHECK(s.mark_owners("civ.owner", owners, 200));
+
+            Store parsed;
+            CHECK(parsed.parse(s.text(), "game0/cap.spo") == Parsed::Ok);
+            CHECK(parsed.players.size() == kMaxPlayers);
+            CHECK(parsed.players.count("host") == 1);
+            CHECK(parsed.get(active_k, "civ.owner") != nullptr);
+            CHECK(parsed.players.count(active_k) == 1 && parsed.players.at(active_k).seen == 200);
+            const std::string oldest_k = make_key(100 + (reverse_ages ? 63 : 1));
+            CHECK(parsed.players.count(oldest_k) == 0);
+            CHECK(parsed.keys_with("other").size() == 62);
+            for (const auto& [k, t] : orig_seen) {
+                if (k == oldest_k)
+                    continue;
+                CHECK(parsed.players.count(k) == 1 && parsed.players.at(k).seen == t);
+            }
+        }
+    }
+
+    // 3. Staged multi-feature CollectScope protects a connected-but-unchanged oldest player so the
+    //    oldest eligible OFFLINE player is evicted instead, even when `now` lags behind historical `seen`.
+    {
+        Store s;
+        s.reset("game0/staged.spo");
+        CHECK(s.put("host", "Host", "progress", 1, {9}, 50));
+        const std::string conn_oldest = make_key(101);
+        const std::string off_oldest = make_key(102);
+        const std::string active_new = make_key(1);
+        for (int i = 1; i <= 63; i++) {
+            std::string k = make_key(100 + i);
+            int64_t t = 100 + i;
+            CHECK(s.put(k, "P" + std::to_string(i), "other", 1, {(uint8_t)i}, t));
+            CHECK(s.put(k, "P" + std::to_string(i), "civ.owner", 1, {1}, t));
+        }
+        {
+            Store::CollectScope scope(s);
+            s.protect_player("host");
+            s.protect_player(conn_oldest);
+            s.protect_player(active_new);
+            CHECK(s.put(active_new, "New", "progress", 1, {42}, 40));
+            // Second feature writes markers for all 63 historical + active_new in the same staged pass.
+            std::map<std::string, std::string> owners;
+            for (int i = 1; i <= 63; i++)
+                owners[make_key(100 + i)] = (i == 1) ? "P1" : "";
+            owners[active_new] = "New";
+            s.mark_owners("civ.owner", owners, 40);
+            // Only connected players receive activity touch.
+            s.touch(conn_oldest, "P1", 40);
+            s.touch(active_new, "New", 40);
+        }
+        CHECK(s.players.size() == kMaxPlayers);
+        CHECK(s.players.count(conn_oldest) == 1 && s.get(conn_oldest, "other") != nullptr);
+        CHECK(s.players.count(active_new) == 1 && s.get(active_new, "progress") != nullptr);
+        CHECK(s.players.count(off_oldest) == 0);
+        CHECK(s.keys_with("other").size() == 62);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -3520,6 +3629,7 @@ int main()
     test_f9_save_time_slot_binding_bug2145();
     test_autosave_confirmed_completion_bug2144();
     test_share_save_freshness_final_retry_bug2169();
+    test_activity_vs_collection_bug2170();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

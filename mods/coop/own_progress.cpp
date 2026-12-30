@@ -304,6 +304,7 @@ static std::string g_recs_store_world;
 static uint32_t g_world_gen = 1;
 static uint32_t g_bound_world_gen = 0;
 static std::map<std::string, uint32_t> g_provisional_gen;
+static std::set<std::string> g_recs_dirty; // BUG-2170: keys mutated in memory since load (separates activity from collection)
 
 // BUG-2227: merge a verified current-world provisional record with a previously saved record on disk.
 // Live current-world values take precedence over older disk values; when merging at the first bind of a
@@ -339,6 +340,7 @@ static void reset_session_store_binding()
 {
     g_recs.clear();
     g_provisional_gen.clear();
+    g_recs_dirty.clear();
     g_recs_store_world.clear();
     g_store_serial = 0;
     g_bound_world_gen = 0;
@@ -348,6 +350,7 @@ static void reset_session_store_binding()
 
 static void note_record_mutation(const std::string& key)
 {
+    g_recs_dirty.insert(key);
     if (!store::world())
         g_provisional_gen[key] = g_world_gen;
 }
@@ -370,11 +373,14 @@ static void recs_load()
 
     std::map<std::string, Record> next;
     std::set<std::string> merged_prov;
+    std::set<std::string> next_dirty;
     if (same_slot && same_gen) {
-        // Same slot reopened within the same live world generation: keep players seen since the last save.
+        // Same slot reopened within the same live world generation: keep players mutated since the last save.
         for (const auto& [k, r] : g_recs)
-            if (!s->get(k, pstore::kRecProgress))
+            if (!s->get(k, pstore::kRecProgress) && g_recs_dirty.count(k)) {
                 next[k] = r;
+                next_dirty.insert(k);
+            }
     }
     if (allow_provisional) {
         for (const auto& [k, gen] : g_provisional_gen) {
@@ -390,6 +396,7 @@ static void recs_load()
                 r.world = cur_w;
             next[k] = r;
             merged_prov.insert(k);
+            next_dirty.insert(k);
         }
     }
     if (!same_slot) {
@@ -410,6 +417,7 @@ static void recs_load()
         }
     }
     g_recs = std::move(next);
+    g_recs_dirty = std::move(next_dirty);
     g_provisional_gen.clear();
     g_recs_store_world = cur_world_name;
     g_bound_world_gen = g_world_gen;
@@ -431,17 +439,49 @@ static void recs_save(pstore::Store& s, int64_t now)
         g_recs_store_world.empty() || g_recs_store_world != s.world)
         return;
     const uint32_t cur_w = world_now();
+
+    // BUG-2170: separate live session activity and protection from collection writes, skip untouched
+    // offline rows, and stage all writes before pruning once at capacity.
+    std::map<std::string, std::string> connected;
+    for (const auto& p : C.sess->players()) {
+        std::string pk = store::key_of(p.id);
+        if (pstore::key_ok(pk))
+            connected[pk] = p.name;
+    }
+
+    pstore::Store::CollectScope scope(s);
+    for (const auto& [pk, pname] : connected) {
+        (void)pname;
+        s.protect_player(pk);
+    }
+
     for (auto& [k, r] : g_recs) {
         if (!sane(r.v) || (k.rfind("s:", 0) != 0 && k != "host"))
             continue; // no stable key: memory only (the host's own record holds its revive debt, WP-R1)
         if (cur_w && r.world != cur_w)
             continue;
-        std::string name;
-        for (auto& p : C.sess->players())
-            if (p.id != 0 && store::key_of(p.id) == k)
-                name = p.name;
-        s.put(k, name, pstore::kRecProgress, kStoreVersion, encode(r), now);
-        g_saved++;
+        const auto cit = connected.find(k);
+        const bool is_connected = cit != connected.end();
+        const std::string name = (is_connected && k != "host") ? cit->second : std::string();
+        if (!g_recs_dirty.count(k) && (!is_connected || s.get(k, pstore::kRecProgress) != nullptr)) {
+            if (is_connected)
+                s.touch(k, name, now);
+            continue;
+        }
+        std::vector<uint8_t> encoded = encode(r);
+        if (const pstore::Record* cur_rec = s.get(k, pstore::kRecProgress);
+            cur_rec && cur_rec->ver == kStoreVersion && cur_rec->data == encoded) {
+            if (is_connected)
+                s.touch(k, name, now);
+            continue;
+        }
+        if (!is_connected && s.was_pruned(k))
+            continue;
+        if (s.put_checked(k, name, pstore::kRecProgress, kStoreVersion, std::move(encoded), now, false, true) ==
+            pstore::Store::PutStatus::Changed)
+            g_saved++;
+        if (is_connected)
+            s.touch(k, name, now);
     }
 }
 static void recs_adopt(const std::string& from, const std::string& to)
@@ -450,6 +490,8 @@ static void recs_adopt(const std::string& from, const std::string& to)
     if (it != g_recs.end() && from != to) {
         g_recs[to] = it->second;
         g_recs.erase(it);
+        g_recs_dirty.erase(from);
+        g_recs_dirty.insert(to);
     }
     auto pit = g_provisional_gen.find(from);
     if (pit != g_provisional_gen.end() && from != to) {
@@ -500,7 +542,7 @@ static DebtGuard& debt_guard_for(const std::string& k)
         dg.world = w;
     return dg;
 }
-static void apply_guest_debt_reduction(Record& r, DebtGuard& dg, float target_debt)
+static void apply_guest_debt_reduction(const std::string& pkey, Record& r, DebtGuard& dg, float target_debt)
 {
     if (!(r.debt > 0.f) || target_debt >= r.debt)
         return;
@@ -516,6 +558,7 @@ static void apply_guest_debt_reduction(Record& r, DebtGuard& dg, float target_de
         r.debt = 0.f;
         dg.paid_budget = 0.f;
     }
+    note_record_mutation(pkey);
 }
 static void send_debt(uint8_t to, uint8_t op, float amount, uint32_t gen = 0)
 {
@@ -569,6 +612,8 @@ float pay_debt(float gain)
     }
     const float before = *d;
     const float left = revive::pay_from_gain(*d, gain);
+    if (C.sess->role() == net::Role::Host && *d != before)
+        note_record_mutation(kHostKey);
     g_debt_paid += before - *d;
     g_debt_paid_n++;
     H->log(M, SK_INFO, "own progress: %.0f of a gain of %.0f pays the revive's debt (%.0f -> %.0f)", before - *d, gain,
@@ -616,6 +661,7 @@ float charge_departed_debt(const std::string& key, uint32_t world)
     Record& r = it->second;
     const float fee = revive::dna_cost(r.v.dna);
     r.debt = std::min(revive::kMaxDebt, r.debt + fee);
+    note_record_mutation(key);
     return fee;
 }
 
@@ -1219,7 +1265,7 @@ void on_message(uint8_t from, net::Reader& r)
                 } else {
                     const double now = H ? H->time_seconds() : 0.0;
                     if (dg.pending_until >= now && rit->second.debt > dg.pending_target) {
-                        apply_guest_debt_reduction(rit->second, dg, dg.pending_target);
+                        apply_guest_debt_reduction(pkey, rit->second, dg, dg.pending_target);
                         if (rit->second.debt <= dg.pending_target + 0.01f)
                             dg.pending_until = -1e9;
                     }
@@ -1244,13 +1290,13 @@ void on_message(uint8_t from, net::Reader& r)
             if (has_gen) {
                 if (gen != dg.gen)
                     return; // stale in-flight kDebtSet from before a newer charge_debt / kAsk
-                apply_guest_debt_reduction(it->second, dg, d);
+                apply_guest_debt_reduction(pkey, it->second, dg, d);
             } else {
                 // Legacy 0.8.6..0.8.9.1 peer without debt_gen: ignore during grace window after charge_debt so
                 // an in-flight kDebtSet cannot wipe freshly charged debt; allow same-frame kReport to fund budget.
                 if (now - dg.charged_at < 2.5)
                     return;
-                apply_guest_debt_reduction(it->second, dg, d);
+                apply_guest_debt_reduction(pkey, it->second, dg, d);
                 if (it->second.debt > d + 0.01f) {
                     dg.pending_target = d;
                     dg.pending_until = now + 2.0;

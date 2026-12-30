@@ -155,14 +155,16 @@ static pstore::StoreHost active;
 static pstore::Store* world() { return active.open ? &active.cur : nullptr; }
 static std::string world_name() { return active.open ? active.cur.world : ""; }
 static uint32_t serial() { return active.serial; }
+static std::string g_key1 = "s:0000000000000001";
+static std::string g_key2 = "s:0000000000000002";
 static std::string key_of(uint8_t id)
 {
     if (id == 0)
         return "host";
     if (id == 1)
-        return "s:0000000000000001";
+        return g_key1;
     if (id == 2)
-        return "s:0000000000000002";
+        return g_key2;
     return "";
 }
 } // namespace store
@@ -170,6 +172,7 @@ static std::string key_of(uint8_t id)
 namespace own_progress {
 using ::own_progress::decode;
 using ::own_progress::encode;
+using ::own_progress::kCell;
 using ::own_progress::kCreature;
 using ::own_progress::kStoreVersion;
 using ::own_progress::Record;
@@ -407,6 +410,202 @@ static void first_store_binding_bug2227()
     }
 }
 
+// BUG-2170: At 63, 64, and 65 player candidates, saving own_progress and owner markers must never refresh
+// offline timestamps, discard unrelated features, resurrect evicted rows, or evict connected players in either
+// key order (including repeat saves before and after reload).
+static void capacity_eviction_bug2170()
+{
+    using namespace own_progress_store_harness;
+    using namespace own_progress_store_harness::own_progress;
+    namespace st = own_progress_store_harness::store;
+
+    auto make_key = [](int n) {
+        char b[32];
+        std::snprintf(b, sizeof b, "s:%016x", n);
+        return std::string(b);
+    };
+    const std::string slot = "game3/planet.spo";
+    auto noop = [](auto&&...) {};
+
+    auto run_case = [&](int offline_count, const std::string& active_key, bool reverse_ages, int64_t save_time) {
+        std::string disk;
+        auto read_fn = [&](const std::string&, std::string& out) {
+            if (disk.empty())
+                return pstore::Got::Missing;
+            out = disk;
+            return pstore::Got::Text;
+        };
+        auto reset_runtime = [&]() {
+            st::active = {};
+            g_sess.r = own_progress_store_harness::net::Role::Host;
+            g_cur_world = 23;
+            reset_session_store_binding();
+            g_debt_guard.clear();
+            g_loaded = 0;
+            g_saved = 0;
+        };
+
+        st::g_key1 = active_key;
+        st::g_key2 = (active_key == "s:0000000000000001") ? "s:0000000000000002" : "s:fffffffffffffffd";
+        g_sess.roster = {{0, "Host"}, {1, "Active"}};
+
+        // Seed disk store with host + offline_count historical guests (each with progress + "other" + marker).
+        pstore::Store seed;
+        seed.reset(slot);
+        Record host_row;
+        host_row.world = 23;
+        host_row.v.mode = kCell;
+        host_row.v.food = 10;
+        CHECK(seed.put("host", "Host", pstore::kRecProgress, kStoreVersion, encode(host_row), 50));
+
+        std::map<std::string, int64_t> expected_seen;
+        std::map<std::string, uint8_t> expected_other;
+        for (int i = 1; i <= offline_count; i++) {
+            const std::string k = make_key(100 + i);
+            const int64_t seen_t = reverse_ages ? (100 + offline_count - i + 1) : (100 + i);
+            Record off;
+            off.world = 23;
+            off.v.mode = kCell;
+            off.v.food = i;
+            CHECK(seed.put(k, "Offline" + std::to_string(i), pstore::kRecProgress, kStoreVersion, encode(off), seen_t));
+            CHECK(seed.put(k, "Offline" + std::to_string(i), "other", 1, {(uint8_t)i}, seen_t));
+            CHECK(seed.put(k, "Offline" + std::to_string(i), "civ.owner", 1, {1}, seen_t));
+            expected_seen[k] = seen_t;
+            expected_other[k] = (uint8_t)i;
+        }
+        disk = seed.text();
+
+        const std::string oldest_key = make_key(100 + (reverse_ages ? offline_count : 1));
+        const std::string second_oldest_key = make_key(100 + (reverse_ages ? (offline_count - 1) : 2));
+        const size_t expected_total = std::min<size_t>(pstore::kMaxPlayers, (size_t)(offline_count + 2));
+        const size_t expected_offline_left = expected_total - 2; // host + active guest
+
+        auto save_and_parse = [&](int64_t now_ts, const std::map<std::string, std::string>& marker_owners) -> pstore::Store {
+            auto& h = st::active;
+            bool ok = h.after_save(
+                slot, "planet.spo", false, false, (double)now_ts, true, read_fn, noop, noop, noop, noop,
+                []() { recs_load(); },
+                [&]() {
+                    recs_save(h.cur, now_ts);
+                    if (!marker_owners.empty())
+                        h.cur.mark_owners("civ.owner", marker_owners, now_ts);
+                },
+                [&]() {
+                    std::string text;
+                    if (h.prepare_write(false, true, now_ts, text) != pstore::StoreHost::WritePrep::Ready)
+                        return false;
+                    return h.write_sync(text, [&](const std::string&, const std::string& data) {
+                        disk = data;
+                        return true;
+                    });
+                });
+            CHECK(ok);
+            pstore::Store parsed;
+            CHECK(parsed.parse(disk, slot) == pstore::Parsed::Ok);
+            return parsed;
+        };
+
+        auto check_snapshot = [&](const pstore::Store& parsed, bool expect_oldest_gone, int64_t forbidden_offline_seen) {
+            CHECK(parsed.players.size() == expected_total);
+            CHECK(parsed.players.count("host") == 1);
+            const pstore::Record* ar = parsed.get(active_key, pstore::kRecProgress);
+            Record ax;
+            CHECK(ar != nullptr && decode(ar->data, ax) && ax.v.food == 345);
+            CHECK(parsed.players.count(oldest_key) == (expect_oldest_gone ? 0u : 1u));
+            size_t other_ok = 0;
+            size_t offline_refreshed = 0;
+            for (const auto& [k, exp_b] : expected_other) {
+                if (expect_oldest_gone && k == oldest_key)
+                    continue;
+                const auto pit = parsed.players.find(k);
+                CHECK(pit != parsed.players.end());
+                if (pit == parsed.players.end())
+                    continue;
+                const pstore::Record* orr = parsed.get(k, "other");
+                if (orr && orr->data.size() == 1 && orr->data[0] == exp_b)
+                    other_ok++;
+                if (pit->second.seen == forbidden_offline_seen && forbidden_offline_seen != expected_seen[k])
+                    offline_refreshed++;
+                CHECK(pit->second.seen == expected_seen[k]);
+            }
+            CHECK(other_ok == expected_offline_left);
+            CHECK(offline_refreshed == 0);
+        };
+
+        // Load world, active guest reports Cell food 345, save 1 (with unrelated offline owner markers too).
+        reset_runtime();
+        st::active.tick(slot, "planet.spo", false, false, 1.0, true, read_fn, noop, noop, noop, noop);
+        recs_load();
+        CHECK(g_loaded == (unsigned)(offline_count + 1));
+
+        Values active_v;
+        active_v.mode = kCell;
+        active_v.food = 345;
+        host_record(1, active_v);
+
+        // Pass all surviving offline markers (as a separate feature calling mark_owners during the same save).
+        std::map<std::string, std::string> markers;
+        for (const auto& [k, _] : expected_other)
+            markers[k] = "";
+        pstore::Store s1 = save_and_parse(save_time, markers);
+        const bool over_cap = (offline_count + 2) > (int)pstore::kMaxPlayers;
+        check_snapshot(s1, over_cap, save_time);
+
+        // Repeat save WITHOUT reload: evicted oldest offline guest must NOT be resurrected and ages stay intact.
+        std::map<std::string, std::string> surviving_markers;
+        for (const auto& [k, _] : expected_other)
+            if (!over_cap || k != oldest_key)
+                surviving_markers[k] = "";
+        pstore::Store s2 = save_and_parse(save_time + 50, surviving_markers);
+        check_snapshot(s2, over_cap, save_time + 50);
+
+        // Reload from disk and perform a second save after reload.
+        reset_runtime();
+        st::active.tick(slot, "planet.spo", false, false, 2.0, true, read_fn, noop, noop, noop, noop);
+        recs_load();
+        CHECK(g_loaded == (unsigned)expected_total);
+        pstore::Store s3 = save_and_parse(save_time + 100, surviving_markers);
+        check_snapshot(s3, over_cap, save_time + 100);
+
+        // At capacity (65-candidate case): disconnect guest 1, add a second new guest G2 after reload.
+        // Guest 1 (real recent activity) survives, G2 survives, and the SECOND-oldest offline guest loses priority.
+        if (over_cap && save_time > 170) {
+            g_sess.roster = {{0, "Host"}, {2, "Active2"}};
+            Values g2_v;
+            g2_v.mode = kCell;
+            g2_v.food = 456;
+            host_record(2, g2_v);
+            pstore::Store s4 = save_and_parse(save_time + 150, {});
+            CHECK(s4.players.size() == pstore::kMaxPlayers);
+            const pstore::Record* r1 = s4.get(active_key, pstore::kRecProgress);
+            const pstore::Record* r2 = s4.get(st::g_key2, pstore::kRecProgress);
+            Record x1, x2;
+            CHECK(r1 && decode(r1->data, x1) && x1.v.food == 345);
+            CHECK(r2 && decode(r2->data, x2) && x2.v.food == 456);
+            CHECK(s4.players.count(oldest_key) == 0);
+            CHECK(s4.players.count(second_oldest_key) == 0);
+            CHECK(s4.keys_with("other").size() == 61);
+        }
+    };
+
+    // 63 candidates (61 offline), 64 candidates (62 offline), 65 candidates (63 offline)
+    // in BOTH key orders (sorting first and sorting last) and BOTH offline age directions.
+    for (int offline : {61, 62, 63}) {
+        for (const std::string& active_key : {std::string("s:0000000000000001"), std::string("s:fffffffffffffffe")}) {
+            run_case(offline, active_key, false, 200);
+            run_case(offline, active_key, true, 200);
+        }
+    }
+    // Connected-guest protection even when current clock lags behind historical timestamps (save_time=40 < 101).
+    run_case(63, "s:0000000000000001", false, 40);
+    run_case(63, "s:fffffffffffffffe", true, 40);
+
+    // Restore harness defaults for any subsequent tests.
+    st::g_key1 = "s:0000000000000001";
+    st::g_key2 = "s:0000000000000002";
+    g_sess.roster = {{0, "Host"}, {1, "Guest"}, {2, "Guest2"}};
+}
+
 int main()
 {
     queued_rewards();
@@ -414,6 +613,7 @@ int main()
     world_changes();
     table_switches();
     first_store_binding_bug2227();
+    capacity_eviction_bug2170();
     // VA-P1-16: brain-level side effects (max posse size clamped 0..3 and evolve button threshold >= 4)
     CHECK(brain_max_posse_size(-1) == 0);
     CHECK(brain_max_posse_size(0) == 0);

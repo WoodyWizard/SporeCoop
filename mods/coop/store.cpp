@@ -399,14 +399,21 @@ void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::st
         s.mark_owners(marker, {}, now);
         return;
     }
+    pstore::Store::CollectScope scope(s);
     std::map<std::string, std::string> owners;
     for (auto& k : keys)
         if (pstore::key_ok(k) && k != "host")
             owners[k] = "";
-    if (C.sess && is_host())
-        for (auto& p : C.sess->players())
-            if (auto it = owners.find(key_of(p.id)); it != owners.end())
+    if (C.sess && is_host()) {
+        for (auto& p : C.sess->players()) {
+            std::string pk = key_of(p.id);
+            if (!pstore::key_ok(pk))
+                continue;
+            s.protect_player(pk);
+            if (auto it = owners.find(pk); it != owners.end())
                 it->second = p.name;
+        }
+    }
     s.mark_owners(marker, owners, now);
 }
 
@@ -423,9 +430,25 @@ static void opened_by_save()
 static void collect()
 {
     int64_t now = now_unix();
+    // BUG-2170: stage all feature records and marker writes before pruning once, protect connected
+    // players, and update `seen` only from real session activity or actual mutations.
+    pstore::Store::CollectScope scope(g_host.cur);
+    std::vector<std::pair<std::string, std::string>> active_players;
+    if (C.sess && is_host()) {
+        const uint8_t my_id = C.sess->my_id();
+        for (const auto& p : C.sess->players()) {
+            std::string pk = key_of(p.id);
+            if (!pstore::key_ok(pk))
+                continue;
+            g_host.cur.protect_player(pk);
+            active_players.push_back({std::move(pk), p.id == my_id ? std::string() : p.name});
+        }
+    }
     for (auto& f : features())
         if (f.save)
             f.save(g_host.cur, now);
+    for (const auto& [pk, pname] : active_players)
+        g_host.cur.touch(pk, pname, now);
 }
 
 void after_save(std::string_view resolved_slot)
