@@ -6,7 +6,16 @@
 // rows of the space features, space_ext.h). docs/08-ui.md.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "typed_text.h"
 
 namespace coop_ui {
 
@@ -87,6 +96,455 @@ struct DialogState {
             return;
         name_pending = false;
         reset_name();
+    }
+};
+
+// Portable F9 input-lock fallback click controller (BUG-0273, BUG-1962, BUG-1965, BUG-2235, BUG-2234).
+struct LockedClickRect {
+    float x1 = 0.f, y1 = 0.f, x2 = 0.f, y2 = 0.f;
+    bool contains(int cx, int cy) const
+    {
+        return (float)cx >= x1 && (float)cx < x2 && (float)cy >= y1 && (float)cy < y2;
+    }
+};
+
+struct RowIdentityInput {
+    std::string text;
+    std::string button;
+    std::string tooltip;
+    bool clickable = false;
+};
+
+// Normalize only ", MM:SS" contract countdown suffixes so a 1-second timer tick does not cancel a click on the same row.
+inline std::string normalize_row_identity_text(const std::string& s)
+{
+    std::string out = s;
+    for (size_t i = 0; i + 7 <= out.size(); ++i) {
+        if (out[i] == ',' && out[i + 1] == ' ' &&
+            out[i + 2] >= '0' && out[i + 2] <= '9' &&
+            out[i + 3] >= '0' && out[i + 3] <= '9' &&
+            out[i + 4] == ':' &&
+            out[i + 5] >= '0' && out[i + 5] <= '9' &&
+            out[i + 6] >= '0' && out[i + 6] <= '9' &&
+            (i + 7 == out.size() || out[i + 7] == ' ')) {
+            out[i + 2] = 'M';
+            out[i + 3] = 'M';
+            out[i + 5] = 'S';
+            out[i + 6] = 'S';
+        }
+    }
+    return out;
+}
+
+// Compute a stable logical identity per row across a dynamic page (Space, Rivals).
+// Indented sub-rows inherit all enclosing less-indented parent rows so identical child labels
+// (e.g. "  (declined by itself after 2 minutes) | Decline" or "    Turn vs Bob | Turn (30)")
+// are invalidated whenever their parent offer or faction changes.
+inline std::vector<std::string> compute_row_identities(const char* scope, int page_first, int submode,
+                                                       const std::vector<RowIdentityInput>& rows)
+{
+    std::vector<std::string> out(rows.size());
+    std::vector<std::pair<size_t, std::string>> ancestors;
+    for (size_t k = 0; k < rows.size(); ++k) {
+        size_t indent = 0;
+        while (indent < rows[k].text.size() && rows[k].text[indent] == ' ')
+            ++indent;
+        std::string norm = normalize_row_identity_text(rows[k].text);
+        while (!ancestors.empty() && ancestors.back().first >= indent)
+            ancestors.pop_back();
+        if (rows[k].clickable) {
+            std::string id = std::string(scope ? scope : "") + ":" + std::to_string(submode) + ":" +
+                             std::to_string(page_first) + ":" + std::to_string(k);
+            for (const auto& anc : ancestors) {
+                id += '\n';
+                id += anc.second;
+            }
+            id += '\n';
+            id += norm;
+            id += '\n';
+            id += rows[k].button;
+            if (!rows[k].tooltip.empty()) {
+                id += '\n';
+                id += rows[k].tooltip;
+            }
+            out[k] = std::move(id);
+        }
+        ancestors.emplace_back(indent, std::move(norm));
+    }
+    return out;
+}
+
+struct LockedClickRequest {
+    void* widget = nullptr;
+    std::function<void()> fn;
+    double clicked_at = 0.0;
+    uint64_t dialog_gen = 0;
+    uint64_t binding_gen = 0;
+    bool voting = false;
+    unsigned vote_generation = 0;
+    bool check_recipient_caption = false;
+    std::string recipient_caption;
+};
+
+struct LockedClickController {
+    static constexpr double kWaitSeconds = 0.5;
+
+    struct ButtonBinding {
+        std::string identity;
+        uint64_t generation = 1;
+    };
+
+    void* pending_btn = nullptr;
+    double pending_at = 0.0;
+    uint64_t pending_dialog_gen = 0;
+    uint64_t pending_binding_gen = 0;
+    bool pending_voting = false;
+    unsigned pending_vote_gen = 0;
+    bool pending_check_recipient = false;
+    std::string pending_recipient_caption;
+
+    uint64_t dialog_gen = 1;
+    unsigned vote_generation = 0;
+    unsigned shown_vote_generation = 0;
+    unsigned locked_clicks = 0;
+    unsigned locked_native = 0;
+    std::map<void*, ButtonBinding> bindings;
+
+    bool has_pending() const { return pending_btn != nullptr; }
+
+    void clear_pending()
+    {
+        pending_btn = nullptr;
+        pending_at = 0.0;
+        pending_dialog_gen = 0;
+        pending_binding_gen = 0;
+        pending_voting = false;
+        pending_vote_gen = 0;
+        pending_check_recipient = false;
+        pending_recipient_caption.clear();
+    }
+
+    void cancel_dialog()
+    {
+        ++dialog_gen;
+        clear_pending();
+    }
+
+    void reset_bindings()
+    {
+        bindings.clear();
+        cancel_dialog();
+    }
+
+    // Update the logical action identity shown on a dynamic button widget.
+    // Unchanged redraws preserve generation; any logical change or removal increments generation
+    // and cancels an in-flight fallback click on that widget.
+    void set_binding(void* w, std::string identity)
+    {
+        if (!w)
+            return;
+        auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            bindings.emplace(w, ButtonBinding{std::move(identity), 1});
+            return;
+        }
+        if (it->second.identity != identity) {
+            it->second.identity = std::move(identity);
+            ++it->second.generation;
+            if (pending_btn == w)
+                clear_pending();
+        }
+    }
+
+    uint64_t binding_gen_of(void* w) const
+    {
+        auto it = bindings.find(w);
+        return it != bindings.end() ? it->second.generation : 0;
+    }
+
+    template <class IsVoteFn>
+    void on_vote_changed(IsVoteFn&& is_vote_btn)
+    {
+        ++vote_generation;
+        if (pending_btn && (pending_voting || is_vote_btn(pending_btn)))
+            clear_pending();
+    }
+
+    void mark_vote_shown() { shown_vote_generation = vote_generation; }
+
+    template <class Env>
+    bool execute(const LockedClickRequest& req, Env& env)
+    {
+        if (!req.widget || !req.fn)
+            return false;
+        if (req.dialog_gen != dialog_gen)
+            return false;
+        if (req.binding_gen != binding_gen_of(req.widget))
+            return false;
+        if (!env.dialog_open() || !env.root_visible())
+            return false;
+        double nat = env.native_click_at(req.widget);
+        if (nat >= 0.0 && nat >= req.clicked_at - 0.05) {
+            locked_native++;
+            return false;
+        }
+        if (!env.has_button(req.widget) || !env.widget_visible(req.widget) || !env.widget_enabled(req.widget))
+            return false;
+        if (req.voting && req.vote_generation != vote_generation)
+            return false;
+        if (req.check_recipient_caption && req.recipient_caption != env.widget_caption(req.widget))
+            return false;
+        locked_clicks++;
+        req.fn();
+        return true;
+    }
+
+    template <class Env>
+    void tick(bool clicked, double now, Env& env)
+    {
+        if (pending_btn && now - pending_at >= kWaitSeconds) {
+            void* w = pending_btn;
+            double at = pending_at;
+            uint64_t dgen = pending_dialog_gen;
+            uint64_t bgen = pending_binding_gen;
+            bool voting = pending_voting;
+            unsigned vgen = pending_vote_gen;
+            bool check_recip = pending_check_recipient;
+            std::string cap = std::move(pending_recipient_caption);
+            clear_pending();
+
+            double nat = env.native_click_at(w);
+            if (nat >= 0.0 && nat >= at - 0.05) {
+                locked_native++;
+            } else if (dgen == dialog_gen && bgen == binding_gen_of(w) &&
+                       (!voting || vgen == vote_generation) && env.has_button(w) &&
+                       env.dialog_open() && env.root_visible() && env.widget_visible(w) && env.widget_enabled(w)) {
+                if (check_recip && cap != env.widget_caption(w))
+                    return;
+                std::function<void()> fn = env.button_action(w);
+                if (fn) {
+                    env.on_fallback_log(w);
+                    LockedClickRequest req;
+                    req.widget = w;
+                    req.fn = std::move(fn);
+                    req.clicked_at = at;
+                    req.dialog_gen = dgen;
+                    req.binding_gen = bgen;
+                    req.voting = voting;
+                    req.vote_generation = vgen;
+                    req.check_recipient_caption = check_recip;
+                    req.recipient_caption = std::move(cap);
+                    env.post_click_request(std::move(req));
+                }
+            }
+        }
+        if (!clicked || !env.mouse_fix() || !env.dialog_open() || !env.root_visible() || pending_btn ||
+            !env.clicks_locked())
+            return;
+        int cx = 0, cy = 0;
+        env.last_click(cx, cy);
+        if (env.modal_occludes(cx, cy))
+            return;
+        if (env.dropdown_open()) {
+            void* hit = env.hit_dropdown_option(cx, cy);
+            if (hit) {
+                pending_btn = hit;
+                pending_at = now;
+                pending_dialog_gen = dialog_gen;
+                pending_binding_gen = binding_gen_of(hit);
+                pending_voting = false;
+                pending_vote_gen = vote_generation;
+                pending_check_recipient = false;
+                pending_recipient_caption.clear();
+                return;
+            }
+            if (!env.dropdown_bg_contains(cx, cy))
+                env.request_close_dropdown();
+            return;
+        }
+        void* hit = env.hit_button(cx, cy, vote_generation != shown_vote_generation);
+        if (hit) {
+            pending_btn = hit;
+            pending_at = now;
+            pending_dialog_gen = dialog_gen;
+            pending_binding_gen = binding_gen_of(hit);
+            pending_voting = env.is_vote_button(hit);
+            pending_vote_gen = vote_generation;
+            pending_check_recipient = env.is_recipient_button(hit);
+            pending_recipient_caption = env.widget_caption(hit);
+        }
+    }
+};
+
+// Portable F9 input-lock typing controller (BUG-0482, BUG-0551, BUG-1027, BUG-2236).
+struct LockedEditBatch {
+    uint64_t id = 0;
+    uint64_t dialog_gen = 0;
+    void* target = nullptr;
+    std::u16string chars;
+};
+
+struct LockedEditController {
+    void* active_edit = nullptr;
+    uint64_t dialog_gen = 1;
+    uint64_t next_batch_id = 1;
+    unsigned locked_typed = 0;
+    std::map<void*, std::string> expected_text;
+    std::deque<LockedEditBatch> pending_batches;
+
+    void cancel_dialog()
+    {
+        ++dialog_gen;
+        active_edit = nullptr;
+        expected_text.clear();
+        pending_batches.clear();
+    }
+
+    bool has_pending_for(void* w) const
+    {
+        for (const auto& b : pending_batches)
+            if (b.target == w && b.dialog_gen == dialog_gen)
+                return true;
+        return false;
+    }
+
+    void erase_pending_for(void* w)
+    {
+        for (auto it = pending_batches.begin(); it != pending_batches.end();) {
+            if (it->target == w)
+                it = pending_batches.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    template <class Env>
+    void enqueue(void* target, const std::u16string& chars, Env& env)
+    {
+        if (!target || chars.empty())
+            return;
+        if (!pending_batches.empty()) {
+            auto& back = pending_batches.back();
+            if (back.target == target && back.dialog_gen == dialog_gen &&
+                back.chars.find(u'\r') == std::u16string::npos) {
+                back.chars += chars;
+                return;
+            }
+        }
+        uint64_t id = next_batch_id++;
+        uint64_t gen = dialog_gen;
+        pending_batches.push_back({id, gen, target, chars});
+        if (!env.post_edit_batch(id, gen))
+            pending_batches.pop_back();
+    }
+
+    template <class Env>
+    bool apply_batch(uint64_t id, uint64_t gen, Env& env)
+    {
+        if (gen != dialog_gen)
+            return false;
+        auto it = pending_batches.end();
+        for (auto cur = pending_batches.begin(); cur != pending_batches.end(); ++cur) {
+            if (cur->id == id) {
+                it = cur;
+                break;
+            }
+        }
+        if (it == pending_batches.end())
+            return false;
+        LockedEditBatch batch = std::move(*it);
+        pending_batches.erase(it);
+
+        if (batch.dialog_gen != dialog_gen)
+            return false;
+        if (!env.has_edit(batch.target)) {
+            if (active_edit == batch.target)
+                active_edit = nullptr;
+            expected_text.erase(batch.target);
+            erase_pending_for(batch.target);
+            return false;
+        }
+        if (!env.dialog_open() || !env.root_up() || !env.edit_visible(batch.target) || !env.edit_enabled(batch.target)) {
+            if (active_edit != batch.target && !has_pending_for(batch.target))
+                expected_text.erase(batch.target);
+            return false;
+        }
+        auto exp = expected_text.find(batch.target);
+        std::string t = env.edit_text(batch.target);
+        if (exp == expected_text.end() || t != exp->second) {
+            // The game modified this edit natively (it owns keyboard focus): never overwrite or double-type.
+            if (active_edit == batch.target)
+                active_edit = nullptr;
+            expected_text.erase(batch.target);
+            erase_pending_for(batch.target);
+            return false;
+        }
+        int max_len = env.edit_max_len(batch.target);
+        bool enter = false;
+        t = typed_text::apply(t, batch.chars, max_len, enter, locked_typed);
+        env.set_edit_text(batch.target, t);
+        expected_text[batch.target] = env.edit_text(batch.target);
+        if (enter) {
+            env.on_edit_enter(batch.target);
+            if (gen == dialog_gen && env.has_edit(batch.target) && env.is_chat_edit(batch.target))
+                expected_text[batch.target] = env.edit_text(batch.target);
+        }
+        if (gen == dialog_gen && active_edit != batch.target && !has_pending_for(batch.target))
+            expected_text.erase(batch.target);
+        return true;
+    }
+
+    template <class Env>
+    void tick(bool clicked, Env& env)
+    {
+        std::u16string after;
+        std::u16string chars = env.take_chars(&after);
+        const bool modal_focused = env.native_modal_holds_focus();
+        if (modal_focused) {
+            void* prev = active_edit;
+            active_edit = nullptr;
+            if (prev && !has_pending_for(prev))
+                expected_text.erase(prev);
+            return;
+        }
+        if (clicked && active_edit && env.last_click_own())
+            clicked = false;
+        if (clicked) {
+            // Characters typed earlier in the same stalled frame belonged to the previously focused edit.
+            if (active_edit && env.dialog_open() && env.root_up() && chars.size() > after.size())
+                enqueue(active_edit, chars.substr(0, chars.size() - after.size()), env);
+            void* prev = active_edit;
+            active_edit = nullptr;
+            if (prev && !has_pending_for(prev))
+                expected_text.erase(prev);
+            if (env.mouse_fix() && env.dialog_open() && !env.dropdown_open() && env.root_visible() &&
+                env.clicks_locked()) {
+                int cx = 0, cy = 0;
+                env.last_click(cx, cy);
+                const bool occluded = env.modal_occludes(cx, cy);
+                if (!should_suppress_locked_edit(modal_focused, occluded)) {
+                    if (void* hit = env.hit_edit(cx, cy)) {
+                        active_edit = hit;
+                        if (!has_pending_for(hit))
+                            expected_text[hit] = env.edit_text(hit);
+                        env.on_edit_focus_log(hit);
+                    }
+                }
+            }
+            if (!active_edit || after.empty())
+                return;
+            chars = after;
+        }
+        if (!active_edit || chars.empty())
+            return;
+        if (!env.dialog_open() || !env.root_up()) {
+            void* prev = active_edit;
+            active_edit = nullptr;
+            if (prev && !has_pending_for(prev))
+                expected_text.erase(prev);
+            return;
+        }
+        enqueue(active_edit, chars, env);
     }
 };
 

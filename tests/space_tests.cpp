@@ -21,10 +21,12 @@
 #include "space_kept.h"
 #include "space_logic.h"
 #include "space_rivals_logic.h"
+#include "space_trade.h"
 #include "squadron_logic.h"
 #include "wire/space_core.h"
 #include "wire/space_diplomacy.h"
 #include "wire/space_planets.h"
+#include "wire/space_trade.h"
 #include "world_id.h"
 #include "worldobj_space.h"
 #include <string>
@@ -4499,6 +4501,274 @@ int main()
         CHECK(spacelogic::should_hold_kept_restore_in_own_save(true, true));
         CHECK(!spacelogic::should_hold_kept_restore_in_own_save(false, true)); // space.kept_own_save off
         CHECK(!spacelogic::should_hold_kept_restore_in_own_save(true, false)); // host's world
+    }
+    // BUG-2212: deferred Space Give action must validate recipient identity, slot/session generation,
+    // world epoch, and live trade eligibility before deducting charges or sending K_TOOL.
+    {
+        printf("deferred Space Give recipient/world/eligibility validation (BUG-2212)\n");
+        struct RosterEntry {
+            uint8_t id = 0;
+            std::string name;
+            std::string kept_key;
+            bool allied = true;
+        };
+        struct GiveHarness {
+            spacetrade::SlotGenerations gens;
+            std::vector<RosterEntry> roster;
+            uint32_t world_epoch = 7;
+            bool rivals = false;
+            bool trade_disabled = false;
+            bool in_space = true;
+            bool connected = true;
+            bool solo_other_space = false;
+            bool hold_outgoing_cargo = false;
+            wire::Key3 tool_key{{0x10203040u, 0x00000002u, 0x00000003u}};
+            int ammo = 12;
+            bool has_tool = true;
+            int sends = 0;
+            uint8_t sent_to = 0xFF;
+            std::string sent_recipient_key;
+            std::string last_error;
+
+            const RosterEntry* find_slot(uint8_t id) const
+            {
+                for (const auto& p : roster)
+                    if (p.id == id)
+                        return &p;
+                return nullptr;
+            }
+
+            void leave_slot(uint8_t id)
+            {
+                roster.erase(std::remove_if(roster.begin(), roster.end(),
+                                            [id](const RosterEntry& p) { return p.id == id; }),
+                             roster.end());
+                gens.on_player_event(id);
+            }
+
+            void join_slot(RosterEntry p)
+            {
+                gens.on_player_event(p.id);
+                roster.push_back(std::move(p));
+            }
+
+            // Models space_trade.cpp::rows() capturing a GiveButton and returning its deferred on_click.
+            std::function<void()> capture_give_button(uint8_t id, int n)
+            {
+                const RosterEntry* p = find_slot(id);
+                CHECK(p != nullptr);
+                spacetrade::GiveButton shown{
+                    gens.session_gen, world_epoch, rivals, id, gens.current_slot_gen(id),
+                    p ? p->kept_key : std::string{}, p ? p->name : std::string{}, tool_key, n};
+                return [this, shown]() {
+                    commit_give(shown.tool_key, shown.n, shown.to, &shown);
+                };
+            }
+
+            spacetrade::GiveReject commit_give(const wire::Key3& key, int n, uint8_t to,
+                                               const spacetrade::GiveButton* shown)
+            {
+                const RosterEntry* p = find_slot(to);
+                spacetrade::GiveCommitState st;
+                st.trade_disabled = trade_disabled;
+                st.in_space = in_space;
+                st.connected = connected;
+                st.solo_other_space = solo_other_space;
+                st.hold_outgoing_cargo = hold_outgoing_cargo;
+                st.partner_here = (p != nullptr);
+                st.partner_allied = (p != nullptr && p->allied);
+                st.session_gen = gens.session_gen;
+                st.world_epoch = world_epoch;
+                st.rivals = rivals;
+                st.slot_gen = gens.current_slot_gen(to);
+                st.partner_key = p ? p->kept_key : std::string{};
+                st.partner_name = p ? p->name : std::string{};
+
+                spacetrade::GiveReject r = spacetrade::validate_give_target(key, n, to, st, shown);
+                if (r == spacetrade::GiveReject::Ok) {
+                    st.has_tool = has_tool;
+                    st.tool_ammo = ammo;
+                    r = spacetrade::validate_give_commit(key, n, to, st, shown);
+                }
+                if (r != spacetrade::GiveReject::Ok) {
+                    last_error = spacetrade::give_reject_message(r);
+                    return r;
+                }
+                ammo -= n;
+                wire::space_trade::Tool msg;
+                msg.to = to;
+                msg.id = 1;
+                msg.key = key;
+                msg.n = n;
+                msg.name = "Pack";
+                net::Writer w;
+                msg.write(w);
+                wire::space_trade::Tool decoded;
+                net::Reader rd(w.data.data(), w.data.size());
+                CHECK(decoded.read(rd) && rd.ok() && decoded.to == to && decoded.n == n && decoded.key == key);
+                sends++;
+                sent_to = to;
+                sent_recipient_key = p->kept_key;
+                last_error.clear();
+                return spacetrade::GiveReject::Ok;
+            }
+        };
+
+        // 1. Valid transfer control: same player in slot 1 -> deducts 5 (12 -> 7) and sends to original recipient.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            deferred();
+            CHECK(h.ammo == 7 && h.sends == 1 && h.sent_to == 1 && h.sent_recipient_key == "t:aaaa1111aaaa1111");
+            CHECK(h.last_error.empty());
+        }
+
+        // 2. Empty slot control: partner leaves slot 1 -> no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.leave_slot(1);
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && !h.last_error.empty());
+        }
+
+        // 3. Replacement in a different slot (slot 2) -> no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.leave_slot(1);
+            h.join_slot({2, "Replacement", "t:bbbb2222bbbb2222", true});
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && !h.last_error.empty());
+        }
+
+        // 4. Regression (different name, same slot 1): replacement in slot 1 -> no debit, no send, stale feedback.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.leave_slot(1);
+            h.join_slot({1, "Replacement", "t:bbbb2222bbbb2222", true});
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "the recipient changed, try again");
+        }
+
+        // 5. Regression (IDENTICAL display name, same slot 1, host token differs): no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.leave_slot(1);
+            h.join_slot({1, "First", "t:cccc3333cccc3333", true});
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "the recipient changed, try again");
+        }
+
+        // 6. Regression (IDENTICAL display name, same slot 1, guest/legacy view where kept_key is "n:First" for both):
+        // slot_gen still increments on leave+join so replacement is rejected without debit or send!
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "n:First", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.leave_slot(1);
+            h.join_slot({1, "First", "n:First", true});
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "the recipient changed, try again");
+        }
+
+        // 7. Regression (partner key changed without player_forget event, e.g. core.player_forget off on Host):
+        // partner_key check alone still blocks the swap!
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.roster[0].kept_key = "t:dddd4444dddd4444";
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "the recipient changed, try again");
+        }
+
+        // 8. Regression (session ended and restarted with identical name and key in slot 1): no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.gens.on_session_end();
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "the recipient changed, try again");
+        }
+
+        // 9. Regression (Space world changed before commit): no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.world_epoch = 8;
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "the world changed, try again");
+        }
+
+        // 10. Regression (Rivals/Together mode flipped between capture and commit): no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.rivals = true;
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "the recipient changed, try again");
+        }
+
+        // 11. Control: depleted charges (< 5 left) -> no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.ammo = 4;
+            deferred();
+            CHECK(h.ammo == 4 && h.sends == 0 && h.last_error == "not enough charges");
+        }
+
+        // 12. Control: alliance broken before commit -> no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.roster[0].allied = false;
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "not allied with that partner");
+        }
+
+        // 13. Control: cargo hold restore pending -> no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.hold_outgoing_cargo = true;
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "your cargo hold is being restored");
+        }
+
+        // 14. Control: trade disabled -> no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.trade_disabled = true;
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "trading is disabled");
+        }
+
+        // 15. Control: guest switched to solo Space save -> no debit, no send.
+        {
+            GiveHarness h;
+            h.join_slot({1, "First", "t:aaaa1111aaaa1111", true});
+            auto deferred = h.capture_give_button(1, 5);
+            h.solo_other_space = true;
+            deferred();
+            CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "in solo space save");
+        }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

@@ -611,16 +611,11 @@ static Win add_static_label_fn(std::vector<Win>& page, const Rect& r, std::funct
 // time. The click is taken from the window's messages instead (mouse.h) and given to the button
 // under it, unless the game delivered it itself within kLockedClickWait.
 static std::map<Win, std::function<void()>> g_btn_fn; // every button of the window and its action
-static std::map<Win, double> g_btn_native;
-static std::map<Win, int> g_edit_max;                 // every text line of the window and its length (BUG-0482)            // when the game last delivered a click to it
-static Win g_locked_btn;                              // a click under the lock waits for the game
-static double g_locked_at;
-static std::string g_locked_recipient_caption;
-static unsigned g_locked_clicks, g_locked_native;     // tests: clicks given / the game delivered itself
-constexpr double kLockedClickWait = 0.5;
+static std::map<Win, double> g_btn_native;            // when the game last delivered a click to it
+static std::map<Win, int> g_edit_max;                 // every text line of the window and its length (BUG-0482)
+static LockedClickController g_locked_click;          // BUG-0273, BUG-1962, BUG-1965, BUG-2235
 static bool g_vote_click_fix = true;
 COOP_FIX("core.ui_vote_click", "BUG-1962", g_vote_click_fix, "ui: drop a delayed vote click when its question changes");
-static unsigned g_vote_generation, g_shown_vote_generation;
 
 static bool vote_button(Win w)
 {
@@ -631,10 +626,8 @@ void vote_changed()
 {
     if (!g_vote_click_fix)
         return;
-    ++g_vote_generation;
     g_lb_seen = mouse::clicks(); // the previous frame may already have received a click
-    if (vote_button(g_locked_btn))
-        g_locked_btn = nullptr;
+    g_locked_click.on_vote_changed([](void* w) { return vote_button((Win)w); });
 }
 
 static int input_lock()
@@ -751,7 +744,7 @@ static Win add_button(std::vector<Win>& page, const char* name, const Rect& r, c
         if (g_log_msgs && m.type != 8 && m.type != 0xC && m.type != 0xD)
             H->log(M, SK_DEBUG, "ui msg %s 0x%X src=%p %08X %08X %08X", name.c_str(), m.type, m.source, m.a, m.b, m.c);
         if (sui::is_click(m)) {
-            if (vote_button(w) && g_vote_generation != g_shown_vote_generation)
+            if (vote_button(w) && g_locked_click.vote_generation != g_locked_click.shown_vote_generation)
                 return true;
             trace::line("ui", "click %s", name.c_str());
             g_btn_native[w] = H->time_seconds();
@@ -764,78 +757,102 @@ static Win add_button(std::vector<Win>& page, const char* name, const Rect& r, c
     return w;
 }
 
-// a click under the game's input lock on one of our visible buttons (BUG-0273); main thread
-static void locked_click_tick(bool clicked)
-{
-    double now = H->time_seconds();
-    if (g_locked_btn && now - g_locked_at >= kLockedClickWait) {
-        Win w = g_locked_btn;
-        g_locked_btn = nullptr;
-        auto f = g_btn_fn.find(w);
-        auto n = g_btn_native.find(w);
-        if (n != g_btn_native.end() && n->second >= g_locked_at - 0.05)
-            g_locked_native++; // the game delivered it after all: no second press
-        else if (f != g_btn_fn.end() && D.root && sui::visible(D.root) && sui::visible(w) &&
-                 (sui::flags(w) & sui::kFlagEnabled)) {
-            if ((w == D.give_btn || w == D.jump_btn || w == D.civ_send_btn) &&
-                g_locked_recipient_caption != g_cache[w].text)
-                return; // BUG-1965: a different recipient is now shown on the same widget.
-            g_locked_clicks++;
-            std::string nm;
-            for (auto& [n, win] : g_named)
-                if (win == w)
-                    nm = n;
-            H->log(M, SK_INFO, "ui: a click on the co-op window while the game's input is locked (a caption): pressed %s",
-                   nm.c_str());
-            static std::function<void()> s_fn;
-            // The question can also change while the click waits for the next frame.
-            s_fn = [fn = f->second, voting = vote_button(w), generation = g_vote_generation] {
-                if (!voting || generation == g_vote_generation)
-                    fn();
-            };
-            H->run_outside_frame([](void*) { if (s_fn) s_fn(); }, nullptr);
-        }
+// Adapter connecting LockedClickController to the live F9 UTFWin dialog (BUG-0273, BUG-2235).
+struct LockedClickEnv {
+    bool mouse_fix() const { return mouse::g_fix; }
+    bool dialog_open() const { return g_dialog.open; }
+    bool root_visible() const { return D.root && sui::visible(D.root); }
+    bool clicks_locked() const { return ::coop_ui::clicks_locked(); }
+    bool dropdown_open() const { return g_dd_open; }
+    void last_click(int& cx, int& cy) const { mouse::last_click(cx, cy); }
+    bool modal_occludes(int cx, int cy) const
+    {
+        Win modal = (Win)game_modal();
+        return modal && modal_occludes_point(modal, cx, cy);
     }
-    if (!clicked || !mouse::g_fix || !g_dialog.open || !D.root || !sui::visible(D.root) ||
-        g_locked_btn || !clicks_locked())
-        return;
-    int cx = 0, cy = 0;
-    mouse::last_click(cx, cy);
-    // Reject locked clicks when the cursor hits a live native Spore modal overlapping F9.
-    if (Win modal = (Win)game_modal(); modal && modal_occludes_point(modal, cx, cy))
-        return;
-    if (g_dd_open) {
+    void* hit_dropdown_option(int cx, int cy) const
+    {
         for (int i = 0; i < D.dd_count && i < Dialog::kDropdownMax; i++) {
             Win w = D.dd_opt[i];
             if (!w || !sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
                 continue;
             Rect r = sui::screen_rect(w);
-            if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
-                g_locked_btn = w;
-                g_locked_at = now;
-                return;
-            }
+            if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2)
+                return w;
         }
-        Rect bg = D.dd_bg ? sui::screen_rect(D.dd_bg) : Rect{};
-        if (!D.dd_bg || cx < bg.x1 || cx >= bg.x2 || cy < bg.y1 || cy >= bg.y2) {
-            g_dd_want_close = true;
-            g_dirty = true;
-        }
-        return;
+        return nullptr;
     }
-    for (auto& [w, fn] : g_btn_fn) {
-        if (vote_button(w) && g_vote_generation != g_shown_vote_generation)
-            continue;
-        if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
-            continue;
-        Rect r = sui::screen_rect(w);
-        if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
-            g_locked_btn = w;
-            g_locked_recipient_caption = g_cache[w].text;
-            g_locked_at = now;
-            return;
-        }
+    bool dropdown_bg_contains(int cx, int cy) const
+    {
+        if (!D.dd_bg)
+            return false;
+        Rect bg = sui::screen_rect(D.dd_bg);
+        return cx >= bg.x1 && cx < bg.x2 && cy >= bg.y1 && cy < bg.y2;
     }
+    void request_close_dropdown() const
+    {
+        g_dd_want_close = true;
+        g_dirty = true;
+    }
+    bool has_button(void* w) const { return g_btn_fn.find((Win)w) != g_btn_fn.end(); }
+    std::function<void()> button_action(void* w) const
+    {
+        auto it = g_btn_fn.find((Win)w);
+        return it != g_btn_fn.end() ? it->second : std::function<void()>{};
+    }
+    double native_click_at(void* w) const
+    {
+        auto it = g_btn_native.find((Win)w);
+        return it != g_btn_native.end() ? it->second : -1.0;
+    }
+    bool widget_visible(void* w) const { return w && sui::visible((Win)w); }
+    bool widget_enabled(void* w) const { return w && (sui::flags((Win)w) & sui::kFlagEnabled) != 0; }
+    std::string widget_caption(void* w) const
+    {
+        auto it = g_cache.find((Win)w);
+        return it != g_cache.end() ? it->second.text : std::string{};
+    }
+    bool is_vote_button(void* w) const { return vote_button((Win)w); }
+    bool is_recipient_button(void* w) const
+    {
+        return w && ((Win)w == D.give_btn || (Win)w == D.jump_btn || (Win)w == D.civ_send_btn);
+    }
+    void on_fallback_log(void* w) const
+    {
+        std::string nm;
+        for (auto& [n, win] : g_named)
+            if (win == (Win)w)
+                nm = n;
+        H->log(M, SK_INFO, "ui: a click on the co-op window while the game's input is locked (a caption): pressed %s",
+               nm.c_str());
+    }
+    void* hit_button(int cx, int cy, bool vote_stale) const
+    {
+        for (auto& [w, fn] : g_btn_fn) {
+            if (vote_button(w) && vote_stale)
+                continue;
+            if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
+                continue;
+            Rect r = sui::screen_rect(w);
+            if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2)
+                return w;
+        }
+        return nullptr;
+    }
+    bool post_click_request(LockedClickRequest req) const
+    {
+        return sk_post_outside_frame(H, [req = std::move(req)]() mutable {
+            LockedClickEnv exec_env;
+            g_locked_click.execute(req, exec_env);
+        });
+    }
+};
+
+// a click under the game's input lock on one of our visible buttons (BUG-0273, BUG-2235); main thread
+static void locked_click_tick(bool clicked)
+{
+    LockedClickEnv env;
+    g_locked_click.tick(clicked, H->time_seconds(), env);
 }
 
 static Win add_edit(std::vector<Win>& page, const char* name, const Rect& r, const std::string& t, int max_len)
@@ -860,37 +877,79 @@ static void do_send_chat();
 static void do_host();
 static void do_join(const std::string& address);
 COOP_FIX("core.ui_locked_edit_utf16", "BUG-1027", typed_text::g_utf16_fix, "ui: a line typed under the input lock counts characters (not UTF-8 bytes) against its limit, drops DEL, keeps emoji whole");
-static Win g_locked_edit;          // the line clicked under the lock, typed by the mod
-static std::string g_locked_text;  // its text as the mod left it (the game changing it: it has the focus)
-static unsigned g_locked_typed;    // tests: characters the mod typed
-static std::u16string g_typed_queue;
+static LockedEditController g_locked_edit_ctl; // BUG-0482, BUG-0551, BUG-1027, BUG-2236
 
-static void locked_edit_apply(void*)
-{
-    Win w = g_locked_edit;
-    std::u16string q;
-    q.swap(g_typed_queue);
-    if (!w || !root_up() || !sui::visible(w))
-        return;
-    std::string t = sui::edit_text(w);
-    if (t != g_locked_text) { // the game typed into it itself
-        g_locked_edit = nullptr;
-        return;
+struct LockedEditEnv {
+    Win cached_modal = nullptr;
+    bool modal_queried = false;
+
+    Win modal_now()
+    {
+        if (!modal_queried) {
+            cached_modal = (Win)game_modal();
+            modal_queried = true;
+        }
+        return cached_modal;
     }
-    int max_len = g_edit_max.count(w) ? g_edit_max[w] : 120;
-    bool enter = false;
-    t = typed_text::apply(t, q, max_len, enter, g_locked_typed); // BUG-1027: UTF-16 units against the limit
-    sui::set_edit_text(w, t);
-    g_locked_text = sui::edit_text(w);
-    if (enter && w == D.chat_edit) {
-        do_send_chat();
-        g_locked_text = sui::edit_text(w);
-    } else if (enter && w == D.host_pw_edit) {
-        do_host();
-    } else if (enter && w == D.join_pw_edit) {
-        do_join(sui::edit_text(D.addr_edit));
+    std::u16string take_chars(std::u16string* after) const { return mouse::take_chars(after); }
+    bool native_modal_holds_focus() { return ::coop_ui::native_modal_holds_focus(modal_now()); }
+    bool last_click_own() const { return mouse::last_click_own(); }
+    bool mouse_fix() const { return mouse::g_fix; }
+    bool dialog_open() const { return g_dialog.open; }
+    bool dropdown_open() const { return g_dd_open; }
+    bool root_visible() const { return D.root && sui::visible(D.root); }
+    bool root_up() const { return ::coop_ui::root_up(); }
+    bool clicks_locked() const { return ::coop_ui::clicks_locked(); }
+    void last_click(int& cx, int& cy) const { mouse::last_click(cx, cy); }
+    bool modal_occludes(int cx, int cy)
+    {
+        Win m = modal_now();
+        return m && modal_occludes_point(m, cx, cy);
     }
-}
+    void* hit_edit(int cx, int cy) const
+    {
+        for (auto& [w, n] : g_edit_max) {
+            if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
+                continue;
+            Rect r = sui::screen_rect(w);
+            if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2)
+                return w;
+        }
+        return nullptr;
+    }
+    bool has_edit(void* w) const { return g_edit_max.find((Win)w) != g_edit_max.end(); }
+    bool edit_visible(void* w) const { return w && sui::visible((Win)w); }
+    bool edit_enabled(void* w) const { return w && (sui::flags((Win)w) & sui::kFlagEnabled) != 0; }
+    int edit_max_len(void* w) const
+    {
+        auto it = g_edit_max.find((Win)w);
+        return it != g_edit_max.end() ? it->second : 120;
+    }
+    std::string edit_text(void* w) const { return sui::edit_text((Win)w); }
+    void set_edit_text(void* w, const std::string& t) const { sui::set_edit_text((Win)w, t); }
+    bool is_chat_edit(void* w) const { return (Win)w == D.chat_edit; }
+    void on_edit_enter(void* w) const
+    {
+        if ((Win)w == D.chat_edit)
+            do_send_chat();
+        else if ((Win)w == D.host_pw_edit)
+            do_host();
+        else if ((Win)w == D.join_pw_edit)
+            do_join(sui::edit_text(D.addr_edit));
+    }
+    void on_edit_focus_log(void*) const
+    {
+        H->log(M, SK_INFO, "ui: a click on a co-op text line while the game's input is locked (a caption): "
+                           "the mod takes the typing");
+    }
+    bool post_edit_batch(uint64_t id, uint64_t gen) const
+    {
+        return sk_post_outside_frame(H, [id, gen]() {
+            LockedEditEnv exec_env;
+            g_locked_edit_ctl.apply_batch(id, gen, exec_env);
+        });
+    }
+};
 
 // every frame (main thread): a click under the lock on a line starts the mod's typing, any other click ends it
 // BUG-0551: a chat line typed while the host was paused saving the world for a returning guest was lost
@@ -899,54 +958,10 @@ static void locked_edit_apply(void*)
 // anywhere else", and a frame held by the save took the click and the keys after it at once, and the keys of
 // the frame of a click were dropped. The mod's own click no longer ends the typing, and the keys that came
 // after the click in its frame go into the line.
-
 static void locked_edit_tick(bool clicked)
 {
-    std::u16string after;
-    std::u16string chars = mouse::take_chars(&after);
-    Win modal = (Win)game_modal();
-    const bool modal_focused = native_modal_holds_focus(modal);
-    if (modal_focused) {
-        g_locked_edit = nullptr;
-        return;
-    }
-    if (clicked && g_locked_edit && mouse::last_click_own())
-        clicked = false; // the mod confirmed the game's box: the player goes on typing
-    if (clicked) {
-        g_locked_edit = nullptr;
-        if (mouse::g_fix && g_dialog.open && !g_dd_open && D.root && sui::visible(D.root) && clicks_locked()) {
-            int cx = 0, cy = 0;
-            mouse::last_click(cx, cy);
-            const bool occluded = modal && modal_occludes_point(modal, cx, cy);
-            if (!should_suppress_locked_edit(modal_focused, occluded)) {
-                for (auto& [w, n] : g_edit_max) {
-                    if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
-                        continue;
-                    Rect r = sui::screen_rect(w);
-                    if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
-                        g_locked_edit = w;
-                        g_locked_text = sui::edit_text(w);
-                        H->log(M, SK_INFO, "ui: a click on a co-op text line while the game's input is locked (a caption): "
-                                           "the mod takes the typing");
-                        break;
-                    }
-                }
-            }
-        }
-        if (!g_locked_edit || after.empty())
-            return; // (characters of the frame of the click before it went to whatever had the focus before)
-        chars = after; // the keys after the click in the same frame (a frame held by the save)
-    }
-    if (!g_locked_edit || chars.empty())
-        return;
-    if (!g_dialog.open || !root_up()) {
-        g_locked_edit = nullptr;
-        return;
-    }
-    bool queued = !g_typed_queue.empty();
-    g_typed_queue += chars;
-    if (!queued)
-        H->run_outside_frame(locked_edit_apply, nullptr);
+    LockedEditEnv env;
+    g_locked_edit_ctl.tick(clicked, env);
 }
 
 // ttl: seconds the text stays (0: until the session event that ends it, session_event)
@@ -1471,9 +1486,9 @@ static void build_dialog()
     g_named.clear();
     g_btn_fn.clear();
     g_edit_max.clear();
-    g_locked_edit = nullptr;
+    g_locked_edit_ctl.cancel_dialog();
     g_btn_native.clear();
-    g_locked_btn = nullptr;
+    g_locked_click.reset_bindings();
     D.root = root;
     D.layer = sui::parent(root);
     sui::add_ref(root); // ours: the window survives mode changes that clear the layer
@@ -2225,6 +2240,10 @@ static void refresh_connect()
             D.lan_locked[i] = false;
         }
         show(D.lan_rows[i], have && scanning);
+        g_locked_click.set_binding(D.lan_rows[i],
+                                   have && scanning
+                                       ? ("lan:" + D.lan_addr[i] + ":" + (D.lan_locked[i] ? "1" : "0"))
+                                       : std::string{});
     }
     // BUG-0867 / BUG-1799 (DESIGN-13): recently joined server addresses (pages of 3, or 2 in compact 800x600 so row 2 never overlaps footer)
     auto recs = A.recent_servers ? A.recent_servers() : std::vector<std::string>{};
@@ -2254,6 +2273,7 @@ static void refresh_connect()
             D.rec_addr[i].clear();
         }
         show(D.rec_rows[i], have && scanning);
+        g_locked_click.set_binding(D.rec_rows[i], have && scanning ? ("rec:" + D.rec_addr[i]) : std::string{});
     }
     std::string raw_port = D.port_edit ? sui::edit_text(D.port_edit) : "";
     uint16_t parsed_port = A.default_port;
@@ -2567,6 +2587,8 @@ static void refresh_lobby()
     text(D.give_btn, give_cap);
     show(D.jump_btn, jump);
     text(D.jump_btn, jump_cap);
+    g_locked_click.set_binding(D.give_btn, giving && gn > 0 ? ("give:" + give_cap) : std::string{});
+    g_locked_click.set_binding(D.jump_btn, jump ? ("jump:" + jump_cap) : std::string{});
     bool can = (!cl.empty() && !giving && ck != 2 && cown > 0) || roles;
     g_row_creation = !cl.empty() && !giving && !roles && ck != 2 && cown > 0; // BUG-1289: the arrows pick a creature
     std::string clock_why = A.creation_locked_reason ? A.creation_locked_reason() : "";
@@ -2701,6 +2723,7 @@ static void refresh_lobby()
         share_cap = T("Send my world");
     }
     text(D.share_btn, share_cap);
+    g_locked_click.set_binding(D.share_btn, "share:" + std::to_string((int)g_share_mode) + "\n" + share_cap);
     text(D.leave_btn, host ? T("Close session") : T("Leave"));
     std::string vm_label;
     bool show_vm = host && rivals::enabled() && A.vote_next_stage_mode && A.vote_next_stage_mode(vm_label);
@@ -2734,6 +2757,7 @@ static void refresh_lobby()
         sui::set_area(D.vote_mode_btn, round ? Rect{40, vy1, 440, vy2} : Rect{450, vy1, 720, vy2});
         text(D.vote_mode_btn, vm_label);
     }
+    g_locked_click.set_binding(D.vote_mode_btn, show_vm ? ("votemode:" + vm_label) : std::string{});
     { // GD-39 (BUG-1818): Civ Together own-money transfer button in the unused right slot of the bottom lobby row
         std::string send_to;
         bool show_civ_send = !round && !show_vm && !asked && A.civ_send_money_to && A.civ_send_money_to(send_to);
@@ -2741,6 +2765,7 @@ static void refresh_lobby()
         show(D.civ_send_btn, show_civ_send || show_civ_next);
         enable(D.civ_send_btn, show_civ_send);
         show(D.civ_send_next, show_civ_next);
+        g_locked_click.set_binding(D.civ_send_btn, show_civ_send ? ("civsend:" + send_to) : std::string{});
         if (show_civ_send || show_civ_next) {
             const float vy1 = g_compact_footer ? 537.f : 558.f, vy2 = g_compact_footer ? 565.f : 592.f;
             float sx2 = show_civ_next ? 676.f : 720.f;
@@ -2925,8 +2950,10 @@ static void close_dropdown()
     if (D.dd_bg)
         sui::set_visible(D.dd_bg, false);
     for (int i = 0; i < Dialog::kDropdownMax; i++)
-        if (D.dd_opt[i])
+        if (D.dd_opt[i]) {
             show(D.dd_opt[i], false);
+            g_locked_click.set_binding(D.dd_opt[i], "");
+        }
 }
 
 static void apply_set_value(int id, int nv)
@@ -3061,8 +3088,13 @@ static void open_dropdown(int row, int id)
             enable(D.dd_opt[i], opt_ok);
             sui::bring_to_front(D.root, D.dd_opt[i]);
             show(D.dd_opt[i], true);
+            g_locked_click.set_binding(D.dd_opt[i],
+                                       opt_ok ? ("dd:set:" + std::to_string(id) + ":" + std::to_string(opts[i].val) +
+                                                 "\n" + opts[i].label)
+                                              : std::string{});
         } else {
             show(D.dd_opt[i], false);
+            g_locked_click.set_binding(D.dd_opt[i], "");
         }
     }
 }
@@ -3148,8 +3180,13 @@ static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worl
             enable(D.dd_opt[i], true);
             sui::bring_to_front(D.root, D.dd_opt[i]);
             show(D.dd_opt[i], true);
+            std::string wid = (i == D.dd_game0_idx)
+                                  ? std::string("dd:world:game0")
+                                  : ("dd:world:" + D.dd_worlds[i].slot + ":" + D.dd_worlds[i].planet);
+            g_locked_click.set_binding(D.dd_opt[i], wid + "\n" + labels[i]);
         } else {
             show(D.dd_opt[i], false);
+            g_locked_click.set_binding(D.dd_opt[i], "");
         }
     }
 }
@@ -3283,8 +3320,10 @@ static void refresh_settings()
         show(D.set_label[i], have);
         show(D.set_btn[i], have && id >= 0);
         show(D.set_tag[i], have && id >= 0);
-        if (!have)
+        if (!have) {
+            g_locked_click.set_binding(D.set_btn[i], "");
             continue;
+        }
         auto& c = g_cache[D.set_label[i]]; // a group header at the left, its settings indented
         float x1 = id < 0 ? 40.f : 52.f;
         bool box_changed = (c.box.x1 != x1);
@@ -3298,11 +3337,13 @@ static void refresh_settings()
         if (id == kLocalHdr) {
             text(D.set_label[i], T("Display (this PC)"));
             color(D.set_label[i], kGold);
+            g_locked_click.set_binding(D.set_btn[i], "");
             continue;
         }
         if (id < 0) {
             text(D.set_label[i], i18n::setting_group(settings::kDefs[-id - 1].group));
             color(D.set_label[i], kGold);
+            g_locked_click.set_binding(D.set_btn[i], "");
             continue;
         }
         if (is_local_setting(id)) {
@@ -3335,6 +3376,7 @@ static void refresh_settings()
             text(D.set_btn[i], bcap);
             fit_set_btn(i, bcap);
             enable(D.set_btn[i], true);
+            g_locked_click.set_binding(D.set_btn[i], "set:" + std::to_string(id) + "\n" + bcap);
             text(D.set_tag[i], T("local"));
             color(D.set_tag[i], kGreen);
             continue;
@@ -3356,7 +3398,9 @@ static void refresh_settings()
         text(D.set_label[i], lbl);
         color(D.set_label[i], off_riv ? kDim : (differs ? kYellow : kWhite));
         auto r = set_refusal(id);
-        enable(D.set_btn[i], !off_riv && r == settings::Refusal::None);
+        bool set_enabled = !off_riv && r == settings::Refusal::None;
+        enable(D.set_btn[i], set_enabled);
+        g_locked_click.set_binding(D.set_btn[i], set_enabled ? ("set:" + std::to_string(id) + "\n" + bcap) : std::string{});
         bool live = settings::is_live((settings::Id)id);
         bool locked = (!live || (id == settings::kSharedDna && settings::get(settings::kSharedDna) == 2)) && started; // (a guest too: the host's started flag)
         text(D.set_tag[i], off_riv ? T("off (Rivals)")
@@ -3394,12 +3438,18 @@ static void refresh_space()
     g_space_first = (g_space_first / kSpaceRows) * kSpaceRows;
     if (g_space_first >= n)
         g_space_first = (pages - 1) * kSpaceRows;
+    std::vector<RowIdentityInput> row_ids_in;
+    row_ids_in.reserve(rows.size());
+    for (const auto& r : rows)
+        row_ids_in.push_back({r.text, r.button, {}, !r.button.empty() && static_cast<bool>(r.on_click)});
+    auto row_ids = compute_row_identities("space", g_space_first, 0, row_ids_in);
     for (int i = 0; i < kSpaceRows; i++) {
         int k = g_space_first + i;
         bool have = k < n;
         show(D.space_text[i], have);
         D.space_action[i] = have ? rows[k].on_click : nullptr;
         show(D.space_button[i], have && !rows[k].button.empty() && rows[k].on_click);
+        g_locked_click.set_binding(D.space_button[i], have ? row_ids[k] : std::string{});
         if (!have)
             continue;
         text(D.space_text[i], rows[k].text);
@@ -3577,6 +3627,11 @@ static void refresh_rivals()
     bool in_stage = rivals::valid_stage(rivals::current_stage());
     text(D.rivals_title, in_stage ? T("Race, Relations & Chronicle")
                                   : T("Rivals Stage Modes"));
+    std::vector<RowIdentityInput> rivals_ids_in;
+    rivals_ids_in.reserve(rows.size());
+    for (const auto& r : rows)
+        rivals_ids_in.push_back({r.text, r.button, r.tooltip, !r.button.empty() && static_cast<bool>(r.on_click)});
+    auto rivals_ids = compute_row_identities("rivals", g_rivals_first, D.path_picker.stage, rivals_ids_in);
     for (int i = 0; i < kRivalsRows; i++) {
         int k = g_rivals_first + i;
         bool have = k < n;
@@ -3584,6 +3639,7 @@ static void refresh_rivals()
         D.rivals_action[i] = have ? rows[k].on_click : nullptr;
         D.rivals_tip[i].clear();
         show(D.rivals_button[i], have && !rows[k].button.empty() && rows[k].on_click);
+        g_locked_click.set_binding(D.rivals_button[i], have ? rivals_ids[k] : std::string{});
         if (!have)
             continue;
         D.rivals_tip[i] = !rows[k].tooltip.empty() ? rows[k].tooltip : rows[k].text;
@@ -4387,7 +4443,7 @@ static void refresh()
         refresh_settings();
     else if (lobby) {
         refresh_lobby();
-        g_shown_vote_generation = g_vote_generation;
+        g_locked_click.mark_vote_shown();
     } else
         refresh_connect();
     refresh_tooltip();
@@ -4427,6 +4483,8 @@ void first_start()
 void open(bool on)
 {
     if (g_dialog.request(on) && !on) {
+        g_locked_click.cancel_dialog();
+        g_locked_edit_ctl.cancel_dialog();
         g_chat_wrap.reset();
         g_chat_scroll = 0;
         tooltip_clear();
@@ -4468,6 +4526,8 @@ bool is_open() { return g_dialog.open; }
 
 void test_reset()
 {
+    g_locked_click.cancel_dialog();
+    g_locked_edit_ctl.cancel_dialog();
     g_hold_lobby_until = 0;
     g_settings_page = false;
     g_space_page = false;
@@ -4619,6 +4679,8 @@ void tick()
 
 void shutdown()
 {
+    g_locked_click.cancel_dialog();
+    g_locked_edit_ctl.cancel_dialog();
     mouse::set_key_handler(nullptr);
     g_esc_close_pending = false;
     g_shot_hide = false;
@@ -4652,10 +4714,10 @@ std::string debug_state()
                     " step=" + steps[g_step & 3] +
                     " menu_button=" + (g_menu_btn ? "yes" : "no") + " in_menu=" + (in_menu() ? "1" : "0") +
                     " input_lock=" + std::to_string(input_lock()) + " modal=" + (game_modal() ? "1" : "0") +
-                    " modal_seen=" + std::to_string(g_modal_seen) + " locked_clicks=" + std::to_string(g_locked_clicks) +
-                    " locked_pending=" + (g_locked_btn ? "1" : "0") +
-                    " locked_native=" + std::to_string(g_locked_native) +
-                    " locked_typed=" + std::to_string(g_locked_typed) +
+                    " modal_seen=" + std::to_string(g_modal_seen) + " locked_clicks=" + std::to_string(g_locked_click.locked_clicks) +
+                    " locked_pending=" + (g_locked_click.has_pending() ? "1" : "0") +
+                    " locked_native=" + std::to_string(g_locked_click.locked_native) +
+                    " locked_typed=" + std::to_string(g_locked_edit_ctl.locked_typed) +
                     " share_enabled=" + (D.share_btn && (sui::flags(D.share_btn) & sui::kFlagEnabled) ? "1" : "0") +
                     " vote_rejected=" + std::to_string(A.vote_rejected_count ? A.vote_rejected_count() : 0u) +
                     " tooltip_btn=" + (g_tip_shown_btn.empty() ? std::string("none") : g_tip_shown_btn) + "\n";

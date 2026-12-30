@@ -1,17 +1,18 @@
 ---
 id: BUG-2212
 title: A deferred Space Give action can send tool charges to a different player in the same slot
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-29
 source: Local module review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests: give_slot.py (local source harness)
+fixed_in: 0.8.15
+branch: fix/l4-input
+commits: 3e789efe
+tests: tests/space_tests.cpp
+switch: none (unconditional commit-time recipient/slot/session/world validation before deducting tool charges; pre-fix FAIL and post-fix PASS verified in tests/space_tests.cpp under ASan+UBSan)
 signature:
 docs:
 related: BUG-0196, BUG-1953, BUG-1972
@@ -34,21 +35,37 @@ the gift correctly fails without deducting charges.
   compares the current partner key and world with those shown (846-860, 2884-2890).
 
 ## Fix
-Open. Bind the Give action to the displayed recipient and world before deferral. Compare the
-current session identity, partner key or slot generation, and world before removing charges.
-Reject a changed recipient with feedback. Preserve checks for available charges, alliance,
-restoration and trade settings. A display name alone is insufficient if two players share it.
+Added portable `spacetrade::SlotGenerations`, `spacetrade::GiveButton`, `spacetrade::GiveCommitState`,
+`validate_give_target()`, and `validate_give_commit()` in `mods/coop/space_trade.h` and wired them into
+`mods/coop/space_trade.cpp`. Monotonic per-slot and session incarnations advance on every `kPlayerJoin`,
+`kPlayerLeave` (via both `PLAYER_STATE` and synchronous `LIFECYCLE_HOOK("space_trade.slot_gen", ...)`), and
+`on_session_end()` (also clearing stale `g_sel_to`). When `rows()` builds a Give button, it captures
+`GiveButton` with session generation, world epoch, Rivals mode, slot id, slot generation, `spaceext::kept_key`,
+display name, tool key, and quantity. At commit time, `give_tool()` validates trade settings, Space/session
+state, solo-save and cargo-restore guards, session/world/slot generation, partner key, display name, mode,
+alliance eligibility, and available charges before touching inventory or deducting charges, returning clear
+feedback (`the recipient changed, try again` / `the world changed, try again`) on stale targets so both
+F9 deferral and `coop.space press <n> defer`/`replay` are protected even when two players share the exact
+same display name on Host or Guest.
 
 ## Verification
-Local `out/review-main-c4c41e0d/modules/space/give_slot.py` and `give_slot.log`. The C++ harness
-uses the actual gift row, captured action, recipient lookup, `give_tool` and wire codec. It stubs
-the roster, inventory and transport. Each run starts with 12 charges and a button offering 5.
-* Same player in slot 1 left 7 charges and addressed the original player.
-* An empty slot or replacement in slot 2 left 12 charges and sent nothing.
-* Replacing the player in slot 1 left 7 charges and addressed the replacement.
-
-No game run. The harness forces the interval between selection and callback. Exercise the same
-case using the Space deferred-button test hook and include a replacement with the same name.
+- Pre-fix FAIL (`tests/space_tests.cpp` against the pre-fix `validate_give_target` baseline under
+  ASan+UBSan): controls for valid transfer, vacant slot, slot-2 replacement, depleted charges, broken
+  alliance, cargo restore, trade disabled, and solo Space save passed, while all 7 stale-target regressions
+  failed (same-slot different name, same-slot identical name with new host token, same-slot identical name
+  with guest/legacy `n:First` key via `slot_gen`, partner-key change without forget event, session restart,
+  Space world epoch change, and Rivals/Together mode flip; 7 FAILED, deducting 5 charges and sending to the
+  replacement/stale target).
+- Post-fix PASS (`3e789efe`): `build/host/asan-ubsan/space_tests` passes (`space_tests: all passed`) under
+  ASan+UBSan+LSan (`detect_leaks=1`) across all 15 deferred Space Give cases (valid transfer, empty slot,
+  slot-2 replacement, same-slot different name, same-slot identical name on both host-token and guest/legacy
+  views, partner-key mismatch, session restart, world change, mode flip, depleted charges, broken alliance,
+  cargo hold restore, trade disabled, and solo Space save) with real `wire::space_trade::Tool` round-trip
+  encoding. `make -j$(nproc)` (Windows cross-build with `-Werror`), `labimpact.py --check`, `ratchet_lint.py`,
+  `re_lint.py`, `docs_lint.py`, `i18n_audit_check.py --verify`, and `refactor_oracle.py --verify` all pass.
+- no-fail-run: unit-tested with ASan+UBSan against the production validation header; live Wine lab controls
+  (`space_give_pick`, `give_changed`) pending integration lab pass.
 
 ## History
 - 2026-12-29: Opened after reproducing a stale Give callback against main c4c41e0d.
+- 2026-12-30: Fixed in 3e789efe on fix/l4-input; verified with tests/space_tests.cpp (ASan+UBSan+LSan) and Windows cross-build.

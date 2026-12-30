@@ -32,6 +32,7 @@
 
 #include "game.h"
 #include "gamefixes.h"
+#include "lifecycle.h"
 #include "modes.h"
 #include "net/protocol.h"
 #include "net/validate.h"
@@ -41,11 +42,11 @@
 #include "space_logic.h"
 #include "space_map.h"
 #include "space_rivals.h"
+#include "space_trade.h"
 #include "sporekit_game.hpp"
 #include "space_kept.h"
 #include "wire/space_trade.h"
 #include "fixes.h"
-#include "own_world.h"
 
 
 using skg::cdecl_call;
@@ -239,9 +240,25 @@ static bool note_applied_trade(uint8_t origin, uint8_t kind, uint32_t id)
     }
     return true;
 }
+static SlotGenerations g_slot_gens; // BUG-2212: monotonic session and per-slot incarnations
+static uint8_t g_sel_to = 0xFF;     // the partner gifts go to
+
+static void on_slot_lifecycle(const lifecycle::Ctx& c)
+{
+    if (c.player < net::kMaxPlayers) {
+        g_slot_gens.on_player_event(c.player);
+        if (g_sel_to == c.player)
+            g_sel_to = 0xFF;
+    }
+}
+LIFECYCLE_HOOK("space_trade.slot_gen", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -10, on_slot_lifecycle, false);
+
 PLAYER_STATE(
     "space_trade_applied",
     [](uint8_t id) {
+        g_slot_gens.on_player_event(id);
+        if (g_sel_to == id)
+            g_sel_to = 0xFF;
         for (auto it = g_applied_trade_set.begin(); it != g_applied_trade_set.end();)
             it = ((uint8_t)(*it >> 40) == id) ? g_applied_trade_set.erase(it) : std::next(it);
         g_applied_trade_ring.erase(
@@ -274,7 +291,6 @@ static std::vector<Out> g_out;
 static std::vector<Offer> g_offers;
 static uint32_t g_next_id;
 static uint32_t g_sel_tool;        // instance of the selected tool on the page
-static uint8_t g_sel_to = 0xFF;    // the partner gifts go to
 static spacelogic::ColonyDemandTracker g_demand; // colony PlanetID -> global per-planet demand window (GD-19)
 static uint32_t g_gifts_sent, g_gifts_got, g_charges_sent, g_charges_got, g_charges_back, g_sales, g_sold,
     g_bought, g_offers_sent, g_offers_got, g_refunds;
@@ -799,26 +815,43 @@ static void send_out(Out& o, const net::Writer& w)
 
 static uint32_t new_id() { return (uint32_t)spaceext::my_id() << 24 | (++g_next_id & 0xFFFFFF); }
 
-static std::string give_tool(const Key& key, int n, uint8_t to)
+static std::string give_tool(const Key& key, int n, uint8_t to, const GiveButton* shown = nullptr)
 {
-    if (trade_disabled())
-        return spaceext::tr("trading is disabled");
-    if (!spaceext::in_space() || !spaceext::connected())
-        return "not in space";
-    if (!spaceext::is_host() && own_world::space_other())
-        return "in solo space save";
-    if (spaceext::hold_outgoing_cargo())
-        return spaceext::tr("your cargo hold is being restored");
-    if (!partner_here(to))
-        return "no such partner";
-    if (!spacerivals::can_jump_to_partner(to)) // BUG-1786 (SPACE-04)
-        return "not allied with that partner";
+    GiveCommitState st;
+    st.trade_disabled = trade_disabled();
+    st.in_space = spaceext::in_space();
+    st.connected = spaceext::connected();
+    st.solo_other_space = !spaceext::is_host() && own_world::space_other();
+    st.hold_outgoing_cargo = spaceext::hold_outgoing_cargo();
+    st.partner_here = partner_here(to);
+    st.partner_allied = st.partner_here && spacerivals::can_jump_to_partner(to); // BUG-1786 (SPACE-04)
+    st.session_gen = g_slot_gens.session_gen;
+    st.world_epoch = spaceext::world_epoch();
+    st.rivals = is_rivals_mode();
+    st.slot_gen = g_slot_gens.current_slot_gen(to);
+    st.partner_key = st.partner_here ? spaceext::kept_key(to) : std::string{};
+    st.partner_name = st.partner_here ? spaceext::name_of(to) : std::string{};
+
+    auto reject_text = [](GiveReject r) -> std::string {
+        if (r == GiveReject::TradeDisabled)
+            return spaceext::tr("trading is disabled");
+        if (r == GiveReject::HoldRestoring)
+            return spaceext::tr("your cargo hold is being restored");
+        return give_reject_message(r);
+    };
+
+    if (GiveReject r = validate_give_target(key, n, to, st, shown); r != GiveReject::Ok)
+        return reject_text(r);
     std::string nm;
     for (auto& t : tools())
-        if (t.key == key)
+        if (t.key == key) {
             nm = t.name;
-    if (nm.empty())
-        return "no such tool to give";
+            st.has_tool = true;
+            st.tool_ammo = t.ammo;
+            break;
+        }
+    if (GiveReject r = validate_give_commit(key, n, to, st, shown); r != GiveReject::Ok)
+        return reject_text(r);
     if (!take_charges(key, n))
         return "not enough charges";
     Out o{new_id(), K_TOOL, to, key, n, 0, 0, nm, H->time_seconds()};
@@ -2747,6 +2780,7 @@ static void on_session_end()
     g_applied_trade_ring.clear();
     g_demand.clear_observed();
     g_sel_to = 0xFF;
+    g_slot_gens.on_session_end();
     if (g_hold == 3)
         g_hold = 0;
     inv_session_end();
@@ -2846,8 +2880,10 @@ static std::vector<spaceext::Row> rows()
             r.button = tr("Give ") + std::to_string(n);
             Key k = t.key;
             uint8_t id = to.id;
-            r.on_click = [k, n, id] {
-                std::string e = give_tool(k, n, id);
+            GiveButton shown{g_slot_gens.session_gen, spaceext::world_epoch(), is_rivals_mode(),
+                             id, g_slot_gens.current_slot_gen(id), spaceext::kept_key(id), to.name, k, n};
+            r.on_click = [shown] {
+                std::string e = give_tool(shown.tool_key, shown.n, shown.to, &shown);
                 if (!e.empty())
                     spaceext::notice(spaceext::tr("Can't give: ") + e);
             };
