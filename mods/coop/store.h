@@ -66,6 +66,10 @@ void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::st
 // the game's own saves (any stage, this machine): count and how long ago the last one was written (-1: none yet)
 uint32_t saves();
 double since_save();
+// BUG-2144: verified host campaign saves (non-client, non-scenario, resolved full slot)
+uint32_t campaign_saves();
+std::string last_saved_world();
+double last_saved_at();
 
 int command(int argc, const char* const* argv, SkOut* out, std::string_view resolved_slot = {}); // coop.store
 

@@ -54,17 +54,33 @@ struct Clock {
         next_try = std::max(next_try, now + kMilestoneDelay);
         milestones++;
     }
-    // the game wrote a save (any: ours, the player's, a share's) at `at`
-    void saved(double at)
+    // an external confirmed save of this world (manual save, share save): resets the timer and satisfies an older
+    // milestone, without confirming an outstanding autosave post (BUG-2144)
+    void observed_save(double at)
     {
         last_save = std::max(last_save, at);
-        if (posted_at >= 0 && at >= posted_at) {
-            confirmed++;
-            posted_at = -1;
-        }
         if (pending && at >= pending_at)
             pending = false;
     }
+    // confirmed write matching our outstanding autosave post: returns true iff it completed the post (BUG-2144)
+    bool confirm_posted(double at)
+    {
+        if (posted_at < 0 || at < posted_at)
+            return false;
+        last_save = std::max(last_save, at);
+        confirmed++;
+        posted_at = -1;
+        if (pending && at >= pending_at)
+            pending = false;
+        return true;
+    }
+    // the game wrote a save (any: ours, the player's, a share's) at `at`
+    void saved(double at)
+    {
+        if (!confirm_posted(at))
+            observed_save(at);
+    }
+    bool has_posted() const { return posted_at >= 0; }
     // why to save now ("" = not now): a milestone first, else the interval since the last save (or the start)
     std::string due(double now) const
     {
@@ -89,14 +105,16 @@ struct Clock {
             next_try = now + kRetry;
         }
     }
-    // every frame: a posted save whose write never came is lost after kConfirm
-    void tick(double now)
+    // every frame: a posted save whose write never came is lost after kConfirm; returns true on timeout
+    bool tick(double now)
     {
         if (posted_at >= 0 && now - posted_at > kConfirm) {
             lost++;
             posted_at = -1;
             next_try = now + kRearm;
+            return true;
         }
+        return false;
     }
     // seconds since the last save, -1: none seen
     double ago(double now) const { return last_save < 0 ? -1 : now - last_save; }

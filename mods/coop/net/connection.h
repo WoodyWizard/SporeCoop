@@ -135,9 +135,17 @@ public:
     bool rel_acked(uint16_t lo, uint16_t hi) const
     {
         for (auto& m : rel_out_)
-            if ((uint16_t)(m.rel_id - lo) < (uint16_t)(hi - lo))
+            if ((uint16_t)((uint16_t)m.rel_id - lo) < (uint16_t)(hi - lo))
                 return false;
         return true;
+    }
+    // BUG-2161: monotonic reliable delivery prefix boundary across 16-bit wire rel_id wrap and fragmentation.
+    // rel_prefix_acked(end) is true iff every reliable message/fragment queued before `end` (including any
+    // earlier gaps) has been acknowledged, ignoring anything queued at or after `end`.
+    uint64_t rel_prefix_end() const { return next_rel_id_; }
+    bool rel_prefix_acked(uint64_t end) const
+    {
+        return rel_out_.empty() || rel_out_.front().rel_id >= end;
     }
 
     // Builds the next datagram if anything is due (messages, acks, keepalive).
@@ -160,7 +168,7 @@ public:
 private:
     struct OutMsg {
         uint8_t type;
-        uint32_t rel_id;
+        uint64_t rel_id;
         std::vector<uint8_t> payload;
         bool more = false; // a piece of a split message, more pieces follow (wire flag 2)
         uint32_t last_sent = 0;
@@ -171,7 +179,7 @@ private:
         uint32_t seq;
         uint64_t seq64 = 0; // monotonic send sequence (wrap-safe expiry before 16-bit seq reuse)
         uint32_t time;
-        std::vector<uint32_t> rel_ids;
+        std::vector<uint64_t> rel_ids;
         bool acked = false;
         bool lost = false; // counted in stats.lost
     };
@@ -202,9 +210,9 @@ private:
     std::deque<SentPkt> sent_rel_;
     std::deque<SentPkt> sent_unrel_;
     // A delayed ACK for a retransmitted message can outlive a full turn of the
-    // 16-bit wire id. Keep the generation in both queues until SentPkt expires.
+    // 16-bit wire id. Keep monotonic 64-bit ids in both queues until SentPkt expires.
     static_assert((kSentSeqMaxAge + 1) * 255 + kMaxRelOut + kRelWindow < UINT32_MAX);
-    uint32_t next_rel_id_ = 0;
+    uint64_t next_rel_id_ = 0;
     std::deque<OutMsg> rel_out_;
     size_t rel_out_bytes_ = 0; // the payload bytes in rel_out_ (BUG-1108)
     uint16_t next_rel_expected_ = 0;
