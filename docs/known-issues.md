@@ -768,3 +768,10 @@ are sent. The older queued value arrives after the live update. See
 Record a guest kill with the host away. Keep the guest editing until a minute after
 the host returns. Its submission is discarded on both ends.
 See [BUG-2196](tickets/BUG-2196-a-guest-still-editing-25-seconds-after-host-retu.md) for evidence and controls.
+
+## A full species snapshot silently loses a record when the host adds its missing home species (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2202"></a>
+
+Generate 512 native species entries without the home species and append the host
+key last in sort order. The guest accepts a snapshot missing that key.
+See [BUG-2202](tickets/BUG-2202-a-full-species-snapshot-silently-loses-a-record.md) for evidence and controls.

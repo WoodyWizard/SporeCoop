@@ -2172,3 +2172,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2198](BUG-2198-guest-continue-loses-the-originating-stage-of-a.md) | open | desync | All | 2026-12-29 |  | Guest Continue loses the originating stage of a pending Rivals draft payout |
 | [BUG-2199](BUG-2199-queued-space-terraforming-replays-can-overwrite.md) | open | desync | Space | 2026-12-29 |  | Paced Space replay can overwrite newer terraforming records and star or planet names |
 | [BUG-2196](BUG-2196-a-guest-still-editing-25-seconds-after-host-retu.md) | open | desync | Creature | 2026-12-29 |  | A guest still editing 25 seconds after host return loses queued solo hunt and social events |
+| [BUG-2202](BUG-2202-a-full-species-snapshot-silently-loses-a-record.md) | open | desync | Creature | 2026-12-29 |  | A full species snapshot silently loses a record when the host adds its missing home species |
