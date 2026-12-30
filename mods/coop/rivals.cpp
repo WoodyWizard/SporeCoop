@@ -337,6 +337,7 @@ static void erase_persisted_payout_for_slot(uint8_t player_id)
     else if (!g_slot_keys[player_id].empty())
         g_persisted.payout_by_key.erase(g_slot_keys[player_id]);
 }
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static void persist_slot_before_leave(uint8_t id)
 {
@@ -414,9 +415,8 @@ static void persist_slot_before_leave(uint8_t id)
     }
     g_slot_keys[id].clear();
 }
-#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 
-static void apply_persisted_for_present_players()
+static void apply_persisted_for_present_players(int only_protection_owner = -1)
 {
     if (!is_host() || !C.sess)
         return;
@@ -461,20 +461,22 @@ static void apply_persisted_for_present_players()
                 g_state.inf.balance[id_a] = bal;
                 g_state.inf.buys[id_a] = buys;
             }
-            // GD-17: restore active NPC protections owned by this player.
-            for (const auto& pr : g_persisted.protections_by_key) {
-                if (pr.owner_key == ka && pr.remaining_secs > 0.0) {
-                    bool exists = false;
-                    for (auto& lp : g_state.inf.protections) {
-                        if (lp.owner == id_a && lp.npc_id == pr.npc_id) {
-                            lp.expires_at = std::max(lp.expires_at, now + pr.remaining_secs);
-                            lp.remaining_secs = lp.expires_at - now;
-                            exists = true;
-                            break;
+            // GD-17 / BUG-2187: restore missing active NPC protections only for the relevant owner,
+            // preserving live deadlines on already-online players without extending or resurrecting them.
+            if (only_protection_owner < 0 || id_a == (uint8_t)only_protection_owner) {
+                for (const auto& pr : g_persisted.protections_by_key) {
+                    if (pr.owner_key == ka && pr.remaining_secs > 0.0) {
+                        bool exists = false;
+                        for (const auto& lp : g_state.inf.protections) {
+                            if (lp.owner == id_a && lp.npc_id == pr.npc_id) {
+                                exists = true;
+                                break;
+                            }
                         }
+                        if (!exists && (int)g_state.inf.protections.size() < kMaxProtections)
+                            g_state.inf.protections.push_back(
+                                {id_a, pr.npc_id, now + pr.remaining_secs, pr.remaining_secs});
                     }
-                    if (!exists && (int)g_state.inf.protections.size() < kMaxProtections)
-                        g_state.inf.protections.push_back({id_a, pr.npc_id, now + pr.remaining_secs, pr.remaining_secs});
                 }
             }
             // GD-17: restore finished race rank for this stage without duplicating #1 or stealing winner from a live promoted finisher.
@@ -1696,6 +1698,7 @@ void on_message(uint8_t from, net::Reader& r)
     }
 }
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 void on_player_join(uint8_t id)
 {
     if (!g_rivals_core_fix || !is_host())
@@ -1706,10 +1709,15 @@ void on_player_join(uint8_t id)
         g_state.race.players[id].player_id = id;
         g_state.race.players[id].present = true;
     }
-    apply_persisted_for_present_players();
+    const bool apply_all_on_host_start = should_apply_persisted_on_host_start(
+        true, g_was_host, store::serial(), g_store_serial, g_together_save_suppressed, g_host_persisted_applied);
+    if (apply_all_on_host_start)
+        g_was_host = true;
+    apply_persisted_for_present_players((!apply_all_on_host_start && valid_player(id)) ? (int)id : -1);
     host_broadcast(true);
     sync_space_rivalry();
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 void on_player_leave(uint8_t id)
 {

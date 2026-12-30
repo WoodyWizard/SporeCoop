@@ -2061,6 +2061,8 @@ static std::string key_of(uint8_t id)
         return "s:0000000000000001";
     if (id == 2)
         return "s:0000000000000002";
+    if (id == 3)
+        return "s:0000000000000003";
     return "";
 }
 static void mark_owners(pstore::Store&, const char*, const std::vector<std::string>&, int64_t) {}
@@ -2448,6 +2450,165 @@ static void test_bug2190_campaign_switch_relations_and_breakup()
           "BUG-2190 control: A's original 60 s timer expires properly at t=161");
 }
 
+static void test_bug2187_npc_protection_unrelated_joins()
+{
+    printf("rivals: BUG-2187 unrelated joins never extend active NPC protection; rejoin and renewal preserved\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto tick_seconds = [&](int secs) {
+        for (int s = 0; s < secs; s++) {
+            g_clock_now += 1.0;
+            std::map<std::string, uint8_t> online;
+            for (const auto& p : g_sess.roster)
+                online[store::key_of(p.id)] = p.id;
+            g_persisted.tick_offline_timers(1.0, online);
+            g_state.inf.tick(g_clock_now);
+        }
+    };
+
+    // 1. Regression: Repeated unrelated joins between broadcasts never extend P1's active NPC protection deadline.
+    reset_harness();
+    g_clock_now = 100.0;
+    g_race_store_world = g_persisted_world = "game1/alpha.spo";
+    g_store_serial = 1;
+    g_state.race.reset(Stage::Tribe);
+    g_state.race.players[0].present = g_state.race.players[1].present = true;
+    g_state.inf.earn(1, ::rivals::kCostProtect);
+    CHECK(g_state.inf.spend_protect(1, 77u, g_clock_now).empty(), "BUG-2187: P1 buys NPC 77 protection at t=100");
+    host_broadcast(true);
+    CHECK(g_persisted.protections_by_key.size() == 1 &&
+              std::fabs(g_persisted.protections_by_key[0].remaining_secs - 600.0) < 1e-6,
+          "BUG-2187: snapshot starts at 600 s");
+
+    tick_seconds(4); // t=104, live rem=596, snapshot still 600
+    const Influence control = g_state.inf;
+    CHECK(std::fabs(control.protections[0].remaining_secs - 596.0) < 1e-6 &&
+              std::fabs(control.protections[0].expires_at - 700.0) < 1e-6,
+          "BUG-2187: control live deadline is 700.0 at t=104");
+
+    g_sess.roster.push_back({2, "P2"});
+    on_player_join(2);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 700.0) < 1e-6,
+          "BUG-2187: P2 join at t=104 keeps P1 deadline at 700.0 (not 704.0)");
+
+    tick_seconds(3); // t=107, between broadcasts again
+    g_sess.roster.push_back({3, "P3"});
+    on_player_join(3);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 700.0) < 1e-6,
+          "BUG-2187: repeated P3 join at t=107 still keeps P1 deadline at 700.0");
+    CHECK(g_state.inf.is_protected(1, 77u, 699.5) && control.is_protected(1, 77u, 699.5),
+          "BUG-2187: both protected at t=699.5");
+    CHECK(!g_state.inf.is_protected(1, 77u, 700.0) && !g_state.inf.is_protected(1, 77u, 701.0) &&
+              !control.is_protected(1, 77u, 701.0),
+          "BUG-2187: both expired at t=700..701");
+
+    // 2. Regression: Unrelated join right after live protection expires (before next broadcast) must not resurrect it.
+    reset_harness();
+    g_clock_now = 100.0;
+    g_race_store_world = g_persisted_world = "game1/alpha.spo";
+    g_store_serial = 1;
+    g_state.race.reset(Stage::Tribe);
+    g_state.race.players[0].present = g_state.race.players[1].present = true;
+    g_state.inf.earn(1, ::rivals::kCostProtect);
+    CHECK(g_state.inf.spend_protect(1, 77u, g_clock_now).empty(), "BUG-2187 expiry: P1 protects NPC 77");
+    g_clock_now = 696.0;
+    host_broadcast(true); // persisted remaining = 4.0 s
+    tick_seconds(4);      // t=700, live inf.tick prunes it before any broadcast updates g_persisted
+    CHECK(g_state.inf.protections.empty(), "BUG-2187 expiry: live protection pruned at t=700");
+    g_clock_now = 701.0;
+    g_sess.roster.push_back({2, "P2"});
+    on_player_join(2);
+    CHECK(g_state.inf.protections.empty() && !g_state.inf.is_protected(1, 77u, 701.0),
+          "BUG-2187 expiry: unrelated join does not resurrect expired protection from stale snapshot");
+
+    // 3. Control: Owner disconnect ticks offline countdown and rejoin restores exact remaining time.
+    reset_harness();
+    g_clock_now = 100.0;
+    g_race_store_world = g_persisted_world = "game1/alpha.spo";
+    g_store_serial = 1;
+    g_state.race.reset(Stage::Tribe);
+    g_state.race.players[0].present = g_state.race.players[1].present = true;
+    g_state.inf.earn(1, ::rivals::kCostProtect);
+    CHECK(g_state.inf.spend_protect(1, 77u, g_clock_now).empty(), "BUG-2187 rejoin: P1 protects NPC 77 at t=100");
+    host_broadcast(true);
+    tick_seconds(50); // t=150, remaining=550
+    persist_slot_before_leave(1);
+    g_state.clear_player_slot(1);
+    g_sess.roster.erase(g_sess.roster.begin() + 1);
+    CHECK(g_state.inf.protections.empty(), "BUG-2187 rejoin: live protection cleared on leave");
+    tick_seconds(50); // t=200, offline remaining ticks 550 -> 500
+    g_sess.roster.push_back({1, "Guest"});
+    on_player_join(1);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 700.0) < 1e-6 &&
+              std::fabs(g_state.inf.protections[0].remaining_secs - 500.0) < 1e-6,
+          "BUG-2187 rejoin: returning owner restores exact 500 s remaining to original t=700 deadline");
+
+    // Staying offline past deadline expires persisted protection cleanly.
+    persist_slot_before_leave(1);
+    g_state.clear_player_slot(1);
+    g_sess.roster.erase(g_sess.roster.begin() + 1);
+    tick_seconds(505); // t=705, offline protection expired
+    g_sess.roster.push_back({1, "Guest"});
+    on_player_join(1);
+    CHECK(g_state.inf.protections.empty() && !g_state.inf.is_protected(1, 77u, 705.0),
+          "BUG-2187 rejoin: protection that expired while owner was offline does not return");
+
+    // 4. Control: Deliberate renewal by the owner still extends the deadline cleanly, and later joins preserve it.
+    reset_harness();
+    g_clock_now = 100.0;
+    g_race_store_world = g_persisted_world = "game1/alpha.spo";
+    g_store_serial = 1;
+    g_state.race.reset(Stage::Tribe);
+    g_state.race.players[0].present = g_state.race.players[1].present = true;
+    g_state.inf.earn(1, ::rivals::kCostProtect * 2);
+    CHECK(g_state.inf.spend_protect(1, 77u, g_clock_now).empty(), "BUG-2187 renew: initial protect at t=100");
+    host_broadcast(true);
+    tick_seconds(100); // t=200
+    CHECK(g_state.inf.spend_protect(1, 77u, g_clock_now).empty(), "BUG-2187 renew: deliberate renewal at t=200");
+    host_broadcast(true);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 800.0) < 1e-6,
+          "BUG-2187 renew: deliberate renewal extends deadline to 800.0");
+    tick_seconds(4); // t=204
+    g_sess.roster.push_back({2, "P2"});
+    on_player_join(2);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 800.0) < 1e-6,
+          "BUG-2187 renew: unrelated join after renewal preserves 800.0 deadline");
+
+    // 5. Control: Offline save loaded with host protection -> start hosting -> guest joins before first host tick.
+    reset_harness();
+    g_clock_now = 100.0;
+    g_is_host = false;
+    g_was_host = false;
+    g_sess.roster = {{0, "Host"}};
+    PersistedWorld saved_host_prot;
+    saved_host_prot.config = g_lobby_config;
+    saved_host_prot.protections_by_key.push_back({"host", 99u, 300.0});
+    store::g_mem.reset("game1/saved_prot.spo");
+    CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer, saved_host_prot.encode()), "BUG-2187 host-start: seed store");
+    store::g_serial = 2;
+    disk_load_if_opened();
+    CHECK(g_state.inf.protections.empty(), "BUG-2187 host-start: offline load does not populate live host slot yet");
+    g_is_host = true;
+    g_sess.roster.push_back({1, "Guest"});
+    on_player_join(1);
+    CHECK(g_state.inf.protections.size() == 1 && g_state.inf.protections[0].owner == 0 &&
+              g_state.inf.protections[0].npc_id == 99u &&
+              std::fabs(g_state.inf.protections[0].expires_at - 400.0) < 1e-6,
+          "BUG-2187 host-start: host protection restored on first join after offline->host transition");
+    tick_seconds(4); // t=104
+    g_sess.roster.push_back({2, "P2"});
+    on_player_join(2);
+    CHECK(g_state.inf.protections.size() == 1 &&
+              std::fabs(g_state.inf.protections[0].expires_at - 400.0) < 1e-6,
+          "BUG-2187 host-start: subsequent join at t=104 does not extend host protection past 400.0");
+}
+
 int main()
 {
     test_handoff_names_and_unconfirmed_legacy_history();
@@ -2479,6 +2640,7 @@ int main()
     test_legacy_space_rivals_reload_resume();
     test_bug2186_campaign_switch_influence_and_draft();
     test_bug2190_campaign_switch_relations_and_breakup();
+    test_bug2187_npc_protection_unrelated_joins();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
