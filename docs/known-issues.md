@@ -975,3 +975,11 @@ See [BUG-2227](tickets/BUG-2227-the-first-named-store-can-discard-progress-colle
 Save a Civ Rivals campaign with a guest nation. Reload solo and save in Civilization before hosting. The
 next load has lost the guest claim and its owner marker.
 See [BUG-2232](tickets/BUG-2232-saving-a-civ-campaign-outside-a-host-session-era.md) for evidence and controls.
+
+## Creature Rivals can silently omit a live guest at the world record limits (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2233"></a>
+
+Save Creature Rivals with the host, 31 historical guest keys and a new guest sorting last. The new guest is
+lost on reload. Separately, a snapshot exceeding 256 KiB can retain only the new owner marker. Both saves
+return success.
+See [BUG-2233](tickets/BUG-2233-creature-rivals-can-silently-omit-a-live-guest-at.md) for evidence and controls.
