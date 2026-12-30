@@ -122,9 +122,17 @@ static void test_migration_sender()
 }
 
 static game::LiveRef local_npc;
+static std::vector<game::LiveRef> extra_live_npcs;
 bool game::alive(const game::LiveRef& r)
 {
-    return r.p && r.p == local_npc.p && r.serial == local_npc.serial && r.noun == local_npc.noun;
+    if (!r.p)
+        return false;
+    if (r.p == local_npc.p && r.serial == local_npc.serial && r.noun == local_npc.noun)
+        return true;
+    for (const auto& e : extra_live_npcs)
+        if (r.p == e.p && r.serial == e.serial && r.noun == e.noun)
+            return true;
+    return false;
 }
 
 static game::DestroyQueue pending_bodies;
@@ -2293,6 +2301,314 @@ int main(int argc, char** argv)
         s_leave_cb = {};
         s_drain_cb = {};
         lifecycle::fanout() = std::move(saved_fanout);
+    }
+    // BUG-2189: guest pack sync retries missing posse or UI additions independently without duplicates or resurrection
+    {
+        printf("guest pack sync partial recovery (BUG-2189)\n");
+        static constexpr uint32_t kCreatureNoun = 0x18EB45Eu;
+        int body1 = 0, body2 = 0;
+
+        struct FakeEnv {
+            uint8_t my_id = 1;
+            bool recruit_fix = true;
+            bool in_stage = true;
+            bool leaving = false;
+            bool have_nm = true;
+            bool have_ui = true;
+            bool allow_post = true;
+            bool dead1 = false;
+            bool dead2 = false;
+            std::map<uint16_t, void*> proxies;
+            std::map<uint16_t, uint8_t> owners;
+            npc::GuestPackRegistry pack{"probe.guest_pack", [](const mirror::Ref& r) {
+                                            return game::alive({r.p, r.serial, r.noun});
+                                        }};
+            uint64_t next_gen = 0;
+            std::vector<std::function<void()>> queued;
+            std::vector<void*> nm_calls;
+            std::vector<void*> ui_calls;
+            int untrack_calls = 0;
+            int* b1 = nullptr;
+            int* b2 = nullptr;
+
+            game::LiveRef live_ref(void* p, uint32_t noun) const
+            {
+                if (!p)
+                    return {};
+                if (p == local_npc.p && local_npc.noun == noun)
+                    return local_npc;
+                for (const auto& e : extra_live_npcs)
+                    if (p == e.p && e.noun == noun)
+                        return e;
+                return {};
+            }
+
+            void* proxy_of(uint16_t id) const
+            {
+                auto it = proxies.find(id);
+                return it != proxies.end() ? it->second : nullptr;
+            }
+
+            bool is_dead(void* p) const
+            {
+                if (p == b1)
+                    return dead1;
+                if (p == b2)
+                    return dead2;
+                return false;
+            }
+
+            void untrack(uint16_t id)
+            {
+                if (pack.has(id)) {
+                    pack.erase(id);
+                    untrack_calls++;
+                }
+            }
+
+            void sync()
+            {
+                auto to_add = npc::sync_guest_pack_plan(
+                    my_id, recruit_fix, kCreatureNoun, owners, pack, next_gen, true, true,
+                    [&](uint16_t id) { return proxy_of(id); },
+                    [&](void* p, uint32_t noun) { return live_ref(p, noun); },
+                    [&](void* p) { return is_dead(p); },
+                    [&](uint16_t id) { untrack(id); });
+                if (to_add.empty())
+                    return;
+                npc::mark_guest_pack_pending(pack, to_add, true);
+                if (!allow_post) {
+                    npc::mark_guest_pack_pending(pack, to_add, false);
+                    return;
+                }
+                auto batch = to_add;
+                queued.push_back([this, batch = std::move(batch)]() {
+                    npc::apply_guest_pack_adds(
+                        batch, my_id, owners, pack,
+                        [&]() { return recruit_fix && in_stage && !leaving; },
+                        [&](uint16_t id) { return proxy_of(id); },
+                        [&](void* p) { return live_ref(p, kCreatureNoun).p == p; },
+                        [&](void* p) { return is_dead(p); },
+                        [&](void* p) -> bool {
+                            if (!have_nm)
+                                return false;
+                            nm_calls.push_back(p);
+                            return true;
+                        },
+                        [&](void* p) -> bool {
+                            if (!have_ui)
+                                return false;
+                            ui_calls.push_back(p);
+                            return true;
+                        });
+                });
+            }
+
+            void drain()
+            {
+                auto jobs = std::exchange(queued, {});
+                for (auto& fn : jobs)
+                    fn();
+            }
+
+            void set_owners(const std::vector<std::pair<uint16_t, uint8_t>>& entries)
+            {
+                owners.clear();
+                for (const auto& [id, p] : entries)
+                    owners[id] = p;
+                sync();
+            }
+        };
+
+        // 1. Control + independent missing UI / missing noun manager / missing both across 10 ticks & 2 refreshes
+        auto run_recovery_case = [&](bool ui_first, bool nm_first) {
+            local_npc = {&body1, 15u, kCreatureNoun};
+            extra_live_npcs.clear();
+            FakeEnv env;
+            env.b1 = &body1;
+            env.b2 = &body2;
+            env.proxies[22] = &body1;
+            env.have_ui = ui_first;
+            env.have_nm = nm_first;
+
+            for (int t = 0; t <= 10; ++t) {
+                if (t % 5 == 0)
+                    env.set_owners({{22, 1}});
+                env.sync();
+                env.drain();
+                if (t == 0) {
+                    CHECK(env.pack.has(22));
+                    CHECK(env.ui_calls.size() == (ui_first ? 1u : 0u));
+                    CHECK(env.nm_calls.size() == (nm_first ? 1u : 0u));
+                }
+                env.have_ui = true;
+                env.have_nm = true;
+            }
+            CHECK(env.pack.has(22));
+            CHECK(env.ui_calls.size() == 1u);
+            CHECK(env.nm_calls.size() == 1u);
+            CHECK(env.ui_calls.size() == 1u && env.ui_calls[0] == &body1);
+            CHECK(env.nm_calls.size() == 1u && env.nm_calls[0] == &body1);
+        };
+
+        run_recovery_case(true, true);   // control: both available on first drain
+        run_recovery_case(false, true);  // BUG-2189: missing UI on first drain -> recovers card once, no 2nd posse add
+        run_recovery_case(true, false);  // BUG-2189: missing noun manager on first drain -> recovers posse once, no 2nd card
+        run_recovery_case(false, false); // BUG-2189: both missing on first drain -> recovers both once
+
+        // 2. Repeated sync before drain must not enqueue duplicate callbacks or perform duplicate additions
+        {
+            local_npc = {&body1, 15u, kCreatureNoun};
+            extra_live_npcs.clear();
+            FakeEnv env;
+            env.b1 = &body1;
+            env.b2 = &body2;
+            env.proxies[22] = &body1;
+            env.set_owners({{22, 1}});
+            env.sync();
+            env.set_owners({{22, 1}});
+            CHECK(env.queued.size() == 1u);
+            env.drain();
+            CHECK(env.nm_calls.size() == 1u && env.ui_calls.size() == 1u);
+        }
+
+        // 3. Post refusal clears pending markers so a subsequent sync recovers cleanly
+        {
+            local_npc = {&body1, 15u, kCreatureNoun};
+            extra_live_npcs.clear();
+            FakeEnv env;
+            env.b1 = &body1;
+            env.b2 = &body2;
+            env.proxies[22] = &body1;
+            env.allow_post = false;
+            env.set_owners({{22, 1}});
+            CHECK(env.queued.empty() && env.nm_calls.empty() && env.ui_calls.empty());
+            env.allow_post = true;
+            env.sync();
+            env.drain();
+            CHECK(env.nm_calls.size() == 1u && env.ui_calls.size() == 1u);
+        }
+
+        // 4. Dismissal before recovery invalidates queued retry (no resurrection)
+        {
+            local_npc = {&body1, 15u, kCreatureNoun};
+            extra_live_npcs.clear();
+            FakeEnv env;
+            env.b1 = &body1;
+            env.b2 = &body2;
+            env.proxies[22] = &body1;
+            env.have_ui = false;
+            env.set_owners({{22, 1}});
+            env.drain();
+            CHECK(env.nm_calls.size() == 1u && env.ui_calls.empty());
+
+            // Queue retry for missing UI, then dismiss (owner cleared) before drain.
+            env.have_ui = true;
+            env.sync();
+            CHECK(env.queued.size() == 1u);
+            env.set_owners({});
+            env.drain();
+            CHECK(!env.pack.has(22) && env.ui_calls.empty() && env.nm_calls.size() == 1u);
+        }
+
+        // 5. Local untrack + re-recruit of same (ptr, serial) invalidates stale queued retry via generation
+        {
+            local_npc = {&body1, 15u, kCreatureNoun};
+            extra_live_npcs.clear();
+            FakeEnv env;
+            env.b1 = &body1;
+            env.b2 = &body2;
+            env.proxies[22] = &body1;
+            env.have_ui = false;
+            env.set_owners({{22, 1}});
+            env.drain();
+            CHECK(env.nm_calls.size() == 1u && env.ui_calls.empty());
+
+            env.have_ui = true;
+            env.sync(); // queues stale UI retry for gen=1
+            CHECK(env.queued.size() == 1u);
+            std::function<void()> stale_job;
+            if (!env.queued.empty()) {
+                stale_job = std::move(env.queued.back());
+                env.queued.pop_back();
+            }
+
+            // Dismiss locally then re-recruit the same object (gen=2).
+            env.untrack(22);
+            env.sync(); // binds gen=2 and queues full add (posse + UI)
+            CHECK(env.queued.size() == 1u);
+            // Running stale gen=1 job must NOT apply UI or clear gen=2's pending flags!
+            if (stale_job)
+                stale_job();
+            CHECK(env.ui_calls.empty() && env.nm_calls.size() == 1u);
+            env.sync(); // gen=2 is still pending -> no duplicate queue
+            CHECK(env.queued.size() == 1u);
+            env.drain();
+            CHECK(env.nm_calls.size() == 2u && env.ui_calls.size() == 1u);
+        }
+
+        // 6. Rebind / proxy replacement (new object and same-address recycled serial) invalidates old retry
+        {
+            local_npc = {&body1, 15u, kCreatureNoun};
+            extra_live_npcs = {{&body2, 16u, kCreatureNoun}};
+            FakeEnv env;
+            env.b1 = &body1;
+            env.b2 = &body2;
+            env.proxies[22] = &body1;
+            env.have_ui = false;
+            env.set_owners({{22, 1}});
+            env.drain();
+            CHECK(env.nm_calls.size() == 1u && env.ui_calls.empty());
+
+            env.have_ui = true;
+            env.sync(); // queues UI retry for body1#15
+            CHECK(env.queued.size() == 1u);
+
+            // Replace proxy 22 with body2#16 before the old retry drains.
+            env.proxies[22] = &body2;
+            env.sync(); // drops body1#15, binds body2#16, queues full add for body2#16
+            env.drain();
+            // Old retry for body1 must NOT fire UI; new add fires both posse and UI for body2 once.
+            CHECK(env.ui_calls.size() == 1u && env.ui_calls[0] == &body2);
+            CHECK(env.nm_calls.size() == 2u && env.nm_calls[0] == &body1 && env.nm_calls[1] == &body2);
+
+            // Same-address serial recycle on body2 (16 -> 17) invalidates pending retry for 16.
+            env.nm_calls.clear();
+            env.ui_calls.clear();
+            env.have_nm = false;
+            env.untrack(22);
+            env.sync();
+            env.drain();
+            CHECK(env.ui_calls.size() == 1u && env.nm_calls.empty());
+            env.have_nm = true;
+            env.sync(); // queues posse retry for body2#16
+            extra_live_npcs = {{&body2, 17u, kCreatureNoun}}; // recycled serial!
+            env.sync(); // drops #16, binds #17, queues fresh posse+UI for #17
+            env.drain();
+            CHECK(env.nm_calls.size() == 1u && env.nm_calls[0] == &body2);
+            CHECK(env.ui_calls.size() == 2u && env.ui_calls[1] == &body2);
+        }
+
+        // 7. Temporarily leaving_stage during drain does not strand pending state; recovery completes on return
+        {
+            local_npc = {&body1, 15u, kCreatureNoun};
+            extra_live_npcs.clear();
+            FakeEnv env;
+            env.b1 = &body1;
+            env.b2 = &body2;
+            env.proxies[22] = &body1;
+            env.set_owners({{22, 1}});
+            env.leaving = true;
+            env.drain();
+            CHECK(env.nm_calls.empty() && env.ui_calls.empty());
+            env.leaving = false;
+            env.sync();
+            env.drain();
+            CHECK(env.nm_calls.size() == 1u && env.ui_calls.size() == 1u);
+        }
+
+        extra_live_npcs.clear();
+        local_npc = {};
     }
     printf(g_fail ? "npc tests: %d FAILED\n" : "npc tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

@@ -213,13 +213,9 @@ PLAYER_STATE("effects",
                         cell_elec_count_player(id);
              });
 // the pool keys we sent a start for: a stop is sent once, not on every frame the game stops a key.
-// A fixed array: this is filled from inside the game's effect creation (no allocation there).
-struct SentKey {
-    uint32_t key = 0;
-    uint8_t pool = 0; // 0 = pools 1/2, 3 = pool 3 attached effect (BUG-1846)
-};
-static SentKey g_sent_keys[64];
-static size_t g_sent_n;
+// Fixed capacity with explicit eviction stops and avatar-replacement retirement (BUG-2205).
+static SentKeyTable g_sent_keys;
+static uint32_t g_keys_evicted;
 // tests (BUG-1243): the last world effects sent and played here, with where the local player was then
 struct Recent {
     char dir = 0; // 's' sent, 'p' played, 'm' made by this game (any world effect with a place)
@@ -468,73 +464,15 @@ static const char* who(void* c)
 
 // The game calls the effect hooks also from its UI skinner render pipeline (Tribe/Civ): nothing
 // there may allocate, call game code other than the hook itself, or send on the network. The hooks
-// only copy the event into this fixed ring; effects::tick (main thread) decides and sends.
-struct Pending {
-    game::LiveRef creature_ref;
-    game::EffectEvent ev;
-    bool world = false;
-    bool fx_ref = false; // true when on_world_effect AddRef'd `fx` across OnIdle()
-    uint32_t id = 0;
-    void* fx = nullptr;
-    bool hit = false; // BUG-0603: an attack's per-target hit impact at `pos`
-    bool in_cinematic = false; // BUG-2026: pool-5 effect created while world::cinematic_playing()
-    net::Vec3 pos;
-};
-static Pending g_q[256];
-static uint32_t g_qh, g_qt;
-static std::atomic_flag g_qlock = ATOMIC_FLAG_INIT;
-static std::atomic<uint32_t> g_qdropped{0};
+// only copy the event into this fixed-capacity queue; effects::tick (main thread) decides and sends.
+static PendingQueue g_q;
 
-static bool q_push(const Pending& p)
-{
-    while (g_qlock.test_and_set(std::memory_order_acquire)) {
-    }
-    uint32_t h = g_qh;
-    bool ok = ((h + 1) & 255) != g_qt;
-    if (ok) {
-        g_q[h] = p;
-        g_qh = (h + 1) & 255;
-    }
-    g_qlock.clear(std::memory_order_release);
-    if (!ok)
-        g_qdropped++;
-    return ok;
-}
+static bool q_push(const Pending& p) { return g_q.push(p); }
+static bool q_pop(Pending& p) { return g_q.pop(p); }
 
-static bool q_pop(Pending& p)
-{
-    while (g_qlock.test_and_set(std::memory_order_acquire)) {
-    }
-    bool ok = g_qt != g_qh;
-    if (ok) {
-        p = g_q[g_qt];
-        g_qt = (g_qt + 1) & 255;
-    }
-    g_qlock.clear(std::memory_order_release);
-    return ok;
-}
-
-// BUG-1761: discard queued fx/creature entries across session end or mode/world teardown.
-// Release AddRef'd world effects outside g_qlock only when the effect world is still live (same_world).
-static void q_clear(bool release_fx = false)
-{
-    void* to_release[256];
-    size_t rel_n = 0;
-    while (g_qlock.test_and_set(std::memory_order_acquire)) {
-    }
-    if (release_fx) {
-        while (g_qt != g_qh) {
-            const Pending& p = g_q[g_qt];
-            if (p.world && p.fx_ref && p.fx && rel_n < 256)
-                to_release[rel_n++] = p.fx;
-            g_qt = (g_qt + 1) & 255;
-        }
-    }
-    g_qh = g_qt = 0;
-    g_qlock.clear(std::memory_order_release);
-    for (size_t i = 0; i < rel_n; i++)
-        game::release_world_effect(to_release[i]);
-}
+// BUG-1761 / BUG-2207: discard queued fx/creature entries across session end or mode/world teardown.
+// Release AddRef'd world effects outside g_q's lock only when the effect world is still live (same_world).
+static void q_clear(bool release_fx = false) { g_q.clear(release_fx, game::release_world_effect); }
 
 static void on_local_effect(void* creature, const game::EffectEvent& ev)
 {
@@ -543,7 +481,7 @@ static void on_local_effect(void* creature, const game::EffectEvent& ev)
     Pending p;
     // Capture serial immediately so tick() validates liveness via game::alive() after OnIdle() EraseNouns.
     p.creature_ref = {creature, game::object_serial(creature), 0u};
-    p.ev = ev;
+    p.ev = {ev.id, ev.key, ev.pool, ev.stop, ev.extra};
     q_push(p);
 }
 
@@ -973,7 +911,9 @@ static void on_hit_effect(uint32_t id, const net::Vec3& pos)
     Pending p;
     p.hit = true;
     p.id = id;
-    p.pos = pos;
+    p.pos[0] = pos.x;
+    p.pos[1] = pos.y;
+    p.pos[2] = pos.z;
     q_push(p);
 }
 static void process_hit(uint32_t id, const net::Vec3& p)
@@ -1014,6 +954,41 @@ static bool g_stop_always_fix = true;
 COOP_FIX("effects.stop_always", "BUG-1252", g_stop_always_fix, "effects: the end of an effect of a player's creature always reaches the partners (a burst of effects dropped it and the effect stayed on the partner's screen)");
 static uint32_t g_stops_unlimited; // stops sent past the empty rate limit (coop.effects)
 
+static void send_local_stop(uint32_t key, uint8_t pool, double t)
+{
+    const uint8_t wire_pool = stop_pool_ns(pool);
+    g_last_tx = Last{};
+    g_last_tx.id = 0;
+    g_last_tx.key = key;
+    g_last_tx.pool = wire_pool;
+    g_last_tx.stop = true;
+    g_last_tx.at = t;
+    g_sent++;
+    if (g_log)
+        H->log(M, SK_INFO, "effect: sent retired stop key %08X pool %u", key, wire_pool);
+    net::Writer w;
+    w.u8(C.sess->my_id());
+    w.u8(1);
+    w.u8(wire_pool);
+    w.u32(0);
+    w.u32(key);
+    C.sess->send_event(net::MSG_EFFECT, w);
+}
+
+static void sync_local_avatar(double t)
+{
+    if (!g_fix || !C.sess || !C.sess->connected())
+        return;
+    void* av = game::avatar();
+    const uint32_t av_ser = av ? game::object_serial(av) : 0u;
+    const bool prev_alive = g_sent_keys.avatar.p != nullptr &&
+                            game::alive({g_sent_keys.avatar.p, g_sent_keys.avatar.serial, 0u});
+    g_sent_keys.sync_avatar(av, av_ser, prev_alive, [&](uint32_t old_key, uint8_t old_pool) {
+        send_local_stop(old_key, old_pool, t);
+        g_keys_evicted++;
+    });
+}
+
 static void process_local(void* creature, const game::EffectEvent& ev)
 {
     if (!g_fix || !creature)
@@ -1037,12 +1012,15 @@ static void process_local(void* creature, const game::EffectEvent& ev)
         return;
     }
     double t = now();
+    const uint32_t av_ser = game::object_serial(creature);
+    const bool prev_alive = g_sent_keys.avatar.p != nullptr &&
+                            game::alive({g_sent_keys.avatar.p, g_sent_keys.avatar.serial, 0u});
+    g_sent_keys.sync_avatar(creature, av_ser, prev_alive, [&](uint32_t old_key, uint8_t old_pool) {
+        send_local_stop(old_key, old_pool, t);
+        g_keys_evicted++;
+    });
     if (ev.stop) { // a stop only for a start the partner got: the game stops some keys every frame
-        const uint8_t sp = (ev.pool == 3) ? 3u : 0u;
-        size_t i = 0;
-        while (i < g_sent_n && !(g_sent_keys[i].key == ev.key && g_sent_keys[i].pool == sp))
-            i++;
-        if (i == g_sent_n)
+        if (!g_sent_keys.contains(ev.key, ev.pool))
             return;
         // BUG-1252: a stop is never dropped by the rate limit (when g_stop_always_fix is on).
         if (!take_token(t)) {
@@ -1056,7 +1034,7 @@ static void process_local(void* creature, const game::EffectEvent& ev)
                 return;
             }
         }
-        g_sent_keys[i] = g_sent_keys[--g_sent_n];
+        g_sent_keys.take(ev.key, ev.pool);
     } else {
         // BUG-1761: check rate limit BEFORE mutating g_sent_keys so dropped starts do not pollute active keys
         if (!take_token(t)) {
@@ -1066,15 +1044,15 @@ static void process_local(void* creature, const game::EffectEvent& ev)
                        ev.id, ev.key, ev.pool);
             return;
         }
-        // BUG-1846: also track keyed pool-3 attached effects (ev.extra != 0, e.g. Mating Call 0xE1B24DDB)
+        // BUG-1846 / BUG-2205: also track keyed pool-3 attached effects (ev.extra != 0, e.g. Mating Call 0xE1B24DDB),
+        // guaranteeing stop capacity by retiring the oldest tracked key with an explicit STOP before relaying.
         const uint32_t track_key = (ev.pool == 3) ? ev.extra : ev.key;
         const uint8_t track_pool = (ev.pool == 3) ? 3u : 0u;
         if ((ev.pool == 1 || ev.pool == 2 || (ev.pool == 3 && ev.extra != 0)) && track_key != 0) {
-            bool have = false;
-            for (size_t i = 0; i < g_sent_n; i++)
-                have |= (g_sent_keys[i].key == track_key && g_sent_keys[i].pool == track_pool);
-            if (!have && g_sent_n < 64)
-                g_sent_keys[g_sent_n++] = {track_key, track_pool};
+            g_sent_keys.track_start(track_key, track_pool, [&](uint32_t old_key, uint8_t old_pool) {
+                send_local_stop(old_key, old_pool, t);
+                g_keys_evicted++;
+            });
         }
     }
 
@@ -1291,7 +1269,7 @@ static bool live_sync_world(uint32_t mode, uint32_t world)
         if (g_live_init) {
             q_clear();
             world_sent_clear();
-            g_sent_n = 0;
+            g_sent_keys.clear();
             cell_elec_clear(false);
         }
         g_live_dropped += (uint32_t)g_live_n;
@@ -1657,18 +1635,19 @@ void tick(double)
     double t1 = H ? H->time_seconds() : 0;
     uint32_t cur_mode = game::mode_id(), cur_world = C.world ? C.world() : 0;
     live_sync_world(cur_mode, cur_world); // VIS-01 / BUG-1761: drop stale g_live & queued raw pointers on mode/world change
+    sync_local_avatar(t0);                // BUG-2205: retire old avatar's tracked keys before draining new events
     Pending p;
     uint64_t rx = 0;
     while (q_pop(p)) {
         rx++;
         if (p.hit) {
-            process_hit(p.id, p.pos);
+            process_hit(p.id, net::Vec3{p.pos[0], p.pos[1], p.pos[2]});
         } else if (p.world) {
             process_world(p.fx, p.id, p.in_cinematic);
             if (p.fx_ref && p.fx)
                 game::release_world_effect(p.fx);
-        } else if (game::alive(p.creature_ref)) {
-            process_local(p.creature_ref.p, p.ev);
+        } else if (game::alive({p.creature_ref.p, p.creature_ref.serial, p.creature_ref.noun})) {
+            process_local(p.creature_ref.p, {p.ev.id, p.ev.key, p.ev.pool, p.ev.stop, p.ev.extra});
         }
     }
     double t2 = H ? H->time_seconds() : 0;
@@ -2031,7 +2010,8 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     g_last_rx.clear();
     g_last_rx_start.clear();
     g_last_rx_from = 0xFF;
-    g_sent_n = 0;
+    g_sent_keys.clear();
+    g_keys_evicted = 0;
     q_clear();
     g_watch_own_snap = WatchSnap{};
     g_watch_rx_snap = WatchSnap{};
@@ -2064,7 +2044,7 @@ void on_session_end()
     g_last_rx.clear();
     g_last_rx_start.clear();
     g_last_rx_from = 0xFF;
-    g_sent_n = 0;
+    g_sent_keys.clear();
     bool same_world = g_live_init && game::mode_id() == g_live_mode && (C.world ? C.world() : 0) == g_live_world;
     q_clear(same_world);
     g_watch_own_snap = WatchSnap{};
@@ -2095,7 +2075,7 @@ static void on_world_change(const lifecycle::Ctx&)
 {
     q_clear();
     world_sent_clear();
-    g_sent_n = 0;
+    g_sent_keys.clear();
     cell_elec_clear(false);
     g_live_dropped += (uint32_t)g_live_n;
     g_live_n = 0;
@@ -2262,9 +2242,9 @@ std::string status()
     char b[480];
     snprintf(b, sizeof b,
              "effects: fix=%d sent=%u received=%u played=%u stopped=%u skipped=%u failed=%u dropped_rate=%u world=%u gone=%u "
-             "stops_past_rate=%u\n",
+             "stops_past_rate=%u keys_retired=%u\n",
              (int)g_fix, g_sent, g_rx, g_played, g_stopped, g_skipped, g_failed, g_dropped, g_world, g_puppet_gone,
-             g_stops_unlimited);
+             g_stops_unlimited, g_keys_evicted);
     s += b;
     uint32_t creates = 0, probes = 0, evicted = 0, mgr = 0, world = 0, anim = 0;
     game::effect_table_stats(creates, probes, evicted, mgr, world, anim);

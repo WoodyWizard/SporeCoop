@@ -700,20 +700,16 @@ LIFECYCLE_STATE(
     [] { g_cell_npc_dmg_carry = 0.0f; },
     []() -> size_t { return g_cell_npc_dmg_carry > 0.0f ? 1u : 0u; });
 
-// BUG-2076: Apply extra NPC-on-player Cell damage from all.party_difficulty using fractional accumulation.
+// BUG-2076 / BUG-2200: Apply extra NPC-on-player Cell damage from all.party_difficulty using fractional accumulation.
 static void apply_cell_party_extra_damage(uint8_t* victim, uint8_t* attacker, int lost, int type, float dt,
-                                          bool is_player_pvp)
+                                          bool is_player_damage)
 {
-    if (lost <= 0 || is_player_pvp || g_downed || rivals_active() || !victim || victim != avatar() || !attacker ||
+    if (lost <= 0 || is_player_damage || g_downed || rivals_active() || !victim || victim != avatar() || !attacker ||
         attacker == victim)
         return;
-    if (C.puppet_owner && C.puppet_owner(attacker) >= 0)
-        return;
-    int pct = party::percent_now();
-    if (pct <= 100)
-        return;
-    int scaled = party::scale_int_accum(lost, party::Side::Player, party::Side::Npc, pct, g_cell_npc_dmg_carry);
-    int extra = scaled - lost;
+    const bool attacker_is_puppet = C.puppet_owner && C.puppet_owner(attacker) >= 0;
+    int extra = cell_logic::cell_party_extra_damage(lost, is_player_damage, g_downed, false, true, true,
+                                                    attacker_is_puppet, party::percent_now(), g_cell_npc_dmg_carry);
     if (extra <= 0 || F<uint8_t>(victim, kDying) || F<uint8_t>(victim, kDead))
         return;
     int cur = F<int>(victim, kHp);
@@ -764,8 +760,7 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
         return false; // BUG-0899: the partner's machine is authoritative for its attacks on our cell
     if (mate_copy_refuse(victim)) // BUG-1432: a partner's mate is its owner's game's
         return false;
-    bool rivals_poison_pvp = false;
-    uint8_t rivals_poison_owner = 255;
+    cell_logic::PoisonCloudHit poison_hit;
     if (victim && victim == avatar() && attacker && attacker != victim) {
         // BUG-0958: a partner's poison cloud (a mirror of the host's that is a player's product, or on the host a
         // cloud of a partner's puppet) never hurts our cell while players do not hurt each other
@@ -786,8 +781,9 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
             return false;
         }
         if ((mirror_product || partner_cloud) && !strcmp(k, "poison")) {
-            // BUG-1552: attribute poison cloud to its owning player (0..3) so 3-4p Cell Rivals gates damage strictly
-            // on War between victim and cloud owner, and routes lethal poison kills through kSubPvpKill for meat drops.
+            // BUG-1552 / BUG-2200: attribute poison cloud to its owning player (0..3) so 3-4p Cell Rivals gates
+            // damage strictly on War and routes lethal poison kills through kSubPvpKill, while Together classifies
+            // allowed player-owned clouds as player damage before party difficulty scaling.
             uint8_t my_id = (C.sess && C.sess->connected()) ? C.sess->my_id() : 0;
             bool has_owner = false;
             uint8_t cloud_owner = 255;
@@ -800,30 +796,27 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
             } else if (is_guest() && am != g_host_of.end()) {
                 has_owner = mirror_cloud_owner(am->second, &cloud_owner);
             }
-            bool war_with_owner = has_owner && rivals::valid_player(cloud_owner) && rivals::at_war(my_id, cloud_owner);
+            bool valid_owner = has_owner && rivals::valid_player(cloud_owner);
+            bool war_with_owner = valid_owner && rivals::at_war(my_id, cloud_owner);
             bool together_allow = !g_fix_partner_poison || players_hurt_each_other();
             bool allow_poison = cell_rivals_logic::allow_poison_cloud_pvp(
                 rivals_active(), my_id, has_owner, cloud_owner, war_with_owner, can_pvp_any(), together_allow);
             // BUG-1807 (GD-05): block lingering rival poison clouds across diverged growth tiers
-            if (allow_poison && rivals_active() && has_owner && rivals::valid_player(cloud_owner) &&
-                cloud_owner != my_id && rivals_peer_scale_diverged(cloud_owner)) {
-                g_n.partner_poison_refused++;
-                return false;
-            }
-            if (!allow_poison) {
-                if (has_owner && cloud_owner == my_id && g_fix_own_cloud)
+            bool scale_diverged = allow_poison && rivals_active() && valid_owner && cloud_owner != my_id &&
+                                  rivals_peer_scale_diverged(cloud_owner);
+            poison_hit = cell_logic::classify_poison_cloud_hit(
+                true, rivals_active(), my_id, has_owner, cloud_owner, valid_owner, allow_poison, scale_diverged,
+                g_fix_own_cloud);
+            if (!poison_hit.allow) {
+                if (poison_hit.refuse_as_own)
                     g_own_cloud_refused++;
                 else
                     g_n.partner_poison_refused++;
                 return false;
             }
             g_n.partner_poison_taken++;
-            if (has_owner && cloud_owner != my_id && cloud_owner < 8 && avatar_can_take_hit(victim))
-                note_ff_attacker(cloud_owner); // BUG-1685: poison FF attacker cannot auto-revive victim
-            if (rivals_active() && has_owner && rivals::valid_player(cloud_owner) && cloud_owner != my_id) {
-                rivals_poison_pvp = true;
-                rivals_poison_owner = cloud_owner;
-            }
+            if (poison_hit.note_ff_revive_block && avatar_can_take_hit(victim))
+                note_ff_attacker(poison_hit.ff_attacker); // BUG-1685: poison FF attacker cannot auto-revive victim
         }
     }
     if (is_guest() && victim) {
@@ -853,13 +846,13 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
         if (lost > 0 && !g_downed) {
             g_n.bites_taken++;
             g_n.damage_taken += lost;
-            apply_cell_party_extra_damage(victim, attacker, lost, type, dt, rivals_poison_pvp);
+            apply_cell_party_extra_damage(victim, attacker, lost, type, dt, poison_hit.player_owned_poison);
         }
-        if (rivals_poison_pvp && was_alive &&
+        if (poison_hit.rivals_pvp_kill && was_alive &&
             (F<int>(victim, kHp) <= 0 || F<uint8_t>(victim, kDying) || F<uint8_t>(victim, kDead))) {
             // BUG-1552 & Pass 2C P2 #4: lethal war poison cloud kill drops 3 physical meat chunks and records kill
             // with explicit poison cause so Host accepts Guest-vs-Guest poison kills even in Editor / scale-solo.
-            rivals_report_pvp_kill(rivals_poison_owner, death_pos, death_scale, death_lvl,
+            rivals_report_pvp_kill(poison_hit.rivals_killer, death_pos, death_scale, death_lvl,
                                    cell_rivals_logic::kPvpKillCausePoison);
         }
         if (lost > 0 && is_guest() && attacker) {

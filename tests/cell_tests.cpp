@@ -9,6 +9,7 @@
 #include <algorithm>
 
 #include "cell_logic.h"
+#include "cell_rivals_logic.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "net/manifest.h"
@@ -1840,6 +1841,105 @@ int main(int argc, char** argv)
         CHECK(ack[1] == 6u);
     }
     test_bug2147_cell_reload_meal_ids();
+    // BUG-2200: Together partner poison clouds must not scale as NPC damage under all.party_difficulty
+    {
+        printf("together partner poison cloud scaling (BUG-2200)\n");
+        auto run_hit = [](bool is_player_cloud, bool rivals_on, bool ff_on, bool war_with_owner,
+                          bool has_owner, uint8_t cloud_owner, bool scale_diverged, int pct, int base_dmg,
+                          float& carry, int& hp, int& ff_marked, int& rivals_killer_reported) {
+            const uint8_t my_id = 0;
+            const bool together_allow = ff_on;
+            const bool can_pvp_any = rivals_on ? war_with_owner : ff_on;
+            const bool valid_owner = has_owner && rivals::valid_player(cloud_owner);
+            const bool allow_poison = cell_rivals_logic::allow_poison_cloud_pvp(
+                rivals_on, my_id, has_owner, cloud_owner, war_with_owner, can_pvp_any, together_allow);
+            const auto cls = classify_poison_cloud_hit(is_player_cloud, rivals_on, my_id, has_owner, cloud_owner,
+                                                       valid_owner, allow_poison, scale_diverged, true);
+            if (!cls.allow)
+                return false;
+            if (cls.note_ff_revive_block)
+                ff_marked = cls.ff_attacker;
+            const bool was_alive = hp > 0;
+            const int lost = std::min(hp, base_dmg);
+            hp -= lost;
+            const int extra = cell_party_extra_damage(lost, cls.player_owned_poison, false, rivals_on, true, true,
+                                                      false, pct, carry);
+            hp = std::max(0, hp - extra);
+            if (cls.rivals_pvp_kill && was_alive && hp <= 0)
+                rivals_killer_reported = cls.rivals_killer;
+            return true;
+        };
+
+        // 1. Regression (BUG-2200): Together 200% + FF on -> 2-HP partner poison cloud deals 2 HP (not 4),
+        //    marks partner 1 for revive exclusion, leaves NPC fractional carry untouched, and emits no Rivals kill.
+        {
+            float carry = 0.0f;
+            int hp = 10, ff_marked = -1, rivals_killer = -1;
+            CHECK(run_hit(true, false, true, false, true, 1, false, 200, 2, carry, hp, ff_marked, rivals_killer));
+            CHECK(10 - hp == 2);
+            CHECK(ff_marked == 1);
+            CHECK(carry == 0.0f);
+            CHECK(rivals_killer == -1);
+        }
+
+        // 2. Fractional difficulty (150%) + FF on -> partner poison cloud leaves NPC carry untouched (0.0f).
+        {
+            float carry = 0.0f;
+            int hp = 10, ff_marked = -1, rivals_killer = -1;
+            CHECK(run_hit(true, false, true, false, true, 1, false, 150, 1, carry, hp, ff_marked, rivals_killer));
+            CHECK(10 - hp == 1 && carry == 0.0f && ff_marked == 1);
+        }
+
+        // 3. Legacy host without owner bits (has_owner=false, mirror_product=true) -> still player poison (2 HP at 200%).
+        {
+            float carry = 0.0f;
+            int hp = 10, ff_marked = -1, rivals_killer = -1;
+            CHECK(run_hit(true, false, true, false, false, 255, false, 200, 2, carry, hp, ff_marked, rivals_killer));
+            CHECK(10 - hp == 2 && carry == 0.0f && ff_marked == -1 && rivals_killer == -1);
+        }
+
+        // 4. Control: Together 100% + FF on -> 2-HP partner poison deals 2 HP and marks revive attacker.
+        {
+            float carry = 0.0f;
+            int hp = 10, ff_marked = -1, rivals_killer = -1;
+            CHECK(run_hit(true, false, true, false, true, 1, false, 100, 2, carry, hp, ff_marked, rivals_killer));
+            CHECK(10 - hp == 2 && ff_marked == 1 && rivals_killer == -1);
+        }
+
+        // 5. Control: Together 200% + FF off -> partner poison cloud is refused (0 HP, no revive mark).
+        {
+            float carry = 0.0f;
+            int hp = 10, ff_marked = -1, rivals_killer = -1;
+            CHECK(!run_hit(true, false, false, false, true, 1, false, 200, 2, carry, hp, ff_marked, rivals_killer));
+            CHECK(hp == 10 && ff_marked == -1 && carry == 0.0f);
+        }
+
+        // 6. Control: Together 200% + FF on -> wild NPC poison cloud (is_player_cloud=false) scales 2 HP -> 4 HP.
+        {
+            float carry = 0.0f;
+            int hp = 10, ff_marked = -1, rivals_killer = -1;
+            CHECK(run_hit(false, false, true, false, false, 255, false, 200, 2, carry, hp, ff_marked, rivals_killer));
+            CHECK(10 - hp == 4 && ff_marked == -1 && rivals_killer == -1);
+        }
+
+        // 7. Control: Rivals War lethal partner poison cloud -> 2 HP (unscaled), marks revive block AND credits killer 1.
+        {
+            float carry = 0.0f;
+            int hp = 2, ff_marked = -1, rivals_killer = -1;
+            CHECK(run_hit(true, true, false, true, true, 1, false, 200, 2, carry, hp, ff_marked, rivals_killer));
+            CHECK(hp == 0 && ff_marked == 1 && rivals_killer == 1);
+        }
+
+        // 8. Control: Rivals non-War or diverged scale -> partner poison cloud blocked (0 HP, no kill credit).
+        {
+            float carry = 0.0f;
+            int hp = 2, ff_marked = -1, rivals_killer = -1;
+            CHECK(!run_hit(true, true, true, false, true, 1, false, 200, 2, carry, hp, ff_marked, rivals_killer));
+            CHECK(hp == 2 && rivals_killer == -1);
+            CHECK(!run_hit(true, true, true, true, true, 1, true, 200, 2, carry, hp, ff_marked, rivals_killer));
+            CHECK(hp == 2 && rivals_killer == -1);
+        }
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;

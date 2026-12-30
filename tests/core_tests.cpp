@@ -44,7 +44,11 @@
 #define COCOON_PORTABLE_ONLY
 #include "cocoon.h"
 #undef COCOON_PORTABLE_ONLY
+#define EFFECTS_PORTABLE_ONLY
+#include "effects.h"
+#undef EFFECTS_PORTABLE_ONLY
 #include <chrono>
+#include <thread>
 #include "i18n.h"
 #include "lifecycle.h"
 #include "lobby_state.h"
@@ -4252,6 +4256,503 @@ int main()
 
             lifecycle::fanout() = std::move(saved_fanout);
             lifecycle::state() = std::move(saved_state);
+        }
+        // BUG-2207: competing hit/world bursts must not discard keyed avatar stops in the callback queue;
+        // preserve identity/pool/key coalescing, stop-then-restart order, and world fx reference handling.
+        {
+            printf("effects callback ring stop admission & ordering (BUG-2207)\n");
+            struct SentKey {
+                uint32_t key = 0;
+                uint8_t pool = 0;
+            };
+            struct WirePkt {
+                bool stop = false;
+                uint8_t pool = 0;
+                uint32_t id = 0;
+                uint32_t key = 0;
+            };
+            int av = 0, npc_body = 0;
+            auto make_local = [](void* c, uint32_t ser, effects::LocalFxEvent ev) {
+                effects::Pending p;
+                p.creature_ref = {c, ser, 0u};
+                p.ev = ev;
+                return p;
+            };
+            auto make_hit = [](uint32_t id) {
+                effects::Pending p;
+                p.hit = true;
+                p.id = id;
+                return p;
+            };
+
+            auto run_avatar_relay = [&](effects::PendingQueue& q, void* cur_av, uint32_t cur_ser,
+                                        std::vector<SentKey>& sent_keys, std::vector<WirePkt>& wire,
+                                        int& hits_seen, int& npc_stops_seen) {
+                effects::Pending p;
+                while (q.pop(p)) {
+                    if (p.hit) {
+                        hits_seen++;
+                        continue;
+                    }
+                    if (p.world)
+                        continue;
+                    if (p.creature_ref.p == &npc_body && p.creature_ref.serial == 99u) {
+                        if (p.ev.stop)
+                            npc_stops_seen++;
+                        continue;
+                    }
+                    if (p.creature_ref.p != cur_av || p.creature_ref.serial != cur_ser)
+                        continue;
+                    if (p.ev.stop) {
+                        const uint8_t sp = effects::stop_pool_ns(p.ev.pool);
+                        size_t i = 0;
+                        while (i < sent_keys.size() && !(sent_keys[i].key == p.ev.key && sent_keys[i].pool == sp))
+                            ++i;
+                        if (i == sent_keys.size())
+                            continue;
+                        sent_keys[i] = sent_keys.back();
+                        sent_keys.pop_back();
+                        wire.push_back({true, p.ev.pool, p.ev.id, p.ev.key});
+                    } else {
+                        const uint32_t tk = (p.ev.pool == 3) ? p.ev.extra : p.ev.key;
+                        const uint8_t tp = effects::stop_pool_ns(p.ev.pool);
+                        if ((p.ev.pool == 1 || p.ev.pool == 2 || (p.ev.pool == 3 && p.ev.extra != 0)) && tk != 0) {
+                            bool have = false;
+                            for (const auto& sk : sent_keys)
+                                have |= (sk.key == tk && sk.pool == tp);
+                            if (!have && sent_keys.size() < 64)
+                                sent_keys.push_back({tk, tp});
+                        }
+                        wire.push_back({false, p.ev.pool, p.ev.id, p.ev.key});
+                    }
+                }
+            };
+
+            // 1. Regression + control: 254, 255, and 256 competing hits BEFORE stop, SPLIT around stop, and
+            //    around stop-then-restart; unrelated pool-3 key with same numeric key stays unaffected.
+            for (int hits : {254, 255, 256}) {
+                // 1a. All competing hits before Stop(key=7, pool=0), with pool-3 key=7 also active.
+                {
+                    effects::PendingQueue q;
+                    std::vector<SentKey> sent_keys;
+                    std::vector<WirePkt> wire;
+                    int hits_seen = 0, npc_stops = 0;
+                    CHECK(q.push(make_local(&av, 1u, {100u, 7u, 1u, false, 0u})));
+                    CHECK(q.push(make_local(&av, 1u, {200u, 2u, 3u, false, 7u})));
+                    run_avatar_relay(q, &av, 1u, sent_keys, wire, hits_seen, npc_stops);
+                    CHECK(wire.size() == 2u && sent_keys.size() == 2u);
+                    wire.clear();
+
+                    for (int i = 0; i < hits; ++i)
+                        q.push(make_hit((uint32_t)(1000 + i)));
+                    CHECK(q.push(make_local(&av, 1u, {0u, 7u, 0u, true, 0u})));
+                    run_avatar_relay(q, &av, 1u, sent_keys, wire, hits_seen, npc_stops);
+                    CHECK(wire.size() == 1u && wire[0].stop && wire[0].pool == 0u && wire[0].key == 7u);
+                    // Unrelated pool-3 key 7 remains active and can still be stopped later.
+                    CHECK(sent_keys.size() == 1u && sent_keys[0].pool == 3u && sent_keys[0].key == 7u);
+                    CHECK(q.push(make_local(&av, 1u, {0u, 7u, 3u, true, 0u})));
+                    wire.clear();
+                    run_avatar_relay(q, &av, 1u, sent_keys, wire, hits_seen, npc_stops);
+                    CHECK(wire.size() == 1u && wire[0].stop && wire[0].pool == 3u && wire[0].key == 7u);
+                    CHECK(sent_keys.empty());
+                }
+
+                // 1b. Competing hits before Stop(key=7) AND immediate restart Start(key=7) in the same frame,
+                //     followed by more hits: stop executes ONCE before the new start, and the new start survives!
+                {
+                    effects::PendingQueue q;
+                    std::vector<SentKey> sent_keys;
+                    std::vector<WirePkt> wire;
+                    int hits_seen = 0, npc_stops = 0;
+                    CHECK(q.push(make_local(&av, 1u, {100u, 7u, 1u, false, 0u})));
+                    run_avatar_relay(q, &av, 1u, sent_keys, wire, hits_seen, npc_stops);
+                    wire.clear();
+
+                    for (int i = 0; i < hits; ++i)
+                        q.push(make_hit((uint32_t)(2000 + i)));
+                    CHECK(q.push(make_local(&av, 1u, {0u, 7u, 0u, true, 0u})));
+                    CHECK(q.push(make_local(&av, 1u, {0u, 7u, 0u, true, 0u}))); // duplicate stop coalesces
+                    CHECK(q.push(make_local(&av, 1u, {101u, 7u, 1u, false, 0u})));
+                    for (int i = 0; i < 10; ++i)
+                        q.push(make_hit((uint32_t)(3000 + i)));
+                    run_avatar_relay(q, &av, 1u, sent_keys, wire, hits_seen, npc_stops);
+                    CHECK(wire.size() == 2u);
+                    if (wire.size() == 2u) {
+                        CHECK(wire[0].stop && wire[0].key == 7u);
+                        CHECK(!wire[1].stop && wire[1].id == 101u && wire[1].key == 7u);
+                    }
+                    // New start survived and stays tracked for a later stop.
+                    CHECK(sent_keys.size() == 1u && sent_keys[0].key == 7u && sent_keys[0].pool == 0u);
+                }
+
+                // 1c. Competing hits split around Stop(key=7) + Start(key=7) + Stop(key=7) in the same frame:
+                //     coalescing the later stop must update causal order so the key ends stopped, not looping!
+                {
+                    effects::PendingQueue q;
+                    std::vector<SentKey> sent_keys;
+                    std::vector<WirePkt> wire;
+                    int hits_seen = 0, npc_stops = 0;
+                    CHECK(q.push(make_local(&av, 1u, {100u, 7u, 1u, false, 0u})));
+                    run_avatar_relay(q, &av, 1u, sent_keys, wire, hits_seen, npc_stops);
+                    wire.clear();
+
+                    const int half = hits / 2;
+                    for (int i = 0; i < half; ++i)
+                        q.push(make_hit((uint32_t)(4000 + i)));
+                    CHECK(q.push(make_local(&av, 1u, {0u, 7u, 0u, true, 0u})));
+                    CHECK(q.push(make_local(&av, 1u, {102u, 7u, 1u, false, 0u})));
+                    for (int i = half; i < hits; ++i)
+                        q.push(make_hit((uint32_t)(4000 + i)));
+                    CHECK(q.push(make_local(&av, 1u, {0u, 7u, 0u, true, 0u})));
+                    run_avatar_relay(q, &av, 1u, sent_keys, wire, hits_seen, npc_stops);
+                    CHECK(sent_keys.empty());
+                    CHECK(!wire.empty() && wire.back().stop && wire.back().key == 7u);
+                }
+            }
+
+            // 2. Identity & pool separation during coalescing: different creature, different serial, and
+            //    different pool namespace (0 vs 3) must NOT coalesce with each other.
+            {
+                effects::PendingQueue q;
+                std::vector<SentKey> sent_keys;
+                std::vector<WirePkt> wire;
+                int hits_seen = 0, npc_stops = 0;
+                CHECK(q.push(make_local(&av, 1u, {100u, 9u, 1u, false, 0u})));
+                CHECK(q.push(make_local(&av, 1u, {200u, 1u, 3u, false, 9u})));
+                run_avatar_relay(q, &av, 1u, sent_keys, wire, hits_seen, npc_stops);
+                wire.clear();
+
+                for (int i = 0; i < 256; ++i)
+                    q.push(make_hit((uint32_t)(5000 + i)));
+                CHECK(q.push(make_local(&av, 1u, {0u, 9u, 0u, true, 0u})));
+                CHECK(q.push(make_local(&av, 2u, {0u, 9u, 0u, true, 0u})));      // different serial
+                CHECK(q.push(make_local(&av, 1u, {0u, 9u, 3u, true, 0u})));      // different pool namespace
+                CHECK(q.push(make_local(&npc_body, 99u, {0u, 9u, 0u, true, 0u}))); // different creature
+                run_avatar_relay(q, &av, 1u, sent_keys, wire, hits_seen, npc_stops);
+                CHECK(wire.size() == 2u);
+                CHECK(sent_keys.empty());
+                CHECK(npc_stops == 1);
+            }
+
+            // 3. World fx reference accounting: 256 queued world effects release overflow immediately,
+            //    stop still admitted on top of 255 queued world refs, clear(true) releases all 255 refs once,
+            //    and clear(false) releases 0 (torn-down world).
+            {
+                effects::PendingQueue q;
+                int fx_slots[260]{};
+                int released = 0;
+                int immediate_rejected = 0;
+                for (int i = 0; i < 256; ++i) {
+                    effects::Pending p;
+                    p.world = true;
+                    p.fx_ref = true;
+                    p.fx = &fx_slots[i];
+                    p.id = (uint32_t)(7000 + i);
+                    if (!q.push(p)) {
+                        immediate_rejected++;
+                        released++;
+                    }
+                }
+                CHECK(immediate_rejected == 1 && released == 1);
+                CHECK(q.push(make_local(&av, 1u, {0u, 11u, 0u, true, 0u})));
+                q.clear(true, [&](void* ptr) {
+                    CHECK(ptr != nullptr);
+                    released++;
+                });
+                CHECK(released == 256);
+                effects::Pending dummy;
+                CHECK(!q.pop(dummy));
+
+                // Torn-down world: clear(false) drops without calling release callback.
+                int torn_released = 0;
+                effects::Pending wp;
+                wp.world = true;
+                wp.fx_ref = true;
+                wp.fx = &fx_slots[0];
+                wp.id = 7999u;
+                CHECK(q.push(wp));
+                q.clear(false, [&](void*) { torn_released++; });
+                CHECK(torn_released == 0 && !q.pop(dummy));
+            }
+
+            // 4. ThreadSanitizer check: concurrent producer pushing hits + 24 distinct keyed stops while
+            //    consumer pops must deliver all 24 stops with zero data races.
+            {
+                effects::PendingQueue q;
+                std::atomic<bool> done{false};
+                bool prod_ok = true;
+                std::thread prod([&] {
+                    for (uint32_t k = 1; k <= 24; ++k) {
+                        for (int h = 0; h < 20; ++h)
+                            q.push(make_hit(8000u + k * 32u + (uint32_t)h));
+                        if (!q.push(make_local(&av, 1u, {0u, k, 0u, true, 0u})))
+                            prod_ok = false;
+                    }
+                    done.store(true, std::memory_order_release);
+                });
+                uint32_t stop_mask = 0;
+                int stops_popped = 0;
+                effects::Pending item;
+                for (;;) {
+                    if (q.pop(item)) {
+                        if (!item.hit && !item.world && item.ev.stop) {
+                            stops_popped++;
+                            if (item.ev.key >= 1 && item.ev.key <= 24)
+                                stop_mask |= (1u << (item.ev.key - 1));
+                        }
+                    } else if (done.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                }
+                prod.join();
+                while (q.pop(item)) {
+                    if (!item.hit && !item.world && item.ev.stop) {
+                        stops_popped++;
+                        if (item.ev.key >= 1 && item.ev.key <= 24)
+                            stop_mask |= (1u << (item.ev.key - 1));
+                    }
+                }
+                CHECK(prod_ok && stops_popped == 24 && stop_mask == ((1u << 24) - 1u));
+            }
+        }
+        // BUG-2205: avatar FX guarantees stop capacity before relaying any keyed start (63/64/65 keys),
+        // retires oldest key explicitly when full, preserves pool namespaces, and handles burst + avatar replacement.
+        {
+            printf("avatar fx keyed stop capacity & eviction (BUG-2205)\n");
+            struct WirePkt {
+                bool stop = false;
+                uint8_t pool = 0;
+                uint32_t id = 0;
+                uint32_t key = 0;
+                uint32_t extra = 0;
+            };
+            struct Harness {
+                effects::PendingQueue q;
+                effects::SentKeyTable keys;
+                void* av = nullptr;
+                uint32_t av_serial = 1;
+                bool prev_av_alive = false;
+                double tokens = 20.0;
+                double tokens_at = 0.0;
+                double now = 1.0;
+                uint32_t rate_drops = 0;
+                uint32_t evicted_stops = 0;
+                std::vector<WirePkt> wire;
+                std::map<std::pair<uint8_t, uint32_t>, int> partner_active; // (pool_ns, key) -> active count (0 or 1)
+
+                bool take_token()
+                {
+                    if (tokens_at <= 0.0)
+                        tokens_at = now;
+                    tokens += (now - tokens_at) * 40.0;
+                    if (tokens > 40.0)
+                        tokens = 40.0;
+                    tokens_at = now;
+                    if (tokens < 1.0)
+                        return false;
+                    tokens -= 1.0;
+                    return true;
+                }
+
+                void emit_wire(const WirePkt& pkt)
+                {
+                    wire.push_back(pkt);
+                    if (pkt.stop) {
+                        const uint8_t ns = effects::stop_pool_ns(pkt.pool);
+                        partner_active.erase({ns, pkt.key});
+                    } else {
+                        const uint32_t tk = (pkt.pool == 3) ? pkt.extra : pkt.key;
+                        const uint8_t ns = effects::stop_pool_ns(pkt.pool);
+                        if ((pkt.pool == 1 || pkt.pool == 2 || (pkt.pool == 3 && pkt.extra != 0)) && tk != 0)
+                            partner_active[{ns, tk}] = 1;
+                    }
+                }
+
+                void push_local(void* c, uint32_t ser, effects::LocalFxEvent ev)
+                {
+                    effects::Pending p;
+                    p.creature_ref = {c, ser, 0u};
+                    p.ev = ev;
+                    q.push(p);
+                }
+
+                void push_hit(uint32_t id)
+                {
+                    effects::Pending p;
+                    p.hit = true;
+                    p.id = id;
+                    q.push(p);
+                }
+
+                void drain(bool hits_consume_tokens = false)
+                {
+                    keys.sync_avatar(av, av_serial, prev_av_alive, [&](uint32_t old_key, uint8_t old_pool) {
+                        evicted_stops++;
+                        emit_wire({true, old_pool, 0u, old_key, 0u});
+                    });
+                    effects::Pending p;
+                    while (q.pop(p)) {
+                        if (p.hit) {
+                            if (hits_consume_tokens && !take_token())
+                                rate_drops++;
+                            continue;
+                        }
+                        if (p.world)
+                            continue;
+                        if (p.creature_ref.p != av || p.creature_ref.serial != av_serial)
+                            continue;
+                        if (p.ev.stop) {
+                            if (!p.ev.key || !keys.take(p.ev.key, p.ev.pool))
+                                continue;
+                            take_token(); // BUG-1252: stop always goes even when empty
+                            emit_wire({true, p.ev.pool, p.ev.id, p.ev.key, 0u});
+                        } else {
+                            if (!p.ev.id)
+                                continue;
+                            if (!take_token()) {
+                                rate_drops++;
+                                continue;
+                            }
+                            const uint32_t tk = (p.ev.pool == 3) ? p.ev.extra : p.ev.key;
+                            const uint8_t tp = effects::stop_pool_ns(p.ev.pool);
+                            if ((p.ev.pool == 1 || p.ev.pool == 2 || (p.ev.pool == 3 && p.ev.extra != 0)) && tk != 0) {
+                                keys.track_start(tk, tp, [&](uint32_t old_key, uint8_t old_pool) {
+                                    evicted_stops++;
+                                    emit_wire({true, old_pool, 0u, old_key, 0u});
+                                });
+                            }
+                            emit_wire({false, p.ev.pool, p.ev.id, p.ev.key, p.ev.extra});
+                        }
+                    }
+                }
+            };
+
+            int av1 = 0, av2 = 0;
+
+            // 1. 63, 64, and 65 active keys with an otherwise empty ring: every relayed start can stop,
+            //    and partner_active ends completely empty after stopping all keys.
+            for (uint32_t count : {63u, 64u, 65u}) {
+                Harness h;
+                h.av = &av1;
+                h.av_serial = 1u;
+                for (uint32_t k = 1; k <= count; ++k) {
+                    h.now += 0.1;
+                    h.push_local(&av1, 1u, {k, k, 1u, false, 0u});
+                    h.drain();
+                }
+                CHECK(h.rate_drops == 0 && h.q.qdropped.load() == 0);
+                CHECK(h.keys.n <= effects::SentKeyTable::kCap);
+                CHECK(h.partner_active.size() <= effects::SentKeyTable::kCap);
+                // Key `count` (the newest start, including key 65!) MUST be stoppable!
+                h.now += 0.1;
+                h.push_local(&av1, 1u, {0u, count, 0u, true, 0u});
+                h.drain();
+                CHECK(h.partner_active.count({0u, count}) == 0u);
+                // Stopping every remaining key leaves 0 active effects on the partner.
+                for (uint32_t k = 1; k < count; ++k) {
+                    h.now += 0.1;
+                    h.push_local(&av1, 1u, {0u, k, 0u, true, 0u});
+                    h.drain();
+                }
+                CHECK(h.partner_active.empty() && h.keys.n == 0u);
+                if (count == 65u)
+                    CHECK(h.evicted_stops == 1u);
+                else
+                    CHECK(h.evicted_stops == 0u);
+            }
+
+            // 2. Independent key namespaces (pool 0 vs pool 3) + rate-limited 65th start does NOT evict.
+            {
+                Harness h;
+                h.av = &av1;
+                h.av_serial = 1u;
+                // Fill 63 pool-1 keys (1..63) + 1 pool-3 keyed effect with key=1 (same numeric key, different pool!).
+                for (uint32_t k = 1; k <= 63; ++k) {
+                    h.now += 0.1;
+                    h.push_local(&av1, 1u, {k, k, 1u, false, 0u});
+                    h.drain();
+                }
+                h.now += 0.1;
+                h.push_local(&av1, 1u, {900u, 2u, 3u, false, 1u}); // pool 3, extra=1
+                h.drain();
+                CHECK(h.keys.n == 64u && h.evicted_stops == 0u);
+                CHECK(h.keys.contains(1u, 0u) && h.keys.contains(1u, 3u));
+
+                // Rate-limited 65th start must NOT evict key 1 (BUG-1761 invariant).
+                h.tokens = 0.0;
+                h.tokens_at = h.now;
+                h.push_local(&av1, 1u, {65u, 65u, 1u, false, 0u});
+                h.drain();
+                CHECK(h.rate_drops == 1u && h.evicted_stops == 0u && h.keys.contains(1u, 0u) && h.keys.contains(1u, 3u));
+
+                // Now with token available, starting key 65 evicts oldest ({1, pool 0}), leaving {1, pool 3} intact!
+                h.now += 0.1;
+                h.push_local(&av1, 1u, {65u, 65u, 1u, false, 0u});
+                h.drain();
+                CHECK(h.evicted_stops == 1u);
+                CHECK(!h.keys.contains(1u, 0u) && h.keys.contains(1u, 3u) && h.keys.contains(65u, 0u));
+                CHECK(h.partner_active.count({0u, 1u}) == 0u && h.partner_active.count({3u, 1u}) == 1u);
+                // Stop pool-3 key 1 and pool-0 key 65.
+                h.push_local(&av1, 1u, {0u, 1u, 3u, true, 0u});
+                h.push_local(&av1, 1u, {0u, 65u, 0u, true, 0u});
+                h.drain();
+                CHECK(!h.keys.contains(1u, 3u) && !h.keys.contains(65u, 0u));
+                CHECK(h.partner_active.count({3u, 1u}) == 0u && h.partner_active.count({0u, 65u}) == 0u);
+            }
+
+            // 3. Combined: 64-key limit + 256 competing hit burst (both draining hits and rate exhaustion)
+            //    + avatar replacement (new pointer AND same-address recycled serial).
+            {
+                Harness h;
+                h.av = &av1;
+                h.av_serial = 1u;
+                for (uint32_t k = 1; k <= 64; ++k) {
+                    h.now += 0.1;
+                    h.push_local(&av1, 1u, {k, k, 1u, false, 0u});
+                    h.drain();
+                }
+                CHECK(h.keys.n == 64u && h.partner_active.size() == 64u);
+
+                // Start key 65 (evicts key 1 with explicit stop), then saturate ring with 256 hits + Stop(65)!
+                h.now += 0.1;
+                h.push_local(&av1, 1u, {65u, 65u, 1u, false, 0u});
+                h.drain();
+                CHECK(h.evicted_stops == 1u && h.partner_active.count({0u, 1u}) == 0u &&
+                      h.partner_active.count({0u, 65u}) == 1u);
+
+                for (int i = 0; i < 256; ++i)
+                    h.push_hit((uint32_t)(9000 + i));
+                h.push_local(&av1, 1u, {0u, 65u, 0u, true, 0u});
+                h.drain(true); // hits exhaust rate limiter AND fill non-local cap!
+                CHECK(h.partner_active.count({0u, 65u}) == 0u && !h.keys.contains(65u, 0u));
+                CHECK(h.keys.n == 63u);
+
+                // Replace avatar av1#1 -> av2#2 with 63 old keys still active and stale av1 stop queued.
+                h.now += 1.0;
+                h.push_local(&av1, 1u, {0u, 64u, 0u, true, 0u}); // stale stop from departing av1
+                h.av = &av2;
+                h.av_serial = 2u;
+                h.prev_av_alive = false;
+                for (int i = 0; i < 256; ++i)
+                    h.push_hit((uint32_t)(9500 + i));
+                h.push_local(&av2, 2u, {700u, 700u, 1u, false, 0u});
+                h.push_local(&av2, 2u, {0u, 700u, 0u, true, 0u});
+                h.drain(false);
+                // All 63 keys of av1 were explicitly retired, stale av1 stop produced no extra work,
+                // and av2's start+stop completed cleanly leaving 0 active effects on partner!
+                CHECK(h.evicted_stops == 1u + 63u);
+                CHECK(h.keys.n == 0u && h.partner_active.empty());
+
+                // Same-address recycled serial replacement (av2#2 -> av2#3): retires active keys cleanly too!
+                h.now += 0.1;
+                h.push_local(&av2, 2u, {701u, 701u, 1u, false, 0u});
+                h.drain();
+                CHECK(h.keys.n == 1u && h.partner_active.count({0u, 701u}) == 1u);
+                h.av_serial = 3u;
+                h.now += 0.1;
+                h.drain();
+                CHECK(h.keys.n == 0u && h.partner_active.empty());
+            }
         }
     }
     if (g_fail) {

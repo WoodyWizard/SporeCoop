@@ -13,6 +13,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "party_difficulty_logic.h"
+
 namespace cell_logic {
 
 // Gameplay and diagnosis share this classification. A solid resource without AI is meat.
@@ -1249,6 +1251,61 @@ inline bool guest_destroy_is_non_eat_cull(bool in_wipe, uintptr_t ra, uintptr_t 
 inline bool should_mask_guest_mirrored_part(bool guest_cell, int cell_type, bool is_mirrored_host_cell, int unlock_type)
 {
     return guest_cell && cell_type == 6 && is_mirrored_host_cell && unlock_type >= 0 && unlock_type < 13;
+}
+
+// BUG-2200: Classify player-owned poison cloud hits independently of Rivals kill attribution so Together
+// friendly-fire partner poison clouds are excluded from NPC party difficulty scaling while keeping Rivals
+// kill credit, FF revive exclusion, FF refusal, and NPC poison scaling intact.
+struct PoisonCloudHit {
+    bool allow = true;
+    bool refuse_as_own = false;
+    bool count_partner_taken = false;
+    bool player_owned_poison = false;
+    bool note_ff_revive_block = false;
+    uint8_t ff_attacker = 255;
+    bool rivals_pvp_kill = false;
+    uint8_t rivals_killer = 255;
+};
+
+inline PoisonCloudHit classify_poison_cloud_hit(bool is_player_cloud, bool rivals_active, uint8_t my_id,
+                                                bool has_owner, uint8_t cloud_owner, bool valid_rivals_owner,
+                                                bool allow_poison, bool scale_diverged, bool fix_own_cloud)
+{
+    PoisonCloudHit out;
+    if (!is_player_cloud)
+        return out;
+    if (allow_poison && rivals_active && has_owner && valid_rivals_owner && cloud_owner != my_id && scale_diverged) {
+        out.allow = false;
+        return out;
+    }
+    if (!allow_poison) {
+        out.allow = false;
+        out.refuse_as_own = has_owner && cloud_owner == my_id && fix_own_cloud;
+        return out;
+    }
+    out.allow = true;
+    out.count_partner_taken = true;
+    out.player_owned_poison = true;
+    if (has_owner && cloud_owner != my_id && cloud_owner < 8) {
+        out.note_ff_revive_block = true;
+        out.ff_attacker = cloud_owner;
+    }
+    if (rivals_active && has_owner && valid_rivals_owner && cloud_owner != my_id) {
+        out.rivals_pvp_kill = true;
+        out.rivals_killer = cloud_owner;
+    }
+    return out;
+}
+
+inline int cell_party_extra_damage(int lost, bool is_player_damage, bool downed, bool rivals_active,
+                                   bool victim_is_avatar, bool has_other_attacker, bool attacker_is_puppet,
+                                   int pct, float& carry)
+{
+    if (lost <= 0 || is_player_damage || downed || rivals_active || !victim_is_avatar || !has_other_attacker ||
+        attacker_is_puppet || pct <= 100)
+        return 0;
+    int scaled = party::scale_int_accum(lost, party::Side::Player, party::Side::Npc, pct, carry);
+    return std::max(0, scaled - lost);
 }
 
 } // namespace cell_logic
