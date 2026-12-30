@@ -927,3 +927,10 @@ See [BUG-2217](tickets/BUG-2217-lifecycle-lint-accepts-an-unregistered-handler-w
 Emit a session residual warning with test.planted_leftover first and a second owner. The normal line parser
 misses the second owner, while a flattened warning triggers the gate.
 See [BUG-2218](tickets/BUG-2218-the-session-lifecycle-log-gate-loses-residual-ow.md) for reproduction details.
+
+## A disconnect clears Creature cocoon effects before deferred teardown can stop them (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2220"></a>
+
+Disconnect with active cocoon effects while remaining in the Creature world. Pump the deferred teardown and
+compare stop and release calls with an ordinary Leave.
+See [BUG-2220](tickets/BUG-2220-a-disconnect-clears-creature-cocoon-effects-befo.md) for reproduction details.
