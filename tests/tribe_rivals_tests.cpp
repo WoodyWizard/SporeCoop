@@ -1310,6 +1310,8 @@ struct Village {
     uint32_t buildings = 0;
     bool alive = true;
     uint32_t serial = 1;
+    size_t totem_segments = 0;
+    size_t totem_slots = 5;
 };
 
 struct OwnedTribe {
@@ -1319,8 +1321,21 @@ struct OwnedTribe {
     net::Vec3 pos{};
 };
 
+static constexpr uint32_t kTribeNoun = 0x18C6D19u;
+
+struct PostedTask {
+    void (*fn)(void*) = nullptr;
+    void* user = nullptr;
+};
+static std::vector<PostedTask> g_posted_tasks;
+static uint32_t g_post_count = 0;
 static struct {
     void log(int, int, const char*, ...) const {}
+    void run_outside_frame(void (*fn)(void*), void* u) const
+    {
+        g_post_count++;
+        g_posted_tasks.push_back({fn, u});
+    }
 } g_host_stub, *H = &g_host_stub;
 static constexpr int M = 0, SK_INFO = 1;
 
@@ -1328,6 +1343,12 @@ static bool g_rivals_tribe_fix = true;
 static bool g_tribe_polish_fix = true;
 static bool g_active = true;
 static bool g_is_host = true;
+static bool g_save_busy_flag = false;
+static bool g_cinematic_flag = false;
+static uint32_t g_mode_id = 3u;
+static uint32_t g_cur_world = 0x1111u;
+static uint32_t g_rivals_world = 0x1111u;
+static uint32_t g_tribe_epoch = 1u;
 static uint32_t g_auto_form_count = 0;
 static bool g_waiting_village[rivals::kMaxPlayers] = {};
 static bool g_adopt_rebind_pending[rivals::kMaxPlayers] = {};
@@ -1345,21 +1366,50 @@ static std::vector<StoredAssign> g_stored_assign;
 static uint32_t g_store_serial = 0;
 static std::string g_progress_world;
 static std::set<uint32_t> g_restored_conquests;
+struct TotemAddCall {
+    uint8_t pid = 0;
+    uint32_t npc_pol = 0;
+    bool conquered = false;
+};
+static std::vector<TotemAddCall> g_totem_calls;
 
 inline bool active() { return g_active; }
 inline bool is_host() { return g_is_host; }
+
+namespace modes {
+constexpr uint32_t kTribe = 3u;
+inline uint32_t current_world() { return g_cur_world; }
+} // namespace modes
+
+namespace world {
+inline bool save_busy() { return g_save_busy_flag; }
+inline bool cinematic_playing() { return g_cinematic_flag; }
+} // namespace world
 
 namespace rivals {
 using ::rivals::BaseDistance;
 using ::rivals::kMaxPlayers;
 using ::rivals::Stage;
+using ::rivals::valid_player;
 inline bool enabled() { return true; }
 inline bool stage_is_rivals(Stage st) { return st == Stage::Tribe; }
 inline BaseDistance base_distance() { return BaseDistance::Near; }
 } // namespace rivals
 
 namespace game {
+struct LiveRef {
+    void* p = nullptr;
+    uint32_t serial = 0;
+    uint32_t noun = 0;
+};
+inline uint32_t mode_id() { return g_mode_id; }
+inline uint32_t stage_epoch(uint32_t) { return g_tribe_epoch; }
 inline uint32_t object_serial(void* t) { return t ? static_cast<Village*>(t)->serial : 0u; }
+inline bool alive(const LiveRef& r)
+{
+    auto* v = static_cast<Village*>(r.p);
+    return v && v->alive && r.noun == kTribeNoun && (!r.serial || v->serial == r.serial);
+}
 } // namespace game
 
 namespace tribe {
@@ -1380,11 +1430,49 @@ inline void mark_owners(pstore::Store& s, const char* marker, const std::vector<
 }
 } // namespace store
 
+inline std::string player_stable_key(uint8_t pid) { return store::key_of(pid); }
 inline uint32_t tribe_pol(void* t) { return t ? static_cast<Village*>(t)->pol : 0u; }
 inline bool tribe_alive(void* t, uint32_t ser)
 {
     auto* v = static_cast<Village*>(t);
     return v && v->alive && (!ser || v->serial == ser);
+}
+inline void* tribe_of_player(uint8_t pid)
+{
+    if (!rivals::valid_player(pid) || !active())
+        return nullptr;
+    return (g_owned[pid].ptr && tribe_alive(g_owned[pid].ptr, g_owned[pid].serial)) ? g_owned[pid].ptr : nullptr;
+}
+inline bool is_player_owned_tribe(void* t)
+{
+    for (int p = 0; p < rivals::kMaxPlayers; p++)
+        if (g_owned[p].ptr == t && tribe_alive(t, g_owned[p].serial))
+            return true;
+    return false;
+}
+inline bool is_reserved_tribe(void* t)
+{
+    if (!t || is_player_owned_tribe(t))
+        return false;
+    net::Vec3 p = tribe::tribe_pos(t);
+    return is_tribe_reserved_any(tribe_pol(t), p.x, p.y, p.z, g_stored_assign);
+}
+inline bool read_totem_segment_budget(void* gt, size_t& cur_pieces, size_t& slot_cap)
+{
+    auto* v = static_cast<Village*>(gt);
+    if (!v)
+        return false;
+    cur_pieces = v->totem_segments;
+    slot_cap = v->totem_slots;
+    return true;
+}
+inline void host_add_guest_totem_segment(uint8_t pid, void* npc_t, bool conquered)
+{
+    void* gt = tribe_of_player(pid);
+    if (!gt || !npc_t)
+        return;
+    static_cast<Village*>(gt)->totem_segments++;
+    g_totem_calls.push_back({pid, tribe_pol(npc_t), conquered});
 }
 inline int tribe_food(void* t) { return t ? static_cast<Village*>(t)->food : 0; }
 inline void tribe_set_food(void* t, int v)
@@ -1402,9 +1490,20 @@ inline void sync_tribe_hut_tier(void* t, int, int sub, bool, bool down)
 
 #define TRIBE_RIVALS_TEST_ONLY
 #define TRIBE_RIVALS_STORE_TEST_ONLY
+#define TRIBE_RIVALS_TOTEM_TEST_ONLY
 #include "tribe_rivals.cpp"
+#undef TRIBE_RIVALS_TOTEM_TEST_ONLY
 #undef TRIBE_RIVALS_STORE_TEST_ONLY
 #undef TRIBE_RIVALS_TEST_ONLY
+
+static void pump_tasks()
+{
+    auto q = std::move(g_posted_tasks);
+    g_posted_tasks.clear();
+    for (const auto& t : q)
+        if (t.fn)
+            t.fn(t.user);
+}
 
 static void reset_harness()
 {
@@ -1412,6 +1511,12 @@ static void reset_harness()
     g_tribe_polish_fix = true;
     g_active = true;
     g_is_host = true;
+    g_save_busy_flag = false;
+    g_cinematic_flag = false;
+    g_mode_id = modes::kTribe;
+    g_cur_world = 0x1111u;
+    g_rivals_world = 0x1111u;
+    g_tribe_epoch = 1u;
     g_auto_form_count = 0;
     g_stored_assign.clear();
     g_store_serial = 0;
@@ -1423,6 +1528,11 @@ static void reset_harness()
     g_pack_pets.clear_all();
     g_npc_inf_limiter.clear();
     g_chronicle_npc_awarded.clear();
+    g_pending_guest_totems.clear();
+    g_guest_totems_queued = false;
+    g_posted_tasks.clear();
+    g_post_count = 0;
+    g_totem_calls.clear();
     for (int i = 0; i < rivals::kMaxPlayers; i++) {
         g_waiting_village[i] = false;
         g_adopt_rebind_pending[i] = false;
@@ -2166,6 +2276,244 @@ static void test_tribe_rivals_conquest_restart_and_adoption_bug2152()
     ::store::features().clear();
 }
 
+// BUG-2155: Preserve pending Tribe Rivals guest totem segments through temporary save activity, retry from a
+// later safe frame without recursive task polling, validate owner/world/NPC/cap, and drop stale work.
+static void test_tribe_rivals_guest_totem_save_deferral_bug2155()
+{
+    printf("BUG-2155: tribe rivals guest totem segment deferral across temporary save activity\n");
+    namespace rt = tribe_rivals_rt_harness;
+
+    const std::string key_a = ::store::key_of(1);
+    const std::string key_b = pstore::stable_key(99, "t:guestB");
+
+    // 1. Control: same alliance earned OUTSIDE saving -> exactly 1 totem segment added immediately on pump.
+    {
+        rt::reset_harness();
+        rt::Village guest_v{200, 60, 0, 100.f, 0.f, 0.f, 0, true, 10, 0, 5};
+        rt::Village npc_v{10, 50, 0, 300.f, 0.f, 0.f, 0, true, 20, 0, 5};
+        rt::g_owned[1] = {&guest_v, guest_v.serial, guest_v.pol, {100.f, 0.f, 0.f}};
+        rt::g_slot_key[1] = key_a;
+        rt::g_save_busy_flag = false;
+
+        rt::queue_guest_totem_segment(1, &npc_v, false);
+        CHECK(rt::g_pending_guest_totems.size() == 1);
+        rt::pump_tasks();
+        CHECK(rt::g_pending_guest_totems.empty());
+        CHECK(rt::g_totem_calls.size() == 1 && rt::g_totem_calls[0].pid == 1 && rt::g_totem_calls[0].npc_pol == 10 &&
+              !rt::g_totem_calls[0].conquered);
+        CHECK(guest_v.totem_segments == 1);
+    }
+
+    // 2. Primary P1 regression: same alliance earned DURING save_busy (callback runs while save_busy is true),
+    //    then save finishes -> pending segment MUST survive temporary save_busy without recursive reposting,
+    //    and drain ONCE on a later safe frame. Repeat for conquest too.
+    for (bool conquered : {false, true}) {
+        rt::reset_harness();
+        rt::Village guest_v{200, 60, 0, 100.f, 0.f, 0.f, 0, true, 10, 0, 5};
+        rt::Village npc_v{10, 50, 0, 300.f, 0.f, 0.f, 0, true, 20, 0, 5};
+        rt::g_owned[1] = {&guest_v, guest_v.serial, guest_v.pol, {100.f, 0.f, 0.f}};
+        rt::g_slot_key[1] = key_a;
+
+        // Enqueue before save_busy starts, then save_busy becomes true right before the deferred task runs.
+        rt::g_save_busy_flag = false;
+        rt::queue_guest_totem_segment(1, &npc_v, conquered);
+        CHECK(rt::g_pending_guest_totems.size() == 1);
+        rt::g_save_busy_flag = true;
+        uint32_t posts_before_busy_pump = rt::g_post_count;
+        rt::pump_tasks();
+        // Must NOT drop the segment and must NOT recursively repost while save_busy is still true.
+        CHECK(rt::g_pending_guest_totems.size() == 1);
+        CHECK(rt::g_post_count == posts_before_busy_pump);
+        CHECK(rt::g_totem_calls.empty());
+        CHECK(guest_v.totem_segments == 0);
+
+        // Save finishes -> retry from a later safe frame yields exactly 1 totem segment.
+        rt::g_save_busy_flag = false;
+        rt::schedule_guest_totems_flush_if_ready();
+        rt::pump_tasks();
+        CHECK(rt::g_pending_guest_totems.empty());
+        CHECK(rt::g_totem_calls.size() == 1 && rt::g_totem_calls[0].pid == 1 && rt::g_totem_calls[0].npc_pol == 10 &&
+              rt::g_totem_calls[0].conquered == conquered);
+        CHECK(guest_v.totem_segments == 1);
+        // Subsequent ticks / reschedules must do nothing.
+        uint32_t posts_after = rt::g_post_count;
+        rt::schedule_guest_totems_flush_if_ready();
+        rt::pump_tasks();
+        CHECK(rt::g_post_count == posts_after && rt::g_totem_calls.size() == 1 && guest_v.totem_segments == 1);
+    }
+
+    // 2b. Enqueue while save_busy is ALREADY true (plus duplicate enqueue during save_busy):
+    //     zero wasted task posts during save_busy, then exactly 1 segment after save clears.
+    {
+        rt::reset_harness();
+        rt::Village guest_v{200, 60, 0, 100.f, 0.f, 0.f, 0, true, 10, 0, 5};
+        rt::Village npc_v{10, 50, 0, 300.f, 0.f, 0.f, 0, true, 20, 0, 5};
+        rt::g_owned[1] = {&guest_v, guest_v.serial, guest_v.pol, {100.f, 0.f, 0.f}};
+        rt::g_slot_key[1] = key_a;
+        rt::g_save_busy_flag = true;
+        rt::queue_guest_totem_segment(1, &npc_v, false);
+        rt::queue_guest_totem_segment(1, &npc_v, false); // duplicate must coalesce
+        CHECK(rt::g_pending_guest_totems.size() == 1 && rt::g_post_count == 0);
+        rt::schedule_guest_totems_flush_if_ready();
+        CHECK(rt::g_post_count == 0 && rt::g_pending_guest_totems.size() == 1);
+
+        // Temporary cinematic after save clears still preserves pending segment until safe frame.
+        rt::g_save_busy_flag = false;
+        rt::g_cinematic_flag = true;
+        rt::schedule_guest_totems_flush_if_ready();
+        CHECK(rt::g_post_count == 0 && rt::g_pending_guest_totems.size() == 1);
+
+        rt::g_cinematic_flag = false;
+        rt::schedule_guest_totems_flush_if_ready();
+        CHECK(rt::g_post_count == 1);
+        rt::pump_tasks();
+        CHECK(rt::g_pending_guest_totems.empty() && rt::g_totem_calls.size() == 1 && guest_v.totem_segments == 1);
+    }
+
+    // 3. Stale work dropped on player leave / same-slot reuse, replaced NPC, world/epoch switch, and cap enforcement.
+    //    3a: Player leave (departed owner) AND same-slot reuse (guest B joins slot 1 before save finishes -> 0 segments).
+    {
+        rt::reset_harness();
+        rt::Village v_a{200, 60, 0, 100.f, 0.f, 0.f, 0, true, 10, 0, 5};
+        rt::Village npc_v{10, 50, 0, 300.f, 0.f, 0.f, 0, true, 20, 0, 5};
+        rt::g_owned[1] = {&v_a, v_a.serial, v_a.pol, {100.f, 0.f, 0.f}};
+        rt::g_slot_key[1] = key_a;
+        rt::g_save_busy_flag = true;
+        rt::queue_guest_totem_segment(1, &npc_v, false);
+        CHECK(rt::g_pending_guest_totems.size() == 1);
+
+        // Guest A departs (drop_pending_guest_totems called by clear_slot_activity on leave) while Guest 2 stays:
+        // Guest A's segment is dropped immediately, while Guest 2's segment still drains cleanly after resume.
+        rt::Village v_2{202, 60, 0, 180.f, 0.f, 0.f, 0, true, 12, 0, 5};
+        rt::Village npc_2{11, 50, 0, 350.f, 0.f, 0.f, 0, true, 21, 0, 5};
+        rt::g_owned[2] = {&v_2, v_2.serial, v_2.pol, {180.f, 0.f, 0.f}};
+        rt::g_slot_key[2] = ::store::key_of(2);
+        rt::queue_guest_totem_segment(2, &npc_2, false);
+        CHECK(rt::g_pending_guest_totems.size() == 2);
+        rt::drop_pending_guest_totems(1);
+        rt::g_owned[1] = {};
+        rt::g_slot_key[1].clear();
+        CHECK(rt::g_pending_guest_totems.size() == 1);
+        rt::g_save_busy_flag = false;
+        rt::schedule_guest_totems_flush_if_ready();
+        rt::pump_tasks();
+        CHECK(rt::g_totem_calls.size() == 1 && rt::g_totem_calls[0].pid == 2 && rt::g_totem_calls[0].npc_pol == 11 &&
+              v_a.totem_segments == 0 && v_2.totem_segments == 1);
+    }
+    {
+        rt::reset_harness();
+        rt::Village v_a{200, 60, 0, 100.f, 0.f, 0.f, 0, true, 10, 0, 5};
+        rt::Village v_b{201, 60, 0, 150.f, 0.f, 0.f, 0, true, 11, 0, 5};
+        rt::Village npc_v{10, 50, 0, 300.f, 0.f, 0.f, 0, true, 20, 0, 5};
+        rt::g_owned[1] = {&v_a, v_a.serial, v_a.pol, {100.f, 0.f, 0.f}};
+        rt::g_slot_key[1] = key_a;
+        rt::queue_guest_totem_segment(1, &npc_v, false);
+        rt::g_save_busy_flag = true;
+        rt::pump_tasks();
+        CHECK(rt::g_pending_guest_totems.size() == 1);
+
+        // Player B replaces player A in slot 1 (same slot id, different owner key & village) before resume.
+        rt::g_owned[1] = {&v_b, v_b.serial, v_b.pol, {150.f, 0.f, 0.f}};
+        rt::g_slot_key[1] = key_b;
+        rt::g_save_busy_flag = false;
+        rt::schedule_guest_totems_flush_if_ready();
+        rt::pump_tasks();
+        CHECK(rt::g_totem_calls.empty() && v_a.totem_segments == 0 && v_b.totem_segments == 0);
+    }
+
+    //    3b: Replaced NPC (serial bumped, dead, pol changed, or taken over as player tribe) before resume -> 0 segments.
+    for (int mode = 0; mode < 4; mode++) {
+        rt::reset_harness();
+        rt::Village guest_v{200, 60, 0, 100.f, 0.f, 0.f, 0, true, 10, 0, 5};
+        rt::Village npc_v{10, 50, 0, 300.f, 0.f, 0.f, 0, true, 20, 0, 5};
+        rt::g_owned[1] = {&guest_v, guest_v.serial, guest_v.pol, {100.f, 0.f, 0.f}};
+        rt::g_slot_key[1] = key_a;
+        rt::queue_guest_totem_segment(1, &npc_v, false);
+        rt::g_save_busy_flag = true;
+        rt::pump_tasks();
+        CHECK(rt::g_pending_guest_totems.size() == 1);
+
+        if (mode == 0)
+            npc_v.serial++; // recycled pointer
+        else if (mode == 1)
+            npc_v.alive = false; // destroyed/expired
+        else if (mode == 2)
+            npc_v.pol = 999u; // mismatched pol
+        else
+            rt::g_owned[2] = {&npc_v, npc_v.serial, npc_v.pol, {300.f, 0.f, 0.f}}; // taken over by another player
+        rt::g_save_busy_flag = false;
+        rt::schedule_guest_totems_flush_if_ready();
+        rt::pump_tasks();
+        CHECK(rt::g_totem_calls.empty() && guest_v.totem_segments == 0);
+    }
+
+    //    3c: World switch OR stage epoch bump before resume -> 0 segments.
+    for (bool bump_epoch : {false, true}) {
+        rt::reset_harness();
+        rt::Village guest_v{200, 60, 0, 100.f, 0.f, 0.f, 0, true, 10, 0, 5};
+        rt::Village npc_v{10, 50, 0, 300.f, 0.f, 0.f, 0, true, 20, 0, 5};
+        rt::g_owned[1] = {&guest_v, guest_v.serial, guest_v.pol, {100.f, 0.f, 0.f}};
+        rt::g_slot_key[1] = key_a;
+        rt::queue_guest_totem_segment(1, &npc_v, false);
+        rt::g_save_busy_flag = true;
+        rt::pump_tasks();
+        CHECK(rt::g_pending_guest_totems.size() == 1);
+
+        if (bump_epoch)
+            rt::g_tribe_epoch++;
+        else
+            rt::g_cur_world = 0x2222u;
+        rt::g_save_busy_flag = false;
+        rt::schedule_guest_totems_flush_if_ready();
+        rt::pump_tasks();
+        CHECK(rt::g_totem_calls.empty() && guest_v.totem_segments == 0);
+    }
+
+    //    3d: Totem cap (5 segments): guest at 4/5 with 3 pending segments adds at most 1 (never exceeds 5);
+    //        guest already at 5/5 adds 0.
+    {
+        rt::reset_harness();
+        rt::Village guest_v{200, 60, 0, 100.f, 0.f, 0.f, 0, true, 10, 4, 5};
+        rt::Village npc1{10, 50, 0, 300.f, 0.f, 0.f, 0, true, 20, 0, 5};
+        rt::Village npc2{11, 50, 0, 320.f, 0.f, 0.f, 0, true, 21, 0, 5};
+        rt::Village npc3{12, 50, 0, 340.f, 0.f, 0.f, 0, true, 22, 0, 5};
+        rt::g_owned[1] = {&guest_v, guest_v.serial, guest_v.pol, {100.f, 0.f, 0.f}};
+        rt::g_slot_key[1] = key_a;
+        rt::g_save_busy_flag = true;
+        rt::queue_guest_totem_segment(1, &npc1, false);
+        rt::queue_guest_totem_segment(1, &npc2, false);
+        rt::queue_guest_totem_segment(1, &npc3, true);
+        rt::pump_tasks();
+        CHECK(rt::g_pending_guest_totems.size() == 3);
+
+        rt::g_save_busy_flag = false;
+        rt::schedule_guest_totems_flush_if_ready();
+        rt::pump_tasks();
+        CHECK(rt::g_totem_calls.size() == 1 && guest_v.totem_segments == 5);
+
+        // Already at full cap (5/5): queueing another NPC yields 0 additional calls.
+        rt::Village npc4{13, 50, 0, 360.f, 0.f, 0.f, 0, true, 23, 0, 5};
+        rt::queue_guest_totem_segment(1, &npc4, false);
+        rt::pump_tasks();
+        CHECK(rt::g_totem_calls.size() == 1 && guest_v.totem_segments == 5);
+    }
+
+    //    3e: Leaving Tribe stage or ending Tribe Rivals clears pending totems cleanly.
+    {
+        rt::reset_harness();
+        rt::Village guest_v{200, 60, 0, 100.f, 0.f, 0.f, 0, true, 10, 0, 5};
+        rt::Village npc_v{10, 50, 0, 300.f, 0.f, 0.f, 0, true, 20, 0, 5};
+        rt::g_owned[1] = {&guest_v, guest_v.serial, guest_v.pol, {100.f, 0.f, 0.f}};
+        rt::g_slot_key[1] = key_a;
+        rt::g_save_busy_flag = true;
+        rt::queue_guest_totem_segment(1, &npc_v, false);
+        CHECK(rt::g_pending_guest_totems.size() == 1);
+        rt::g_active = false;
+        rt::schedule_guest_totems_flush_if_ready();
+        CHECK(rt::g_pending_guest_totems.empty() && rt::g_totem_calls.empty());
+    }
+}
+
 int main()
 {
     i18n::set_lang(i18n::Lang::Ru);
@@ -2750,6 +3098,7 @@ int main()
     test_offline_reservation_budget_boundary_bug2173();
     test_tribe_rivals_adoption_preserves_source_village_bug2168();
     test_tribe_rivals_conquest_restart_and_adoption_bug2152();
+    test_tribe_rivals_guest_totem_save_deferral_bug2155();
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;

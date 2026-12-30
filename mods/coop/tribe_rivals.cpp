@@ -748,9 +748,12 @@ static void poll_pvp_kills(double now)
                        [](void* citizen) { return game::is_dead(citizen) || game::health(citizen) <= 0.0f; });
 }
 
+static void drop_pending_guest_totems(uint8_t pid);
+
 static void clear_slot_activity(uint8_t pid)
 {
     drop_slot_targets(pid, g_away_ops, g_recent_pvp_targets);
+    drop_pending_guest_totems(pid);
     g_away_food_budget.clear_player(pid);
     g_guest_gift_decay.clear_player(pid);
     g_drama_parity.clear_player(pid);
@@ -1077,16 +1080,25 @@ static void sync_hud_pop_cap(void* t)
     }
 }
 
-// Pass 2 #346 #2: Defer hut upgrade visuals and Guest totem pole mutations outside D3D9 Present() via run_outside_frame.
+// Pass 2 #346 #2 / BUG-2155: Defer hut upgrade visuals and Guest totem pole mutations outside D3D9 Present() via run_outside_frame.
+#endif // !TRIBE_RIVALS_TEST_ONLY
+#if !defined(TRIBE_RIVALS_TEST_ONLY) || defined(TRIBE_RIVALS_TOTEM_TEST_ONLY)
 struct PendingGuestTotem {
     uint8_t pid = kNoOwner;
+    std::string owner_key;
+    uint32_t world_id = 0;
+    uint32_t stage_epoch = 0;
+    uint32_t npc_pol = 0;
     game::LiveRef npc;
+    game::LiveRef guest_tribe;
     bool conquered = false;
 };
-static std::vector<game::LiveRef> g_pending_hut_visuals;
-static bool g_hut_visuals_queued = false;
 static std::vector<PendingGuestTotem> g_pending_guest_totems;
 static bool g_guest_totems_queued = false;
+#endif // !TRIBE_RIVALS_TEST_ONLY || TRIBE_RIVALS_TOTEM_TEST_ONLY
+#ifndef TRIBE_RIVALS_TEST_ONLY
+static std::vector<game::LiveRef> g_pending_hut_visuals;
+static bool g_hut_visuals_queued = false;
 LIFECYCLE_STATE(
     "tribe_rivals.deferred_visuals", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
@@ -1162,12 +1174,39 @@ static void sync_tribe_hut_tier(void* t, uint8_t pid, int subjugated, bool updat
     }
 }
 
+static bool read_totem_segment_budget(void* gt, size_t& cur_pieces, size_t& slot_cap)
+{
+    cur_pieces = 0;
+    slot_cap = kMaxGuestTotemSegments;
+    if (!gt || !skg::readable((const uint8_t*)gt + 0x19D0, 4))
+        return false;
+    void* totem = F<void*>(gt, 0x19D0);
+    if (!totem || !skg::readable(totem, 0x140))
+        return true; // pole not yet created; ensure_tribe_totem_pole creates an empty 5-slot pole
+    const uintptr_t p_beg = F<uintptr_t>(totem, 0x11C);
+    const uintptr_t p_end = F<uintptr_t>(totem, 0x120);
+    const uintptr_t s_beg = F<uintptr_t>(totem, 0x108);
+    const uintptr_t s_end = F<uintptr_t>(totem, 0x10C);
+    if (p_end >= p_beg && ((p_end - p_beg) % 4u) == 0u)
+        cur_pieces = (size_t)(p_end - p_beg) / 4u;
+    if (s_end >= s_beg && ((s_end - s_beg) % 4u) == 0u) {
+        const size_t raw_slots = (size_t)(s_end - s_beg) / 4u;
+        if (raw_slots > 0 && raw_slots < 64)
+            slot_cap = std::min(raw_slots, kMaxGuestTotemSegments);
+    }
+    return true;
+}
+
 static void host_add_guest_totem_segment(uint8_t pid, void* npc_t, bool conquered)
 {
     if (!is_host() || !active() || !rivals::valid_player(pid) || pid == 0 || !npc_t || !a_TotemAddSeg_riv)
         return;
     void* gt = tribe_of_player(pid);
     if (!gt || !tribe::ensure_tribe_totem_pole(gt) || !skg::readable((const uint8_t*)gt + 0x19D0, 4))
+        return;
+    size_t cur_pieces = 0, slot_cap = kMaxGuestTotemSegments;
+    if (!read_totem_segment_budget(gt, cur_pieces, slot_cap) ||
+        cur_pieces >= std::min(slot_cap, kMaxGuestTotemSegments))
         return;
     void* totem = F<void*>(gt, 0x19D0);
     if (!totem || !skg::readable(totem, 0x140))
@@ -1185,37 +1224,99 @@ static void host_add_guest_totem_segment(uint8_t pid, void* npc_t, bool conquere
     thiscall<void>(a_TotemAddSeg_riv, totem, conquered ? 0 : 1, (const void*)rgb);
 }
 
+#endif // !TRIBE_RIVALS_TEST_ONLY
+#if !defined(TRIBE_RIVALS_TEST_ONLY) || defined(TRIBE_RIVALS_TOTEM_TEST_ONLY)
+
+static void drop_pending_guest_totems(uint8_t pid)
+{
+    std::erase_if(g_pending_guest_totems, [pid](const PendingGuestTotem& item) { return item.pid == pid; });
+}
+
 static void flush_guest_totems_task(void*)
 {
     g_guest_totems_queued = false;
-    if (!is_host() || !active() || game::mode_id() != modes::kTribe || world::save_busy()) {
+    const auto act = decide_guest_totem_flush(is_host(), active(), game::mode_id() == modes::kTribe,
+                                              world::save_busy(), world::cinematic_playing());
+    if (act == TotemFlushAction::ClearAndAbort) {
         g_pending_guest_totems.clear();
         return;
     }
+    if (act == TotemFlushAction::DeferKeep)
+        return; // BUG-2155: preserve pending segments across temporary save/cinematic; tick() retries on a safe frame.
     auto items = std::move(g_pending_guest_totems);
     g_pending_guest_totems.clear();
+    const uint32_t cur_world = modes::current_world() ? modes::current_world() : g_rivals_world;
+    const uint32_t cur_epoch = game::stage_epoch(modes::kTribe);
     for (const auto& item : items) {
-        if (game::alive(item.npc))
+        void* gt = tribe_of_player(item.pid);
+        const bool tribe_matches = gt != nullptr && gt == item.guest_tribe.p && game::alive(item.guest_tribe);
+        const std::string cur_key = (rivals::valid_player(item.pid) && !g_slot_key[item.pid].empty())
+                                        ? g_slot_key[item.pid]
+                                        : player_stable_key(item.pid);
+        const bool npc_alive = game::alive(item.npc);
+        const uint32_t cur_npc_pol = npc_alive ? tribe_pol(item.npc.p) : 0u;
+        const bool npc_taken =
+            npc_alive && (is_player_owned_tribe(item.npc.p) || is_reserved_tribe(item.npc.p));
+        size_t cur_pieces = kMaxGuestTotemSegments;
+        size_t slot_cap = kMaxGuestTotemSegments;
+        if (tribe_matches && !read_totem_segment_budget(gt, cur_pieces, slot_cap))
+            cur_pieces = kMaxGuestTotemSegments;
+        const auto check = validate_pending_guest_totem(item.pid, item.owner_key, cur_key, tribe_matches,
+                                                        item.world_id, cur_world, item.stage_epoch, cur_epoch,
+                                                        npc_alive, item.npc_pol, cur_npc_pol, npc_taken,
+                                                        cur_pieces, slot_cap);
+        if (check.valid)
             host_add_guest_totem_segment(item.pid, item.npc.p, item.conquered);
     }
+}
+
+static void schedule_guest_totems_flush_if_ready()
+{
+    if (g_pending_guest_totems.empty() || g_guest_totems_queued || !H)
+        return;
+    const auto act = decide_guest_totem_flush(is_host(), active(), game::mode_id() == modes::kTribe,
+                                              world::save_busy(), world::cinematic_playing());
+    if (act == TotemFlushAction::ClearAndAbort) {
+        g_pending_guest_totems.clear();
+        return;
+    }
+    if (act != TotemFlushAction::Drain)
+        return;
+    g_guest_totems_queued = true;
+    H->run_outside_frame(flush_guest_totems_task, nullptr);
 }
 
 static void queue_guest_totem_segment(uint8_t pid, void* npc_t, bool conquered)
 {
     if (!is_host() || !active() || !H || !rivals::valid_player(pid) || pid == 0 || !npc_t)
         return;
-    uint32_t ser = game::object_serial(npc_t);
+    if (is_player_owned_tribe(npc_t) || is_reserved_tribe(npc_t))
+        return;
+    void* gt = tribe_of_player(pid);
+    const uint32_t npc_pol = tribe_pol(npc_t);
+    if (!gt || !npc_pol)
+        return;
+    const uint32_t npc_ser = game::object_serial(npc_t);
+    const uint32_t gt_ser = game::object_serial(gt);
+    const std::string owner_key = !g_slot_key[pid].empty() ? g_slot_key[pid] : player_stable_key(pid);
+    const uint32_t world_id = modes::current_world() ? modes::current_world() : g_rivals_world;
+    const uint32_t stage_epoch = game::stage_epoch(modes::kTribe);
     for (const auto& item : g_pending_guest_totems) {
-        if (item.pid == pid && item.npc.p == npc_t && item.npc.serial == ser && item.conquered == conquered)
+        if (item.pid == pid && item.conquered == conquered &&
+            ((item.owner_key == owner_key && item.npc_pol == npc_pol) ||
+             (item.npc.p == npc_t && item.npc.serial == npc_ser)))
             return;
     }
-    if (g_pending_guest_totems.size() < 32)
-        g_pending_guest_totems.push_back({pid, game::LiveRef{npc_t, ser, kTribeNoun}, conquered});
-    if (!g_guest_totems_queued) {
-        g_guest_totems_queued = true;
-        H->run_outside_frame(flush_guest_totems_task, nullptr);
+    if (g_pending_guest_totems.size() < kMaxPendingGuestTotems) {
+        g_pending_guest_totems.push_back({pid, owner_key, world_id, stage_epoch, npc_pol,
+                                          game::LiveRef{npc_t, npc_ser, kTribeNoun},
+                                          game::LiveRef{gt, gt_ser, kTribeNoun}, conquered});
     }
+    schedule_guest_totems_flush_if_ready();
 }
+
+#endif // !TRIBE_RIVALS_TEST_ONLY || TRIBE_RIVALS_TOTEM_TEST_ONLY
+#ifndef TRIBE_RIVALS_TEST_ONLY
 
 static int32_t tool_repair_deduction(void* tool)
 {
@@ -5608,6 +5709,8 @@ static void reset_live_pointers_for_editor()
     g_stage_epoch = 0;
     g_pending_host_faction_ops.clear();
     g_host_faction_ops_queued = false;
+    g_pending_guest_totems.clear();
+    g_guest_totems_queued = false;
     g_pending_guest_food_total = PendingGuestFoodTotal{};
     g_guest_food_total_queued = false;
     g_host_away_drain_queued = false;
@@ -5717,6 +5820,8 @@ static void reset_runtime(bool restore_game)
     g_stage_epoch = 0;
     g_pending_host_faction_ops.clear();
     g_host_faction_ops_queued = false;
+    g_pending_guest_totems.clear();
+    g_guest_totems_queued = false;
     g_pending_guest_food_total = PendingGuestFoodTotal{};
     g_guest_food_total_queued = false;
     g_host_away_drain_queued = false;
@@ -5870,6 +5975,7 @@ void tick(double now)
                     g_host_faction_ops_queued = true;
                     H->run_outside_frame(host_faction_ops_task, nullptr);
                 }
+                schedule_guest_totems_flush_if_ready();
             }
         }
         host_deliver_creature_payouts();

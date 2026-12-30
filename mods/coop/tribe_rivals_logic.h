@@ -2808,4 +2808,57 @@ struct TribeDramaParityState {
     }
 };
 
+// BUG-2155: Preserve pending guest totem segments across temporary world::save_busy()/cinematic windows
+// and validate owner, world/epoch, live NPC identity, and totem segment capacity before mutating the pole.
+constexpr size_t kMaxGuestTotemSegments = 5;
+constexpr size_t kMaxPendingGuestTotems = 32;
+
+enum class TotemFlushAction : uint8_t {
+    ClearAndAbort = 0, // inactive / not host / wrong stage -> drop pending queue
+    DeferKeep = 1,     // temporary save_busy or cinematic -> keep pending items without recursive reposting
+    Drain = 2,         // safe frame -> drain and validate each pending item
+};
+
+inline TotemFlushAction decide_guest_totem_flush(bool is_host_role, bool rivals_active, bool in_tribe_mode,
+                                                 bool save_busy, bool cinematic_playing)
+{
+    if (!is_host_role || !rivals_active || !in_tribe_mode)
+        return TotemFlushAction::ClearAndAbort;
+    if (save_busy || cinematic_playing)
+        return TotemFlushAction::DeferKeep;
+    return TotemFlushAction::Drain;
+}
+
+struct GuestTotemValidation {
+    bool valid = false;
+    const char* reason = "";
+};
+
+inline GuestTotemValidation validate_pending_guest_totem(uint8_t pid, const std::string& expected_owner_key,
+                                                         const std::string& current_owner_key,
+                                                         bool guest_tribe_matches, uint32_t expected_world,
+                                                         uint32_t current_world, uint32_t expected_epoch,
+                                                         uint32_t current_epoch, bool npc_alive,
+                                                         uint32_t expected_npc_pol, uint32_t current_npc_pol,
+                                                         bool npc_is_player_or_reserved, size_t cur_segments,
+                                                         size_t slot_capacity = kMaxGuestTotemSegments)
+{
+    if (!rivals::valid_player(pid) || pid == 0)
+        return {false, "invalid_pid"};
+    if (expected_epoch != current_epoch)
+        return {false, "epoch_changed"};
+    if (expected_world != 0 && current_world != expected_world)
+        return {false, "world_changed"};
+    if (!guest_tribe_matches)
+        return {false, "tribe_changed"};
+    if (!expected_owner_key.empty() && current_owner_key != expected_owner_key)
+        return {false, "owner_changed"};
+    if (!npc_alive || expected_npc_pol == 0 || current_npc_pol != expected_npc_pol || npc_is_player_or_reserved)
+        return {false, "npc_invalid"};
+    const size_t cap = std::min(slot_capacity, kMaxGuestTotemSegments);
+    if (cur_segments >= cap)
+        return {false, "cap_reached"};
+    return {true, ""};
+}
+
 } // namespace tribe_rivals
