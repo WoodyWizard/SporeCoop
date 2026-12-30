@@ -2214,3 +2214,5 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2240](BUG-2240-click-through-ignoremouse-caption-modal-blocks-f.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Click-through IgnoreMouse caption modal blocks F9 locked clicks and typing |
 | [BUG-2241](BUG-2241-space-terraforming-records-dropped-while-outside-space.md) | fixed | bug | Space | 2026-12-29 | 0.8.15 | Space terraforming records dropped when receiver is outside Space |
 | [BUG-2242](BUG-2242-tribe-party-difficulty-scales-down-synthetic-hut-fell.md) | fixed | bug | Tribe | 2026-12-29 | 0.8.15 | Tribe Together party difficulty scales down synthetic hut destruction during away conquest |
+| [BUG-2243](BUG-2243-together-mode-civ-failed-build-refunds-blocked-afte.md) | fixed | bug | Civ | 2026-12-30 | 0.8.15 | Together-mode Civ failed-build refunds are blocked after external shared wealth gains |
+| [BUG-2244](BUG-2244-cell-refused-tiles-world-open-lifecycle-reset-wipes.md) | fixed | bug | Cell | 2026-12-30 | 0.8.15 | Cell refused_tiles world-open lifecycle reset wipes RebuildLevel tiles before solo_refill_start |
