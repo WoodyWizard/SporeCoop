@@ -2213,3 +2213,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2239](BUG-2239-civ-guest-editors-leaks-stale-g-own-open-across.md) | fixed | bug | Civ | 2026-12-29 | 0.8.15 | Civ guest_editors leaks stale g_own_open across session end after editor return |
 | [BUG-2240](BUG-2240-click-through-ignoremouse-caption-modal-blocks-f.md) | fixed | bug | All | 2026-12-29 | 0.8.15 | Click-through IgnoreMouse caption modal blocks F9 locked clicks and typing |
 | [BUG-2241](BUG-2241-space-terraforming-records-dropped-while-outside-space.md) | fixed | bug | Space | 2026-12-29 | 0.8.15 | Space terraforming records dropped when receiver is outside Space |
+| [BUG-2242](BUG-2242-tribe-party-difficulty-scales-down-synthetic-hut-fell.md) | fixed | bug | Tribe | 2026-12-29 | 0.8.15 | Tribe Together party difficulty scales down synthetic hut destruction during away conquest |
