@@ -8,7 +8,7 @@ npc 1 3 5db54a1cb69c3737
 cell 1 4 86a8287fa0c466a6
 tribe 1 3 121d077db7f26ff8
 civ 1 4 e84908103095f6ac
-space 1 14 1a6d919e4e64bccf
+space 1 14 753b90f55cec97a0
 shared 1 0 2063c751b801a9ef
 creations 1 3 56d59736df30ae84
 # rebased space: C6 (BUG-1133): the Space wire structs join the lock; golden bytes identical (tests/wire_tests.cpp)
@@ -72,3 +72,4 @@ creations 1 3 56d59736df30ae84
 # rebased npc: BUG-2231: extend optional WSTATE trailer with marker page metadata (page_gen, page_index, page_count) and continuation row id 20 (legacy <= 0.8.15 prefix unchanged)
 # rebased session: BUG-2197: append optional backward-compatible Chronicle tie-break trailer to wire::rivals::Snapshot (v1 prefix unchanged)
 # rebased session: BUG-2198: extend optional wire::rivals::Snapshot trailer with flag 2 pending_payout_stage[4] (v1 prefix unchanged)
+# rebased space: add non-wire runtime callback set_armada_planet_guard in space_allies.h (no wire bytes changed)
