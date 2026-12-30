@@ -2129,12 +2129,14 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2155](BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) | open | desync | Tribe | 2026-12-29 |  | Tribe Rivals drops earned guest totem segments during a pending save |
 | [BUG-2156](BUG-2156-party-difficulty-tooltips-advertise-the-wrong-au.md) | open | bug | UI | 2026-12-29 |  | Party difficulty tooltips advertise the wrong auto scaling in Adventures |
 | [BUG-2157](BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) | open | bug | UI | 2026-12-29 |  | Guests can lose the next mode from the vote banner across different languages |
-| [BUG-2163](BUG-2163-reclaiming-a-governor-role-on-reconnect-restarts.md) | open | bug | Civ | 2026-12-29 |  | Reclaiming a governor role on reconnect restarts the cooldown only on the guest |
-| [BUG-2164](BUG-2164-a-returning-economic-governor-cannot-reclaim-the.md) | open | bug | Civ | 2026-12-29 |  | A returning economic governor cannot reclaim the role one F9 click at a time |
 | [BUG-2158](BUG-2158-adventure-leader-handoff-drops-confirmed-collect.md) | open | desync | Adventure | 2026-12-29 |  | Adventure leader handoff drops confirmed Collect credit while the new leader is paused |
+| [BUG-2159](BUG-2159-adventure-late-joins-cannot-replay-collect-progr.md) | open | desync | Adventure | 2026-12-29 |  | Adventure late joins cannot replay Collect progress seeded after a leader change |
 | [BUG-2160](BUG-2160-tribe-together-can-give-a-pending-birth-to-the-n.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Together can give a pending birth to the next player in the same slot |
 | [BUG-2161](BUG-2161-unrelated-reliable-traffic-can-keep-a-completed.md) | open | bug | All | 2026-12-29 |  | Unrelated reliable traffic can keep a completed world share in flight |
-| [BUG-2159](BUG-2159-adventure-late-joins-cannot-replay-collect-progr.md) | open | desync | Adventure | 2026-12-29 |  | Adventure late joins cannot replay Collect progress seeded after a leader change |
 | [BUG-2162](BUG-2162-adventure-leadership-changes-let-captains-count.md) | open | desync | Adventure | 2026-12-29 |  | Adventure leadership changes let captains count the same Move To landmark twice |
-| [BUG-2166](BUG-2166-tribe-together-can-charge-twice-for-a-birth-when.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Together can charge twice for a birth when food arrives in the same frame |
+| [BUG-2163](BUG-2163-reclaiming-a-governor-role-on-reconnect-restarts.md) | open | bug | Civ | 2026-12-29 |  | Reclaiming a governor role on reconnect restarts the cooldown only on the guest |
+| [BUG-2164](BUG-2164-a-returning-economic-governor-cannot-reclaim-the.md) | open | bug | Civ | 2026-12-29 |  | A returning economic governor cannot reclaim the role one F9 click at a time |
 | [BUG-2165](BUG-2165-paced-creation-relays-survive-the-departure-of-t.md) | open | desync | All | 2026-12-29 |  | Paced creation relays survive the departure of their owner |
+| [BUG-2166](BUG-2166-tribe-together-can-charge-twice-for-a-birth-when.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Together can charge twice for a birth when food arrives in the same frame |
+| [BUG-2170](BUG-2170-saving-offline-progress-can-evict-the-current-pl.md) | open | bug | All | 2026-12-29 |  | Saving offline progress can evict the current player at the world record limit |
+| [BUG-2171](BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) | open | bug | Creature | 2026-12-29 |  | Expired revive cooldowns accumulate for departed guests until the world or host session changes |

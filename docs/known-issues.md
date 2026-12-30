@@ -539,3 +539,18 @@ Have a guest pay 10 food for a baby and deliver a second guest's +1 before the n
 <a id="issue-coop-2165"></a>
 
 Queue a creature selection for an observer whose outgoing window is full. Let the sender leave and its slot be reused before the observer queue drains. The old selection still reaches the player apply callback. See [BUG-2165](tickets/BUG-2165-paced-creation-relays-survive-the-departure-of-t.md) for the controls and limits.
+
+## Saving offline progress can evict the current player at the world record limit (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2170"></a>
+
+Open a full world store with own progress enabled and add one new guest sorting before the stored guests. Save
+the session and reload the records. The active guest can disappear, and repeated pruning can drop unrelated
+records.
+See [BUG-2170](tickets/BUG-2170-saving-offline-progress-can-evict-the-current-pl.md) for evidence and controls.
+
+## Expired revive cooldowns accumulate for departed guests until the world or host session changes (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2171"></a>
+
+In Creature, let distinct guests leave while downed in the same world. Inspect the host cooldown map past the
+last deadline. Expired entries remain even though none can still affect a revive.
+See [BUG-2171](tickets/BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) for evidence and controls.
