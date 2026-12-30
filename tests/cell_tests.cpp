@@ -3,11 +3,17 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 
 #include "cell_logic.h"
+#include "lifecycle.h"
 #include "modes.h"
+#include "net/manifest.h"
+#include "wire/cell.h"
+#include "world_id.h"
 #define CELLSYNC_PURE_HELPERS_ONLY
 #include "cellsync.h"
 #define CELLSYNC_INTERNAL_PURE_ONLY
@@ -1012,6 +1018,302 @@ static void resource_kinds()
     CHECK(!strcmp(resource_kind(8, 1), "other"));
 }
 
+// ---- BUG-2147: Production cellsync.cpp meal & editor-spend lifetime harness (host & guest) ----
+namespace modes {
+uint32_t current_world() { return 88; }
+} // namespace modes
+
+namespace bug2147_sim {
+static net::Writer last_wire;
+struct FakeSession {
+    bool connected() const { return true; }
+    void send_reliable_to(int id, int msg, const net::Writer& w)
+    {
+        if (id == 0 && msg == net::MSG_CELL_FOOD)
+            last_wire = w;
+    }
+};
+static FakeSession sess;
+struct HostAPI {
+    double now = 100.0;
+    double time_seconds() const { return now; }
+    void log(int, int, const char*, ...) const {}
+};
+static HostAPI api;
+static HostAPI* H = &api;
+constexpr int M = 1, SK_INFO = 1;
+struct Context {
+    FakeSession* sess = &bug2147_sim::sess;
+    void (*food_cause)(int, int, int) = nullptr;
+};
+static Context C;
+static bool g_fix_dna_nonneg = true;
+static bool g_fix_elsewhere_spend = true;
+static unsigned g_dna_clamped = 0;
+static unsigned g_elsewhere_spend_refused = 0;
+static unsigned g_elsewhere_spend_held = 0;
+static bool in_cell() { return true; }
+static bool avatar() { return true; }
+static bool rivals_active() { return false; }
+static bool not_host_world() { return false; }
+static int dna_for_food_now() { return 100; }
+template <class T>
+static T& F(uint8_t* ptr, int off)
+{
+    return *reinterpret_cast<T*>(ptr + off);
+}
+namespace net {
+using ::net::MSG_CELL_FOOD;
+using ::net::Family;
+using ::net::Reader;
+using ::net::Writer;
+static bool is_player(const FakeSession&, uint8_t id) { return id == 1; }
+} // namespace net
+namespace own_progress {
+static bool active() { return false; }
+} // namespace own_progress
+namespace own_world {
+static bool peer_elsewhere(uint8_t) { return false; }
+} // namespace own_world
+namespace coop_core {
+static bool dna_own_wallet(uint8_t, net::Family) { return false; }
+static void dna_own_cell_spend(uint8_t, int, int, int) {}
+} // namespace coop_core
+namespace trace {
+static void ev(const char*, const char*, const char*, ...) {}
+} // namespace trace
+
+namespace guest {
+using namespace bug2147_sim;
+static bool is_host() { return false; }
+static bool is_guest() { return true; }
+static int32_t counters[16]{};
+static uint8_t* S() { return reinterpret_cast<uint8_t*>(counters); }
+static int& food = counters[0x1C / 4];
+static int& spent = counters[0x2C / 4];
+static int g_pend_food = 0, g_food_sent = -1, g_plant_sent = -1;
+static bool g_pend_plant = false;
+static std::vector<int> g_host_pvp_cd, g_food_tx;
+static double g_last_hurt_at = -100.0;
+static void food_in_step(std::function<void()> f) { f(); }
+static void o_AddFood(int n, bool) { food += n; }
+static void sync_mating_call_unlock(uint8_t*) {}
+static void spend_forget(int id);
+#define CELLSYNC_MEAL_SYNC_ONLY
+#include "cellsync.cpp"
+#undef CELLSYNC_MEAL_SYNC_ONLY
+
+static world_id::Tracker tracker;
+static bool step_world(world_id::Frame f)
+{
+    if (!tracker.step(f))
+        return false;
+    world_change_meals();
+    return true;
+}
+static void eat(int n)
+{
+    g_pend_food = n;
+    g_pend_plant = true;
+    food += n;
+    uint32_t meal = g_meals.sent(g_pend_food);
+    wire::cell::FoodGuest fg;
+    fg.amount = g_pend_food;
+    fg.plant = g_pend_plant;
+    fg.has_meal = true;
+    fg.meal = meal;
+    net::Writer w;
+    fg.write(w);
+    C.sess->send_reliable_to(0, net::MSG_CELL_FOOD, w);
+    g_pend_food = 0;
+}
+static void spend(int d)
+{
+    g_own_ed_before = spent;
+    g_own_ed_due = true;
+    spent += d;
+    spend_measure();
+}
+static void hard_reset()
+{
+    std::memset(counters, 0, sizeof(counters));
+    session_end_meals();
+    g_spends_sent = g_spends_got = g_spends_owed_paid = g_spends_acked = 0;
+    tracker = world_id::Tracker{};
+}
+} // namespace guest
+
+namespace host {
+using namespace bug2147_sim;
+static bool is_host() { return true; }
+static bool is_guest() { return false; }
+static int32_t counters[16]{};
+static uint8_t* S() { return reinterpret_cast<uint8_t*>(counters); }
+static int& food = counters[0x1C / 4];
+static int& spent = counters[0x2C / 4];
+static int g_pend_food = 0, g_food_sent = -1, g_plant_sent = -1;
+static bool g_pend_plant = false;
+static std::vector<int> g_host_pvp_cd, g_food_tx;
+static double g_last_hurt_at = -100.0;
+static std::vector<std::function<void()>> step_tasks;
+static void food_in_step(std::function<void()> f) { step_tasks.emplace_back(std::move(f)); }
+static void o_AddFood(int n, bool) { food += n; }
+static void sync_mating_call_unlock(uint8_t*) {}
+static void spend_forget(int id);
+#define CELLSYNC_MEAL_SYNC_ONLY
+#include "cellsync.cpp"
+#undef CELLSYNC_MEAL_SYNC_ONLY
+
+static world_id::Tracker tracker;
+static bool step_world(world_id::Frame f)
+{
+    if (!tracker.step(f))
+        return false;
+    world_change_meals();
+    return true;
+}
+static void accept_last_wire()
+{
+    net::Reader r(last_wire.data.data(), last_wire.size());
+    host_food_msg_in(1, r);
+    auto tasks = std::move(step_tasks);
+    step_tasks.clear();
+    for (auto& t : tasks)
+        t();
+}
+static void hard_reset()
+{
+    std::memset(counters, 0, sizeof(counters));
+    step_tasks.clear();
+    session_end_meals();
+    g_spends_sent = g_spends_got = g_spends_owed_paid = g_spends_acked = 0;
+    tracker = world_id::Tracker{};
+}
+} // namespace host
+
+static void receive_acks()
+{
+    std::vector<std::pair<int, uint32_t>> sa;
+    CHECK(host::spend_acks(sa));
+    for (auto [id, seq] : sa)
+        if (id == 1)
+            guest::spend_acked(seq);
+    guest::spent = guest::spent_guest_want(host::spent);
+    uint32_t fack = host::g_food_ack.count(1) ? host::g_food_ack[1] : 0;
+    guest::food += guest::g_meals.diff(host::food, true, fack, 0, guest::food, true);
+}
+} // namespace bug2147_sim
+
+static void test_bug2147_cell_reload_meal_ids()
+{
+    printf("BUG-2147: Cell world reload keeps per-connection meal IDs and host food/spend acks aligned\n");
+    using namespace bug2147_sim;
+    constexpr world_id::Frame start_f{stage_epoch::kCell, 1, 88, nullptr};
+    constexpr world_id::Frame reload_f{stage_epoch::kCell, 2, 88, nullptr};
+
+    auto run_scenario = [&](const char* mode) {
+        guest::hard_reset();
+        host::hard_reset();
+        CHECK(!guest::step_world(start_f));
+        CHECK(!host::step_world(start_f));
+
+        // Start at 200 food, eat 2x2, spend 5 -> both at 204 and 5, ack=3.
+        host::food = guest::food = 200;
+        guest::eat(2);
+        host::accept_last_wire();
+        guest::eat(2);
+        host::accept_last_wire();
+        guest::spend(5);
+        ::net::Writer pre_reload_spend = last_wire;
+        host::accept_last_wire();
+        receive_acks();
+        CHECK(host::food == 204 && host::spent == 5);
+        CHECK(guest::food == 204 && guest::spent == 5 && guest::g_spend_pending == 0);
+        CHECK(host::g_food_ack.count(1) && host::g_food_ack[1] == 3u);
+        CHECK(host::g_spend_acked.count(1) && host::g_spend_acked[1] == 3u);
+
+        // Replaying the last spend before reload must be a no-op.
+        host::accept_last_wire();
+        CHECK(host::spent == 5 && host::g_spends_got == 1u);
+
+        if (strcmp(mode, "editor") == 0) {
+            CHECK(!guest::step_world({stage_epoch::kEditor}));
+            CHECK(!guest::step_world(start_f));
+        } else if (strcmp(mode, "guest_reload") == 0) {
+            CHECK(guest::step_world({}));
+            CHECK(guest::step_world(reload_f));
+        } else if (strcmp(mode, "both_reload") == 0) {
+            CHECK(guest::step_world({}));
+            CHECK(guest::step_world(reload_f));
+            CHECK(host::step_world({}));
+            CHECK(host::step_world(reload_f));
+            // Stale pre-reload spend replay after both reload must STILL be rejected as duplicate.
+            last_wire = pre_reload_spend;
+            host::accept_last_wire();
+            CHECK(host::spent == 5 && host::g_spends_got == 1u);
+        } else if (strcmp(mode, "session_reset") == 0) {
+            guest::session_end_meals();
+            host::player_leave_meals(1);
+            CHECK(guest::g_meals.seq == 0u);
+            CHECK(host::g_food_ack.empty() && host::g_spend_acked.empty());
+        }
+
+        // After reload/reset: eat 2, spend 3, eat 2 -> both MUST reach 208 and 8 with no pending spend.
+        guest::eat(2);
+        host::accept_last_wire();
+        receive_acks();
+        guest::spend(3);
+        ::net::Writer post_spend = last_wire;
+        host::accept_last_wire();
+        receive_acks();
+        guest::eat(2);
+        ::net::Writer post_food = last_wire;
+        host::accept_last_wire();
+        receive_acks();
+
+        CHECK(host::food == 208 && host::spent == 8);
+        CHECK(guest::food == 208 && guest::spent == 8 && guest::g_spend_pending == 0);
+
+        // Duplicate replays of post-reload spend and food must be no-op.
+        last_wire = post_spend;
+        host::accept_last_wire();
+        last_wire = post_food;
+        host::accept_last_wire();
+        CHECK(host::food == 208 && host::spent == 8);
+    };
+
+    run_scenario("editor");
+    run_scenario("guest_reload");
+    run_scenario("both_reload");
+    run_scenario("session_reset");
+
+    // Stale pending actions (unacked meal, pending spend, owed spend) drop on world reset while seq stays monotonic.
+    {
+        guest::hard_reset();
+        host::hard_reset();
+        CHECK(!guest::step_world(start_f));
+        CHECK(!host::step_world(start_f));
+        host::food = guest::food = 200;
+
+        guest::eat(2);    // unacked on guest, never delivered to host
+        guest::spend(5);  // pending spend on guest, never delivered to host
+        // Simulate an owed spend on host from old world (cell=false queues into g_spend_owed).
+        host::spend_in(1, 4, 2, false);
+        CHECK(!guest::g_meals.unacked.empty() && guest::g_spend_pending == 5 && host::spend_owed());
+        const uint32_t seq_before = guest::g_meals.seq;
+        CHECK(seq_before == 2u);
+
+        CHECK(guest::step_world({}));
+        CHECK(guest::step_world(reload_f));
+        CHECK(host::step_world({}));
+        CHECK(host::step_world(reload_f));
+        CHECK(guest::g_meals.unacked.empty());
+        CHECK(guest::g_spend_pending == 0);
+        CHECK(!host::spend_owed());
+        CHECK(guest::g_meals.seq == seq_before);
+    }
+}
+
 int main(int argc, char** argv)
 {
     for (int i = 1; i < argc; i++)
@@ -1537,6 +1839,7 @@ int main(int argc, char** argv)
         ack_mono(1, 6);
         CHECK(ack[1] == 6u);
     }
+    test_bug2147_cell_reload_meal_ids();
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;
