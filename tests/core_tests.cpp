@@ -32,6 +32,16 @@
 #define GAME_PURE_HELPERS_ONLY
 #include "game.h"
 #undef GAME_PURE_HELPERS_ONLY
+#define FIELDS_PORTABLE_ONLY
+#include "fields.h"
+#undef FIELDS_PORTABLE_ONLY
+#define WOBJ_PORTABLE_ONLY
+#include "worldobj.h"
+#undef WOBJ_PORTABLE_ONLY
+#define NOTIFY_PORTABLE_ONLY
+#include "notify.h"
+#undef NOTIFY_PORTABLE_ONLY
+#include <chrono>
 #include "i18n.h"
 #include "lifecycle.h"
 #include "lobby_state.h"
@@ -1755,9 +1765,567 @@ static void frame_probe()
     CHECK(!sk_inside_frame(&host));
 }
 
+static void fields_host_cache_expiry_bug2137()
+{
+    // BUG-2137: host field snapshot cache must prune expired serial-keyed values at a bounded cadence
+    // after all kinds while preserving full 32-bit serial matching and exact 4-second refresh semantics.
+    struct RunResult {
+        std::vector<uint8_t> wire_bytes;
+        size_t packets = 0;
+        size_t final_entries_p1 = 0;
+        size_t peak_entries_p1 = 0;
+        size_t prune_sweeps = 0;
+        size_t pruned_entries = 0;
+        double elapsed_ms = 0.0;
+    };
+
+    // Unpruned reference model (exact legacy wire behavior) to prove byte-for-byte wire equivalence.
+    auto run_ref = [](bool churn, int passes) -> RunResult {
+        std::map<uint8_t, fields::HostSentCache::PlayerMap> sent_by_player;
+        RunResult out;
+        const uint8_t guests[3] = {1, 2, 3};
+        for (int pass = 0; pass < passes; ++pass) {
+            const double now = 1.0 + fields::kSendEvery * pass;
+            const uint32_t base_serial = churn ? (uint32_t(pass) << 16) : 0u;
+            wobj::ScaleCensus census;
+            std::vector<uint32_t> serials(56);
+            for (int i = 0; i < 56; ++i) {
+                serials[i] = base_serial + uint32_t(i);
+                census.observe(uint16_t(serials[i]));
+            }
+            for (uint8_t pid : guests) {
+                auto& sent = sent_by_player[pid];
+                wobj::ScaleRows scales(fields::K_CIV_CITIZEN, fields::F_SCALE);
+                for (uint32_t ser : serials) {
+                    const float v = 1.0f;
+                    const uint64_t k = fields::sent_key(ser, fields::K_CIV_CITIZEN, fields::F_SCALE);
+                    auto it = sent.find(k);
+                    const bool need = it == sent.end() || now - it->second.t >= fields::kRefresh ||
+                                      fields_wire::differs(it->second.v, v, 0.02f * 0.5f);
+                    if (!need)
+                        continue;
+                    scales.append(ser, v, census);
+                    sent[k] = {v, now};
+                }
+                auto emit = [&](const fields_wire::Batch& rows) {
+                    if (rows.ids.empty())
+                        return;
+                    for (auto& w : fields_wire::encode(rows)) {
+                        out.packets++;
+                        out.wire_bytes.insert(out.wire_bytes.end(), w.data.begin(), w.data.end());
+                    }
+                };
+                emit(scales.normal);
+                emit(scales.collisions);
+            }
+        }
+        out.final_entries_p1 = sent_by_player[1].size();
+        return out;
+    };
+
+    auto run_prod = [](bool churn, int passes) -> RunResult {
+        fields::HostSentCache cache;
+        RunResult out;
+        const uint8_t guests[3] = {1, 2, 3};
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int pass = 0; pass < passes; ++pass) {
+            const double now = 1.0 + fields::kSendEvery * pass;
+            const uint32_t base_serial = churn ? (uint32_t(pass) << 16) : 0u;
+            wobj::ScaleCensus census;
+            std::vector<uint32_t> serials(56);
+            for (int i = 0; i < 56; ++i) {
+                serials[i] = base_serial + uint32_t(i);
+                census.observe(uint16_t(serials[i]));
+            }
+            for (uint8_t pid : guests) {
+                auto& sent = cache.by_player[pid];
+                wobj::ScaleRows scales(fields::K_CIV_CITIZEN, fields::F_SCALE);
+                for (uint32_t ser : serials) {
+                    const float v = 1.0f;
+                    if (!fields::HostSentCache::field_needs_send(sent, ser, fields::K_CIV_CITIZEN, fields::F_SCALE,
+                                                                 v, 0.02f, now))
+                        continue;
+                    scales.append(ser, v, census);
+                    fields::HostSentCache::record_field(sent, ser, fields::K_CIV_CITIZEN, fields::F_SCALE, v, now);
+                }
+                auto emit = [&](const fields_wire::Batch& rows) {
+                    if (rows.ids.empty())
+                        return;
+                    for (auto& w : fields_wire::encode(rows)) {
+                        out.packets++;
+                        out.wire_bytes.insert(out.wire_bytes.end(), w.data.begin(), w.data.end());
+                    }
+                };
+                emit(scales.normal);
+                emit(scales.collisions);
+            }
+            cache.finish_tick(now, [&](uint8_t pid) { return pid >= 1 && pid <= 3; });
+            const size_t n1 = cache.player_entries(1);
+            if (n1 > out.peak_entries_p1)
+                out.peak_entries_p1 = n1;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        out.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out.final_entries_p1 = cache.player_entries(1);
+        out.prune_sweeps = cache.prune_sweeps;
+        out.pruned_entries = cache.pruned_entries;
+        return out;
+    };
+
+    // 1) Adjacent control: 56 stable objects over 600 passes (300 s), including 4-second periodic refreshes.
+    const auto stable_ref = run_ref(false, 600);
+    const auto stable_prod = run_prod(false, 600);
+    CHECK(stable_prod.wire_bytes == stable_ref.wire_bytes);
+    CHECK(stable_prod.packets == stable_ref.packets);
+    CHECK(stable_prod.final_entries_p1 == 56);
+    CHECK(stable_prod.peak_entries_p1 == 56);
+
+    // 2) Regression: 56 churning objects (high 16 serial bits increment every 0.5 s) over 600 passes.
+    //    Retained entries must plateau instead of growing to 56 * 600 = 33,600 per guest, while emitting
+    //    the exact same bytes as the unpruned reference.
+    const auto churn_ref = run_ref(true, 600);
+    const auto churn_prod = run_prod(true, 600);
+    CHECK(churn_ref.final_entries_p1 == 33600);
+    CHECK(churn_prod.wire_bytes == churn_ref.wire_bytes);
+    CHECK(churn_prod.packets == churn_ref.packets);
+    CHECK(churn_prod.final_entries_p1 <= 896);
+    CHECK(churn_prod.peak_entries_p1 <= 896);
+    CHECK(churn_prod.prune_sweeps >= 70 && churn_prod.prune_sweeps <= 80);
+    CHECK(churn_prod.pruned_entries > 0);
+    printf("  fields_host_cache_bug2137: stable(entries=%zu sweeps=%zu %.2fms) "
+           "churn(final=%zu peak=%zu sweeps=%zu pruned=%zu bytes=%zu %.2fms)\n",
+           stable_prod.final_entries_p1, stable_prod.prune_sweeps, stable_prod.elapsed_ms,
+           churn_prod.final_entries_p1, churn_prod.peak_entries_p1, churn_prod.prune_sweeps,
+           churn_prod.pruned_entries, churn_prod.wire_bytes.size(), churn_prod.elapsed_ms);
+
+    // 3) Full 32-bit serial distinction & exact 4.0 s refresh boundary (same low 16 bits, different high bits).
+    {
+        fields::HostSentCache c;
+        const uint32_t s1 = 0x00010005u, s2 = 0x00020005u;
+        auto& p1 = c.by_player[1];
+        CHECK(fields::HostSentCache::field_needs_send(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 10.0));
+        fields::HostSentCache::record_field(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 10.0);
+        // Same low bits (0x0005) with different high bits must still send independently.
+        CHECK(fields::HostSentCache::field_needs_send(p1, s2, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 10.0));
+        fields::HostSentCache::record_field(p1, s2, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 10.0);
+        c.finish_tick(10.0, [](uint8_t pid) { return pid == 1; });
+
+        // Just before 4.0 s: neither needs refresh, neither is pruned.
+        CHECK(!fields::HostSentCache::field_needs_send(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 13.99));
+        CHECK(!fields::HostSentCache::field_needs_send(p1, s2, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 13.99));
+        c.finish_tick(13.99, [](uint8_t pid) { return pid == 1; });
+        CHECK(c.player_entries(1) == 2);
+
+        // At exact 4.0 s boundary (14.0): refresh s1 only (s2 departed), then finish_tick prunes s2 and keeps s1.
+        CHECK(fields::HostSentCache::field_needs_send(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 14.0));
+        fields::HostSentCache::record_field(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 14.0);
+        c.finish_tick(14.0, [](uint8_t pid) { return pid == 1; });
+        CHECK(c.player_entries(1) == 1);
+        CHECK(!fields::HostSentCache::field_needs_send(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 14.5));
+        CHECK(fields::HostSentCache::field_needs_send(p1, s2, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 14.5));
+
+        // After another 4.0 s with no active objects, s1 also expires and player map cleans out completely.
+        c.finish_tick(18.0, [](uint8_t pid) { return pid == 1; });
+        CHECK(c.player_entries(1) == 0);
+        CHECK(c.by_player.empty());
+
+        // Departed player control & clear() reset.
+        fields::HostSentCache::record_field(c.by_player[2], s1, fields::K_NPC, fields::F_SCALE, 1.5f, 18.0);
+        fields::HostSentCache::record_field(c.by_player[3], s1, fields::K_NPC, fields::F_MAX_HP, 100.f, 18.0);
+        c.finish_tick(18.5, [](uint8_t pid) { return pid == 3; });
+        CHECK(c.player_entries(2) == 0 && c.player_entries(3) == 1);
+        c.clear();
+        CHECK(c.by_player.empty() && !c.has_pruned);
+    }
+}
+
+static void notify_repeat_after_eviction_bug2194()
+{
+    // BUG-2194: repeated co-op warnings must refresh an identical live card OR re-enqueue a still-valid
+    // replacement when the earlier card was evicted, failed UI creation, or disappeared, while preserving
+    // kMaxVisible waiting/visible limits and never reviving an invalid social_prompt.
+    struct Card {
+        std::string text;
+        std::string kind;
+        double t0 = 0.0;
+        double life = 6.0;
+    };
+    struct Harness {
+        notify::QueueState pending;
+        std::vector<Card> visible;
+        bool can_answer = true;
+        bool fail_alloc = false;
+        size_t built_count = 0;
+
+        void show(const std::string& text, const char* kind, double now)
+        {
+            pending.enqueue(text, kind, now);
+            CHECK(pending.queue.size() <= notify::kMaxVisible);
+            CHECK(pending.refresh.size() <= notify::kMaxVisible);
+        }
+
+        void flush_build(double now)
+        {
+            std::deque<notify::Pending> q, ref;
+            pending.take(q, ref);
+            auto refresh_live = [&](const std::string& text) -> bool {
+                for (auto& c : visible) {
+                    if (c.text == text && now - c.t0 < c.life && !notify_text::expired(c.kind, can_answer)) {
+                        c.t0 = std::max(c.t0, now - notify::kIn);
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto to_build = notify::resolve_build_batch(q, ref, can_answer, refresh_live);
+            CHECK(to_build.size() <= notify::kMaxVisible);
+            for (const auto& item : to_build) {
+                if (notify_text::expired(item.kind, can_answer))
+                    continue;
+                if (refresh_live(item.text))
+                    continue;
+                while (visible.size() >= notify::kMaxVisible)
+                    visible.erase(visible.begin());
+                if (fail_alloc)
+                    continue;
+                std::string kind = item.kind.empty() ? std::string(notify_text::kind_of(item.text)) : item.kind;
+                visible.push_back({item.text, kind, now, notify_text::life_of(kind)});
+                built_count++;
+            }
+            CHECK(visible.size() <= notify::kMaxVisible);
+        }
+
+        void expire_pass(double now)
+        {
+            visible.erase(std::remove_if(visible.begin(), visible.end(),
+                                         [&](const Card& c) {
+                                             return notify_text::expired(c.kind, can_answer, now - c.t0,
+                                                                         c.life + notify::kOut);
+                                         }),
+                          visible.end());
+        }
+
+        int count_visible(const std::string& text) const
+        {
+            int n = 0;
+            for (const auto& c : visible)
+                if (c.text == text)
+                    ++n;
+            return n;
+        }
+
+        const Card* find_visible(const std::string& text) const
+        {
+            for (const auto& c : visible)
+                if (c.text == text)
+                    return &c;
+            return nullptr;
+        }
+    };
+
+    // 1) Adjacent control: 4 newer notices leave "flock busy" in the 5-card window; 6 retries spaced 2 s apart
+    //    refresh the live card (no duplicates, visible 6/6).
+    {
+        Harness h;
+        h.show("flock busy", "danger", 1.0);
+        for (int i = 0; i < 4; ++i)
+            h.show("other " + std::to_string(i), "info", 1.0);
+        h.flush_build(1.0);
+        CHECK(h.count_visible("flock busy") == 1);
+        const size_t built_after_initial = h.built_count;
+        int hits = 0;
+        for (int i = 1; i <= 6; ++i) {
+            const double t = 1.0 + 2.0 * i;
+            h.expire_pass(t);
+            h.show("flock busy", "danger", t);
+            h.flush_build(t);
+            hits += h.count_visible("flock busy") == 1 ? 1 : 0;
+        }
+        CHECK(hits == 6);
+        CHECK(h.built_count == built_after_initial); // refreshed in place, never duplicated
+        const Card* c = h.find_visible("flock busy");
+        CHECK(c && c->kind == "danger" && std::fabs(c->t0 - (13.0 - notify::kIn)) < 1e-6);
+    }
+
+    // 2) Regression: 5 newer notices evict "flock busy" from the waiting queue before build;
+    //    retrying every 2 s (< 2.5 s dedup window) MUST return the warning once with preserved kind,
+    //    then refresh in place on subsequent retries while keeping visible <= 5.
+    {
+        Harness h;
+        h.show("flock busy", "danger", 1.0);
+        for (int i = 0; i < 5; ++i)
+            h.show("other " + std::to_string(i), "info", 1.0);
+        h.flush_build(1.0);
+        CHECK(h.count_visible("flock busy") == 0);
+        CHECK(h.visible.size() == notify::kMaxVisible);
+        const size_t built_before_retry = h.built_count;
+        int hits = 0;
+        for (int i = 1; i <= 6; ++i) {
+            const double t = 1.0 + 2.0 * i;
+            h.expire_pass(t);
+            h.show("flock busy", "danger", t);
+            h.flush_build(t);
+            CHECK(h.count_visible("flock busy") <= 1);
+            hits += h.count_visible("flock busy") == 1 ? 1 : 0;
+        }
+        CHECK(hits == 6);
+        CHECK(h.built_count == built_before_retry + 1); // rebuilt exactly once, refreshed on retries 2..6
+        const Card* c = h.find_visible("flock busy");
+        CHECK(c && c->kind == "danger");
+    }
+
+    // 3) Visible-card eviction + failed UI allocation recovery within dedup window.
+    {
+        Harness h;
+        h.fail_alloc = true;
+        h.show("retry after alloc fail", "vote", 10.0);
+        h.flush_build(10.0);
+        CHECK(h.count_visible("retry after alloc fail") == 0);
+        h.fail_alloc = false;
+        h.show("retry after alloc fail", "vote", 11.0);
+        h.flush_build(11.0);
+        CHECK(h.count_visible("retry after alloc fail") == 1);
+        const Card* c = h.find_visible("retry after alloc fail");
+        CHECK(c && c->kind == "vote");
+
+        // Now evict the visible card with 5 newer notices, then retry 1 s later (< 2.5 s).
+        for (int i = 0; i < 5; ++i)
+            h.show("newer " + std::to_string(i), "info", 11.5);
+        h.flush_build(11.5);
+        CHECK(h.count_visible("retry after alloc fail") == 0);
+        h.show("retry after alloc fail", "vote", 12.0);
+        h.flush_build(12.0);
+        CHECK(h.count_visible("retry after alloc fail") == 1);
+        c = h.find_visible("retry after alloc fail");
+        CHECK(c && c->kind == "vote");
+    }
+
+    // 4) Invalid social_prompt (can_answer == false) must NEVER return or refresh; valid prompt works.
+    {
+        Harness h;
+        h.can_answer = true;
+        h.show("Partner invites you to sing", "social_prompt", 30.0);
+        h.flush_build(30.0);
+        CHECK(h.count_visible("Partner invites you to sing") == 1);
+        h.can_answer = false;
+        h.expire_pass(30.5);
+        CHECK(h.count_visible("Partner invites you to sing") == 0);
+        // Repeated retries while invalid cannot bring it back.
+        h.show("Partner invites you to sing", "social_prompt", 31.0);
+        h.flush_build(31.0);
+        CHECK(h.count_visible("Partner invites you to sing") == 0);
+        // Even if text was previously in recent as info, a social_prompt retry while !can_answer cannot return.
+        h.show("Same text", "info", 32.0);
+        for (int i = 0; i < 5; ++i)
+            h.show("flood " + std::to_string(i), "info", 32.0);
+        h.flush_build(32.0);
+        h.show("Same text", "social_prompt", 33.0);
+        h.flush_build(33.0);
+        CHECK(h.count_visible("Same text") == 0);
+        // Valid again: prompt builds cleanly.
+        h.can_answer = true;
+        h.show("Partner invites you to sing", "social_prompt", 34.0);
+        h.flush_build(34.0);
+        CHECK(h.count_visible("Partner invites you to sing") == 1);
+    }
+
+    // 5) Refresh flood respects waiting and visible kMaxVisible (5) limits.
+    {
+        Harness h;
+        for (int i = 0; i < 10; ++i)
+            h.show("burst " + std::to_string(i), "info", 50.0);
+        h.flush_build(50.0);
+        CHECK(h.visible.size() == notify::kMaxVisible);
+        for (int i = 0; i < 10; ++i)
+            h.show("burst " + std::to_string(i), "info", 51.0);
+        CHECK(h.pending.queue.size() <= notify::kMaxVisible);
+        CHECK(h.pending.refresh.size() <= notify::kMaxVisible);
+        h.flush_build(51.0);
+        CHECK(h.visible.size() == notify::kMaxVisible);
+    }
+}
+
+static void notify_covered_gap_bug2195()
+{
+    // BUG-2195: covered notifications must pause expiration by actual covered duration independently of
+    // capped animation deltas (<= 1.0 s), only over the interval in which each card existed, without
+    // pausing unrelated social_prompt invalidation.
+    struct Card {
+        std::string text;
+        std::string kind;
+        notify::ToastTiming timing;
+    };
+    struct AnimHarness {
+        notify::CoverClock cover;
+        std::vector<Card> toasts;
+        double last_anim_at = 0.0;
+        float cover_slide = 1.f;
+        bool can_answer = true;
+
+        void set_covered(bool next, double now) { cover.set(next, now); }
+
+        void add_card(const std::string& text, const std::string& kind, double now)
+        {
+            Card c;
+            c.text = text;
+            c.kind = kind;
+            c.timing.init(now, notify_text::life_of(kind), cover.total_covered(now));
+            toasts.push_back(std::move(c));
+        }
+
+        void animate(double now)
+        {
+            if (toasts.empty()) {
+                last_anim_at = 0.0;
+                return;
+            }
+            const double step = last_anim_at > 0.0 ? std::clamp(now - last_anim_at, 0.0, 1.0) : 0.0;
+            const bool covered = cover.covered;
+            const double total_cov = cover.total_covered(now);
+            const bool after_stall = !covered && last_anim_at > 0.0 && (now - last_anim_at) > 1.0;
+            last_anim_at = now;
+            if (covered)
+                cover_slide = 0.f;
+            else if (cover_slide < 1.f)
+                cover_slide = std::min(1.f, cover_slide + (float)(step / notify::kIn));
+            for (size_t i = 0; i < toasts.size();) {
+                auto& t = toasts[i];
+                (void)t.timing.apply_stall_snap(after_stall, now, total_cov);
+                const double age = t.timing.age(now, total_cov);
+                if (notify_text::expired(t.kind, can_answer, age, t.timing.life + notify::kOut)) {
+                    toasts.erase(toasts.begin() + i);
+                    continue;
+                }
+                if (age >= notify::kIn && age <= t.timing.life)
+                    t.timing.slid_in = true;
+                ++i;
+            }
+            if (toasts.empty())
+                last_anim_at = 0.0;
+        }
+
+        double remaining_life(const std::string& text, double now) const
+        {
+            const double total_cov = cover.total_covered(now);
+            for (const auto& t : toasts)
+                if (t.text == text)
+                    return t.timing.life - t.timing.age(now, total_cov);
+            return -1.0;
+        }
+    };
+
+    // 1) Regression + adjacent control: 8 s covered gap vs eighty 100 ms steps -> identical survival
+    //    and equal remaining lifetime after uncover.
+    auto run_covered_8s = [](bool one_gap) -> double {
+        AnimHarness h;
+        h.set_covered(true, 20.0);
+        h.add_card("new", "info", 20.0);
+        h.animate(20.1);
+        if (one_gap) {
+            h.animate(28.1);
+        } else {
+            for (int i = 1; i <= 80; ++i)
+                h.animate(20.1 + 0.1 * i);
+        }
+        h.set_covered(false, 28.1);
+        h.animate(28.2);
+        h.animate(28.6);
+        return h.remaining_life("new", 28.6);
+    };
+    const double rem_steps = run_covered_8s(false);
+    const double rem_gap = run_covered_8s(true);
+    CHECK(rem_steps > 5.0 && rem_steps < 6.0);
+    CHECK(rem_gap > 5.0 && rem_gap < 6.0);
+    CHECK(std::fabs(rem_steps - rem_gap) < 1e-6);
+
+    // 2) Card created BEFORE coverage (ages 2 s), then covered 8 s in one gap vs 80 steps ->
+    //    retains exact 4.0 s remaining lifetime upon uncover, and expires right after 4.0 + kOut s.
+    auto run_precover = [](bool one_gap) -> double {
+        AnimHarness h;
+        h.add_card("pre", "info", 10.0);
+        h.animate(10.5);
+        h.animate(12.0); // age = 2.0, slid_in = true
+        h.set_covered(true, 12.0);
+        if (one_gap) {
+            h.animate(20.0);
+        } else {
+            for (int i = 1; i <= 80; ++i)
+                h.animate(12.0 + 0.1 * i);
+        }
+        h.set_covered(false, 20.0);
+        h.animate(20.1); // uncovered for 0.1 s -> age = 2.1, remaining = 3.9 s
+        return h.remaining_life("pre", 20.1);
+    };
+    const double pre_steps = run_precover(false);
+    const double pre_gap = run_precover(true);
+    CHECK(std::fabs(pre_steps - 3.9) < 1e-6);
+    CHECK(std::fabs(pre_gap - 3.9) < 1e-6);
+
+    // 3) Card created MID-COVERAGE only pauses the interval in which it existed (never gains lifetime
+    //    from coverage before its creation), even with no animate() until after an 8 s covered gap.
+    {
+        AnimHarness h;
+        h.set_covered(true, 100.0);
+        h.add_card("early", "info", 100.0);
+        h.animate(100.1);
+        // 5 s later, still covered, another card is created before the next animate() at t=108.0.
+        h.add_card("mid", "info", 105.0);
+        h.animate(108.0);
+        h.set_covered(false, 108.0);
+        h.animate(108.5); // uncovered 0.5 s -> both early and mid must have 5.5 s left (NOT > 6 s!)
+        const double rem_early = h.remaining_life("early", 108.5);
+        const double rem_mid = h.remaining_life("mid", 108.5);
+        CHECK(std::fabs(rem_early - 5.5) < 1e-6);
+        CHECK(std::fabs(rem_mid - 5.5) < 1e-6);
+        // After 5.5 + 0.35 + 0.05 = 5.9 s more uncovered, both expire normally.
+        h.animate(114.4);
+        CHECK(h.toasts.empty());
+    }
+
+    // 4) Cover -> 8 s gap -> uncover BEFORE animate() runs still preserves full covered interval.
+    {
+        AnimHarness h;
+        h.add_card("covered_unseen", "info", 50.0);
+        h.animate(51.0); // age = 1.0
+        h.set_covered(true, 51.0);
+        h.set_covered(false, 59.0); // 8 s covered with zero animate calls in between
+        h.animate(59.5);            // uncovered 0.5 s -> total uncovered age = 1.5 s -> 4.5 s left
+        CHECK(std::fabs(h.remaining_life("covered_unseen", 59.5) - 4.5) < 1e-6);
+    }
+
+    // 5) Social prompt invalidation stays independent of visual lifetime pause while covered.
+    {
+        AnimHarness h;
+        h.can_answer = true;
+        h.set_covered(true, 200.0);
+        h.add_card("Sing invite", "social_prompt", 200.0);
+        h.add_card("Keep info", "info", 200.0);
+        h.animate(208.0); // 8 s covered gap while valid: BOTH survive
+        CHECK(h.toasts.size() == 2);
+        h.can_answer = false;
+        h.animate(208.1); // still covered, but prompt became invalid: prompt expires, info survives
+        CHECK(h.toasts.size() == 1 && h.toasts[0].text == "Keep info");
+    }
+
+    // 6) Uncovered stall control: an 8 s uncovered gap expires a 6 s card that was already slid in,
+    //    and snaps a fresh un-slid card to kIn rather than keeping it stuck off-screen.
+    {
+        AnimHarness h;
+        h.add_card("old_slid", "info", 300.0);
+        h.animate(301.0); // age = 1.0, slid_in = true
+        h.add_card("fresh", "info", 301.0);
+        h.animate(309.0); // 8 s uncovered gap: old_slid expires (age 9 > 6.35), fresh snaps to kIn (5.75 left)
+        CHECK(h.toasts.size() == 1 && h.toasts[0].text == "fresh");
+        CHECK(std::fabs(h.remaining_life("fresh", 309.0) - (6.0 - notify::kIn)) < 1e-6);
+    }
+}
+
 int main()
 {
     cinematic_reload();
+    fields_host_cache_expiry_bug2137();
+    notify_repeat_after_eviction_bug2194();
+    notify_covered_gap_bug2195();
     frame_probe();
     deferred_bodies();
     ornament_fade_rules();

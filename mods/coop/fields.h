@@ -20,9 +20,16 @@
 #include <utility>
 #include <string>
 
+#include "fields_wire.h"
 #include "game.h"
 
 namespace fields {
+
+constexpr double kSendEvery = 0.5;      // host: deltas
+constexpr double kRefresh = 4.0;        // host: every value again (an unreliable packet lost, a new mirror)
+constexpr double kSentPruneEvery = 4.0; // host: bounded cadence for sweeping expired serial-keyed snapshots
+constexpr double kApplyEvery = 0.25;    // guest: mirrors checked against the wanted values
+constexpr double kForget = 12.0;        // guest: a value the host stopped sending (its object is gone)
 
 struct Original {
     game::LiveRef ref;
@@ -67,6 +74,86 @@ constexpr uint32_t key(uint8_t kind, uint8_t field, uint16_t id)
 {
     return (uint32_t)kind << 24 | (uint32_t)field << 16 | id;
 }
+
+constexpr uint64_t sent_key(uint32_t obj_id, uint8_t kind, uint8_t field)
+{
+    return (uint64_t(obj_id) << 32) | key(kind, field, 0);
+}
+
+// Per-guest host delta cache keyed by full 32-bit object serial, kind, and field.
+struct HostSentCache {
+    struct Entry {
+        float v = 0.f;
+        double t = 0.0;
+    };
+    using PlayerMap = std::map<uint64_t, Entry>;
+
+    std::map<uint8_t, PlayerMap> by_player;
+    bool has_pruned = false;
+    double pruned_at = 0.0;
+    size_t prune_sweeps = 0;
+    size_t pruned_entries = 0;
+
+    void clear()
+    {
+        by_player.clear();
+        has_pruned = false;
+        pruned_at = 0.0;
+    }
+
+    void erase_player(uint8_t id) { by_player.erase(id); }
+
+    size_t player_entries(uint8_t id) const
+    {
+        auto it = by_player.find(id);
+        return it == by_player.end() ? 0 : it->second.size();
+    }
+
+    static bool field_needs_send(const PlayerMap& sent, uint32_t obj_id, uint8_t kind, uint8_t fid, float val,
+                                 float tol, double now)
+    {
+        auto it = sent.find(sent_key(obj_id, kind, fid));
+        return it == sent.end() || now - it->second.t >= kRefresh ||
+               fields_wire::differs(it->second.v, val, tol * 0.5f);
+    }
+
+    static void record_field(PlayerMap& sent, uint32_t obj_id, uint8_t kind, uint8_t fid, float val, double now)
+    {
+        sent[sent_key(obj_id, kind, fid)] = {val, now};
+    }
+
+    template <typename PresentFn>
+    size_t finish_tick(double now, PresentFn&& is_present)
+    {
+        const bool do_prune = has_pruned && (now < pruned_at || now - pruned_at >= kSentPruneEvery);
+        if (!has_pruned) {
+            has_pruned = true;
+            pruned_at = now;
+        } else if (do_prune) {
+            pruned_at = now;
+            prune_sweeps++;
+        }
+        size_t erased = 0;
+        for (auto it = by_player.begin(); it != by_player.end();) {
+            if (!is_present(it->first)) {
+                it = by_player.erase(it);
+                continue;
+            }
+            if (do_prune) {
+                erased += std::erase_if(it->second, [now](const auto& kv) {
+                    return now - kv.second.t >= kRefresh;
+                });
+                if (it->second.empty()) {
+                    it = by_player.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+        pruned_entries += erased;
+        return erased;
+    }
+};
 
 inline void forget_values(auto& wanted, uint8_t kind, uint16_t id)
 {

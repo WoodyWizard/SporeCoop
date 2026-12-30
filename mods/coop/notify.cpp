@@ -17,9 +17,7 @@ namespace notify {
 static const SkHost* H;
 static std::function<uint32_t()> g_font;
 static std::mutex g_mu;
-static std::deque<std::pair<std::string, std::string>> g_queue; // (text, kind) waiting to be built (outside the frame)
-static std::vector<std::string> g_refresh;                      // duplicate toast texts whose visible timer should reset
-static std::vector<std::pair<std::string, double>> g_recent;    // (text, shown_at) for duplicate toast suppression
+static QueueState g_pending; // waiting toasts, duplicate refreshes, and recent dedup table
 static bool g_build_queued, g_anim_queued;
 // UI is touched only while frames run (not under a modal game box). BUG-1023: written by tick (main thread), read by
 // show() from any caller: atomic, not "under g_mu by contract"
@@ -30,17 +28,14 @@ static std::atomic<bool> g_can_answer{false};
 static unsigned g_shown, g_failed;
 
 constexpr float kW = 560, kH = 58, kGap = 8, kMargin = 24;
-constexpr double kIn = 0.25, kOut = 0.35, kDedupWindow = 2.5;
-constexpr size_t kMaxVisible = 5, kMaxRecent = 32;
 
 struct Toast {
     sui::Win w = nullptr;
     std::vector<sui::Win> labels; // ours (sui::label keeps one reference for the mod: BUG-1025)
     std::string text, kind;
-    double t0 = 0, life = 6;
+    ToastTiming timing;
     float y = -1; // current top (slides when panels above go away)
     float h = kH; // adaptive height (58 px for 1-2 lines, 78 px for 3 lines; BUG-1694)
-    bool slid_in = false;
 };
 static std::vector<Toast> g_toasts; // oldest first (top of the stack)
 static sui::Win g_root;             // the main window the panels live in
@@ -61,10 +56,19 @@ static std::atomic<float> g_right_inset{0.f};
 void set_right_inset(float px) { g_right_inset = px; }
 // BUG-1885 (Pandize BUG-9322 / BUG-9365): while Spore Guide or History covers the screen, shift
 // always-in-front toast panels off the right edge and freeze their lifetime timers; slide back in when uncovered.
-static std::atomic<bool> g_covered{false};
+static CoverClock g_cover;
 static float g_cover_slide = 1.f;
 static unsigned g_covered_frames = 0;
-void set_covered(bool covered) { g_covered = covered; }
+void set_covered(bool covered)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_cover.set(covered, H ? H->time_seconds() : 0.0);
+}
+static std::pair<bool, double> cover_snapshot(double now)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return {g_cover.covered, g_cover.total_covered(now)};
+}
 
 static float right_margin_px() { return kMargin + std::max(0.f, g_right_inset.load()); }
 
@@ -140,8 +144,8 @@ static bool frames_running() { return H->time_seconds() - g_last_frame < 0.25; }
 // outside the frame: build the queued panels
 static void build(void*)
 {
-    std::deque<std::pair<std::string, std::string>> q;
-    std::vector<std::string> refresh;
+    std::deque<Pending> q;
+    std::deque<Pending> refresh;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_build_queued = false;
@@ -149,8 +153,7 @@ static void build(void*)
             return;
         if (!frames_running()) // a modal box (e.g. "game saved") holds the frames: later (tick)
             return;
-        q.swap(g_queue);
-        refresh.swap(g_refresh);
+        g_pending.take(q, refresh);
     }
     sui::Win root = sui::main_window();
     if (root != g_root) { // another main window (should not happen): forget the old panels
@@ -160,19 +163,21 @@ static void build(void*)
     }
     if (!root)
         return;
-    double now = H->time_seconds();
+    const double now = H->time_seconds();
+    const bool can_answer = g_can_answer.load();
+    const double total_cov = cover_snapshot(now).second;
     auto refresh_visible = [&](const std::string& text) -> bool {
         for (auto& t : g_toasts) {
-            if (t.text == text && now - t.t0 < t.life) {
-                t.t0 = std::max(t.t0, now - kIn);
+            if (t.text == text && t.timing.age(now, total_cov) < t.timing.life &&
+                !notify_text::expired(t.kind, can_answer)) {
+                t.timing.refresh_live(now, total_cov);
                 return true;
             }
         }
         return false;
     };
-    for (const auto& rtext : refresh)
-        refresh_visible(rtext);
-    if (q.empty())
+    auto to_build = resolve_build_batch(q, refresh, can_answer, refresh_visible);
+    if (to_build.empty())
         return;
     float sw, sh;
     screen(sw, sh, root);
@@ -180,8 +185,10 @@ static void build(void*)
     float label_max = std::max(120.f, card_w - 80.f);
     // BUG-2020: reserve extra wrap headroom so wide Cyrillic/uppercase lines never clip at the right edge
     float wrap_px = std::max(90.f, label_max - 48.f);
-    for (auto& [text, given] : q) {
-        if (notify_text::expired(given, g_can_answer.load()))
+    for (auto& item : to_build) {
+        const std::string& text = item.text;
+        const std::string& given = item.kind;
+        if (notify_text::expired(given, can_answer))
             continue;
         if (refresh_visible(text))
             continue;
@@ -222,11 +229,10 @@ static void build(void*)
         t.labels = std::move(labels);
         t.text = text;
         t.kind = kind;
-        t.t0 = H->time_seconds();
-        t.life = notify_text::life_of(kind);
+        const double created_at = H->time_seconds();
+        t.timing.init(created_at, notify_text::life_of(kind), cover_snapshot(created_at).second);
         t.y = y;
         t.h = card_h;
-        t.slid_in = false;
         g_toasts.push_back(t);
         g_shown++;
     }
@@ -247,7 +253,7 @@ static void animate(void*)
     // BUG-1694 / BUG-1759: after a long load/freeze stall while toasts were already active, snap cards whose slide-in
     // window elapsed instead of sliding sluggishly or dying off-screen. Standalone toasts after idle reset g_last_anim_at.
     const double step = g_last_anim_at > 0.0 ? std::clamp(now - g_last_anim_at, 0.0, 1.0) : 0.0;
-    const bool covered = g_covered.load();
+    const auto [covered, total_cov] = cover_snapshot(now);
     bool after_stall = !covered && g_last_anim_at > 0.0 && (now - g_last_anim_at) > 1.0;
     g_last_anim_at = now;
     if (covered) {
@@ -261,15 +267,9 @@ static void animate(void*)
     float x_in = std::max(kMargin, sw - card_w - right_margin_px()), x_out = sw + 10.f;
     for (size_t i = 0; i < g_toasts.size();) {
         Toast& t = g_toasts[i];
-        if (covered) // BUG-1885: pause toast lifetime while Spore Guide / History covers the screen
-            t.t0 += step;
-        bool snapped = false;
-        if (after_stall && !t.slid_in && (now - t.t0) > kIn) {
-            t.t0 = now - kIn;
-            snapped = true;
-        }
-        double age = now - t.t0;
-        if (notify_text::expired(t.kind, g_can_answer.load(), age, t.life + kOut)) {
+        const bool snapped = t.timing.apply_stall_snap(after_stall, now, total_cov);
+        const double age = t.timing.age(now, total_cov);
+        if (notify_text::expired(t.kind, g_can_answer.load(), age, t.timing.life + kOut)) {
             remove(t);
             g_toasts.erase(g_toasts.begin() + i);
             continue;
@@ -277,14 +277,14 @@ static void animate(void*)
         float k; // 0 = out of the screen, 1 = in place (ease out / ease in)
         if (age < kIn) {
             k = snapped ? 1.f : (1.f - (float)std::pow(1.0 - std::max(0.0, age) / kIn, 3));
-        } else if (age > t.life) {
-            k = 1.f - (float)std::pow((age - t.life) / kOut, 2);
+        } else if (age > t.timing.life) {
+            k = 1.f - (float)std::pow((age - t.timing.life) / kOut, 2);
         } else {
             k = 1.f;
-            t.slid_in = true;
+            t.timing.slid_in = true;
         }
         if (k >= 0.99f)
-            t.slid_in = true;
+            t.timing.slid_in = true;
         float want_y = top_of(i, sh);
         if (after_stall) {
             t.y = want_y;
@@ -306,7 +306,10 @@ void init(const SkHost* host, SkMod*, std::function<uint32_t()> font)
     H = host;
     g_font = std::move(font);
     g_closed = false;
-    g_covered = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_cover.reset();
+    }
     g_cover_slide = 1.f;
     g_covered_frames = 0;
 }
@@ -316,36 +319,8 @@ void show(const std::string& text, const char* kind)
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_closed || !H)
         return;
-    for (const auto& item : g_queue) {
-        if (item.first == text)
-            return;
-    }
-    double now = H->time_seconds();
-    g_recent.erase(std::remove_if(g_recent.begin(), g_recent.end(),
-                                  [now](const auto& e) { return now - e.second >= kDedupWindow || now < e.second; }),
-                   g_recent.end());
-    for (auto& e : g_recent) {
-        if (e.first == text) {
-            e.second = now;
-            if (std::find(g_refresh.begin(), g_refresh.end(), text) == g_refresh.end())
-                g_refresh.push_back(text);
-            if (!g_build_queued && frames_running()) {
-                g_build_queued = true;
-                H->run_outside_frame(build, nullptr);
-            }
-            return;
-        }
-    }
-    // A prompt may have been dismissed by a world load before the dedup window ends.
-    // Let build() refresh a still visible one or recreate it for the next encounter.
-    if (!kind || std::string_view(kind) != "social_prompt") {
-        if (g_recent.size() >= kMaxRecent)
-            g_recent.erase(g_recent.begin());
-        g_recent.emplace_back(text, now);
-    }
-    g_queue.emplace_back(text, kind && notify_text::g_fix ? kind : "");
-    while (g_queue.size() > kMaxVisible)
-        g_queue.pop_front();
+    if (!g_pending.enqueue(text, kind, H->time_seconds()))
+        return;
     if (!g_build_queued && frames_running()) {
         g_build_queued = true;
         H->run_outside_frame(build, nullptr); // UI windows are never built inside Present
@@ -358,7 +333,7 @@ void tick(double now, bool can_answer)
     g_last_frame = now;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if ((!g_queue.empty() || !g_refresh.empty()) && !g_build_queued) {
+        if (g_pending.has_work() && !g_build_queued) {
             g_build_queued = true;
             H->run_outside_frame(build, nullptr);
         }
@@ -376,24 +351,27 @@ void shutdown()
         // rebuilt panels after it
         std::lock_guard<std::mutex> lk(g_mu);
         g_closed = true;
-        g_queue.clear();
-        g_refresh.clear();
-        g_recent.clear();
+        g_pending.clear();
+        g_cover.reset();
         g_build_queued = g_anim_queued = false;
     }
     for (auto& t : g_toasts)
         remove(t);
     g_toasts.clear();
     g_last_anim_at = 0.0;
-    g_covered = false;
     g_cover_slide = 1.f;
 }
 
 std::string status()
 {
+    bool covered_now = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        covered_now = g_cover.covered;
+    }
     char b[160];
     snprintf(b, sizeof b, "notify: shown=%u failed=%u visible=%u covered=%d covered_frames=%u\n", g_shown, g_failed,
-             (unsigned)g_toasts.size(), (int)g_covered.load(), g_covered_frames);
+             (unsigned)g_toasts.size(), (int)covered_now, g_covered_frames);
     std::string s = b;
     snprintf(b, sizeof b, "notify dropped=%u labels_freed=%u labels_kept=%u panel_refs=%d label_refs=%d release=%d\n",
              g_dropped, g_labels_freed, g_labels_kept, g_panel_refs, g_label_refs, (int)sui::g_release_fix);

@@ -1,17 +1,18 @@
 ---
 id: BUG-2192
 title: Turning borderless off cannot restore the window after a failed placement snapshot
-status: open
+status: fixed
 kind: bug
 stage: Tools
 reported: 2026-12-29
 source: Local module review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l4-bound
+commits: 00b20169
+tests: tests/display_fov_tests.cpp, tests/win_tests.cpp
+switch: none (borderless placement capture and restore fallback invariant under existing kit.borderless; verified by native and Win32 tests)
 signature:
 docs:
 related: BUG-0865
@@ -28,14 +29,26 @@ The fallback style in focus.cpp:422-430 cannot run in this state. Later maintena
 condition. The co-op switch reports the desired flag at mods/coop/coop_ui.cpp:2956-2962.
 
 ## Fix
-Open. Defer the initial mutation until the snapshot succeeds, or preserve a separately valid style and rectangle
-fallback. Check that Off recovers after a transient failure without losing the original placement.
+Added `skdisp::step_borderless` and `BorderlessState::can_restore()` (tracking verified `have_saved_rect`
+alongside `have_saved`) in `sporekit/display_logic.h`, and wired `sporekit/focus.cpp` (`maintain_borderless` and
+`borderless_video_mode`). On initial Apply (`!applied`), `GetWindowPlacement` must succeed before any style or
+position mutation occurs; on failure, apply is deferred with the window untouched (logging once) so a later retry
+captures the unmodified original placement, while subsequent re-applies preserve the original snapshot. On
+Restore, if `SetWindowPlacement` fails, fallback restores `saved_style`, `saved_exstyle`, and the verified
+`saved_rect` via `SetWindowPos`; if both fail, `applied` and the saved snapshot stay intact for retry.
 
 ## Verification
-Ran maintain_borderless and maintain_borderless_if_needed with production display logic and in-memory window
-calls. A successful capture restored the original window once. Failing only the first capture left enabled=0,
-applied=1, no borders and zero restores after another 60 successful maintenance opportunities. This tests error
-handling, not the frequency of Win32 failures.
+- Pre-fix FAIL (`f4aa880b` + `test_borderless_placement_recovery_bug2192` in `tests/display_fov_tests.cpp` under
+  ASan+UBSan+LSan): normal ON/OFF and maximized controls passed, while failing the first placement capture
+  mutated the window and left it permanently borderless after turning Off, and failed restore cleared `applied`
+  without fallback or retry (`display_fov_tests: 18 FAIL`).
+- Post-fix PASS (`00b20169`): `display_fov_tests` passes under ASan+UBSan+LSan across normal multi-monitor
+  toggles, failed first placement read -> retry -> re-apply drift -> Off restore (style, exstyle, rect, monitor
+  all match original), immediate Off after failed capture across 60 maintenance ticks, maximized style
+  preservation, and failed restore fallback + retry recovery. Added real Win32 disposable-window test
+  `test_borderless_disposable_window_bug2192` in `tests/win_tests.cpp` (compiled cleanly with `make test-win`,
+  0 warnings under `-Werror`). `make -j$(nproc)` and all linters pass.
 
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
+- 2026-12-30: Fixed in 00b20169 on fix/l4-bound; verified with tests/display_fov_tests.cpp (ASan+UBSan+LSan), tests/win_tests.cpp cross-compile (`make test-win`), full Windows cross-build, and repo linters.
