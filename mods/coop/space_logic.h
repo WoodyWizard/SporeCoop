@@ -2737,6 +2737,74 @@ inline std::vector<uint32_t> kept_batch_slice(const std::vector<uint32_t>& all, 
     return std::vector<uint32_t>(all.begin() + offset, all.begin() + end);
 }
 
+inline constexpr uint32_t kept_planet_star(uint32_t planet_id) { return planet_id & 0x00FFFFFFu; }
+
+struct StarBatchPartition {
+    bool ok = true;
+    std::vector<std::vector<uint32_t>> batches;
+    uint32_t oversize_star = 0;
+    size_t oversize_count = 0;
+};
+
+// BUG-2132: Partition a kept colony roster into whole-star batches so sibling planets of the same
+// star system are never split across two K_KEPT batches (which caused take_npc_star() to reject both
+// halves as conflicts on NPC-owned stars). Preserves first-seen star order and planet order within
+// each star, deduplicating exact planet IDs. Fails explicitly if any single star exceeds `max_batch`.
+inline StarBatchPartition partition_kept_batches_by_star(const std::vector<uint32_t>& roster, size_t max_batch)
+{
+    StarBatchPartition out;
+    if (roster.empty())
+        return out;
+    if (max_batch == 0) {
+        out.ok = false;
+        out.oversize_star = kept_planet_star(roster.front());
+        out.oversize_count = 1;
+        return out;
+    }
+    std::vector<uint32_t> star_order;
+    std::map<uint32_t, std::vector<uint32_t>> by_star;
+    std::set<uint32_t> seen;
+    for (uint32_t p : roster) {
+        if (!seen.insert(p).second)
+            continue;
+        uint32_t st = kept_planet_star(p);
+        auto it = by_star.find(st);
+        if (it == by_star.end()) {
+            star_order.push_back(st);
+            by_star[st].push_back(p);
+        } else {
+            it->second.push_back(p);
+        }
+    }
+    for (uint32_t st : star_order) {
+        const auto& grp = by_star[st];
+        if (grp.size() > max_batch) {
+            out.ok = false;
+            out.batches.clear();
+            out.oversize_star = st;
+            out.oversize_count = grp.size();
+            return out;
+        }
+    }
+    std::vector<uint32_t> cur;
+    cur.reserve(std::min(max_batch, seen.size()));
+    for (uint32_t st : star_order) {
+        const auto& grp = by_star[st];
+        if (!cur.empty() && cur.size() + grp.size() > max_batch) {
+            out.batches.push_back(std::move(cur));
+            cur.clear();
+        }
+        cur.insert(cur.end(), grp.begin(), grp.end());
+    }
+    if (!cur.empty())
+        out.batches.push_back(std::move(cur));
+    if (out.batches.size() > 0xFFFFu) {
+        out.ok = false;
+        out.batches.clear();
+    }
+    return out;
+}
+
 inline bool kept_batch_has_unrestored(const std::vector<uint32_t>& planets, const std::set<uint32_t>& done_in_epoch)
 {
     if (planets.empty())
@@ -2991,16 +3059,18 @@ struct HostKeptTransfer {
 
     enum class Mode : uint8_t {
         None,
-        TaggedMultiBatch, // space >= 1.14: 200-ID batches with (transfer_id, batch_index, total_batches)
-        LegacySingle200,  // <= 1.13, <= 200 IDs: original untagged legacy wire bytes
-        LegacySingle250,  // <= 1.13, 201..250 IDs: single untagged packet (no batch 2 truncation)
-        BlockedOldPeer,   // <= 1.13, > 250 IDs: unsafe to split; warn and keep full protected roster locked
+        TaggedMultiBatch,     // space >= 1.14: whole-star <=200-ID batches with (transfer_id, batch_index, total_batches)
+        LegacySingle200,      // <= 1.13, <= 200 IDs: original untagged legacy wire bytes
+        LegacySingle250,      // <= 1.13, 201..250 IDs: single untagged packet (no batch 2 truncation)
+        BlockedOldPeer,       // <= 1.13, > 250 IDs: unsafe to split; warn and keep full protected roster locked
+        BlockedOversizeGroup, // space >= 1.14: one star has > 200 colonies; cannot split safely, keep roster protected
     };
 
     enum class BeginOutcome : uint8_t {
         NothingToSend,
         SentBatch,
         BlockedOldPeer,
+        BlockedOversizeGroup,
     };
 
     enum class DoneOutcome : uint8_t {
@@ -3031,6 +3101,9 @@ struct HostKeptTransfer {
         uint16_t batch_index = 0;
         uint16_t total_batches = 0;
         std::vector<uint32_t> immutable_roster;
+        std::vector<std::vector<uint32_t>> batches; // BUG-2132: frozen batch membership for retries & validation
+        uint32_t oversize_star = 0;
+        size_t oversize_count = 0;
         std::set<uint32_t> confirmed_failed;
         double sent_at = 0.0;
         uint32_t retries = 0;
@@ -3063,12 +3136,13 @@ struct HostKeptTransfer {
     }
 
     // True while the host's stored roster for `key` must NOT be overwritten by a guest roster
-    // (active restore, blocked old peer, or timed-out restore retaining the full prior snapshot).
+    // (active restore, blocked old peer / oversize star group, or timed-out restore retaining the full prior snapshot).
     bool is_protected(const std::string& key) const
     {
         auto it = by_key.find(key);
         return it != by_key.end() && (it->second.active || it->second.timed_out ||
-                                      it->second.mode == Mode::BlockedOldPeer);
+                                      it->second.mode == Mode::BlockedOldPeer ||
+                                      it->second.mode == Mode::BlockedOversizeGroup);
     }
 
     const Active* find(const std::string& key) const
@@ -3079,9 +3153,9 @@ struct HostKeptTransfer {
 
     static std::vector<uint32_t> batch_planets(const Active& a)
     {
-        if (a.mode == Mode::LegacySingle200 || a.mode == Mode::LegacySingle250)
-            return a.immutable_roster;
-        return kept_batch_slice(a.immutable_roster, (size_t)a.batch_index * kKeptBatchMax);
+        if (a.batch_index < a.batches.size())
+            return a.batches[a.batch_index];
+        return {};
     }
 
     static OutBatch build_packet(const Active& a)
@@ -3113,28 +3187,47 @@ struct HostKeptTransfer {
         for (auto it = by_key.begin(); it != by_key.end();)
             it = (it->first != key && it->second.peer_id == peer_id) ? by_key.erase(it) : std::next(it);
 
+        std::vector<uint32_t> unique_roster;
+        unique_roster.reserve(roster.size());
+        std::set<uint32_t> seen;
+        for (uint32_t p : roster)
+            if (seen.insert(p).second)
+                unique_roster.push_back(p);
+
         Active a;
         a.active = true;
         a.peer_id = peer_id;
         a.session_gen = session_gen;
         a.epoch = epoch;
         a.slot_key = slot_key;
-        a.immutable_roster = roster;
+        a.immutable_roster = std::move(unique_roster);
         a.sent_at = now;
         a.transfer_id = ++next_transfer_id;
         if (a.transfer_id == 0)
             a.transfer_id = ++next_transfer_id;
 
         if (peer_supports_v14) {
+            auto part = partition_kept_batches_by_star(a.immutable_roster, kKeptBatchMax);
+            if (!part.ok || part.batches.empty()) {
+                a.mode = Mode::BlockedOversizeGroup;
+                a.active = false;
+                a.oversize_star = part.oversize_star;
+                a.oversize_count = part.oversize_count;
+                by_key[key] = std::move(a);
+                return BeginOutcome::BlockedOversizeGroup;
+            }
             a.mode = Mode::TaggedMultiBatch;
-            a.total_batches = (uint16_t)((roster.size() + kKeptBatchMax - 1) / kKeptBatchMax);
+            a.batches = std::move(part.batches);
+            a.total_batches = (uint16_t)a.batches.size();
             a.batch_index = 0;
-        } else if (roster.size() <= kKeptBatchMax) {
+        } else if (a.immutable_roster.size() <= kKeptBatchMax) {
             a.mode = Mode::LegacySingle200;
+            a.batches.push_back(a.immutable_roster);
             a.total_batches = 1;
             a.batch_index = 0;
-        } else if (roster.size() <= kLegacySingleMax) {
+        } else if (a.immutable_roster.size() <= kLegacySingleMax) {
             a.mode = Mode::LegacySingle250;
+            a.batches.push_back(a.immutable_roster);
             a.total_batches = 1;
             a.batch_index = 0;
         } else {
@@ -3149,9 +3242,9 @@ struct HostKeptTransfer {
         return BeginOutcome::SentBatch;
     }
 
-    // Retry ONLY changes send time (and retry counter); transfer_id, batch_index, and immutable_roster
-    // stay untouched. On disconnect: cancels transfer (retaining stored roster). On max retries: stops
-    // resending while keeping the stored roster protected (`timed_out = true`).
+    // Retry ONLY changes send time (and retry counter); transfer_id, batch_index, and frozen batch
+    // membership stay untouched. On disconnect: cancels transfer (retaining stored roster). On max
+    // retries: stops resending while keeping the stored roster protected (`timed_out = true`).
     template <class HereFn, class ResendFn, class OnTimeoutFn>
     void tick_retries(double now, HereFn&& peer_here, ResendFn&& resend_fn, OnTimeoutFn&& on_timeout)
     {
@@ -3161,7 +3254,8 @@ struct HostKeptTransfer {
                 it = by_key.erase(it);
                 continue;
             }
-            if (a.active && a.mode != Mode::BlockedOldPeer && now - a.sent_at > kRetryInterval) {
+            if (a.active && a.mode != Mode::BlockedOldPeer && a.mode != Mode::BlockedOversizeGroup &&
+                now - a.sent_at > kRetryInterval) {
                 if (a.retries >= kMaxRetries) {
                     a.active = false;
                     a.timed_out = true;
@@ -3196,7 +3290,8 @@ struct HostKeptTransfer {
             return DoneOutcome::Ignored;
 
         Active& a = match->second;
-        if (a.mode == Mode::BlockedOldPeer || a.session_gen != session_gen || a.epoch != epoch)
+        if (a.mode == Mode::BlockedOldPeer || a.mode == Mode::BlockedOversizeGroup || a.session_gen != session_gen ||
+            a.epoch != epoch)
             return DoneOutcome::Ignored;
         if (a.slot_key.empty() && !slot_key.empty())
             a.slot_key = slot_key;

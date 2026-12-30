@@ -5549,6 +5549,279 @@ int main()
             CHECK(flipped.tool_messages == 0 && !flipped.has_core_tools && !flipped.st.pending_gift.active);
         }
     }
+    // BUG-2132: Space keep-colony restore must partition tagged batches by whole star, freeze batch
+    // membership/tags/retries, protect unresolved claims, and reject takeovers with unrelated NPC colonies.
+    {
+        printf("Space kept restore whole-star batch partitioning (BUG-2132)\n");
+        using Ids = std::vector<uint32_t>;
+        using H = spacelogic::HostKeptTransfer;
+        using G = spacelogic::GuestRestoreState;
+        using Cities = spacelogic::ColonyLayoutCache;
+        using HS = spacekept::KeptStore<Ids>;
+        namespace wsm = wire::space_map;
+
+        const std::string key = "s:0000000000002132";
+        const std::string slot = "game2/star_split.spo";
+        const uint32_t A = 0x0100a500u;
+        const uint32_t B = 0x0200a500u;
+        const uint32_t Z = 0x0300a500u;
+        auto encode_ids = [](const Ids& v) {
+            pstore::Out o;
+            for (uint32_t n : v)
+                o.u32(n);
+            return o.d;
+        };
+        auto roundtrip = [&](HS& hs, Cities& cities, pstore::Store& live) -> std::pair<size_t, size_t> {
+            auto res = spacelogic::stage_commit_space_colonies(live, hs, cities, encode_ids, 1234,
+                                                               pstore::kMaxRecordBytes);
+            CHECK(res.ok());
+            pstore::Store reload;
+            CHECK(reload.parse(live.text(), slot) == pstore::Parsed::Ok);
+            const auto* r = reload.get(key, "space.colonies");
+            size_t n = r ? r->data.size() / 4 : 0;
+            std::map<uint32_t, std::vector<uint8_t>> layouts;
+            for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++) {
+                const auto* rec = reload.get(key, spacelogic::city_record_name(pi));
+                if (rec)
+                    spacelogic::unpack_city_record(rec->data, wsm::kBlobMax, layouts);
+            }
+            return {n, layouts.size()};
+        };
+
+        auto run_case = [&](size_t idx_a, size_t idx_b, bool tagged, bool has_non_guest, bool force_wait,
+                            bool trigger_retry, size_t expect_after, size_t expect_failed, size_t expect_batches) {
+            Ids roster(201);
+            for (size_t i = 0; i < roster.size(); i++)
+                roster[i] = (uint32_t)(i + 1u);
+            roster[idx_a] = A;
+            roster[idx_b] = B;
+
+            HS store;
+            store.put(key, roster);
+            auto& entry = store.bind(key, 1u, "Guest", true);
+            Cities cities;
+            for (uint32_t id : roster) {
+                wsm::City c;
+                c.name = "City" + std::to_string(id);
+                CHECK(cities.admit(key, id, spaceallies::put_cities_v2({c}, {}, true), false, &entry.value,
+                                   wsm::kBlobMax));
+            }
+            pstore::Store disk;
+            disk.reset(slot);
+            auto before = roundtrip(store, cities, disk);
+            CHECK(before.first == 201u && before.second == 201u);
+
+            H h;
+            G g;
+            g.sync_scope(1u, 1u, slot);
+            H::OutBatch b;
+            CHECK(h.begin_transfer(key, 1u, 1u, slot, roster, tagged, 0.0, b) == H::BeginOutcome::SentBatch);
+            store.begin(entry, 0.0);
+
+            bool npc = true;
+            size_t nbad = 0;
+            size_t npack = 0;
+            bool wait = force_wait;
+            double now = 0.0;
+            for (;;) {
+                npack++;
+                wsm::Kept m;
+                m.to = b.to;
+                m.planets = b.planets;
+                m.has_tag = b.has_tag;
+                m.transfer_id = b.transfer_id;
+                m.batch_index = b.batch_index;
+                m.total_batches = b.total_batches;
+                m.allow_legacy_250 = b.allow_legacy_250;
+                net::Writer w;
+                m.write(w);
+                net::Reader rd(w.data.data(), w.data.size());
+                wsm::Kept p;
+                CHECK(p.read(rd) && rd.left() == 0);
+                CHECK(p.has_tag == tagged);
+
+                G::CompletedReply reply;
+                CHECK(g.on_kept_request({p.has_tag, p.transfer_id, p.batch_index, p.total_batches}, p.planets,
+                                        now + 0.1, 2.5, reply) == G::AcceptResult::Started);
+
+                auto colonize = [&](uint32_t id, const std::set<uint32_t>& batch) -> std::string {
+                    if (wait && id == B)
+                        return "wait";
+                    if ((id != A && id != B) || !npc)
+                        return "";
+                    unsigned other_npc = 0;
+                    for (uint32_t tech5 : {A, B, Z}) {
+                        if (tech5 == Z && !has_non_guest)
+                            continue;
+                        if (id == tech5 || batch.count(tech5))
+                            continue;
+                        other_npc++;
+                    }
+                    if (!spaceallies::should_allow_npc_star_takeover(other_npc))
+                        return "another empire has other colonies in this star system";
+                    npc = false;
+                    return "";
+                };
+                auto step = [&]() {
+                    return g.step(colonize, [](uint32_t) { return std::string{}; }, [](uint32_t) {},
+                                  [&](uint32_t, const std::string&) { nbad++; }, reply);
+                };
+                if (!step()) {
+                    CHECK(wait);
+                    CHECK(h.is_protected(key));
+                    CHECK(!store.keep(entry, {}));
+                    CHECK(roundtrip(store, cities, disk) == before);
+                    if (trigger_retry) {
+                        now += H::kRetryInterval + 0.2;
+                        H::OutBatch resent;
+                        int resent_n = 0;
+                        h.tick_retries(
+                            now, [](uint8_t) { return true; },
+                            [&](const std::string&, const H::OutBatch& rp) {
+                                resent = rp;
+                                resent_n++;
+                            },
+                            [](const std::string&, const H::Active&) { CHECK(false); });
+                        CHECK(resent_n == 1);
+                        CHECK(resent.planets == b.planets);
+                        CHECK(resent.has_tag == b.has_tag && resent.transfer_id == b.transfer_id &&
+                              resent.batch_index == b.batch_index && resent.total_batches == b.total_batches);
+                        G::CompletedReply dup_unused;
+                        CHECK(g.on_kept_request({resent.has_tag, resent.transfer_id, resent.batch_index,
+                                                 resent.total_batches},
+                                                resent.planets, now, 2.5, dup_unused) ==
+                              G::AcceptResult::SuppressActiveDup);
+                    }
+                    wait = false;
+                    CHECK(step());
+                }
+
+                wsm::KeptDone m2;
+                m2.has_tag = reply.key.tagged;
+                m2.transfer_id = reply.key.transfer_id;
+                m2.batch_index = reply.key.batch_index;
+                m2.total_batches = reply.key.total_batches;
+                m2.failed = reply.failed;
+                net::Writer w2;
+                m2.write(w2);
+                net::Reader rd2(w2.data.data(), w2.data.size());
+                wsm::KeptDone d;
+                CHECK(d.read(rd2) && rd2.left() == 0);
+
+                H::OutBatch next;
+                std::string who;
+                Ids final_roster;
+                now += 1.0;
+                auto outcome = h.on_kept_done(1u, 1u, slot, d.has_tag, d.transfer_id, d.batch_index, d.total_batches,
+                                              d.failed, now, who, next, final_roster);
+                if (outcome == H::DoneOutcome::SentNextBatch) {
+                    b = std::move(next);
+                    continue;
+                }
+                CHECK(outcome == H::DoneOutcome::Completed);
+                CHECK(!h.is_protected(key));
+                CHECK(who == key);
+                auto* e = store.done(1u, 0, false);
+                CHECK(e != nullptr);
+                e->value = std::move(final_roster);
+                e->have = true;
+                cities.reconcile_roster(who, e->value);
+                break;
+            }
+            auto after = roundtrip(store, cities, disk);
+            auto after2 = roundtrip(store, cities, disk);
+            CHECK(after == after2);
+            CHECK(npack == expect_batches);
+            CHECK(nbad == expect_failed);
+            CHECK(after.first == expect_after && after.second == expect_after);
+        };
+
+        // 199/200 (1-based) tagged: both survive (201/201)
+        run_case(198, 199, true, false, false, false, 201u, 0u, 2u);
+        // 200/201 (1-based) tagged: must NOT split star across batches -> both survive (201/201)
+        run_case(199, 200, true, false, false, false, 201u, 0u, 2u);
+        // Non-adjacent siblings (1st and 201st) tagged: grouped onto one star -> both survive (201/201)
+        run_case(0, 200, true, false, false, false, 201u, 0u, 2u);
+        // Legacy untagged single-packet format (200/201): 1 batch, all 201 survive
+        run_case(199, 200, false, false, false, false, 201u, 0u, 1u);
+        // Control: unrelated third NPC colony on the same star still prevents takeover (199/199)
+        run_case(198, 199, true, true, false, false, 199u, 2u, 2u);
+        run_case(199, 200, true, true, false, false, 199u, 2u, 2u);
+        // Wait + retry at boundary 200/201: frozen batch membership/tags/retry and protected unresolved claims
+        run_case(199, 200, true, false, true, true, 201u, 0u, 2u);
+
+        // Exact frozen batch partition shape at boundary 200/201: batch 0 = 199, batch 1 = {A, B}
+        {
+            Ids roster(201);
+            for (size_t i = 0; i < roster.size(); i++)
+                roster[i] = (uint32_t)(i + 1u);
+            roster[199] = A;
+            roster[200] = B;
+            auto part = spacelogic::partition_kept_batches_by_star(roster, spacelogic::kKeptBatchMax);
+            CHECK(part.ok && part.batches.size() == 2u);
+            CHECK(part.batches[0].size() == 199u && part.batches[1] == Ids({A, B}));
+        }
+
+        // Oversize single-star group (> 200 distinct planets on one star):
+        // - Tagged 1.14 peer: explicitly blocked, full roster + layouts protected on host, no partial overwrite
+        // - Legacy <= 1.13 peer (<= 250): single untagged packet carries the whole star without splitting
+        {
+            const uint32_t big_star = 0x0000BEEFu;
+            Ids oversize(201);
+            for (uint32_t i = 0; i < 201u; i++)
+                oversize[i] = ((i + 1u) << 24) | big_star;
+            Ids oversize_mixed = oversize;
+            oversize_mixed.push_back(0x01001234u);
+            oversize_mixed.push_back(0x02001234u);
+
+            auto part_bad = spacelogic::partition_kept_batches_by_star(oversize_mixed, spacelogic::kKeptBatchMax);
+            CHECK(!part_bad.ok && part_bad.oversize_star == big_star && part_bad.oversize_count == 201u);
+
+            HS store;
+            store.put(key, oversize_mixed);
+            auto& entry = store.bind(key, 1u, "Guest", true);
+            Cities cities;
+            for (uint32_t id : oversize_mixed) {
+                wsm::City c;
+                c.name = "Big" + std::to_string(id >> 24);
+                CHECK(cities.admit(key, id, spaceallies::put_cities_v2({c}, {}, true), false, &entry.value,
+                                   wsm::kBlobMax));
+            }
+            pstore::Store disk;
+            disk.reset(slot);
+            auto before = roundtrip(store, cities, disk);
+            CHECK(before.first == 203u && before.second == 203u);
+
+            H h;
+            H::OutBatch pkt, next;
+            CHECK(h.begin_transfer(key, 1u, 1u, slot, entry.value, true, 0.0, pkt) ==
+                  H::BeginOutcome::BlockedOversizeGroup);
+            store.begin(entry, 0.0);
+            CHECK(h.is_protected(key) && h.find(key)->mode == H::Mode::BlockedOversizeGroup);
+            CHECK(h.find(key)->oversize_star == big_star && h.find(key)->oversize_count == 201u);
+            CHECK(!store.keep(entry, {0x01001234u}));
+            // Retries do not emit or time out a BlockedOversizeGroup entry; stray done replies are ignored.
+            h.tick_retries(
+                100.0, [](uint8_t) { return true; },
+                [](const std::string&, const H::OutBatch&) { CHECK(false); },
+                [](const std::string&, const H::Active&) { CHECK(false); });
+            std::string who;
+            Ids fin;
+            CHECK(h.on_kept_done(1u, 1u, slot, true, h.find(key)->transfer_id, 0, 1, {}, 101.0, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.is_protected(key));
+            CHECK(roundtrip(store, cities, disk) == before);
+
+            // Legacy <= 1.13 peer with 201 planets on one star fits in LegacySingle250 without splitting!
+            H h_leg;
+            H::OutBatch lpkt;
+            CHECK(h_leg.begin_transfer(key, 1u, 1u, slot, oversize, false, 0.0, lpkt) == H::BeginOutcome::SentBatch);
+            CHECK(!lpkt.has_tag && lpkt.allow_legacy_250 && lpkt.planets.size() == 201u);
+            CHECK(h_leg.on_kept_done(1u, 1u, slot, false, 0, 0, 0, {}, 1.0, who, next, fin) ==
+                  H::DoneOutcome::Completed);
+            CHECK(fin.size() == 201u && !h_leg.is_protected(key));
+        }
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

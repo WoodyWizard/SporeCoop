@@ -1001,6 +1001,23 @@ static void send_kept(spacekept::Entry<std::vector<uint32_t>>& k)
                              " colonies; kept roster was protected on host until they update.");
         return;
     }
+    if (outcome == spacelogic::HostKeptTransfer::BeginOutcome::BlockedOversizeGroup) {
+        // BUG-2132: never split a single star across batches; protect full stored roster when a star exceeds cap.
+        g_store.begin(k, now);
+        std::string pname = spaceext::name_of(k.id);
+        const auto* tr = g_kept_transfers.find(owner_key);
+        uint32_t bad_star = tr ? tr->oversize_star : 0u;
+        size_t bad_cnt = tr ? tr->oversize_count : 0u;
+        if (H && M)
+            H->log(M, SK_WARN,
+                   "space map: blocked kept-colony restore (%u colonies) for %s: star %06X has %zu colonies (> %u cap); "
+                   "full host roster retained (BUG-2132)",
+                   (unsigned)k.value.size(), pname.c_str(), bad_star, bad_cnt, (unsigned)spacelogic::kKeptBatchMax);
+        if (g_compat_warn_limit.allow(now, owner_key + ":oversize_star_blocked"))
+            spaceext::notice("Could not split a single star's kept colonies for " + pname +
+                             "; kept roster was protected on host.");
+        return;
+    }
     if (outcome != spacelogic::HostKeptTransfer::BeginOutcome::SentBatch)
         return;
     g_store.begin(k, now);
