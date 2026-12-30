@@ -591,6 +591,7 @@ See [BUG-2172](tickets/BUG-2172-two-unchanged-adventure-invitations-repeatedly-r
 <a id="issue-coop-2173"></a>
 
 After six successful automatic formations, let a newcomer join when the only eligible village belongs to an offline player. The host can assign it twice and reset its food and tier. See [BUG-2173](tickets/BUG-2173-tribe-rivals-can-assign-an-offline-village-twice.md) for the reproduction and controls.
+
 ## Lab reports success when a worker exits with tests left unreported (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2174"></a>
 
