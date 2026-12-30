@@ -1,6 +1,7 @@
 // Native tests for the per-player store on the host's disk (player_store.h, E1 of docs/plan-0.7.15.md, BUG-1149) and
 // the kept stores reading it (space_kept.h restore / rekey), the rejoin token's 30 days (rejoin_kept.h, BUG-1150).
 // make test (built with AddressSanitizer).
+#include <cstdarg>
 #include <cstdio>
 #include <set>
 #include <string>
@@ -189,9 +190,19 @@ static void test_name_fallback()
 // Exercise the actual console command with an in-memory session and Rivals save/adopt hooks.
 namespace store {
 static double g_test_now = 1.0;
+static std::string g_out_text;
 struct SkOut {};
 static struct {
-    void out_printf(SkOut*, const char*, ...) {}
+    void out_printf(SkOut*, const char* fmt, ...)
+    {
+        char buf[512];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(buf, sizeof buf, fmt, ap);
+        va_end(ap);
+        if (n > 0)
+            g_out_text.append(buf, (size_t)std::min(n, (int)sizeof(buf) - 1));
+    }
     void log(int, int, const char*, ...) {}
     double time_seconds() const { return g_test_now; }
 } host, *H = &host;
@@ -208,6 +219,7 @@ static uint32_t g_read_error = 0;
 static uint32_t g_unreadable_n = 0;
 static bool g_fail_profile_lookup = false;
 static bool g_fail_disk_read = false;
+static bool g_fail_disk_commit = false;
 static int g_disk_reads = 0;
 static std::map<std::wstring, std::string> g_disk_files;
 static std::wstring file_of(const std::string& world, bool, uint32_t* err_out = nullptr)
@@ -253,7 +265,12 @@ static bool is_host() { return !g_test_is_client; }
 static bool is_client() { return g_test_is_client; }
 static bool in_scenario_mode() { return g_test_in_scenario; }
 static Store* world() { return (g_host.open && !in_scenario_mode()) ? &g_host.cur : nullptr; }
-static std::string key_of(uint8_t id) { return id ? pstore::stable_key(99, "t:abcd") : "host"; }
+static std::string key_of(uint8_t id)
+{
+    if (!id)
+        return "host";
+    return id == 1 ? pstore::stable_key(99, "t:abcd") : pstore::stable_key(99, "t:abcd" + std::to_string(id));
+}
 static rivals::PersistedWorld saved;
 static rivals::Chronicle live;
 static std::string disk;
@@ -262,6 +279,7 @@ struct Feature {
     void (*save)(Store&, int64_t);
     void (*adopt)(const std::string&, const std::string&);
     void (*opened)();
+    bool (*stage_adopt)(Store&, const std::string&, const std::string&, int64_t) = nullptr;
 };
 static auto& features()
 {
@@ -296,7 +314,10 @@ static void say_status(SkOut*) {}
 static void collect()
 {
     g_cb_collect++;
-    features()[0].save(g_host.cur, now_unix());
+    int64_t now = now_unix();
+    for (auto& f : features())
+        if (f.save)
+            f.save(g_host.cur, now);
 }
 static bool write_now(bool force, bool sync = false)
 {
@@ -313,6 +334,11 @@ static bool write_now(bool force, bool sync = false)
         return prep == pstore::StoreHost::WritePrep::SkipEmpty;
     if (sync) {
         return g_host.write_sync(encoded, [&](const std::string& w, const std::string& txt) {
+            if (g_fail_disk_commit) {
+                g_host.write_fails++;
+                g_host.last_error = "simulated commit failure";
+                return false;
+            }
             std::wstring wp = file_of(w, true);
             if (wp.empty())
                 return false;
@@ -2340,8 +2366,7 @@ static void test_command_slot_mismatch_bug2150()
         live.history = saved.history;
         const char* argv[] = {"coop.store", "adopt", "NewPlayer", "BobOrd"};
         CHECK(command(4, argv, nullptr, slot_b) == 0);
-        CHECK(g_host.pending.active && g_host.pending.world == slot_b);
-        CHECK(flush_queued());
+        CHECK(!g_host.pending.active);
         Store parsed_b;
         CHECK(load_disk(slot_b, parsed_b) && parsed_b.get(dst, "space.badges") != nullptr &&
               parsed_b.get(dst, "space.badges")->data == bytes({9}) && parsed_b.get(src_b, "space.badges") == nullptr);
@@ -2366,7 +2391,7 @@ static void test_command_slot_mismatch_bug2150()
 
         const char* ord[] = {"coop.store", "adopt", "NewPlayer", "AliceOrd"};
         CHECK(command(4, ord, nullptr, slot_a) == 0);
-        CHECK(g_host.pending.active && g_host.pending.world == slot_a && flush_queued());
+        CHECK(!g_host.pending.active);
         CHECK(load_disk(slot_a, parsed_a) && parsed_a.get(dst, "space.badges") != nullptr &&
               parsed_a.get(src_a, "space.badges") == nullptr);
 
@@ -3681,6 +3706,288 @@ static void test_world_write_status_and_abort_bug2233()
     }
 }
 
+// BUG-2140: Adoption must separate candidate discovery, staged adoption, synchronous persistence, and publication
+// so neither ordinary nor legacy adoption reports success, mutates live roles, or consumes the source on failure,
+// and a single retry once the fault clears commits and persists across restart.
+static void test_adoption_atomic_commit_and_retry_bug2140()
+{
+    printf("adoption atomic commit and retry (BUG-2140)\n");
+    using namespace store;
+
+    static std::string g_live_role_owner;
+    static unsigned g_role_adopts = 0;
+    static bool g_inject_collect_fail = false;
+
+    struct ScopedRoleFeature {
+        ScopedRoleFeature()
+        {
+            features().push_back({"tribe.owners",
+                [](Store& s, int64_t) {
+                    if (g_inject_collect_fail) {
+                        s.fail_collection("injected collection refusal");
+                        return;
+                    }
+                    if (!g_live_role_owner.empty()) {
+                        pstore::Out o;
+                        claims::put_spots(o, {{10.0f, 0.0f, 0.0f, g_live_role_owner, 1}});
+                        s.put_world("tribe.owners", 1, o.d);
+                    }
+                },
+                [](const std::string& from, const std::string& to) {
+                    if (g_live_role_owner == from) {
+                        g_live_role_owner = to;
+                        g_role_adopts++;
+                    }
+                },
+                nullptr});
+        }
+        ~ScopedRoleFeature() { features().pop_back(); }
+    } role_guard;
+
+    const std::string slot = "game0/adopt2140.spo";
+    const std::string src = pstore::stable_key(99, "t:ffff");
+    const std::string src2 = pstore::stable_key(99, "t:eeee");
+    const std::string dst = key_of(1);
+    const std::string legacy_blob =
+        "cfg 1 1 1 1 1 300 3 1\nchr name:A 150\nhisk 4 1 name:A 150 Galaxy Core\ncore name:A 1\n";
+
+    auto flush_if_pending = [&]() {
+        pstore::StoreHost::PendingWrite pending;
+        if (g_host.take_pending_checked(pending))
+            g_disk_files[file_of(pending.world, true)] = pending.text;
+    };
+    auto read_disk = [&](Store& out) -> bool {
+        auto it = g_disk_files.find(file_of(slot, false));
+        return it != g_disk_files.end() && out.parse(it->second, slot) == Parsed::Ok;
+    };
+    auto pad_to_exact_limit = [&]() {
+        for (int i = 0; i < 16; ++i)
+            CHECK(g_host.cur.put_world("pad" + std::to_string(i), 1, std::vector<uint8_t>(pstore::kMaxRecordBytes, 0x5Au)));
+        std::string txt = g_host.cur.text();
+        CHECK(txt.size() > pstore::kMaxFileBytes);
+        size_t extra = txt.size() - pstore::kMaxFileBytes;
+        auto& last = g_host.cur.wrecs.at("pad15").data;
+        CHECK(last.size() > (extra + 1) / 2);
+        last.resize(last.size() - (extra + 1) / 2);
+        std::string exact;
+        CHECK(g_host.cur.encode_checked(exact) && exact.size() == pstore::kMaxFileBytes);
+    };
+    auto seed_case = [&](bool legacy, bool exact_limit) {
+        g_use_store_host_write = true;
+        g_test_is_client = false;
+        g_test_in_scenario = false;
+        g_fail_profile_lookup = false;
+        g_fail_disk_read = false;
+        g_fail_disk_commit = false;
+        g_inject_collect_fail = false;
+        g_disk_files.clear();
+        g_host = {};
+        g_host.open = true;
+        g_host.serial = 1;
+        g_host.cur.reset(slot);
+        g_host.cur.saved = now_unix();
+        session.roster = {{0, "Host", ""}, {1, "NewPlayer", ""}};
+        saved = {};
+        live = {};
+        g_adopted = 0;
+        g_cb_opened = g_cb_save = g_cb_adopt = g_cb_collect = 0;
+        g_role_adopts = 0;
+        g_live_role_owner = legacy ? "" : src;
+        g_out_text.clear();
+
+        if (legacy) {
+            CHECK(saved.decode({legacy_blob.begin(), legacy_blob.end()}));
+            live.history = saved.history;
+        } else {
+            CHECK(g_host.cur.put(src, "A", "space.badges", 1, {7}, 20));
+        }
+        collect();
+        if (exact_limit)
+            pad_to_exact_limit();
+        std::string initial;
+        CHECK(g_host.cur.encode_checked(initial));
+        g_disk_files[file_of(slot, true)] = initial;
+        return initial;
+    };
+    auto owns_store = [&](const Store& obj, bool legacy, bool dest) -> bool {
+        if (!legacy)
+            return obj.get(dest ? dst : src, "space.badges") != nullptr;
+        const auto* rec = obj.get_world("rivals.state");
+        rivals::PersistedWorld data;
+        return rec && data.decode(rec->data) && data.has_owner(dest ? dst : "name:A");
+    };
+    auto claims_owner = [&](const Store& obj) -> std::string {
+        const auto* rec = obj.get_world("tribe.owners");
+        if (!rec)
+            return "";
+        pstore::In in(rec->data);
+        std::vector<claims::Spot> spots;
+        if (!claims::get_spots(in, spots) || spots.empty())
+            return "";
+        return spots[0].key;
+    };
+
+    // 1. Ambiguous keys: duplicate ordinary names, ordinary+legacy collision, and duplicate online target.
+    {
+        std::string old_disk = seed_case(false, false);
+        CHECK(g_host.cur.put(src2, "A", "space.badges", 1, {8}, 21));
+        std::string ambig_disk;
+        CHECK(g_host.cur.encode_checked(ambig_disk));
+        g_disk_files[file_of(slot, true)] = ambig_disk;
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", "A"};
+        CHECK(command(4, argv, nullptr, slot) != 0);
+        CHECK(g_out_text.find("are NewPlayer's now") == std::string::npos);
+        CHECK(g_adopted == 0 && g_cb_adopt == 0 && g_role_adopts == 0 && g_live_role_owner == src);
+        CHECK(g_host.cur.get(src, "space.badges") != nullptr && g_host.cur.get(src2, "space.badges") != nullptr &&
+              g_host.cur.get(dst, "space.badges") == nullptr);
+        CHECK(g_disk_files.at(file_of(slot, false)) == ambig_disk);
+
+        // Ordinary + legacy Rivals ambiguity must leave g_host.cur unpolluted by discovery.
+        old_disk = seed_case(false, false);
+        g_host.cur.erase_world("rivals.state");
+        CHECK(g_host.cur.encode_checked(old_disk));
+        g_disk_files[file_of(slot, true)] = old_disk;
+        CHECK(saved.decode({legacy_blob.begin(), legacy_blob.end()}));
+        live.history = saved.history;
+        g_out_text.clear();
+        CHECK(command(4, argv, nullptr, slot) != 0);
+        CHECK(g_out_text.find("are NewPlayer's now") == std::string::npos);
+        CHECK(g_adopted == 0 && g_cb_adopt == 0 && g_role_adopts == 0 && g_live_role_owner == src);
+        CHECK(g_host.cur.get_world("rivals.state") == nullptr);
+        CHECK(saved.has_owner("name:A") && !saved.has_owner(dst));
+        CHECK(g_host.cur.get(src, "space.badges") != nullptr && g_host.cur.get(dst, "space.badges") == nullptr);
+        CHECK(g_disk_files.at(file_of(slot, false)) == old_disk);
+
+        // Duplicate online target name must refuse without side effects.
+        session.roster = {{0, "Host", ""}, {1, "NewPlayer", ""}, {2, "NewPlayer", ""}};
+        const char* leg_argv[] = {"coop.store", "adopt", "NewPlayer", "name:A"};
+        CHECK(command(4, leg_argv, nullptr, slot) != 0);
+        CHECK(g_adopted == 0 && g_cb_adopt == 0 && saved.has_owner("name:A"));
+    }
+
+    // 2. Write refusal at 8 MiB limit (ordinary + legacy), repeated attempts, then ONE retry after clearing fault.
+    for (bool legacy : {false, true}) {
+        const std::string old_disk = seed_case(legacy, true);
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", legacy ? "name:A" : "A"};
+
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            g_out_text.clear();
+            int rc = command(4, argv, nullptr, slot);
+            flush_if_pending();
+            CHECK(rc != 0);
+            CHECK(g_out_text.find("are NewPlayer's now") == std::string::npos);
+            CHECK(g_adopted == 0 && g_cb_adopt == 0 && g_role_adopts == 0);
+            CHECK(g_disk_files.at(file_of(slot, false)) == old_disk);
+            Store reloaded;
+            CHECK(read_disk(reloaded) && owns_store(reloaded, legacy, false) && !owns_store(reloaded, legacy, true));
+            if (legacy) {
+                CHECK(saved.has_owner("name:A") && !saved.has_owner(dst));
+                CHECK(live.history.at(0).player_key == "name:A");
+            } else {
+                CHECK(owns_store(g_host.cur, false, false) && !owns_store(g_host.cur, false, true));
+                CHECK(g_live_role_owner == src && claims_owner(g_host.cur) == src);
+            }
+        }
+
+        // Clear the 8 MiB fault and verify a SINGLE retry commits and survives restart.
+        auto& pad = g_host.cur.wrecs.at("pad15").data;
+        pad.resize(pad.size() - 128);
+        g_out_text.clear();
+        CHECK(command(4, argv, nullptr, slot) == 0);
+        CHECK(!g_host.pending.active);
+        CHECK(g_out_text.find("are NewPlayer's now") != std::string::npos);
+        CHECK(g_adopted == 1 && g_cb_adopt == 1);
+        Store restarted;
+        CHECK(read_disk(restarted) && owns_store(restarted, legacy, true) && !owns_store(restarted, legacy, false));
+        if (legacy) {
+            CHECK(saved.has_owner(dst) && !saved.has_owner("name:A") && live.history.at(0).player_key == dst);
+        } else {
+            CHECK(g_role_adopts == 1 && g_live_role_owner == dst && claims_owner(restarted) == dst);
+            CHECK(restarted.get(dst, "space.badges") && restarted.get(dst, "space.badges")->data == bytes({7}));
+        }
+        // Repeated command AFTER success must fail cleanly without altering state.
+        const std::string committed_disk = g_disk_files.at(file_of(slot, false));
+        g_out_text.clear();
+        CHECK(command(4, argv, nullptr, slot) != 0);
+        CHECK(g_adopted == 1 && g_cb_adopt == 1 && g_disk_files.at(file_of(slot, false)) == committed_disk);
+    }
+
+    // 3. Late synchronous disk replacement failure (small store, ordinary + legacy), repeated attempts, then retry.
+    for (bool legacy : {false, true}) {
+        const std::string old_disk = seed_case(legacy, false);
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", legacy ? "name:A" : "A"};
+        g_fail_disk_commit = true;
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            g_out_text.clear();
+            int rc = command(4, argv, nullptr, slot);
+            flush_if_pending();
+            CHECK(rc != 0);
+            CHECK(g_out_text.find("are NewPlayer's now") == std::string::npos);
+            CHECK(g_adopted == 0 && g_cb_adopt == 0 && g_role_adopts == 0);
+            CHECK(g_disk_files.at(file_of(slot, false)) == old_disk);
+            if (legacy) {
+                CHECK(saved.has_owner("name:A") && !saved.has_owner(dst) && live.history.at(0).player_key == "name:A");
+            } else {
+                CHECK(owns_store(g_host.cur, false, false) && !owns_store(g_host.cur, false, true));
+                CHECK(g_live_role_owner == src && claims_owner(g_host.cur) == src);
+            }
+        }
+
+        g_fail_disk_commit = false;
+        g_out_text.clear();
+        CHECK(command(4, argv, nullptr, slot) == 0);
+        CHECK(!g_host.pending.active);
+        CHECK(g_adopted == 1 && g_cb_adopt == 1);
+        Store restarted;
+        CHECK(read_disk(restarted) && owns_store(restarted, legacy, true) && !owns_store(restarted, legacy, false));
+        if (!legacy)
+            CHECK(g_role_adopts == 1 && g_live_role_owner == dst && claims_owner(restarted) == dst);
+        else
+            CHECK(saved.has_owner(dst) && !saved.has_owner("name:A"));
+        CHECK(command(4, argv, nullptr, slot) != 0 && g_adopted == 1);
+    }
+
+    // 4. Write refusal via profile lookup failure and via feature collection failure (ordinary path) + retry.
+    for (int mode = 0; mode < 2; ++mode) {
+        const std::string old_disk = seed_case(false, false);
+        const std::wstring disk_path = file_of(slot, false);
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", "A"};
+        if (mode == 0)
+            g_fail_profile_lookup = true;
+        else
+            g_inject_collect_fail = true;
+        g_out_text.clear();
+        CHECK(command(4, argv, nullptr, slot) != 0);
+        CHECK(g_out_text.find("are NewPlayer's now") == std::string::npos);
+        CHECK(g_adopted == 0 && g_cb_adopt == 0 && g_role_adopts == 0 && g_live_role_owner == src);
+        CHECK(owns_store(g_host.cur, false, false) && !owns_store(g_host.cur, false, true));
+        CHECK(g_disk_files.at(disk_path) == old_disk);
+
+        g_fail_profile_lookup = false;
+        g_inject_collect_fail = false;
+        CHECK(command(4, argv, nullptr, slot) == 0 && g_adopted == 1 && g_role_adopts == 1 && g_live_role_owner == dst);
+        Store restarted;
+        CHECK(read_disk(restarted) && owns_store(restarted, false, true) && claims_owner(restarted) == dst);
+    }
+
+    // 5. Adjacent controls: healthy small ordinary and legacy adoption succeed on the first try synchronously.
+    for (bool legacy : {false, true}) {
+        seed_case(legacy, false);
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", legacy ? "name:A" : "A"};
+        CHECK(command(4, argv, nullptr, slot) == 0 && !g_host.pending.active && g_adopted == 1 && g_cb_adopt == 1);
+        Store restarted;
+        CHECK(read_disk(restarted) && owns_store(restarted, legacy, true) && !owns_store(restarted, legacy, false));
+        CHECK(command(4, argv, nullptr, slot) != 0 && g_adopted == 1);
+    }
+
+    g_use_store_host_write = false;
+    g_fail_disk_commit = false;
+    g_fail_profile_lookup = false;
+    g_inject_collect_fail = false;
+    g_live_role_owner.clear();
+}
+
 int main()
 {
     test_unreadable();
@@ -3712,6 +4019,7 @@ int main()
     test_share_save_freshness_final_retry_bug2169();
     test_activity_vs_collection_bug2170();
     test_world_write_status_and_abort_bug2233();
+    test_adoption_atomic_commit_and_retry_bug2140();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

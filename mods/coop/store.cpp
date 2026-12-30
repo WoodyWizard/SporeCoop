@@ -1,4 +1,5 @@
 // The per-player store on the host's disk (E1, BUG-1149): store.h, player_store.h.
+#include "owner_claims.h"
 #include "rivals_logic.h"
 #ifndef STORE_ADOPT_ONLY
 #include "store.h"
@@ -370,8 +371,11 @@ static bool write_now(bool force, bool sync = false)
     if (!g_host.open || g_host.cur.world.empty())
         return false;
     std::wstring f = file_of(g_host.cur.world, true);
-    if (f.empty())
+    if (f.empty()) {
+        g_host.write_fails++;
+        g_host.last_error = "store path unavailable";
         return false;
+    }
     bool file_exists = GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES;
     std::string encoded;
     auto prep = g_host.prepare_write(force, file_exists, now_unix(), encoded);
@@ -391,7 +395,7 @@ static bool write_now(bool force, bool sync = false)
         return false;
     }
     if (prep != pstore::StoreHost::WritePrep::Ready)
-        return true; // SkipEmpty is not a failure
+        return prep == pstore::StoreHost::WritePrep::SkipEmpty;
     if (sync || !H)
         return g_host.write_sync(encoded, commit_write);
     if (g_host.queue_pending(std::move(encoded)))
@@ -519,18 +523,133 @@ static void say_status(SkOut* out)
 
 #endif
 // Legacy handoff keys live only inside the Rivals world record. They must never become store player keys.
-static bool rivals_has_owner(const std::string& key)
+static bool rivals_has_owner(const pstore::Store& s, const std::string& key)
 {
-    const auto* rec = g_host.cur.get_world("rivals.state");
+    const auto* rec = s.get_world("rivals.state");
     rivals::PersistedWorld saved;
     return rec && rec->ver == 1 && saved.decode(rec->data) && saved.has_owner(key);
 }
 
-static int adopt_command(int argc, const char* const* argv, SkOut* out, std::string_view resolved_slot)
+static bool rivals_has_marker_owner(const rivals::PersistedWorld& rw, const std::string& key)
+{
+    if (rw.chronicle_by_key.count(key))
+        return true;
+    for (const auto& [kp, r] : rw.rel_by_key) {
+        (void)r;
+        if (kp.first == key || kp.second == key)
+            return true;
+    }
+    for (const auto& e : rw.history)
+        if (e.player_key == key)
+            return true;
+    return false;
+}
+
+static bool same_store_contents(const pstore::Store& a, const pstore::Store& b)
+{
+    if (a.wrecs != b.wrecs || a.players.size() != b.players.size())
+        return false;
+    for (const auto& [k, pa] : a.players) {
+        auto it = b.players.find(k);
+        if (it == b.players.end() || pa.name != it->second.name || pa.recs != it->second.recs)
+            return false;
+    }
+    return true;
+}
+
+static bool stage_world_claims_adopt(pstore::Store& s, const std::string& rec_name, bool two_lists,
+                                     const std::string& from, const std::string& to)
+{
+    const auto* rec = s.get_world(rec_name);
+    if (!rec || rec->ver != 1)
+        return true;
+    pstore::In in(rec->data);
+    std::vector<claims::Spot> first, second;
+    if (!claims::get_spots(in, first))
+        return true;
+    if (two_lists && !claims::get_spots(in, second))
+        return true;
+    if (!in.end())
+        return true;
+    bool changed = false;
+    for (auto& sp : first)
+        if (sp.key == from) {
+            sp.key = to;
+            changed = true;
+        }
+    for (auto& sp : second)
+        if (sp.key == from) {
+            sp.key = to;
+            changed = true;
+        }
+    if (!changed)
+        return true;
+    pstore::Out o;
+    claims::put_spots(o, first);
+    if (two_lists)
+        claims::put_spots(o, second);
+    auto st = s.put_world_checked(rec_name, 1, std::move(o.d));
+    if (st == pstore::Store::PutStatus::Invalid || st == pstore::Store::PutStatus::TooLarge) {
+        s.fail_collection("world record '" + rec_name + "' exceeds store limits during adopt");
+        return false;
+    }
+    return true;
+}
+
+static bool stage_rivals_world_adopt(pstore::Store& s, const std::string& from, const std::string& to,
+                                     const std::string& to_name, int64_t now, bool require_present)
+{
+    const auto* rec = s.get_world("rivals.state");
+    if (!rec || rec->ver != 1)
+        return !require_present;
+    rivals::PersistedWorld rw;
+    if (!rw.decode(rec->data))
+        return !require_present;
+    if (!rw.has_owner(from))
+        return !require_present;
+    rw.adopt_key(from, to);
+    if (rw.has_owner(from))
+        return false;
+    auto st = s.put_world_checked("rivals.state", 1, rw.encode());
+    if (st == pstore::Store::PutStatus::Invalid || st == pstore::Store::PutStatus::TooLarge) {
+        s.fail_collection("rivals.state exceeds store limits during adopt");
+        return false;
+    }
+    if (g_owner_names_fix && to != "host" && pstore::key_ok(to) && rivals_has_marker_owner(rw, to)) {
+        pstore::Store::CollectScope scope(s);
+        s.protect_player(to);
+        if (C.sess && is_host()) {
+            for (const auto& p : C.sess->players()) {
+                std::string pk = key_of(p.id);
+                if (pstore::key_ok(pk))
+                    s.protect_player(pk);
+            }
+        }
+        const bool existed = s.players.count(to) != 0;
+        s.put(to, to_name, "rivals.owner", 1, {1}, now, false, !existed);
+    }
+    return true;
+}
+
+// BUG-2140: 4-stage transactional adoption (discovery -> staged snapshot -> synchronous persistence -> publication).
+struct AdoptPlan {
+    int target_id = -1;
+    std::string target_name;
+    std::string to;
+    std::string source_label;
+    std::string from;
+    Feature* handoff = nullptr; // non-null: legacy Rivals handoff; null: ordinary store adoption
+    pstore::Store handoff_base; // refreshed store snapshot from rivals.state discovery
+};
+
+// Stage 1: Candidate discovery. Validates slot/session/target and resolves a unique source without leaving
+// any discovery side effects in g_host.cur or mutating live feature state.
+static bool discover_adopt_candidate(int argc, const char* const* argv, SkOut* out, std::string_view resolved_slot,
+                                     int64_t now, AdoptPlan& plan)
 {
     if (!is_host() || !world() || argc < 3) {
         H->out_printf(out, "usage (host, a world open): coop.store adopt <player name> [<stored name> | name:<legacy name>]\n");
-        return 1;
+        return false;
     }
     // BUG-2150: console commands pump before frame ticks; refuse adoption before any feature callback
     // unless the live resolved slot matches the verified open store.
@@ -539,25 +658,25 @@ static int adopt_command(int argc, const char* const* argv, SkOut* out, std::str
         H->out_printf(out, "store: open world '%s' does not match current slot '%s': retry after the world refreshes\n",
                       g_host.cur.world.empty() ? "-" : g_host.cur.world.c_str(),
                       resolved.empty() ? "(unresolved)" : resolved.c_str());
-        return 1;
+        return false;
     }
     int id = -1;
     for (auto& p : C.sess->players())
         if (p.name == argv[2]) {
             if (id >= 0) {
                 H->out_printf(out, "more than one player named '%s' in the session: nothing moved\n", argv[2]);
-                return 1;
+                return false;
             }
             id = p.id;
         }
     if (id < 0) {
         H->out_printf(out, "no player named '%s' in the session\n", argv[2]);
-        return 1;
+        return false;
     }
     const std::string to = key_of((uint8_t)id);
     if (to.empty()) {
         H->out_printf(out, "store: player key for '%s' is unavailable (salt unreadable?): nothing moved\n", argv[2]);
-        return 1;
+        return false;
     }
     const std::string source = argc > 3 ? argv[3] : argv[2];
     const bool exact_legacy = argc > 3 && source.starts_with("name:");
@@ -571,48 +690,153 @@ static int adopt_command(int argc, const char* const* argv, SkOut* out, std::str
     }
 
     Feature* handoff = nullptr;
+    pstore::Store handoff_base;
     for (auto& f : features()) {
         if (std::string_view(f.name) != "rivals.state" || !f.save || !f.adopt)
             continue;
         if (const auto* rec = g_host.cur.get_world(f.name); rec && rec->ver != 1)
             break;
-        // Include a newly imported handoff before the first disk save, and exclude already claimed keys.
+        // Probe rivals.state against a rollback-protected copy so ambiguous/aborted discovery never pollutes g_host.cur.
+        pstore::Store probe_baseline = g_host.cur;
         if (f.opened)
             f.opened();
-        f.save(g_host.cur, now_unix());
-        if (rivals_has_owner(legacy)) {
+        f.save(g_host.cur, now);
+        if (rivals_has_owner(g_host.cur, legacy)) {
             cand.push_back(legacy);
             handoff = &f;
+            handoff_base = g_host.cur;
         }
+        g_host.cur = std::move(probe_baseline);
         break;
     }
     if (cand.size() != 1) {
         H->out_printf(out, "%u stored players named '%s' not in the session: nothing moved%s\n", (unsigned)cand.size(),
                       source.c_str(), handoff ? " (use name:<legacy name> to select the Rivals handoff)" : "");
-        return 1;
+        return false;
     }
-    if (handoff) {
-        handoff->adopt(legacy, to);
-        handoff->save(g_host.cur, now_unix());
-        if (rivals_has_owner(legacy) || !write_now(true, true)) {
-            H->out_printf(out, "store: could not save Rivals adoption for '%s'\n", argv[2]);
-            return 1;
+    plan.target_id = id;
+    plan.target_name = argv[2];
+    plan.to = to;
+    plan.source_label = source;
+    plan.from = cand[0];
+    plan.handoff = handoff;
+    if (handoff)
+        plan.handoff_base = std::move(handoff_base);
+    return true;
+}
+
+// Stage 2: Staged adoption. Builds the candidate post-adoption Store in g_host.cur (caller holds baseline for rollback)
+// without invoking any live feature adopt callback, role change, or broadcast.
+static bool stage_adopt_snapshot(const AdoptPlan& plan, int64_t now)
+{
+    if (plan.handoff) {
+        g_host.cur = plan.handoff_base;
+        g_host.cur.clear_collection_error();
+        if (!stage_rivals_world_adopt(g_host.cur, plan.from, plan.to, plan.target_name, now, true))
+            return false;
+        return !g_host.cur.collection_failed();
+    }
+
+    g_host.cur.clear_collection_error();
+    {
+        pstore::Store::CollectScope scope(g_host.cur);
+        g_host.cur.protect_player(plan.from);
+        g_host.cur.protect_player(plan.to);
+        if (C.sess && is_host()) {
+            for (const auto& p : C.sess->players()) {
+                std::string pk = key_of(p.id);
+                if (pstore::key_ok(pk))
+                    g_host.cur.protect_player(pk);
+            }
         }
+        if (g_owner_names_fix) {
+            collect();
+            if (g_host.cur.collection_failed())
+                return false;
+        }
+        if (!g_host.cur.adopt(plan.from, plan.to, plan.target_name, now))
+            return false;
+        if (!stage_rivals_world_adopt(g_host.cur, plan.from, plan.to, plan.target_name, now, false))
+            return false;
+        if (!stage_world_claims_adopt(g_host.cur, "tribe.owners", false, plan.from, plan.to))
+            return false;
+        if (!stage_world_claims_adopt(g_host.cur, "civ.owners", true, plan.from, plan.to))
+            return false;
+        for (auto& f : features()) {
+            if (f.stage_adopt && !f.stage_adopt(g_host.cur, plan.from, plan.to, now))
+                return false;
+            if (g_host.cur.collection_failed())
+                return false;
+        }
+    }
+    return !g_host.cur.collection_failed();
+}
+
+// Stage 3: Synchronous persistence of the staged snapshot. Rolls back g_host.cur on any refusal or commit failure.
+static bool persist_adopt_snapshot(pstore::Store& baseline)
+{
+    if (!write_now(true, true)) {
+        g_host.cur = std::move(baseline);
+        return false;
+    }
+    return true;
+}
+
+// Stage 4: Publication. Runs ONLY after Stage 3 synchronously committed to disk.
+static void publish_adopt(const AdoptPlan& plan, SkOut* out)
+{
+    if (plan.handoff) {
+        plan.handoff->adopt(plan.from, plan.to);
     } else {
-        if (!g_host.cur.adopt(cand[0], to, argv[2], now_unix())) {
-            H->out_printf(out, "store: adopt failed for '%s': nothing moved\n", argv[2]);
-            return 1;
-        }
+        const pstore::Store committed = g_host.cur;
         for (auto& f : features())
             if (f.adopt)
-                f.adopt(cand[0], to);
-        if (g_owner_names_fix)
-            collect(); // BUG-1500: the claims renamed in memory go into this write
-        write_now(true);
+                f.adopt(plan.from, plan.to);
+        if (g_owner_names_fix) {
+            g_host.cur.clear_collection_error();
+            collect();
+            if (g_host.cur.collection_failed()) {
+                g_host.cur = committed;
+            } else if (!same_store_contents(g_host.cur, committed)) {
+                if (!write_now(true, true))
+                    g_host.cur = committed;
+            }
+        }
     }
     g_adopted++;
-    H->out_printf(out, "the stored things of '%s' are %s's now\n", source.c_str(), argv[2]);
-    H->log(M, SK_INFO, "store: the host gave the stored things of '%s' to %s (coop.store adopt)", source.c_str(), argv[2]);
+    H->out_printf(out, "the stored things of '%s' are %s's now\n", plan.source_label.c_str(), plan.target_name.c_str());
+    H->log(M, SK_INFO, "store: the host gave the stored things of '%s' to %s (coop.store adopt)",
+           plan.source_label.c_str(), plan.target_name.c_str());
+}
+
+static int adopt_command(int argc, const char* const* argv, SkOut* out, std::string_view resolved_slot)
+{
+    const int64_t now = now_unix();
+    AdoptPlan plan;
+    if (!discover_adopt_candidate(argc, argv, out, resolved_slot, now, plan))
+        return 1;
+
+    pstore::Store baseline = g_host.cur;
+    if (!stage_adopt_snapshot(plan, now)) {
+        if (g_host.cur.collection_failed()) {
+            g_host.write_fails++;
+            g_host.last_error = g_host.cur.collection_error();
+        }
+        g_host.cur = std::move(baseline);
+        H->out_printf(out, plan.handoff ? "store: could not save Rivals adoption for '%s'\n"
+                                        : "store: adopt failed for '%s': nothing moved\n",
+                      plan.target_name.c_str());
+        return 1;
+    }
+
+    if (!persist_adopt_snapshot(baseline)) {
+        H->out_printf(out, plan.handoff ? "store: could not save Rivals adoption for '%s'\n"
+                                        : "store: could not save adoption for '%s': nothing moved\n",
+                      plan.target_name.c_str());
+        return 1;
+    }
+
+    publish_adopt(plan, out);
     return 0;
 }
 

@@ -43,6 +43,9 @@ struct Feature {
     // within a second of a load): take the store opened now as this world's, as the next tick would, keeping what
     // this game holds now (the save's records come from it right after). nullptr: nothing to do
     void (*opened)() = nullptr;
+    // BUG-2140 / BUG-2168: optional pre-commit staging hook that updates this feature's world record and markers
+    // inside a candidate Store snapshot before disk persistence without mutating live feature state.
+    bool (*stage_adopt)(pstore::Store& s, const std::string& from, const std::string& to, int64_t now) = nullptr;
 };
 bool add(Feature f); // static initializers of the feature files
 
