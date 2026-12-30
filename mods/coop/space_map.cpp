@@ -1024,6 +1024,26 @@ static void send_kept(spacekept::Entry<std::vector<uint32_t>>& k)
     emit_kept_batch(owner_key, pkt);
 }
 
+static bool try_resync_kept(uint8_t id, bool force)
+{
+    if (!g_keep_fix || !spaceext::is_host() || id == 0 || id == spaceext::my_id())
+        return false;
+    std::string key = spaceext::kept_key(id);
+    if (key.empty())
+        return false;
+    double now = H ? H->time_seconds() : 0.0;
+    spacelogic::HostKeptTransfer::OutBatch pkt;
+    if (!g_kept_transfers.resync_timed_out(key, id, spaceext::world_epoch(), host_restore_slot_key(), now, force, pkt))
+        return false;
+    emit_kept_batch(key, pkt);
+    if (H && M)
+        H->log(M, SK_INFO,
+               "space map: resyncing timed-out colony restore for %s (tid=%u batch=%u/%u tagged=%d force=%d, BUG-2133)",
+               spaceext::name_of(id).c_str(), pkt.transfer_id, (unsigned)pkt.batch_index, (unsigned)pkt.total_batches,
+               (int)pkt.has_tag, (int)force);
+    return true;
+}
+
 static void kept_roster(uint8_t id)
 {
     if (!g_keep_fix || !spaceext::is_host() || id == spaceext::my_id() || !roster_of(spaceext::my_id()))
@@ -1039,8 +1059,20 @@ static void kept_roster(uint8_t id)
         send_kept(k);
         return;
     }
-    if (k.restoring || g_kept_transfers.is_protected(key))
+    if (k.restoring || g_kept_transfers.is_protected(key)) {
+        uint32_t share_ser = world::share_serial(id);
+        auto sit = g_kept_share_ser.find(id);
+        bool share_changed = (sit != g_kept_share_ser.end() && sit->second != share_ser);
+        if (g_keep_reload_fix && share_changed && !k.value.empty() && world::since_share(id) < 120.0) {
+            // Guest reloaded a fresh world share while an earlier restore was still protected/timed out.
+            g_kept_share_ser[id] = share_ser;
+            g_kept_reloads++;
+            send_kept(k);
+            return;
+        }
+        try_resync_kept(id, false);
         return;
+    }
     std::vector<uint32_t> own;
     bool keep_rival_home = g_keep_reload_fix && spacerivals::stage_rivals_wanted();
     for (auto& c : g_rosters[id].colonies)
@@ -1264,7 +1296,8 @@ static void kept_tick(double now)
             [](const std::string& owner_key, const spacelogic::HostKeptTransfer::Active& a) {
                 if (H && M)
                     H->log(M, SK_WARN,
-                           "space map: colony restore timed out for %s (tid=%u batch=%u/%u); retaining %u protected colonies",
+                           "space map: colony restore retries paused for %s (tid=%u batch=%u/%u); awaiting late reply "
+                           "or resync while retaining %u protected colonies (BUG-2133)",
                            spaceext::name_of(a.peer_id).c_str(), a.transfer_id, (unsigned)a.batch_index,
                            (unsigned)a.total_batches, (unsigned)a.immutable_roster.size());
                 (void)owner_key;
@@ -2308,6 +2341,9 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (!allow_map)
             return;
         g_force_send = true;
+        // BUG-2133: an active peer requesting rosters after retry expiry gets an explicit protected resync.
+        if (spaceext::is_host() && origin != 0)
+            try_resync_kept(origin, true);
         // BUG-1736: enqueue unicast colony blobs ONLY for the requesting peer instead of clearing global
         // hashes and flooding every connected peer with multi-chunk K_KEPT_COLONY blobs.
         if (spaceext::is_host() && spaceext::colony_cities_on() && origin != 0) {

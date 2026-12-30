@@ -3055,6 +3055,7 @@ struct GuestRestoreState {
 struct HostKeptTransfer {
     static constexpr double kRetryInterval = 10.0;
     static constexpr uint32_t kMaxRetries = 6;
+    static constexpr double kResyncCooldown = 30.0; // BUG-2133: min interval between periodic protected resync probes
     static constexpr size_t kLegacySingleMax = 250; // verified <= Connection::kMaxSingle (1163 B) on 0.8.13 & 0.8.14
 
     enum class Mode : uint8_t {
@@ -3106,7 +3107,9 @@ struct HostKeptTransfer {
         size_t oversize_count = 0;
         std::set<uint32_t> confirmed_failed;
         double sent_at = 0.0;
+        double timed_out_at = 0.0;
         uint32_t retries = 0;
+        uint32_t resyncs = 0;
     };
 
     uint32_t session_gen = 1;
@@ -3244,7 +3247,9 @@ struct HostKeptTransfer {
 
     // Retry ONLY changes send time (and retry counter); transfer_id, batch_index, and frozen batch
     // membership stay untouched. On disconnect: cancels transfer (retaining stored roster). On max
-    // retries: stops resending while keeping the stored roster protected (`timed_out = true`).
+    // retries (BUG-2133): stops automatic resending (`timed_out = true`) WITHOUT abandoning the
+    // outstanding transfer (`active` stays true and stored roster stays protected) so an exact late
+    // reply or explicit protected resync can still recover and unlock future progress.
     template <class HereFn, class ResendFn, class OnTimeoutFn>
     void tick_retries(double now, HereFn&& peer_here, ResendFn&& resend_fn, OnTimeoutFn&& on_timeout)
     {
@@ -3254,11 +3259,11 @@ struct HostKeptTransfer {
                 it = by_key.erase(it);
                 continue;
             }
-            if (a.active && a.mode != Mode::BlockedOldPeer && a.mode != Mode::BlockedOversizeGroup &&
+            if (a.active && !a.timed_out && a.mode != Mode::BlockedOldPeer && a.mode != Mode::BlockedOversizeGroup &&
                 now - a.sent_at > kRetryInterval) {
                 if (a.retries >= kMaxRetries) {
-                    a.active = false;
                     a.timed_out = true;
+                    a.timed_out_at = now;
                     on_timeout(it->first, a);
                 } else {
                     a.sent_at = now;
@@ -3268,6 +3273,37 @@ struct HostKeptTransfer {
             }
             ++it;
         }
+    }
+
+    // BUG-2133: Explicitly resynchronize a retry-expired transfer without dropping host roster protection.
+    // Keeps immutable_roster, frozen batches, transfer_id, batch_index, and confirmed_failed unchanged so
+    // a still-waiting or already-completed guest responds cleanly (SuppressActiveDup / ReturnCachedReply)
+    // while a guest that missed the earlier sends can start and confirm the outstanding batch. Works for
+    // both tagged (space >= 1.14) and untagged (<= 1.13) links.
+    bool resync_timed_out(const std::string& key, uint8_t peer_id, uint32_t epoch, const std::string& slot_key,
+                          double now, bool force, OutBatch& out_pkt)
+    {
+        out_pkt = {};
+        auto it = by_key.find(key);
+        if (it == by_key.end())
+            return false;
+        Active& a = it->second;
+        if (!a.active || !a.timed_out || a.mode == Mode::BlockedOldPeer || a.mode == Mode::BlockedOversizeGroup)
+            return false;
+        if (a.peer_id != peer_id || a.session_gen != session_gen || a.epoch != epoch)
+            return false;
+        if (a.slot_key.empty() && !slot_key.empty())
+            a.slot_key = slot_key;
+        else if (!a.slot_key.empty() && a.slot_key != slot_key)
+            return false;
+        if (!force && now - a.timed_out_at < kResyncCooldown)
+            return false;
+        a.timed_out = false;
+        a.sent_at = now;
+        a.retries = force ? 0u : kMaxRetries;
+        a.resyncs++;
+        out_pkt = build_packet(a);
+        return true;
     }
 
     DoneOutcome on_kept_done(uint8_t origin, uint32_t epoch, const std::string& slot_key, bool has_tag,
@@ -3324,6 +3360,8 @@ struct HostKeptTransfer {
             a.batch_index++;
             a.sent_at = now;
             a.retries = 0;
+            a.timed_out = false;
+            a.timed_out_at = 0.0;
             out_next_pkt = build_packet(a);
             return DoneOutcome::SentNextBatch;
         }

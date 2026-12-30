@@ -4238,10 +4238,22 @@ int main()
                         });
                 }
                 CHECK(resend_cnt == (int)HostKeptTransfer::kMaxRetries && timeout_cnt == 1);
-                CHECK(htx.is_protected(gkey)); // still protected after timeout!
-                // Late reply after timeout is ignored
-                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id, 0, 2, {}, t + 1.0, ok_key, next_pkt,
+                CHECK(htx.is_protected(gkey)); // still protected after retry expiry!
+                // Wrong tag / wrong batch / untagged replies after retry expiry stay rejected (BUG-2133)
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id + 1u, 0, 2, {}, t + 0.5, ok_key, next_pkt,
                                        fin) == HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id, 1, 2, {}, t + 0.5, ok_key, next_pkt,
+                                       fin) == HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, false, 0, 0, 0, {}, t + 0.5, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.is_protected(gkey));
+                // Exact late tagged reply after retry expiry recovers and advances to batch 1 (BUG-2133)
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id, 0, 2, {}, t + 1.0, ok_key, next_pkt,
+                                       fin) == HostKeptTransfer::DoneOutcome::SentNextBatch);
+                CHECK(next_pkt.transfer_id == pkt.transfer_id && next_pkt.batch_index == 1u);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id, 1, 2, {}, t + 2.0, ok_key, next_pkt,
+                                       fin) == HostKeptTransfer::DoneOutcome::Completed);
+                CHECK(fin.size() == 202u && !htx.is_protected(gkey));
 
                 // Disconnect during retry cancels transfer cleanly; late reply ignored; rejoin gets fresh transfer_id
                 CHECK(htx.begin_transfer(gkey, 2u, 5u, slot_a, ids202, true, 100.0, pkt) ==
@@ -5820,6 +5832,289 @@ int main()
             CHECK(h_leg.on_kept_done(1u, 1u, slot, false, 0, 0, 0, {}, 1.0, who, next, fin) ==
                   H::DoneOutcome::Completed);
             CHECK(fin.size() == 201u && !h_leg.is_protected(key));
+        }
+    }
+    // BUG-2133: Separate retry expiry from abandonment so exact late tagged/untagged replies and
+    // explicit protected resync recover cleanly while stale/wrong-tag/old-connection replies stay rejected.
+    {
+        printf("Space kept restore late reply & recovery after retry expiry (BUG-2133)\n");
+        using Ids = std::vector<uint32_t>;
+        using H = spacelogic::HostKeptTransfer;
+        using G = spacelogic::GuestRestoreState;
+        using Cities = spacelogic::ColonyLayoutCache;
+        using HS = spacekept::KeptStore<Ids>;
+        namespace wsm = wire::space_map;
+
+        const std::string key = "s:0000000000002133";
+        const std::string slot = "game2/late_reply.spo";
+        auto encode_ids = [](const Ids& v) {
+            pstore::Out o;
+            for (uint32_t n : v)
+                o.u32(n);
+            return o.d;
+        };
+        auto roundtrip = [&](HS& hs, Cities& cities, pstore::Store& live) -> std::pair<size_t, size_t> {
+            auto res = spacelogic::stage_commit_space_colonies(live, hs, cities, encode_ids, 1234,
+                                                               pstore::kMaxRecordBytes);
+            CHECK(res.ok());
+            pstore::Store reload;
+            CHECK(reload.parse(live.text(), slot) == pstore::Parsed::Ok);
+            const auto* r = reload.get(key, "space.colonies");
+            size_t n = r ? r->data.size() / 4 : 0;
+            std::map<uint32_t, std::vector<uint8_t>> layouts;
+            for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++) {
+                const auto* rec = reload.get(key, spacelogic::city_record_name(pi));
+                if (rec)
+                    spacelogic::unpack_city_record(rec->data, wsm::kBlobMax, layouts);
+            }
+            return {n, layouts.size()};
+        };
+
+        auto run_delayed = [&](unsigned intervals, bool tagged, bool correct_tag, size_t expect_after,
+                               bool expect_accepted) {
+            HS hs;
+            hs.put(key, {10u});
+            auto& e = hs.bind(key, 1u, "Guest", true);
+            Cities cities;
+            wsm::City c;
+            c.name = "City10";
+            auto blob = spaceallies::put_cities_v2({c}, {}, true);
+            CHECK(cities.admit(key, 10u, blob, false, &e.value, wsm::kBlobMax));
+            pstore::Store disk;
+            disk.reset(slot);
+            const auto before = roundtrip(hs, cities, disk);
+            CHECK(before.first == 1u && before.second == 1u);
+
+            H h;
+            G g;
+            g.sync_scope(1u, 1u, slot);
+            H::OutBatch b;
+            CHECK(h.begin_transfer(key, 1u, 1u, slot, e.value, tagged, 0.0, b) == H::BeginOutcome::SentBatch);
+            hs.begin(e, 0.0);
+            auto accept_req = [&](const H::OutBatch& req, double now) {
+                G::CompletedReply unused;
+                return g.on_kept_request({req.has_tag, req.transfer_id, req.batch_index, req.total_batches},
+                                         req.planets, now, 2.5, unused);
+            };
+            CHECK(accept_req(b, 0.0) == G::AcceptResult::Started);
+
+            bool waiting = true;
+            G::CompletedReply d;
+            auto step = [&]() {
+                return g.step([&](uint32_t, const std::set<uint32_t>&) { return std::string(waiting ? "wait" : ""); },
+                              [](uint32_t) { return std::string(); }, [](uint32_t) {},
+                              [](uint32_t, const std::string&) {}, d);
+            };
+
+            unsigned timeouts = 0;
+            unsigned retries = 0;
+            double t = 0.0;
+            for (unsigned i = 0; i < intervals; i++) {
+                CHECK(!step());
+                t += 10.1;
+                h.tick_retries(
+                    t, [](uint8_t) { return true; },
+                    [&](const std::string&, const H::OutBatch& req) {
+                        CHECK(accept_req(req, t) == G::AcceptResult::SuppressActiveDup);
+                        retries++;
+                    },
+                    [&](const std::string&, const H::Active&) { timeouts++; });
+            }
+            CHECK(retries == std::min<unsigned>(intervals, H::kMaxRetries));
+            CHECK(timeouts == (intervals > H::kMaxRetries ? 1u : 0u));
+            CHECK(h.is_protected(key));
+            CHECK(roundtrip(hs, cities, disk) == before);
+
+            waiting = false;
+            CHECK(step());
+            CHECK(d.failed.empty() && g.succeeded_in_scope.size() == 1u);
+
+            std::string owner;
+            Ids final_roster;
+            H::OutBatch next;
+            bool send_has_tag = tagged ? d.key.tagged : !correct_tag;
+            uint32_t send_tid = tagged ? (d.key.transfer_id + (correct_tag ? 0u : 1u)) : (correct_tag ? 0u : 1u);
+            uint16_t send_bidx = tagged ? d.key.batch_index : 0u;
+            uint16_t send_btot = tagged ? d.key.total_batches : (correct_tag ? 0u : 1u);
+            auto verdict = h.on_kept_done(1u, 1u, slot, send_has_tag, send_tid, send_bidx, send_btot, d.failed,
+                                          t + 0.05, owner, next, final_roster);
+            CHECK((verdict == H::DoneOutcome::Completed) == expect_accepted);
+            if (verdict == H::DoneOutcome::Completed) {
+                auto* k = hs.done(1u, 0, false);
+                CHECK(k != nullptr);
+                k->value = std::move(final_roster);
+                k->have = true;
+                cities.reconcile_roster(owner, k->value);
+            }
+
+            bool locked = e.restoring || h.is_protected(key);
+            CHECK(locked == !expect_accepted);
+            bool accepted_roster = !locked && hs.keep(e, {10u, 11u});
+            if (accepted_roster)
+                cities.reconcile_roster(key, e.value);
+            bool accepted_city = cities.admit(key, 11u, blob, locked, &e.value, wsm::kBlobMax);
+            CHECK(accepted_roster == expect_accepted);
+            CHECK(accepted_city == expect_accepted);
+            auto after = roundtrip(hs, cities, disk);
+            CHECK(after == roundtrip(hs, cities, disk));
+            CHECK(after.first == expect_after && after.second == expect_after);
+        };
+
+        // 60.6 s (6 intervals, before retry expiry): exact reply succeeds, wrong tag rejected
+        run_delayed(6u, true, true, 2u, true);
+        run_delayed(6u, true, false, 1u, false);
+        // 70.7 s (7 intervals, right across retry expiry): exact late tagged reply MUST recover -> 2/2 persisted!
+        run_delayed(7u, true, true, 2u, true);
+        // Control at 70.7 s: wrong tag stays rejected -> 1/1 protected
+        run_delayed(7u, true, false, 1u, false);
+        // 90.9 s (9 intervals, well past retry expiry): exact late tagged reply still recovers, timeout fired once
+        run_delayed(9u, true, true, 2u, true);
+        // Untagged <= 1.13 peer across retry expiry (70.7 s): exact untagged reply recovers; tagged reply rejected
+        run_delayed(7u, false, true, 2u, true);
+        run_delayed(7u, false, false, 1u, false);
+
+        // Multi-batch across retry expiry + rejection of stale batch, wrong epoch/slot, and old connection
+        {
+            Ids roster201(201);
+            for (size_t i = 0; i < 201u; i++)
+                roster201[i] = (uint32_t)(i + 1u);
+            H h;
+            H::OutBatch b0, b1, next;
+            std::string who;
+            Ids fin;
+            CHECK(h.begin_transfer(key, 1u, 3u, slot, roster201, true, 0.0, b0) == H::BeginOutcome::SentBatch);
+            double t = 0.0;
+            unsigned to0 = 0;
+            for (int i = 0; i < 8; i++) {
+                t += 10.1;
+                h.tick_retries(t, [](uint8_t) { return true; },
+                               [](const std::string&, const H::OutBatch&) {},
+                               [&](const std::string&, const H::Active&) { to0++; });
+            }
+            CHECK(to0 == 1u && h.is_protected(key));
+            // Wrong batch_index / wrong total / wrong epoch / wrong slot / untagged all rejected after expiry
+            CHECK(h.on_kept_done(1u, 3u, slot, true, b0.transfer_id, 1, 2, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.on_kept_done(1u, 3u, slot, true, b0.transfer_id, 0, 3, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.on_kept_done(1u, 4u, slot, true, b0.transfer_id, 0, 2, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.on_kept_done(1u, 3u, "game2/other.spo", true, b0.transfer_id, 0, 2, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.on_kept_done(1u, 3u, slot, false, 0, 0, 0, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            // Exact late batch-0 reply advances cleanly to batch 1 with a fresh retry budget!
+            CHECK(h.on_kept_done(1u, 3u, slot, true, b0.transfer_id, 0, 2, {}, t + 0.2, who, b1, fin) ==
+                  H::DoneOutcome::SentNextBatch);
+            CHECK(b1.transfer_id == b0.transfer_id && b1.batch_index == 1u && b1.total_batches == 2u);
+            // Expire batch 1 too
+            unsigned r1 = 0, to1 = 0;
+            for (int i = 0; i < 8; i++) {
+                t += 10.1;
+                h.tick_retries(t, [](uint8_t) { return true; },
+                               [&](const std::string&, const H::OutBatch&) { r1++; },
+                               [&](const std::string&, const H::Active&) { to1++; });
+            }
+            CHECK(r1 == H::kMaxRetries && to1 == 1u && h.is_protected(key));
+            // Stale batch-0 reply cannot finish timed-out batch 1!
+            CHECK(h.on_kept_done(1u, 3u, slot, true, b0.transfer_id, 0, 2, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            // Exact late batch-1 reply finishes cleanly and unlocks protection
+            CHECK(h.on_kept_done(1u, 3u, slot, true, b1.transfer_id, 1, 2, {}, t + 0.2, who, next, fin) ==
+                  H::DoneOutcome::Completed);
+            CHECK(fin == roster201 && !h.is_protected(key));
+
+            // Old connection / disconnect / reconnect cannot finish a timed-out transfer
+            H::OutBatch old_pkt, new_pkt;
+            CHECK(h.begin_transfer(key, 1u, 3u, slot, {10u}, true, 0.0, old_pkt) == H::BeginOutcome::SentBatch);
+            t = 0.0;
+            for (int i = 0; i < 7; i++) {
+                t += 10.1;
+                h.tick_retries(t, [](uint8_t) { return true; },
+                               [](const std::string&, const H::OutBatch&) {},
+                               [](const std::string&, const H::Active&) {});
+            }
+            h.cancel_peer(1u);
+            CHECK(!h.is_protected(key));
+            CHECK(h.on_kept_done(1u, 3u, slot, true, old_pkt.transfer_id, 0, 1, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            // Reconnect starts a fresh transfer_id; reply with old_pkt.transfer_id is rejected
+            CHECK(h.begin_transfer(key, 1u, 3u, slot, {10u}, true, t + 1.0, new_pkt) == H::BeginOutcome::SentBatch);
+            CHECK(new_pkt.transfer_id != old_pkt.transfer_id);
+            CHECK(h.on_kept_done(1u, 3u, slot, true, old_pkt.transfer_id, 0, 1, {}, t + 1.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.is_protected(key));
+        }
+
+        // Explicit protected resync recovery for both tagged (1.14) and untagged (<= 1.13) links:
+        // e.g. guest missed earlier sends or already finished and needs a cached reply prompt.
+        for (bool tagged : {true, false}) {
+            HS hs;
+            hs.put(key, {10u});
+            auto& e = hs.bind(key, 1u, "Guest", true);
+            Cities cities;
+            wsm::City c;
+            c.name = "City10";
+            auto blob = spaceallies::put_cities_v2({c}, {}, true);
+            CHECK(cities.admit(key, 10u, blob, false, &e.value, wsm::kBlobMax));
+            pstore::Store disk;
+            disk.reset(slot);
+            auto before = roundtrip(hs, cities, disk);
+
+            H h;
+            G g;
+            g.sync_scope(1u, 1u, slot);
+            H::OutBatch b0, resync_pkt, next;
+            CHECK(h.begin_transfer(key, 1u, 1u, slot, e.value, tagged, 0.0, b0) == H::BeginOutcome::SentBatch);
+            hs.begin(e, 0.0);
+
+            // Simulate all initial retries lost/missed before guest entered Space; retry budget expires at 70.7 s.
+            double t = 0.0;
+            unsigned to_cnt = 0;
+            for (int i = 0; i < 7; i++) {
+                t += 10.1;
+                h.tick_retries(t, [](uint8_t) { return true; },
+                               [](const std::string&, const H::OutBatch&) {},
+                               [&](const std::string&, const H::Active&) { to_cnt++; });
+            }
+            CHECK(to_cnt == 1u && h.is_protected(key) && h.find(key)->timed_out);
+            // Periodic resync respects cooldown and rejects wrong peer / epoch / slot while keeping protection.
+            CHECK(!h.resync_timed_out(key, 1u, 1u, slot, t + 5.0, false, resync_pkt));
+            CHECK(!h.resync_timed_out(key, 2u, 1u, slot, t + 40.0, true, resync_pkt));
+            CHECK(!h.resync_timed_out(key, 1u, 2u, slot, t + 40.0, true, resync_pkt));
+            CHECK(!h.resync_timed_out(key, 1u, 1u, "game2/other.spo", t + 40.0, true, resync_pkt));
+            CHECK(h.is_protected(key));
+            // Periodic resync after cooldown emits the exact outstanding batch without dropping protection.
+            CHECK(h.resync_timed_out(key, 1u, 1u, slot, t + H::kResyncCooldown + 1.0, false, resync_pkt));
+            CHECK(h.is_protected(key) && !h.find(key)->timed_out && h.find(key)->resyncs == 1u);
+            CHECK(resync_pkt.has_tag == tagged && resync_pkt.transfer_id == b0.transfer_id &&
+                  resync_pkt.planets == b0.planets);
+            CHECK(roundtrip(hs, cities, disk) == before);
+
+            // Guest receives the resync batch, restores planet 10, replies, and new progress (planet 11) persists.
+            G::CompletedReply rep;
+            CHECK(g.on_kept_request({resync_pkt.has_tag, resync_pkt.transfer_id, resync_pkt.batch_index,
+                                     resync_pkt.total_batches},
+                                    resync_pkt.planets, t + 31.1, 2.5, rep) == G::AcceptResult::Started);
+            CHECK(g.step([](uint32_t, const std::set<uint32_t>&) { return std::string(); },
+                         [](uint32_t) { return std::string(); }, [](uint32_t) {},
+                         [](uint32_t, const std::string&) {}, rep));
+            std::string who;
+            Ids fin;
+            CHECK(h.on_kept_done(1u, 1u, slot, rep.key.tagged, rep.key.transfer_id, rep.key.batch_index,
+                                 rep.key.total_batches, rep.failed, t + 31.2, who, next, fin) ==
+                  H::DoneOutcome::Completed);
+            auto* k = hs.done(1u, 0, false);
+            CHECK(k != nullptr);
+            k->value = std::move(fin);
+            k->have = true;
+            cities.reconcile_roster(who, k->value);
+            CHECK(!h.is_protected(key) && !e.restoring);
+            CHECK(hs.keep(e, {10u, 11u}));
+            cities.reconcile_roster(key, e.value);
+            CHECK(cities.admit(key, 11u, blob, false, &e.value, wsm::kBlobMax));
+            auto after = roundtrip(hs, cities, disk);
+            CHECK(after.first == 2u && after.second == 2u);
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
