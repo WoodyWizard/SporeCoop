@@ -1,17 +1,18 @@
 ---
 id: BUG-2235
 title: Two queued F9 fallback clicks can execute the later button twice
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-29
 source: Local architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests: locked_ui.py (local model)
+fixed_in: 0.8.15
+branch: fix/l4-input
+commits: c08b1c85
+tests: tests/ui_input_tests.cpp
+switch: none (immutable per-click outside-frame request ownership; pre-fix FAIL and post-fix PASS verified in tests/ui_input_tests.cpp under ASan+UBSan)
 signature:
 docs:
 related: BUG-0273, BUG-1962, BUG-2219
@@ -29,15 +30,29 @@ now accepted before the first callback runs. If the queue is late, even the capt
 belongs to the later action.
 
 ## Fix
-Open. Replace the shared function slot with independently owned immutable requests. Recheck the dialog
-and vote generation per request, and retire each request when cancelled. Add a two-click test that drains
-both callbacks together and a control with a drain between clicks.
+Replaced the shared static `s_fn` slot and loose locked-click globals in `mods/coop/coop_ui.cpp` with a
+portable `coop_ui::LockedClickController` and immutable `coop_ui::LockedClickRequest` in
+`mods/coop/coop_ui.h`. Each delayed fallback click now binds its own immutable request (widget, action,
+click timestamp, dialog generation, vote generation, recipient caption) and posts it via
+`sk_post_outside_frame` for owned destruction on both execution and unload cancellation. Before running
+each request, `execute()` rechecks dialog generation, dialog open/root visibility, widget liveness,
+visibility, enabled state, vote generation, recipient caption, and late native click delivery. Closing,
+rebuilding, resetting, or shutting down the dialog increments `dialog_gen` and retires queued requests.
 
 ## Verification
-The real locked_click_tick ran with synthetic time and a delayed outside-frame queue. Clicking A at 1.00
-s and B at 1.60 s and resolving each fallback after 0.51 s gave AB with immediate draining, BB with both
-handlers drained after the second fallback. Both buttons stayed enabled and visible. No native click was
-delivered. The backlog frequency in a live game was not measured.
+- Pre-fix FAIL (`tests/ui_input_tests.cpp` against the faithful pre-fix `shared_dispatch_fn` baseline under
+  ASan+UBSan): immediate drain control passed (`AB`) and wait-window native delivery control passed (`N`),
+  while delayed drain of two queued clicks failed (`out == "AB"` failed with `BB`, 8 total failures across
+  two-click delayed drain, per-request vote generation, late native suppression, and dialog cancellation).
+- Post-fix PASS (`c08b1c85`): `build/host/asan-ubsan/ui_input_tests` passes with 0 failures under
+  ASan+UBSan+LSan (`detect_leaks=1`), covering immediate drain (`AB`), delayed drain (`AB`), per-request
+  vote generation (`B`), native delivery during wait and late native delivery before drain, dialog close/reopen
+  retirement, and click A closing the dialog ahead of queued click B. `make -j$(nproc)` (Windows cross-build
+  with `-Werror`), `core_tests`, `labimpact.py --check`, `ratchet_lint.py`, `re_lint.py`, and `docs_lint.py`
+  all pass.
+- no-fail-run: unit-tested with ASan+UBSan against the production controller; live Wine lab control
+  (`window_input_lowfps`) pending integration lab pass.
 
 ## History
 - 2026-12-29: Opened in the architecture review of main at c4c41e0d.
+- 2026-12-30: Fixed in c08b1c85 on fix/l4-input; verified with tests/ui_input_tests.cpp (ASan+UBSan+LSan) and Windows cross-build.
