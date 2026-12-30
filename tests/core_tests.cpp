@@ -38,6 +38,9 @@
 #define WOBJ_PORTABLE_ONLY
 #include "worldobj.h"
 #undef WOBJ_PORTABLE_ONLY
+#define NOTIFY_PORTABLE_ONLY
+#include "notify.h"
+#undef NOTIFY_PORTABLE_ONLY
 #include <chrono>
 #include "i18n.h"
 #include "lifecycle.h"
@@ -1936,10 +1939,217 @@ static void fields_host_cache_expiry_bug2137()
     }
 }
 
+static void notify_repeat_after_eviction_bug2194()
+{
+    // BUG-2194: repeated co-op warnings must refresh an identical live card OR re-enqueue a still-valid
+    // replacement when the earlier card was evicted, failed UI creation, or disappeared, while preserving
+    // kMaxVisible waiting/visible limits and never reviving an invalid social_prompt.
+    struct Card {
+        std::string text;
+        std::string kind;
+        double t0 = 0.0;
+        double life = 6.0;
+    };
+    struct Harness {
+        notify::QueueState pending;
+        std::vector<Card> visible;
+        bool can_answer = true;
+        bool fail_alloc = false;
+        size_t built_count = 0;
+
+        void show(const std::string& text, const char* kind, double now)
+        {
+            pending.enqueue(text, kind, now);
+            CHECK(pending.queue.size() <= notify::kMaxVisible);
+            CHECK(pending.refresh.size() <= notify::kMaxVisible);
+        }
+
+        void flush_build(double now)
+        {
+            std::deque<notify::Pending> q, ref;
+            pending.take(q, ref);
+            auto refresh_live = [&](const std::string& text) -> bool {
+                for (auto& c : visible) {
+                    if (c.text == text && now - c.t0 < c.life && !notify_text::expired(c.kind, can_answer)) {
+                        c.t0 = std::max(c.t0, now - notify::kIn);
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto to_build = notify::resolve_build_batch(q, ref, can_answer, refresh_live);
+            CHECK(to_build.size() <= notify::kMaxVisible);
+            for (const auto& item : to_build) {
+                if (notify_text::expired(item.kind, can_answer))
+                    continue;
+                if (refresh_live(item.text))
+                    continue;
+                while (visible.size() >= notify::kMaxVisible)
+                    visible.erase(visible.begin());
+                if (fail_alloc)
+                    continue;
+                std::string kind = item.kind.empty() ? std::string(notify_text::kind_of(item.text)) : item.kind;
+                visible.push_back({item.text, kind, now, notify_text::life_of(kind)});
+                built_count++;
+            }
+            CHECK(visible.size() <= notify::kMaxVisible);
+        }
+
+        void expire_pass(double now)
+        {
+            visible.erase(std::remove_if(visible.begin(), visible.end(),
+                                         [&](const Card& c) {
+                                             return notify_text::expired(c.kind, can_answer, now - c.t0,
+                                                                         c.life + notify::kOut);
+                                         }),
+                          visible.end());
+        }
+
+        int count_visible(const std::string& text) const
+        {
+            int n = 0;
+            for (const auto& c : visible)
+                if (c.text == text)
+                    ++n;
+            return n;
+        }
+
+        const Card* find_visible(const std::string& text) const
+        {
+            for (const auto& c : visible)
+                if (c.text == text)
+                    return &c;
+            return nullptr;
+        }
+    };
+
+    // 1) Adjacent control: 4 newer notices leave "flock busy" in the 5-card window; 6 retries spaced 2 s apart
+    //    refresh the live card (no duplicates, visible 6/6).
+    {
+        Harness h;
+        h.show("flock busy", "danger", 1.0);
+        for (int i = 0; i < 4; ++i)
+            h.show("other " + std::to_string(i), "info", 1.0);
+        h.flush_build(1.0);
+        CHECK(h.count_visible("flock busy") == 1);
+        const size_t built_after_initial = h.built_count;
+        int hits = 0;
+        for (int i = 1; i <= 6; ++i) {
+            const double t = 1.0 + 2.0 * i;
+            h.expire_pass(t);
+            h.show("flock busy", "danger", t);
+            h.flush_build(t);
+            hits += h.count_visible("flock busy") == 1 ? 1 : 0;
+        }
+        CHECK(hits == 6);
+        CHECK(h.built_count == built_after_initial); // refreshed in place, never duplicated
+        const Card* c = h.find_visible("flock busy");
+        CHECK(c && c->kind == "danger" && std::fabs(c->t0 - (13.0 - notify::kIn)) < 1e-6);
+    }
+
+    // 2) Regression: 5 newer notices evict "flock busy" from the waiting queue before build;
+    //    retrying every 2 s (< 2.5 s dedup window) MUST return the warning once with preserved kind,
+    //    then refresh in place on subsequent retries while keeping visible <= 5.
+    {
+        Harness h;
+        h.show("flock busy", "danger", 1.0);
+        for (int i = 0; i < 5; ++i)
+            h.show("other " + std::to_string(i), "info", 1.0);
+        h.flush_build(1.0);
+        CHECK(h.count_visible("flock busy") == 0);
+        CHECK(h.visible.size() == notify::kMaxVisible);
+        const size_t built_before_retry = h.built_count;
+        int hits = 0;
+        for (int i = 1; i <= 6; ++i) {
+            const double t = 1.0 + 2.0 * i;
+            h.expire_pass(t);
+            h.show("flock busy", "danger", t);
+            h.flush_build(t);
+            CHECK(h.count_visible("flock busy") <= 1);
+            hits += h.count_visible("flock busy") == 1 ? 1 : 0;
+        }
+        CHECK(hits == 6);
+        CHECK(h.built_count == built_before_retry + 1); // rebuilt exactly once, refreshed on retries 2..6
+        const Card* c = h.find_visible("flock busy");
+        CHECK(c && c->kind == "danger");
+    }
+
+    // 3) Visible-card eviction + failed UI allocation recovery within dedup window.
+    {
+        Harness h;
+        h.fail_alloc = true;
+        h.show("retry after alloc fail", "vote", 10.0);
+        h.flush_build(10.0);
+        CHECK(h.count_visible("retry after alloc fail") == 0);
+        h.fail_alloc = false;
+        h.show("retry after alloc fail", "vote", 11.0);
+        h.flush_build(11.0);
+        CHECK(h.count_visible("retry after alloc fail") == 1);
+        const Card* c = h.find_visible("retry after alloc fail");
+        CHECK(c && c->kind == "vote");
+
+        // Now evict the visible card with 5 newer notices, then retry 1 s later (< 2.5 s).
+        for (int i = 0; i < 5; ++i)
+            h.show("newer " + std::to_string(i), "info", 11.5);
+        h.flush_build(11.5);
+        CHECK(h.count_visible("retry after alloc fail") == 0);
+        h.show("retry after alloc fail", "vote", 12.0);
+        h.flush_build(12.0);
+        CHECK(h.count_visible("retry after alloc fail") == 1);
+        c = h.find_visible("retry after alloc fail");
+        CHECK(c && c->kind == "vote");
+    }
+
+    // 4) Invalid social_prompt (can_answer == false) must NEVER return or refresh; valid prompt works.
+    {
+        Harness h;
+        h.can_answer = true;
+        h.show("Partner invites you to sing", "social_prompt", 30.0);
+        h.flush_build(30.0);
+        CHECK(h.count_visible("Partner invites you to sing") == 1);
+        h.can_answer = false;
+        h.expire_pass(30.5);
+        CHECK(h.count_visible("Partner invites you to sing") == 0);
+        // Repeated retries while invalid cannot bring it back.
+        h.show("Partner invites you to sing", "social_prompt", 31.0);
+        h.flush_build(31.0);
+        CHECK(h.count_visible("Partner invites you to sing") == 0);
+        // Even if text was previously in recent as info, a social_prompt retry while !can_answer cannot return.
+        h.show("Same text", "info", 32.0);
+        for (int i = 0; i < 5; ++i)
+            h.show("flood " + std::to_string(i), "info", 32.0);
+        h.flush_build(32.0);
+        h.show("Same text", "social_prompt", 33.0);
+        h.flush_build(33.0);
+        CHECK(h.count_visible("Same text") == 0);
+        // Valid again: prompt builds cleanly.
+        h.can_answer = true;
+        h.show("Partner invites you to sing", "social_prompt", 34.0);
+        h.flush_build(34.0);
+        CHECK(h.count_visible("Partner invites you to sing") == 1);
+    }
+
+    // 5) Refresh flood respects waiting and visible kMaxVisible (5) limits.
+    {
+        Harness h;
+        for (int i = 0; i < 10; ++i)
+            h.show("burst " + std::to_string(i), "info", 50.0);
+        h.flush_build(50.0);
+        CHECK(h.visible.size() == notify::kMaxVisible);
+        for (int i = 0; i < 10; ++i)
+            h.show("burst " + std::to_string(i), "info", 51.0);
+        CHECK(h.pending.queue.size() <= notify::kMaxVisible);
+        CHECK(h.pending.refresh.size() <= notify::kMaxVisible);
+        h.flush_build(51.0);
+        CHECK(h.visible.size() == notify::kMaxVisible);
+    }
+}
+
 int main()
 {
     cinematic_reload();
     fields_host_cache_expiry_bug2137();
+    notify_repeat_after_eviction_bug2194();
     frame_probe();
     deferred_bodies();
     ornament_fade_rules();

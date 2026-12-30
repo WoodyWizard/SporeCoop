@@ -17,9 +17,7 @@ namespace notify {
 static const SkHost* H;
 static std::function<uint32_t()> g_font;
 static std::mutex g_mu;
-static std::deque<std::pair<std::string, std::string>> g_queue; // (text, kind) waiting to be built (outside the frame)
-static std::vector<std::string> g_refresh;                      // duplicate toast texts whose visible timer should reset
-static std::vector<std::pair<std::string, double>> g_recent;    // (text, shown_at) for duplicate toast suppression
+static QueueState g_pending; // waiting toasts, duplicate refreshes, and recent dedup table
 static bool g_build_queued, g_anim_queued;
 // UI is touched only while frames run (not under a modal game box). BUG-1023: written by tick (main thread), read by
 // show() from any caller: atomic, not "under g_mu by contract"
@@ -30,8 +28,6 @@ static std::atomic<bool> g_can_answer{false};
 static unsigned g_shown, g_failed;
 
 constexpr float kW = 560, kH = 58, kGap = 8, kMargin = 24;
-constexpr double kIn = 0.25, kOut = 0.35, kDedupWindow = 2.5;
-constexpr size_t kMaxVisible = 5, kMaxRecent = 32;
 
 struct Toast {
     sui::Win w = nullptr;
@@ -140,8 +136,8 @@ static bool frames_running() { return H->time_seconds() - g_last_frame < 0.25; }
 // outside the frame: build the queued panels
 static void build(void*)
 {
-    std::deque<std::pair<std::string, std::string>> q;
-    std::vector<std::string> refresh;
+    std::deque<Pending> q;
+    std::deque<Pending> refresh;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_build_queued = false;
@@ -149,8 +145,7 @@ static void build(void*)
             return;
         if (!frames_running()) // a modal box (e.g. "game saved") holds the frames: later (tick)
             return;
-        q.swap(g_queue);
-        refresh.swap(g_refresh);
+        g_pending.take(q, refresh);
     }
     sui::Win root = sui::main_window();
     if (root != g_root) { // another main window (should not happen): forget the old panels
@@ -160,19 +155,19 @@ static void build(void*)
     }
     if (!root)
         return;
-    double now = H->time_seconds();
+    const double now = H->time_seconds();
+    const bool can_answer = g_can_answer.load();
     auto refresh_visible = [&](const std::string& text) -> bool {
         for (auto& t : g_toasts) {
-            if (t.text == text && now - t.t0 < t.life) {
+            if (t.text == text && now - t.t0 < t.life && !notify_text::expired(t.kind, can_answer)) {
                 t.t0 = std::max(t.t0, now - kIn);
                 return true;
             }
         }
         return false;
     };
-    for (const auto& rtext : refresh)
-        refresh_visible(rtext);
-    if (q.empty())
+    auto to_build = resolve_build_batch(q, refresh, can_answer, refresh_visible);
+    if (to_build.empty())
         return;
     float sw, sh;
     screen(sw, sh, root);
@@ -180,8 +175,10 @@ static void build(void*)
     float label_max = std::max(120.f, card_w - 80.f);
     // BUG-2020: reserve extra wrap headroom so wide Cyrillic/uppercase lines never clip at the right edge
     float wrap_px = std::max(90.f, label_max - 48.f);
-    for (auto& [text, given] : q) {
-        if (notify_text::expired(given, g_can_answer.load()))
+    for (auto& item : to_build) {
+        const std::string& text = item.text;
+        const std::string& given = item.kind;
+        if (notify_text::expired(given, can_answer))
             continue;
         if (refresh_visible(text))
             continue;
@@ -316,36 +313,8 @@ void show(const std::string& text, const char* kind)
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_closed || !H)
         return;
-    for (const auto& item : g_queue) {
-        if (item.first == text)
-            return;
-    }
-    double now = H->time_seconds();
-    g_recent.erase(std::remove_if(g_recent.begin(), g_recent.end(),
-                                  [now](const auto& e) { return now - e.second >= kDedupWindow || now < e.second; }),
-                   g_recent.end());
-    for (auto& e : g_recent) {
-        if (e.first == text) {
-            e.second = now;
-            if (std::find(g_refresh.begin(), g_refresh.end(), text) == g_refresh.end())
-                g_refresh.push_back(text);
-            if (!g_build_queued && frames_running()) {
-                g_build_queued = true;
-                H->run_outside_frame(build, nullptr);
-            }
-            return;
-        }
-    }
-    // A prompt may have been dismissed by a world load before the dedup window ends.
-    // Let build() refresh a still visible one or recreate it for the next encounter.
-    if (!kind || std::string_view(kind) != "social_prompt") {
-        if (g_recent.size() >= kMaxRecent)
-            g_recent.erase(g_recent.begin());
-        g_recent.emplace_back(text, now);
-    }
-    g_queue.emplace_back(text, kind && notify_text::g_fix ? kind : "");
-    while (g_queue.size() > kMaxVisible)
-        g_queue.pop_front();
+    if (!g_pending.enqueue(text, kind, H->time_seconds()))
+        return;
     if (!g_build_queued && frames_running()) {
         g_build_queued = true;
         H->run_outside_frame(build, nullptr); // UI windows are never built inside Present
@@ -358,7 +327,7 @@ void tick(double now, bool can_answer)
     g_last_frame = now;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if ((!g_queue.empty() || !g_refresh.empty()) && !g_build_queued) {
+        if (g_pending.has_work() && !g_build_queued) {
             g_build_queued = true;
             H->run_outside_frame(build, nullptr);
         }
@@ -376,9 +345,7 @@ void shutdown()
         // rebuilt panels after it
         std::lock_guard<std::mutex> lk(g_mu);
         g_closed = true;
-        g_queue.clear();
-        g_refresh.clear();
-        g_recent.clear();
+        g_pending.clear();
         g_build_queued = g_anim_queued = false;
     }
     for (auto& t : g_toasts)
