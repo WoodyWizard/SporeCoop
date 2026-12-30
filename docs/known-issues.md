@@ -682,3 +682,9 @@ See [BUG-2185](tickets/BUG-2185-a-queued-solo-species-event-can-outlive-its-gues
 Receive a guest goal while the host has no avatar. Replace the reporter in the same
 slot before payout. The host selects the newcomer even without a live DNA report.
 See [BUG-2188](tickets/BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) for evidence and controls.
+## Rivals carries Influence and pending draft rewards into an unrelated campaign (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2186"></a>
+
+Earn Influence and a draft payout on A, then open a fresh B in the same session before collection. The host can
+include both balances in B.
+See [BUG-2186](tickets/BUG-2186-rivals-carries-influence-and-pending-draft-rewar.md) for evidence and controls.
