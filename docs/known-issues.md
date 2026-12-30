@@ -849,3 +849,9 @@ See [BUG-2211](tickets/BUG-2211-reloading-a-decided-civ-rivals-majority-restores
 Defer the F9 Give button, replace the displayed partner in the same player slot and run the
 action. The sender spends charges on the replacement. See
 [BUG-2212](tickets/BUG-2212-a-deferred-space-give-action-can-send-tool-charg.md) for the slot controls.
+## Out-of-order guest poses change pack stance and reset Space emigration before rejection (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2213"></a>
+
+On one unchanged connection deliver sprint at 150 ms after standing at 200 ms.
+The host keeps the newer pose yet issues the older sprint change to the pack.
+See [BUG-2213](tickets/BUG-2213-out-of-order-guest-poses-change-pack-stance-and.md) for evidence and controls.

@@ -2184,3 +2184,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2210](BUG-2210-pending-pack-rebinds-can-apply-guest-stance-chan.md) | open | desync | Creature | 2026-12-29 |  | Pending pack rebinds can apply guest stance changes to a recycled creature |
 | [BUG-2211](BUG-2211-reloading-a-decided-civ-rivals-majority-restores.md) | open | bug | Civ | 2026-12-29 |  | Reloading a decided Civ Rivals majority restores a full catch-up timer |
 | [BUG-2212](BUG-2212-a-deferred-space-give-action-can-send-tool-charg.md) | open | bug | Space | 2026-12-29 |  | A deferred Space Give action can send tool charges to a different player in the same slot |
+| [BUG-2213](BUG-2213-out-of-order-guest-poses-change-pack-stance-and.md) | open | desync | Creature, Space | 2026-12-29 |  | Out-of-order guest poses change pack stance and reset Space emigration before rejection |
