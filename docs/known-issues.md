@@ -502,3 +502,9 @@ See [BUG-2163](tickets/BUG-2163-reclaiming-a-governor-role-on-reconnect-restarts
 Rejoin as a former economic governor during cooldown. Let each F9 click finish. Either arrow returns to none,
 while a direct request for the old economic role succeeds.
 See [BUG-2164](tickets/BUG-2164-a-returning-economic-governor-cannot-reclaim-the.md) for evidence and controls.
+## Adventure leader handoff drops confirmed Collect credit while the new leader is paused (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2158"></a>
+
+Open Esc while another captain collects the first of two items. Promote the paused follower before its queued
+credit runs. The second pickup can leave the shared count at one.
+See [BUG-2158](tickets/BUG-2158-adventure-leader-handoff-drops-confirmed-collect.md) for the controls and isolated reproduction.

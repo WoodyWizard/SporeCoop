@@ -2131,3 +2131,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2157](BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) | open | bug | UI | 2026-12-29 |  | Guests can lose the next mode from the vote banner across different languages |
 | [BUG-2163](BUG-2163-reclaiming-a-governor-role-on-reconnect-restarts.md) | open | bug | Civ | 2026-12-29 |  | Reclaiming a governor role on reconnect restarts the cooldown only on the guest |
 | [BUG-2164](BUG-2164-a-returning-economic-governor-cannot-reclaim-the.md) | open | bug | Civ | 2026-12-29 |  | A returning economic governor cannot reclaim the role one F9 click at a time |
+| [BUG-2158](BUG-2158-adventure-leader-handoff-drops-confirmed-collect.md) | open | desync | Adventure | 2026-12-29 |  | Adventure leader handoff drops confirmed Collect credit while the new leader is paused |
