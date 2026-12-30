@@ -5,7 +5,7 @@ The scope is the 107 open review tickets added by `review/main-c4c41e0d` at `7bc
 ## How to choose work (2026-12-29, plan/coop-quality-c4c41e0d)
 <a id="coop815-work"></a>
 
-Read the companion execution plan in `docs/plan-coop-0.8.15.md` before starting. Follow the table from top to bottom for a single-agent pass. For parallel preparation, use the prerequisites. They describe the recommended integration boundaries. A package may start test design earlier. Within a package take rows in order unless the execution plan explicitly allows an independent change. A row is one observable contract, often a test commit, a fix and an evidence commit. Never close adjacent rows on the strength of a shared test name.
+Read the [execution plan](plan-coop-0.8.15.md#coop815-start) before starting. Follow the table from top to bottom for a single-agent pass. For parallel preparation, use the prerequisites. They describe the recommended integration boundaries. A package may start test design earlier. Within a package take rows in order unless the execution plan explicitly allows an independent change. A row is one observable contract, often a test commit, a fix and an evidence commit. Never close adjacent rows on the strength of a shared test name.
 
 | Priority | Rows | Decision |
 |---|---:|---|
