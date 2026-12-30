@@ -1,3 +1,4 @@
+#ifndef SHARED_CORE_ONLY
 #include "civ_rivals.h"
 #include "civ_wallet.h"
 #include "lifecycle.h"
@@ -51,6 +52,9 @@ static void* player_tribe()
     void* t = nm ? skg::field<void*>(nm, 0x70) : nullptr;
     return t && skg::readable(t, 0x230) ? t : nullptr;
 }
+#else
+namespace shared {
+#endif
 
 // BUG-0572: the game's own spending (cTribe::AddFood -n -> cBundleManager::RemoveBundles) removes the emptied
 // bundles: the vector at tribe+0x210 is then empty (begin == end), and s_food only edited the amounts of the bundles
@@ -61,6 +65,7 @@ static bool g_food_add_fix = true;
 COOP_FIX("res.food_add", "BUG-0572", g_food_add_fix,
          "shared: a guest's tribe that has no food bundles left takes the host's food through the game's AddFood");
 
+#ifndef SHARED_CORE_ONLY
 static bool food_bundles(void* tribe, float**& b, float**& e)
 {
     uint8_t* cont = (uint8_t*)tribe + 0x20C;
@@ -70,6 +75,7 @@ static bool food_bundles(void* tribe, float**& b, float**& e)
         return true; // an empty container that never held a bundle
     return b && e >= b && e - b < 64 && skg::readable(b, (e - b) * 4 + 1);
 }
+#endif
 
 static bool g_food(double& v)
 {
@@ -91,10 +97,30 @@ static float g_food_vis_delta = 0.f;
 static bool g_food_vis_queued = false;
 static uint32_t g_food_vis_epoch = 0;
 
-static double g_food_pending_target = 0.0;
-static bool g_food_pending_active = false;
+enum class FoodPendingKind : uint8_t { None = 0, HostDelta = 1, GuestTarget = 2, LocalTarget = 3 };
+enum class ApplyFoodResult : uint8_t { Failed = 0, Applied = 1, Deferred = 2 };
+
+struct FoodPending {
+    FoodPendingKind kind = FoodPendingKind::None;
+    double target = 0.0;     // GuestTarget: authoritative target total
+    double host_delta = 0.0; // HostDelta: accepted unapplied host delta (accounted once)
+    uint32_t epoch = 0;      // game::stage_epoch(modes::kTribe) when scheduled
+    uint32_t world = 0;      // modes::current_world() when scheduled
+    bool from_owed = false;  // HostDelta originated from paying r.owed
+    bool active() const { return kind != FoodPendingKind::None; }
+    void cancel()
+    {
+        kind = FoodPendingKind::None;
+        target = 0.0;
+        host_delta = 0.0;
+        epoch = 0;
+        world = 0;
+        from_owed = false;
+    }
+};
+
+static FoodPending g_food_pending;
 static bool g_food_pending_queued = false;
-static uint32_t g_food_pending_epoch = 0;
 static bool g_food_last_deferred = false;
 
 static void food_visuals_task(void*)
@@ -125,53 +151,99 @@ static void queue_food_visuals(float shown)
     }
 }
 
-static void apply_food_impl(double v, bool outside_frame);
+static ApplyFoodResult apply_food_impl(double v, bool outside_frame,
+                                       FoodPendingKind defer_kind = FoodPendingKind::LocalTarget,
+                                       double host_delta = 0.0, bool from_owed = false);
+static void suspend_host_food_to_owed(double delta, uint32_t world, uint32_t epoch);
+static bool apply_host_food_deferred(double delta, bool from_owed);
+static bool apply_guest_food_deferred(double target);
 
 static void food_add_task(void*)
 {
     g_food_pending_queued = false;
-    if (!g_food_pending_active)
+    if (!g_food_pending.active())
         return;
-    const double target = g_food_pending_target;
-    const uint32_t epoch = g_food_pending_epoch;
-    g_food_pending_active = false;
-    if (game::mode_id() != modes::kTribe || game::stage_epoch(modes::kTribe) != epoch)
+    const FoodPending p = g_food_pending;
+    g_food_pending.cancel();
+    const uint32_t mode = game::mode_id();
+    const uint32_t cur_epoch = game::stage_epoch(modes::kTribe);
+    const uint32_t cur_world = modes::current_world();
+    const bool same_epoch = (cur_epoch == p.epoch);
+    const bool same_world = !(p.world && cur_world && p.world != cur_world);
+    const bool in_editor = (mode == modes::kEditor || mode == modes::kEdit);
+    if (p.kind == FoodPendingKind::HostDelta) {
+        // BUG-2209: cancel deliberately on true world change; suspend back into owed accounting during an editor visit
+        // or transient Tribe read failure in the same world/epoch.
+        if (!same_epoch || !same_world)
+            return;
+        if (mode != modes::kTribe) {
+            if (in_editor)
+                suspend_host_food_to_owed(p.host_delta, p.world, p.epoch);
+            return;
+        }
+        if (!apply_host_food_deferred(p.host_delta, p.from_owed))
+            suspend_host_food_to_owed(p.host_delta, p.world, p.epoch);
         return;
-    apply_food_impl(target, true);
+    }
+    if (p.kind == FoodPendingKind::GuestTarget) {
+        // BUG-2208: keep pending guest target suspended across a same-world editor visit, cancel on world change, and
+        // update physical r.synced once bundle creation actually materializes.
+        if (!same_epoch || !same_world)
+            return;
+        if (mode != modes::kTribe) {
+            if (in_editor)
+                g_food_pending = p;
+            return;
+        }
+        if (!apply_guest_food_deferred(p.target))
+            g_food_pending = p;
+        return;
+    }
+    if (mode != modes::kTribe || !same_epoch || !same_world)
+        return;
+    apply_food_impl(p.target, true, FoodPendingKind::LocalTarget);
 }
 
-static void apply_food_impl(double v, bool outside_frame)
+static ApplyFoodResult apply_food_impl(double v, bool outside_frame, FoodPendingKind defer_kind, double host_delta,
+                                       bool from_owed)
 {
     g_food_last_deferred = false;
     void* t = player_tribe();
     float **b, **e;
     double cur;
     if (!t || !food_bundles(t, b, e) || (b == e && !g_food_add_fix) || !g_food(cur))
-        return;
+        return ApplyFoodResult::Failed;
     double d = v - cur;
     const float shown = (float)d; // UpdateFoodVisuals shows "+N/-N": it takes the change, not the total
     if (g_food_add_fix && d >= 0.5 && (b == e || !*b)) {
         // BUG-0572: no bundle to edit: the game's own AddFood makes them (whole food; the rest below)
         uintptr_t add = S("SporeCoop::cTribe_AddFood");
         if (!add)
-            return;
+            return ApplyFoodResult::Failed;
         if (!outside_frame && H) {
-            g_food_pending_target = v < 0.0 ? 0.0 : v;
-            g_food_pending_active = true;
-            g_food_pending_epoch = game::stage_epoch(modes::kTribe);
+            g_food_pending.kind = defer_kind;
+            g_food_pending.target = v < 0.0 ? 0.0 : v;
+            g_food_pending.host_delta = defer_kind == FoodPendingKind::HostDelta ? host_delta : 0.0;
+            g_food_pending.epoch = game::stage_epoch(modes::kTribe);
+            g_food_pending.world = modes::current_world();
+            g_food_pending.from_owed = from_owed;
             g_food_last_deferred = true;
             if (!g_food_pending_queued) {
                 g_food_pending_queued = true;
                 H->run_outside_frame(food_add_task, nullptr);
             }
-            return;
+            return ApplyFoodResult::Deferred;
         }
         int n = (int)std::floor(d);
         skg::thiscall<void>(add, t, n);
         g_food_created++;
         d -= n;
         if (!food_bundles(t, b, e))
-            return;
+            return ApplyFoodResult::Applied;
+    } else if (!outside_frame && defer_kind == FoodPendingKind::GuestTarget &&
+               g_food_pending.kind == FoodPendingKind::GuestTarget) {
+        // BUG-2208: a superseded guest target (including zero or direct apply into existing bundles) cancels pending creation.
+        g_food_pending.cancel();
     }
     for (float** it = b; it < e && std::fabs(d) > 1e-4; it++) { // spend from the bundles in order
         if (!*it || !skg::readable(*it, 0x138))
@@ -192,10 +264,12 @@ static void apply_food_impl(double v, bool outside_frame)
         else
             queue_food_visuals(shown);
     }
+    return ApplyFoodResult::Applied;
 }
 
-static void s_food(double v) { apply_food_impl(v, false); }
+static void s_food(double v) { apply_food_impl(v, false, FoodPendingKind::LocalTarget); }
 
+#ifndef SHARED_CORE_ONLY
 // civilization: GetPlayerCivilization() -> cCivilization::mWealth (+0x98)
 static float* civ_money()
 {
@@ -212,6 +286,7 @@ static int* space_money()
     void* emp = f ? skg::cdecl_call<void*>(f) : nullptr;
     return emp && skg::readable(emp, 0xD4) ? (int*)((uint8_t*)emp + 0xD0) : nullptr;
 }
+#endif
 
 struct Res {
     uint8_t id;
@@ -229,6 +304,7 @@ struct Res {
     bool ack_dirty = false;            // host: a change was counted, send the total with its ack
     double owed = 0;                   // host (BUG-0691): guests' changes acked while the game could not hold them
     uint32_t owed_world = 0;           // host (BUG-1682 #2): world CRC that owns r.owed (never pay into another save)
+    uint32_t owed_epoch = 0;           // host (BUG-2209): stage_epoch that owns r.owed when suspended in-stage/editor (0 = load)
     std::map<uint8_t, double> causes;  // host (BUG-0696): each player's change since the last total
     double applied = 0;                // host (BUG-0696): the guests' changes written into the game since then
     uint32_t epoch = 0;                // guest (BUG-0692): game::stage_epoch(mode) of the world the sync state is of
@@ -355,18 +431,69 @@ static void flush_causes(double now)
 static bool g_cause_clamp_fix = true;
 COOP_FIX("shared.cause_clamped", "BUG-1009", g_cause_clamp_fix,
          "shared: a guest's change cut at 0 by the shared money's floor is counted as cut in the notices' causes");
+static double res_delta_cap(const Res& r)
+{
+    if (r.id == 1)
+        return 1e4; // Tribe food per message
+    if (r.id == 2)
+        return 1e6; // Civ money per message
+    return 1e7;     // Space money per message
+}
+static double res_owed_cap(const Res& r) { return res_delta_cap(r) * 10.0; }
+
+static double add_host_owed(Res& r, double delta, uint32_t world, uint32_t epoch)
+{
+    const double ocap = res_owed_cap(r);
+    if (r.owed == 0) {
+        r.owed_world = world;
+        r.owed_epoch = epoch;
+    } else if ((r.owed_world && world && r.owed_world != world) ||
+               (r.owed_epoch && epoch && r.owed_epoch != epoch)) {
+        r.owed = 0;
+        r.causes.clear();
+        r.owed_world = world;
+        r.owed_epoch = epoch;
+    } else if (r.owed_epoch == 0 && epoch != 0) {
+        r.owed_epoch = epoch;
+    }
+    double next_owed = std::clamp(r.owed + delta, -ocap, ocap);
+    double applied_v = next_owed - r.owed;
+    r.owed = next_owed;
+    if (r.owed == 0) {
+        r.owed_world = 0;
+        r.owed_epoch = 0;
+    }
+    return applied_v;
+}
+
 // add `change` to the resource: the part the game really took (the floor at 0, money_clamp's cap), or the change
-// itself with the fix off
-static double add_counted(Res& r, double cur, double change)
+// itself with the fix off. For deferred Tribe food creation, returns 0 for `applied_out` (credited once when
+// `food_add_task` runs) and reports the accepted delta in `cause_out`.
+static ApplyFoodResult add_counted_host(Res& r, double cur, double change, double& applied_out, double& cause_out,
+                                        bool from_owed = false)
 {
     const double target = net::shared_add(cur, change, g_floor_fix);
-    r.set(target);
-    if (r.id == 1 && g_food_last_deferred)
-        return g_cause_clamp_fix ? (target - cur) : change;
+    if (r.id == 1) {
+        const double effective_delta = target - cur;
+        ApplyFoodResult ar = apply_food_impl(target, false, FoodPendingKind::HostDelta, effective_delta, from_owed);
+        if (ar == ApplyFoodResult::Deferred) {
+            applied_out = 0.0; // BUG-2209: credited once when food_add_task materializes the bundles
+            cause_out = g_cause_clamp_fix ? effective_delta : change;
+            return ar;
+        }
+        if (ar == ApplyFoodResult::Failed) {
+            applied_out = 0.0;
+            cause_out = 0.0;
+            return ar;
+        }
+    } else {
+        r.set(target);
+    }
     double after;
-    if (!g_cause_clamp_fix || !r.get(after) || !std::isfinite(after))
-        return change;
-    return after - cur;
+    double actual = (!g_cause_clamp_fix || !r.get(after) || !std::isfinite(after)) ? change : (after - cur);
+    applied_out = actual;
+    cause_out = actual;
+    return ApplyFoodResult::Applied;
 }
 static bool g_hold;          // the last tick: the guest is elsewhere and the totals are held
 static uint32_t g_held_totals; // tests: host totals ignored while held
@@ -391,6 +518,55 @@ static Res g_res[] = {
     {2, "money", 0x1654C04, g_civ, s_civ},
     {3, "money", 0x1654C05, g_space, s_space},
 };
+
+static void suspend_host_food_to_owed(double delta, uint32_t world, uint32_t epoch)
+{
+    if (!g_owed_fix || std::fabs(delta) < 1e-6)
+        return;
+    add_host_owed(g_res[0], delta, world, epoch);
+}
+
+static bool apply_host_food_deferred(double delta, bool from_owed)
+{
+    double before = 0.0;
+    if (!g_food(before))
+        return false;
+    const double target = net::shared_add(before, delta, g_floor_fix);
+    if (apply_food_impl(target, true, FoodPendingKind::HostDelta) != ApplyFoodResult::Applied)
+        return false;
+    double after = target;
+    if (!g_cause_clamp_fix || !g_food(after) || !std::isfinite(after))
+        g_res[0].applied += delta;
+    else
+        g_res[0].applied += (after - before);
+    if (from_owed)
+        g_owed_paid++;
+    return true;
+}
+
+static bool apply_guest_food_deferred(double target)
+{
+    if (g_hold)
+        return true; // BUG-0231: guest went elsewhere; drop pending host target without touching other world
+    double before = 0.0;
+    if (!g_food(before))
+        return false;
+    Res& r = g_res[0];
+    double eff_target = target;
+    if (r.have && g_join_keep_fix) {
+        double local_d = before - r.synced;
+        if (std::fabs(local_d) > 1e-3) {
+            r.led.fold(before, r.synced);
+            eff_target += local_d;
+        }
+    }
+    if (apply_food_impl(eff_target, true, FoodPendingKind::GuestTarget) != ApplyFoodResult::Applied)
+        return false;
+    double after = eff_target;
+    if (r.have)
+        r.synced = g_food(after) ? after : eff_target;
+    return true;
+}
 
 static uint32_t g_mode; // the game mode of the last tick: status / debug_add use its resources
 static uint32_t g_last_stage_mode; // BUG-1750: last stage mode seen (for owed deltas during editor/load)
@@ -441,7 +617,7 @@ void on_session_end()
     g_last_stage_mode = 0;
     g_cause_sums.clear();
     g_food_vis_delta = 0.f;
-    g_food_pending_active = false;
+    g_food_pending.cancel();
     g_food_last_deferred = false;
     for (auto& r : g_res) {
         r.have = false;
@@ -450,6 +626,7 @@ void on_session_end()
         r.ack_dirty = false;
         r.owed = 0;
         r.owed_world = 0;
+        r.owed_epoch = 0;
         r.causes.clear();
         r.applied = 0;
         r.passive = 0;
@@ -462,31 +639,54 @@ WORLD_STATE("shared.world", &g_reset_fix,
                 g_last_stage_mode = 0;
                 g_cause_sums.clear();
                 g_food_vis_delta = 0.f;
-                g_food_pending_active = false;
+                g_food_pending.cancel();
                 g_food_last_deferred = false;
                 for (auto& r : g_res) {
                     r.have = false;
                     r.led.reset();
                     r.owed = 0;
                     r.owed_world = 0;
+                    r.owed_epoch = 0;
                     r.causes.clear();
                     r.applied = 0;
                     r.passive = 0;
                 }
             },
             []() -> size_t {
-                size_t n = 0;
+                size_t n = g_food_pending.active() ? 1 : 0;
                 for (auto& r : g_res)
                     n += (r.owed != 0 ? 1 : 0) + r.led.in_flight.size() + (r.led.pending != 0 ? 1 : 0);
                 return n;
             });
 
+// BUG-2201: retire display-only notice batches, throttle timestamps, and unsent wire causes for a departing or
+// newly assigned player slot without touching the shared balance or ledger accounting.
+static void retire_slot_causes(uint8_t id)
+{
+    for (auto it = g_cause_sums.begin(); it != g_cause_sums.end();) {
+        if ((it->first >> 16) == id)
+            it = g_cause_sums.erase(it);
+        else
+            ++it;
+    }
+    for (auto& r : g_res)
+        r.causes.erase(id);
+}
+
 void on_player_leave(uint8_t id)
 {
+    retire_slot_causes(id);
     for (auto& r : g_res)
         r.acked.erase(id); // the id is given to the next newcomer, whose sequence starts at 1
 }
 LIFECYCLE_HOOK("shared.leave", lifecycle::kPlayerLeave, -50, [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
+LIFECYCLE_HOOK(
+    "shared.join_causes", lifecycle::kPlayerJoin, -50,
+    [](const lifecycle::Ctx& c) {
+        if (c.player != 0xFF)
+            retire_slot_causes(c.player);
+    },
+    false);
 
 void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
 {
@@ -539,23 +739,39 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
             r.have = false; // another world of the stage: wait for the host's total
             r.led.reset();  // BUG-1682 (#2): drop pending/in-flight deltas from the previous world
         }
-        if (net::should_defer_res_broadcast(r.id, g_food_pending_active))
+        if (net::should_defer_res_broadcast(r.id, g_food_pending.active())) {
+            if (!g_food_pending_queued && H) {
+                g_food_pending_queued = true;
+                H->run_outside_frame(food_add_task, nullptr);
+            }
             continue; // wait for deferred cTribe_AddFood outside Present() before sampling food delta
+        }
         if (s.role() == net::Role::Host && r.owed != 0 && !g_hold) { // BUG-0691: pay what was acked while away
             uint32_t cur_w = modes::current_world();
-            if (r.owed_world && cur_w && r.owed_world != cur_w) {
-                H->log(M, SK_INFO, "shared %s %+.1f owed dropped (world %08X -> %08X, BUG-1682)", r.name, r.owed,
-                       r.owed_world, cur_w);
+            uint32_t cur_ep = game::stage_epoch(r.mode);
+            if ((r.owed_world && cur_w && r.owed_world != cur_w) ||
+                (r.owed_epoch && cur_ep && r.owed_epoch != cur_ep)) {
+                H->log(M, SK_INFO, "shared %s %+.1f owed dropped (world %08X -> %08X, epoch %u -> %u, BUG-1682/BUG-2209)",
+                       r.name, r.owed, r.owed_world, cur_w, r.owed_epoch, cur_ep);
                 r.owed = 0;
                 r.owed_world = 0;
+                r.owed_epoch = 0;
                 r.causes.clear();
             } else {
-                r.applied += add_counted(r, v, r.owed); // BUG-1009: what the game took
-                H->log(M, SK_INFO, "shared %s %+.1f owed to the guests paid", r.name, r.owed);
+                const double to_pay = r.owed;
+                double applied_now = 0.0, cause_unused = 0.0;
+                ApplyFoodResult ar = add_counted_host(r, v, to_pay, applied_now, cause_unused, true);
+                if (ar == ApplyFoodResult::Failed)
+                    continue; // keep r.owed intact and hold broadcast until game can accept it
+                r.applied += applied_now; // BUG-1009 / BUG-2209: what the game actually took
+                H->log(M, SK_INFO, "shared %s %+.1f owed to the guests %s", r.name, to_pay,
+                       ar == ApplyFoodResult::Deferred ? "deferred" : "paid");
                 r.owed = 0;
                 r.owed_world = 0;
-                g_owed_paid++;
-                if (net::should_defer_res_broadcast(r.id, g_food_pending_active))
+                r.owed_epoch = 0;
+                if (ar == ApplyFoodResult::Applied)
+                    g_owed_paid++;
+                if (net::should_defer_res_broadcast(r.id, g_food_pending.active()))
                     continue;
                 if (!r.get(v))
                     continue;
@@ -626,16 +842,6 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
     }
 }
 
-static double res_delta_cap(const Res& r)
-{
-    if (r.id == 1)
-        return 1e4; // Tribe food per message
-    if (r.id == 2)
-        return 1e6; // Civ money per message
-    return 1e7;     // Space money per message
-}
-static double res_owed_cap(const Res& r) { return res_delta_cap(r) * 10.0; }
-
 void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
 {
     // decode first (wire/shared_res.h); the cut ack list of a MSG_RES is refused where it was before (below)
@@ -675,30 +881,24 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
             return; // BUG-1414: our own budget merges first (space_rivalry.cpp); the host sends its total again within 2 s
         double cur;
         const double t = H ? H->time_seconds() : 0;
-        if (!get_now(r, cur, t)) {
+        const uint32_t live_mode = game::mode_id();
+        const bool host_away_mode = (type == net::MSG_RES_ADD && s.role() == net::Role::Host && live_mode != r.mode);
+        if (host_away_mode || !get_now(r, cur, t)) {
             if (!(g_owed_fix && type == net::MSG_RES_ADD && s.role() == net::Role::Host))
                 return;
-            // BUG-0691: the host's game cannot hold the change now (a load, the menu): ack it, pay it when back
+            // BUG-0691 / BUG-2209: the host's game cannot hold the change now (editor, load, menu): account as owed BEFORE ack.
+            const double dcap = res_delta_cap(r);
+            if (std::isfinite(v) && std::fabs(v) <= dcap) {
+                const bool in_editor = (live_mode == modes::kEditor || live_mode == modes::kEdit);
+                const uint32_t owed_ep = (in_editor || live_mode == r.mode) ? game::stage_epoch(r.mode) : 0u;
+                double applied_v = add_host_owed(r, v, modes::current_world(), owed_ep);
+                r.causes[from] += applied_v;
+                say_cause(s, r, from, applied_v);
+                (applied_v > 0 ? r.gained : r.spent) += applied_v;
+            }
             if (add.has_seq) {
                 r.acked[from] = add.seq;
                 r.ack_dirty = true;
-            }
-            const double dcap = res_delta_cap(r);
-            const double ocap = res_owed_cap(r);
-            if (std::isfinite(v) && std::fabs(v) <= dcap) {
-                uint32_t w = modes::current_world();
-                if (r.owed == 0)
-                    r.owed_world = w;
-                else if (r.owed_world && w && r.owed_world != w) {
-                    r.owed = 0;
-                    r.causes.clear();
-                    r.owed_world = w;
-                }
-                double next_owed = std::clamp(r.owed + v, -ocap, ocap);
-                double applied_v = next_owed - r.owed;
-                r.owed = next_owed;
-                r.causes[from] += applied_v;
-                (applied_v > 0 ? r.gained : r.spent) += applied_v;
             }
             H->log(M, SK_INFO, "shared %s %+.1f from player %u owed (the game cannot hold it now)", r.name, v, from);
             return;
@@ -716,8 +916,12 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                 return; // BUG-0231: the guest plays another world
             }
             if (!g_floor_fix) { // before BUG-0106: only the unsent change is kept
-                r.set(v + r.led.pending);
-                r.synced = v + r.led.pending;
+                const double target = v + r.led.pending;
+                if (r.id == 1)
+                    apply_food_impl(target, false, FoodPendingKind::GuestTarget);
+                else
+                    r.set(target);
+                r.synced = (r.id == 1 && g_food_last_deferred) ? cur : target;
                 r.have = true;
                 return;
             }
@@ -745,43 +949,53 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                 }
             }
             double shown = r.led.shown(v, has_ack, ack);
-            r.set(shown);
+            if (r.id == 1)
+                apply_food_impl(shown, false, FoodPendingKind::GuestTarget);
+            else
+                r.set(shown);
             double got;
-            // what the game holds now: a floored food bundle or money is not an earning next tick
-            r.synced = (r.id == 1 && g_food_last_deferred) ? shown : (r.get(got) ? got : shown);
+            // BUG-2208: keep r.synced at the physical game value while bundle creation is deferred so unrealized food
+            // is never folded as a local spend by a subsequent MSG_RES before food_add_task runs.
+            r.synced = (r.id == 1 && g_food_last_deferred) ? cur : (r.get(got) ? got : shown);
             r.have = true;
             r.epoch = game::stage_epoch(r.mode); // BUG-0692: the world this sync state is of
             if (g_away_due)
                 H->log(M, SK_INFO, "shared %s: a host total %.1f taken (test)", r.name, v);
         } else if (type == net::MSG_RES_ADD && s.role() == net::Role::Host) {
-            if (add.has_seq) {
-                r.acked[from] = add.seq;
-                r.ack_dirty = true;
-            }
+            // BUG-2209: account accepted food once as applied or owed BEFORE acknowledging the guest sequence.
+            bool accounted = true;
             if (std::isfinite(v) && std::fabs(v) <= res_delta_cap(r)) {
-                if (net::host_food_add_mode(r.id, g_food_pending_active) == net::HostFoodAddMode::AccumulateOwed) {
-                    const double ocap = res_owed_cap(r);
-                    uint32_t w = modes::current_world();
-                    if (r.owed == 0)
-                        r.owed_world = w;
-                    else if (r.owed_world && w && r.owed_world != w) {
-                        r.owed = 0;
-                        r.causes.clear();
-                        r.owed_world = w;
-                    }
-                    double next_owed = std::clamp(r.owed + v, -ocap, ocap);
-                    double applied_v = next_owed - r.owed;
-                    r.owed = next_owed;
+                const bool use_owed =
+                    (net::host_food_add_mode(r.id, g_food_pending.active()) == net::HostFoodAddMode::AccumulateOwed) ||
+                    (g_owed_fix && r.owed != 0.0);
+                if (use_owed) {
+                    double applied_v = add_host_owed(r, v, modes::current_world(), game::stage_epoch(r.mode));
                     r.causes[from] += applied_v;
                     say_cause(s, r, from, applied_v);
                     (applied_v > 0 ? r.gained : r.spent) += applied_v;
                 } else {
-                    double d = add_counted(r, cur, v); // BUG-1009: the part the floor / the cap let through
-                    r.applied += d;
-                    r.causes[from] += d;
-                    say_cause(s, r, from, d); // BUG-0696: on the host at once
-                    (v > 0 ? r.gained : r.spent) += v; // tests: what the guests changed
+                    double applied_now = 0.0, cause_v = 0.0;
+                    ApplyFoodResult ar = add_counted_host(r, cur, v, applied_now, cause_v, false);
+                    if (ar == ApplyFoodResult::Failed) {
+                        if (g_owed_fix) {
+                            double applied_v = add_host_owed(r, v, modes::current_world(), game::stage_epoch(r.mode));
+                            r.causes[from] += applied_v;
+                            say_cause(s, r, from, applied_v);
+                            (applied_v > 0 ? r.gained : r.spent) += applied_v;
+                        } else {
+                            accounted = false;
+                        }
+                    } else {
+                        r.applied += applied_now;
+                        r.causes[from] += cause_v;
+                        say_cause(s, r, from, cause_v); // BUG-0696: on the host at once
+                        (v > 0 ? r.gained : r.spent) += v; // tests: what the guests changed
+                    }
                 }
+            }
+            if (accounted && add.has_seq) {
+                r.acked[from] = add.seq;
+                r.ack_dirty = true;
             }
             H->log(M, SK_INFO, "shared %s %+.1f from player %u", r.name, v, from);
         }

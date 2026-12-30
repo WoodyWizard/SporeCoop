@@ -1,17 +1,17 @@
 ---
 id: BUG-2208
 title: Two food totals before guest bundle creation can report a purchase that never happened
-status: open
+status: fixed
 kind: desync
 stage: Tribe
 reported: 2026-12-29
 source: Local module review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l4-bal
+commits: 341c9ab0
+tests: tests/tribe_tests.cpp
 signature:
 docs:
 related: BUG-0572, BUG-2069, BUG-0106
@@ -31,15 +31,27 @@ emits the artificial spend. mods/coop/net/session.cpp:1574-1582 can receive mult
 BUG-2069 addresses host contributions.
 
 ## Fix
-Open. Reconcile successive totals against the effective pending food value and replace or cancel a superseded
-target even at zero. Distinguish real local changes from unmaterialized food. Add controls for outstanding
-purchases and split deliveries.
+Kept `Res::synced` equal to the physical game food value while guest bundle creation (`FoodPendingKind::GuestTarget`)
+is deferred in `mods/coop/shared.cpp`, updating `Res::synced` only when `food_add_task` (`apply_guest_food_deferred`)
+materializes the bundles (while folding any real local gathering that happened in the meantime). Cancelled
+superseded pending guest targets inside `apply_food_impl` whenever a newer `MSG_RES` resolves without deferral
+(including zero, floored negative shown values, or direct application into existing bundles), and suspended
+pending guest creation across same-world editor visits (re-queued on the next Tribe tick).
 
 ## Verification
-Ran production on_message, tick, food_add_task, apply_food_impl, wire codecs and SharedLedger with an in-memory
-bundle, recording transport and queued engine callbacks. Consecutive 20 then 25 produced food 5 and one -20
-return. Inserting the callback between messages produced 25 and no return. A repeated 20 gave 20 in both cases.
-For 20 then 0 the batched case kept 20 with no outbound delta, the split case had zero. No live game or network.
+- Pre-fix FAIL (`3eba21a5`, ASan+UBSan `build/host/asan-ubsan/tribe_tests` `test_bug2208_guest_batched_food_totals`
+  compiling production `mods/coop/shared.cpp`): 17 FAILED across batched `20 -> 25` (food 5, phantom `-20`
+  spend), batched `20 -> 0` (stale bundle with 20 left behind), batched `20 -> 12`, unsent and in-flight real
+  purchases under batched `20 -> 25` and `20 -> 5`, and editor visit during pending guest creation, while the
+  split controls (`20 -> 25`, `20 -> 0`, `20 -> 20`) passed.
+- Post-fix PASS (`341c9ab0`, ASan+UBSan `build/host/asan-ubsan/tribe_tests`): all BUG-2208 regressions and
+  adjacent controls passed (`tribe_tests: all passed`), covering batched and split `20 -> 25`, `20 -> 0`,
+  `20 -> 20`, and `20 -> 12`, real unsent and in-flight `-10` purchases, in-flight cancellation at zero,
+  same-epoch editor suspension, and real local gathering while deferred.
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `python3 tools/ratchet_lint.py`
+  (0 problems), `python3 tools/re_lint.py` (0 problems), `python3 tools/docs_lint.py` (0 problems), and
+  `python3 tools/msg_manifest.py check`.
 
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
+- 2026-12-30: Fixed in 341c9ab0 on fix/l4-bal; verified FAIL -> PASS with `tests/tribe_tests.cpp` (ASan+UBSan) and Windows cross-build.

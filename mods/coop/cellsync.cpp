@@ -1,3 +1,4 @@
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
 #include "cellsync_internal.h"
 #include "wire/cell.h"
 #include "cell_rivals_logic.h"
@@ -140,6 +141,7 @@ static void mating_count()
     g_anim_seen = a;
 }
 static void spend_forget(int id); // BUG-1249
+static void spend_world_reset();
 static void spend_reset();
 static void spend_tick(bool cell, bool was_in_cell);
 static void spend_in(int from, int spent, uint32_t meal, bool cell);
@@ -338,6 +340,7 @@ cell_logic::Once g_eaten(2.5);
 cell_logic::Once g_chunk_cd(0.35);     // BUG-1686: rate-limit repeated chunk bites on a mirror
 cell_logic::Once g_chunk_killed(2.0);  // BUG-1686: tombstone mirror after lethal chunk bite until host removes it
 std::unordered_map<uint32_t, uint32_t> g_gone_sends; // tests: ACT_GONE sends per host index (last 512)
+#endif // !CELLSYNC_MEAL_SYNC_ONLY
 cell_logic::Meals g_meals;              // guest: meals sent, not yet in a host total
 std::unordered_map<int, uint32_t> g_food_ack; // host: the last meal number of each guest it applied
 static std::unordered_map<int, uint32_t> g_food_seen_meal; // host (BUG-2011): highest meal seq accepted per guest (same-frame replay guard)
@@ -357,8 +360,10 @@ static bool meal_is_duplicate(int from, uint32_t meal)
 // for 0.5 s (BUG-0051's symptom; over a level line a level down and up). On: the acknowledgement waits in the same queue
 // as the food, after it. Off: at once (0.7.16).
 static bool g_fix_ack_in_step = true;
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
 COOP_FIX("cell.ack_in_step", "BUG-1431", g_fix_ack_in_step,
          "cell: the host acknowledges a guest's meal together with its food, so the guest's food does not dip for a moment");
+#endif
 static void ack_meal(int from, uint32_t meal)
 {
     auto update = [from, meal]() {
@@ -380,6 +385,7 @@ static void ack_meal(int from, uint32_t meal)
     else
         update();
 }
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
 std::unordered_map<int, FoodTx> g_food_tx; // host: what each guest got last
 
 // ---------------- both: symbiosis ----------------
@@ -1042,19 +1048,25 @@ int ai_type(uint8_t* c)
 // a host total or a partner's meal of the last frame of a session or a Cell world is not applied after it
 LIFECYCLE_STATE("cell.food_queue", lifecycle::kSession | lifecycle::kWorld, &g_fix_session_reset, [] { g_food_q.clear(); },
                 []() -> size_t { return g_food_q.size(); });
-// BUG-1707 (CELL-05): clear guest meal acks and host food tx caches on Cell world change
+// BUG-1707 (CELL-05) / BUG-2147: clear stale pending food/spend actions and host food tx caches on Cell world change,
+// while keeping per-connection meal numbering (g_meals.seq) and host ack watermarks (g_food_ack, g_food_seen_meal,
+// g_spend_acked) aligned across reloads.
+#endif // !CELLSYNC_MEAL_SYNC_ONLY
+static void spend_world_reset();
+[[maybe_unused]] static void world_change_meals()
+{
+    g_meals.clear_pending();
+    spend_world_reset();
+    g_food_tx.clear();
+    g_pend_food = 0;
+    g_pend_plant = false;
+    g_food_sent = g_plant_sent = -1;
+    g_host_pvp_cd.clear();
+    g_last_hurt_at = -100.0;
+}
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
 LIFECYCLE_HOOK("cell.meals.world", lifecycle::kWorldChange, 0,
-               [](const lifecycle::Ctx&) {
-                   g_meals.reset();
-                   g_food_ack.clear();
-                   g_food_seen_meal.clear();
-                   g_food_tx.clear();
-                   g_pend_food = 0;
-                   g_pend_plant = false;
-                   g_food_sent = g_plant_sent = -1;
-                   g_host_pvp_cd.clear();
-                   g_last_hurt_at = -100.0;
-               },
+               [](const lifecycle::Ctx&) { world_change_meals(); },
                false);
 
 
@@ -1676,11 +1688,18 @@ void reset_knockout()
     g_ko.clear();
 }
 
-void on_player_leave(int id)
+#endif // !CELLSYNC_MEAL_SYNC_ONLY
+[[maybe_unused]] static void player_leave_meals(int id)
 {
     g_food_ack.erase(id);
     g_food_seen_meal.erase(id);
     spend_forget(id); // BUG-1249
+}
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
+
+void on_player_leave(int id)
+{
+    player_leave_meals(id);
     mate_player_left(id); // BUG-1246
     rivals_on_player_leave(id); // WP-R2 (BUG-1546)
     g_food_tx.erase(id);
@@ -1817,6 +1836,7 @@ static int dna_for_food_now()
     using DnaFor_t = int(__fastcall*)(int);
     return food >= 0 && food <= 1000 ? ((DnaFor_t)a_DnaFor)(food) : -1;
 }
+#endif // !CELLSYNC_MEAL_SYNC_ONLY
 static int g_spent_seen = 0;           // guest: S+0x2C in the last tick in Cell
 static bool g_spent_seen_ok = false;
 static bool g_own_ed_due = false;      // guest: back from its own cell editor, its spend not measured yet
@@ -1837,6 +1857,7 @@ struct Owed {
 // host refuses both from a guest that plays another world (an older guest), and a spend owed goes when the host leaves
 // the Cell stage (no Cell game and no editor) or is paid only in the world it came in. Off
 // (`coop.fix cell.elsewhere_spend off`): 0.7.16.1.
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
 bool g_fix_elsewhere_spend = true;
 COOP_FIX("cell.elsewhere_spend", "BUG-1507", g_fix_elsewhere_spend,
          "cell: a guest that plays another world sends no editor spend and no mate to the host, and a spend owed stays in its world");
@@ -1846,6 +1867,7 @@ bool not_host_world()
 {
     return g_fix_elsewhere_spend && is_guest() && (own_world::elsewhere() || own_world::host_left());
 }
+#endif
 static std::unordered_map<int, Owed> g_spend_owed;        // host: spends that came while it had no Cell game
 static std::unordered_map<int, uint32_t> g_spend_acked;   // host: the last spend of each guest in its count
 static double g_cell_entered_at = -100;
@@ -1861,6 +1883,18 @@ static int g_own_spent_heard = -1;     // guest: our own count from the host's l
 static bool g_own_spent_heard_ok = false; // Pass 2C #10: distinguish unheard (-1) from a valid negative refund
 static double g_own_spent_at = -100;
 static unsigned g_own_spent_rows = 0;  // tests
+
+static void record_spend_ack(int from, uint32_t meal)
+{
+    auto it = g_spend_acked.find(from);
+    if (meal == 0) {
+        if (it == g_spend_acked.end())
+            g_spend_acked[from] = 0;
+        return;
+    }
+    if (it == g_spend_acked.end() || (int32_t)(meal - it->second) > 0)
+        g_spend_acked[from] = meal;
+}
 
 static void spend_in(int from, int spent, uint32_t meal, bool cell)
 {
@@ -1881,7 +1915,7 @@ static void spend_in(int from, int spent, uint32_t meal, bool cell)
         uint8_t* hs = cell ? S() : nullptr;
         int max_sp = g_fix_dna_nonneg && hs ? dna_for_food_now() : -1;
         coop_core::dna_own_cell_spend((uint8_t)from, spent, hs ? F<int32_t>(hs, 0x2C) : g_host_spent_last, max_sp);
-        g_spend_acked[from] = meal; // (the next row cell_spent_own holds it)
+        record_spend_ack(from, meal); // (the next row cell_spent_own holds it)
         return;
     }
     uint8_t* s = cell && H->time_seconds() - g_cell_entered_at > 1.0 ? S() : nullptr;
@@ -1899,11 +1933,12 @@ static void spend_in(int from, int spent, uint32_t meal, bool cell)
     if (next != raw)
         g_dna_clamped++;
     F<int32_t>(s, 0x2C) = next;
-    g_spend_acked[from] = meal;
+    record_spend_ack(from, meal);
     H->log(M, SK_INFO, "cell: player %d's own editor spent %d DNA: spent %d -> %d%s (BUG-1249)", from, spent, before, next,
            next != raw ? " (capped at DNAForFood, BUG-1538)" : "");
 }
 
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
 static void spend_tick(bool cell, bool was_in_cell)
 {
     double now = H->time_seconds();
@@ -1942,7 +1977,7 @@ static void spend_tick(bool cell, bool was_in_cell)
                 if (next != raw)
                     g_dna_clamped++;
                 F<int32_t>(s, 0x2C) = next;
-                g_spend_acked[id] = o.meal;
+                record_spend_ack(id, o.meal);
                 g_spends_owed_paid++;
                 H->log(M, SK_INFO, "cell: player %d's own editor spend of %d DNA taken now: spent %d -> %d%s (BUG-1249)", id,
                        o.spent, before, next, next != raw ? " (capped at DNAForFood, BUG-1538)" : "");
@@ -1970,6 +2005,7 @@ static void spend_tick(bool cell, bool was_in_cell)
         g_spent_seen_ok = true;
     }
 }
+#endif
 
 // guest: the own editor's spend, once its result is written (back in Cell); also from the row's apply, which may come
 // first in the frame of the return
@@ -2029,6 +2065,7 @@ int spent_guest_want(int host_spent)
     return w;
 }
 
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
 // guest: the host's row cell_spent_own (from the message, before cell_spent of the same message is applied)
 void own_spent_heard(int v)
 {
@@ -2049,6 +2086,7 @@ bool own_spent_rows(std::vector<std::pair<int, int>>& out)
             out.push_back({p.id, coop_core::dna_own_cell_spent(p.id, host_spent)});
     return !out.empty();
 }
+#endif
 
 // guest: the host's row cell_spend_ack: the last spend of ours in the count of the same message
 void spend_acked(uint32_t meal)
@@ -2076,15 +2114,22 @@ static void spend_forget(int id)
     g_spend_owed.erase(id);
     g_spend_acked.erase(id);
 }
-static void spend_reset()
+static void spend_world_reset()
 {
     g_spend_owed.clear();
-    g_spend_acked.clear();
     g_own_ed_due = g_spent_seen_ok = false;
+    g_own_ed_before = 0;
     g_spend_pending = 0;
+    g_spend_meal = 0;
     g_own_spent_heard = -1;
     g_own_spent_heard_ok = false;
 }
+static void spend_reset()
+{
+    spend_world_reset();
+    g_spend_acked.clear();
+}
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
 std::string spend_status()
 {
     char b[240];
@@ -2173,6 +2218,7 @@ static bool read_eat(net::Reader& r, EatMsg& m)
     m.meal = msg.meal;
     return true;
 }
+#endif // !CELLSYNC_MEAL_SYNC_ONLY
 struct FoodMsg {
     int amount = 0;
     bool plant = false, valid = false, has_meal = false;
@@ -2194,6 +2240,48 @@ static FoodMsg read_food(net::Reader& r)
     m.has_spent = m.has_meal && fg.has_spent && cell_logic::valid_cell_editor_spend(m.spent);
     return m;
 }
+[[maybe_unused]] static void host_food_msg_in(uint8_t from, net::Reader& r)
+{
+    FoodMsg f = read_food(r);
+    if (f.has_meal && meal_is_duplicate(from, f.meal))
+        return; // BUG-2011: reject duplicate/replayed meal sequence
+    if (f.has_meal && f.meal != 0)
+        g_food_seen_meal[from] = f.meal;
+    if (f.has_spent)
+        spend_in(from, f.spent, f.meal, true); // BUG-1249
+    // BUG-1705 (CELL-02): reject negative food values on Guest-to-Host MSG_CELL_FOOD
+    bool food_ok = f.valid && f.amount > 0 && f.amount < 1000;
+    if (food_ok && !own_progress::active() && !rivals_active()) // BUG-1469 / BUG-1546: guest's meal is its own food
+        food_in_step([from, f] {
+            if (!in_cell() || !avatar())
+                return;
+            uint8_t* s0 = S();
+            int before = s0 ? F<int32_t>(s0, 0x1C) : 0;
+            o_AddFood(f.amount, f.plant);
+            sync_mating_call_unlock(s0);
+            if (C.food_cause && s0 && f.amount != 0)
+                C.food_cause(from, before, f.amount);
+        });
+    trace::ev("eat", "from food", "from %u food +%d %s meal=%u: %s", from, f.amount, f.plant ? "plant" : "meat", f.meal,
+              food_ok ? "applied" : (f.valid && f.has_spent && f.amount == 0) ? "spend-only" : "refused (bad message)");
+    if (f.has_meal)
+        ack_meal(from, f.meal); // BUG-1431: after the food queued above
+}
+static void session_end_meals()
+{
+    g_meals.reset();
+    g_food_ack.clear();
+    g_food_seen_meal.clear();
+    g_host_in_cell_session = false;
+    g_food_tx.clear();
+    g_host_pvp_cd.clear(); // BUG-1705
+    g_last_hurt_at = -100.0; // BUG-1807 (GD-25)
+    spend_reset(); // BUG-1249
+    g_food_sent = g_plant_sent = -1;
+    g_pend_food = 0;
+    g_pend_plant = false;
+}
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
 
 // EP1 KillCell can spawn loot and create cells. Keep only full pool indices across Present.
 static void guest_kill_now(uint8_t* c, uint32_t idx, uint32_t killer, bool use_res, int type, float dt)
@@ -2626,30 +2714,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
     } else if (type == net::MSG_CELL_FOOD) {
         if (is_host()) { // a guest ate something: add it to the shared progress
-            FoodMsg f = read_food(r);
-            if (f.has_meal && meal_is_duplicate(from, f.meal))
-                return; // BUG-2011: reject duplicate/replayed meal sequence
-            if (f.has_meal && f.meal != 0)
-                g_food_seen_meal[from] = f.meal;
-            if (f.has_spent)
-                spend_in(from, f.spent, f.meal, true); // BUG-1249
-            // BUG-1705 (CELL-02): reject negative food values on Guest-to-Host MSG_CELL_FOOD
-            bool food_ok = f.valid && f.amount > 0 && f.amount < 1000;
-            if (food_ok && !own_progress::active() && !rivals_active()) // BUG-1469 / BUG-1546: guest's meal is its own food
-                food_in_step([from, f] {
-                    if (!in_cell() || !avatar())
-                        return;
-                    uint8_t* s0 = S();
-                    int before = s0 ? F<int32_t>(s0, 0x1C) : 0;
-                    o_AddFood(f.amount, f.plant);
-                    sync_mating_call_unlock(s0);
-                    if (C.food_cause && s0 && f.amount != 0)
-                        C.food_cause(from, before, f.amount);
-                });
-            trace::ev("eat", "from food", "from %u food +%d %s meal=%u: %s", from, f.amount, f.plant ? "plant" : "meat", f.meal,
-                      food_ok ? "applied" : (f.valid && f.has_spent && f.amount == 0) ? "spend-only" : "refused (bad message)");
-            if (f.has_meal)
-                ack_meal(from, f.meal); // BUG-1431: after the food queued above
+            host_food_msg_in(from, r);
         } else if (is_guest()) {
             wire::cell::FoodHost fh;
             uint8_t* s = S();
@@ -2727,23 +2792,14 @@ void on_session_end()
         if (uint8_t* a = in_cell() ? avatar() : nullptr)
             F<uint8_t>(a, kInvuln) = 0;
     }
-    g_meals.reset();
-    g_food_ack.clear();
-    g_food_seen_meal.clear();
-    g_host_in_cell_session = false;
-    g_food_tx.clear();
-    g_host_pvp_cd.clear(); // BUG-1705
-    g_last_hurt_at = -100.0; // BUG-1807 (GD-25)
+    session_end_meals();
     pace_reset(); // BUG-1309
-    spend_reset(); // BUG-1249
     mate_session_end(); // BUG-1246
     if (in_cell() || !g_fix_forget) // outside the Cell stage the indices point into a pool that is gone
         for (auto& [h, m] : g_mirrors)
             if (m.local)
                 destroy_local(m.local);
     forget_mirrors();
-    g_food_sent = g_plant_sent = -1;
-    g_pend_food = 0;
     solo_reset();
 }
 // C2 (BUG-1141): end_session, when the Cell modules end too (`cell`: not a voluntary leave without its cleanup)
@@ -3225,3 +3281,4 @@ void join_partner()
 }
 
 } // namespace cellsync
+#endif // !CELLSYNC_MEAL_SYNC_ONLY

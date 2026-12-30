@@ -158,7 +158,8 @@ struct Meals {
 
     uint32_t sent(int points)
     {
-        ++seq;
+        if (++seq == 0)
+            ++seq; // never emit 0 (legacy/unsequenced sentinel)
         if (points)
             unacked.push_back({seq, points});
         return seq;
@@ -178,6 +179,8 @@ struct Meals {
             on_way += m.second;
         return host_total + on_way - local_total;
     }
+    // BUG-2147: drop stale unacked meals at world change while keeping per-connection seq monotonic.
+    void clear_pending() { unacked.clear(); }
     void reset() { *this = Meals{}; }
 };
 

@@ -1,17 +1,17 @@
 ---
 id: BUG-2147
 title: Cell: a world reload reuses guest meal IDs and silently drops fresh food or editor spends
-status: open
+status: fixed
 kind: desync
 stage: Cell
 reported: 2026-12-29
 source: Local follow-up review and isolated regression checks
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l4-bal
+commits: 380e4931
+tests: tests/cell_tests.cpp
 signature:
 docs:
 related: BUG-1707, BUG-2011, BUG-1249, BUG-0352
@@ -26,14 +26,13 @@ The host can reshare a save without reloading its own world (coop_cmds.cpp:398-4
 Food and editor spends use the same counter (cellsync_combat.cpp:81-96, cellsync.cpp:1993). The host rejects newer actions bearing old numbers before applying food or spend (cellsync.cpp:343-352, 2614-2622). Even after both world resets, spend_in still rejects spends under the previous spend acknowledgement (1867-1869). The host echoes its old numbers (cellsync_host.cpp:71-82, wsync.cpp:636-655), allowing the guest to discard its local pending amounts.
 
 ## Fix
-Open. Keep a monotonic per-connection meal sequence through local world changes while clearing pending food and spend state for the old world. Reset the counter at session end. Align host food and spend acknowledgement lifetimes with that choice. Keep protection against duplicate messages. Test a guest-only reload separately from a simultaneous reload.
+Added `cell_logic::Meals::clear_pending()` (preserving monotonic `seq` while clearing `unacked`, and skipping 0 on 32-bit wrap in `Meals::sent`) in `mods/coop/cell_logic.h` and `spend_world_reset()` / `record_spend_ack()` in `mods/coop/cellsync.cpp`. Updated `cell.meals.world` (`world_change_meals`) to drop stale per-world pending food, unacked meals, pending/owed editor spends, and host food tx caches while keeping per-connection meal numbering (`g_meals.seq`) and host high-water marks (`g_food_ack`, `g_food_seen_meal`, `g_spend_acked`) on compatible per-connection lifetimes (reset on `on_session_end` and per-player on `on_player_leave`).
 
 ## Verification
-In an isolated shared-DNA model, use separate host and guest world trackers, the production world-change callback, food and spend send/receive paths, and simulated Cell counters. Start at food 200, eat twice for 2 each and spend 5 DNA. The host reaches food 204, spent 5, acknowledgement 3. Replaying the last spend changes nothing.
-
-Reload only the guest, then eat 2, spend 3 and eat 2. Both roles end at 204 and 5 with no pending spend, instead of 208 and 8. The fourth new message (ID 4) raises food to 206. Reloading both roles gave 208 and 5. An editor visit alone and a reload with the host's session spend reset each gave 208 and 8.
-
-For a live regression extend cell_reload_join: use shared DNA, record guest meal and spend numbers before coop.save and coop.share, wait for the guest to load, repeat the actions and compare both games' actual counters.
+- Pre-fix FAIL (`2c3e3c70`, ASan+UBSan `build/host/asan-ubsan/cell_tests` `test_bug2147_cell_reload_meal_ids` compiling separate host and guest production `mods/coop/cellsync.cpp` instances): 9 FAILED across `guest_reload` (dropped fresh food and spend, staying at `204 / 5` instead of `208 / 8`), `both_reload` (dropped fresh editor spend, staying at `208 / 5` instead of `208 / 8`), and stale pending action drop / monotonic `seq` retention at world reset, while `editor` and `session_reset` controls passed.
+- Post-fix PASS (`380e4931`, ASan+UBSan `build/host/asan-ubsan/cell_tests`): all BUG-2147 regressions and adjacent controls passed (`cell_tests: all passed`), covering `200 -> 204 / 5` baseline, pre-reload duplicate rejection, `guest_reload`, `both_reload` (including pre-reload stale spend rejection), `editor`, `session_reset`, post-reload `eat 2 / spend 3 / eat 2 -> 208 / 8` with duplicate no-op, and stale unacked/pending/owed drop on world reset.
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `python3 tools/ratchet_lint.py` (0 problems), `python3 tools/re_lint.py` (0 problems), `python3 tools/docs_lint.py` (0 problems), and `python3 tools/msg_manifest.py check`.
 
 ## History
 - 2026-12-29: Opened from isolated checks at c4c41e0d. No live game or transport run.
+- 2026-12-30: Fixed in 380e4931 on fix/l4-bal; verified FAIL -> PASS with `tests/cell_tests.cpp` (ASan+UBSan) and Windows cross-build.
