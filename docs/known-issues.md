@@ -735,3 +735,10 @@ See [BUG-2189](tickets/BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u
 Have three guests finish in order, disconnect second then first, and let the host finish. The remaining guest
 loses first place to a later finisher.
 See [BUG-2193](tickets/BUG-2193-a-fourth-finisher-can-win-a-rivals-race-when-sec.md) for evidence and controls.
+
+## Together scales partner poison clouds as NPC damage when friendly fire is enabled (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2200"></a>
+
+With friendly fire enabled in Together, compare one partner poison hit at 100 and 200 percent party difficulty.
+The multiplier applies even when the owner is correctly recorded.
+See [BUG-2200](tickets/BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) for evidence and controls.

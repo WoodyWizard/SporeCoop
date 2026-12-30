@@ -2160,10 +2160,11 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2186](BUG-2186-rivals-carries-influence-and-pending-draft-rewar.md) | open | bug | All | 2026-12-29 |  | Rivals carries Influence and pending draft rewards into an unrelated campaign |
 | [BUG-2187](BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) | open | bug | All | 2026-12-29 |  | Rivals extends active NPC protection whenever another player joins |
 | [BUG-2188](BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) | open | desync | Creature | 2026-12-29 |  | A replacement guest can inherit the departed reporter exception on a delayed DNA goal |
+| [BUG-2189](BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u.md) | open | desync | Creature | 2026-12-29 |  | Guest pack sync treats an unperformed posse or UI addition as complete |
 | [BUG-2190](BUG-2190-rivals-loads-an-old-alliance-breakup-into-a-diff.md) | open | bug | All | 2026-12-29 |  | Rivals loads an old alliance breakup into a different saved campaign |
+| [BUG-2191](BUG-2191-space-diplomacy-replays-an-older-host-snapshot-a.md) | open | bug | Space | 2026-12-29 |  | Space diplomacy replays an older host snapshot after newer war and peace updates in the same receive pass |
 | [BUG-2192](BUG-2192-turning-borderless-off-cannot-restore-the-window.md) | open | bug | Tools | 2026-12-29 |  | Turning borderless off cannot restore the window after a failed placement snapshot |
+| [BUG-2193](BUG-2193-a-fourth-finisher-can-win-a-rivals-race-when-sec.md) | open | bug | All | 2026-12-29 |  | A fourth finisher can win a Rivals race when second place leaves before first |
 | [BUG-2194](BUG-2194-repeated-co-op-warnings-can-stay-invisible-indef.md) | open | bug | All | 2026-12-29 |  | Repeated co-op warnings can stay invisible indefinitely after their first card is evicted |
 | [BUG-2195](BUG-2195-a-covered-notification-expires-during-a-long-gap.md) | open | bug | All | 2026-12-29 |  | A covered notification expires during a long gap between frames |
-| [BUG-2191](BUG-2191-space-diplomacy-replays-an-older-host-snapshot-a.md) | open | bug | Space | 2026-12-29 |  | Space diplomacy replays an older host snapshot after newer war and peace updates in the same receive pass |
-| [BUG-2189](BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u.md) | open | desync | Creature | 2026-12-29 |  | Guest pack sync treats an unperformed posse or UI addition as complete |
-| [BUG-2193](BUG-2193-a-fourth-finisher-can-win-a-rivals-race-when-sec.md) | open | bug | All | 2026-12-29 |  | A fourth finisher can win a Rivals race when second place leaves before first |
+| [BUG-2200](BUG-2200-together-scales-a-partners-poison-cloud-as-npc-d.md) | open | bug | Cell | 2026-12-29 |  | Together scales partner poison clouds as NPC damage when friendly fire is enabled |
