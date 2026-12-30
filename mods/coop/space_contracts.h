@@ -126,7 +126,7 @@ inline bool queue_raid_abort(ArmadaState& st, uint32_t cur_epoch, bool is_host, 
     return true;
 }
 
-inline void clear_guest_wave_fields(ArmadaState& st)
+inline void clear_guest_running_wave(ArmadaState& st)
 {
     st.guest_wave_on = false;
     st.guest_wave_cid = 0;
@@ -138,6 +138,17 @@ inline void clear_guest_wave_fields(ArmadaState& st)
     st.guest_wave_last_report = 0.0;
     st.guest_wave_ships = false;
     st.guest_wave_result = 0;
+    st.wave_mission = nullptr;
+    st.wave_away_result = 0;
+    st.wave_resumed = false;
+    st.toughened.clear();
+    st.seen.clear();
+    st.alive.clear();
+}
+
+inline void clear_guest_wave_fields(ArmadaState& st)
+{
+    clear_guest_running_wave(st);
     st.pending_armada = {};
 }
 
@@ -274,6 +285,128 @@ inline void reset_runtime_all(ArmadaState& st)
     clear_contract_wave_state(st, false, 0, false);
     st.pending_aborts.clear();
     st.contract = Contract{};
+}
+
+enum class GuestStartAction : uint8_t { None = 0, QueueCallback, ReportLeft };
+enum class GuestFlushAction : uint8_t { None = 0, StartRaid, ReportLeft };
+
+inline bool guest_pending_matches_contract(const PendingGuestArmada& pa, const Contract& c, uint32_t cur_epoch,
+                                           uint8_t my_id)
+{
+    return pa.valid && pa.epoch != 0u && cur_epoch != 0u && pa.epoch == cur_epoch &&
+           pa.leader == my_id && pa.planet != 0u && c.state == S_ACTIVE && c.type == T_ARMADA &&
+           c.id == pa.cid && c.wave == pa.wave && !c.targets.empty() && c.targets[0].planet == pa.planet &&
+           c.has(pa.leader);
+}
+
+inline bool guest_running_matches_contract(const ArmadaState& st, const Contract& c, uint32_t cur_epoch,
+                                           uint8_t my_id)
+{
+    return st.guest_wave_on && st.guest_wave_epoch != 0u && cur_epoch != 0u && st.guest_wave_epoch == cur_epoch &&
+           st.guest_wave_planet != 0u && c.state == S_ACTIVE && c.type == T_ARMADA &&
+           c.id == st.guest_wave_cid && c.wave == st.guest_wave_num && !c.targets.empty() &&
+           c.targets[0].planet == st.guest_wave_planet && c.has(my_id);
+}
+
+inline bool guest_on_state_snapshot(ArmadaState& st, const Contract& c, uint32_t cur_epoch, uint8_t my_id)
+{
+    st.contract = c;
+    bool queued_abort = false;
+    // Validate the running wave and any pending launch separately so a matching active snapshot
+    // arriving before the deferred start callback runs never cancels the pending launch (BUG-2177).
+    if ((st.guest_wave_on || st.wave_mission) && !guest_running_matches_contract(st, c, cur_epoch, my_id)) {
+        if (st.wave_mission)
+            queued_abort = queue_raid_abort(st, cur_epoch, false, st.wave_mission, st.guest_wave_planet);
+        clear_guest_running_wave(st);
+    }
+    if (st.pending_armada.valid && !guest_pending_matches_contract(st.pending_armada, c, cur_epoch, my_id))
+        st.pending_armada = {};
+    return queued_abort;
+}
+
+inline GuestStartAction guest_on_armada_start(ArmadaState& st, const ArmadaStartPacket& pkt, uint32_t cur_epoch,
+                                              uint8_t my_id, bool in_space, uint32_t my_place, uint32_t host_place,
+                                              bool& queued_abort_out)
+{
+    queued_abort_out = false;
+    const Contract& g = st.contract;
+    if (pkt.cid != g.id || g.state != S_ACTIVE || g.type != T_ARMADA || !pkt.planet || pkt.wave != g.wave ||
+        g.targets.empty() || g.targets[0].planet != pkt.planet)
+        return GuestStartAction::None;
+    if (pkt.leader != my_id) {
+        // Leadership reassigned to another guest: cancel any stale local pending/running wave.
+        if (st.pending_armada.valid && st.pending_armada.cid == pkt.cid && st.pending_armada.wave == pkt.wave)
+            st.pending_armada = {};
+        if (st.guest_wave_on && st.guest_wave_cid == pkt.cid && st.guest_wave_num == pkt.wave) {
+            if (st.wave_mission)
+                queued_abort_out = queue_raid_abort(st, cur_epoch, false, st.wave_mission, st.guest_wave_planet);
+            clear_guest_running_wave(st);
+        }
+        return GuestStartAction::None;
+    }
+    if (cur_epoch == 0u || !g.has(my_id) || st.guest_wave_on)
+        return GuestStartAction::None;
+    uint32_t target_place = pkt.planet | 0x40000000u;
+    if (!in_space || my_place != target_place || host_place == target_place) {
+        st.pending_armada = {};
+        return GuestStartAction::ReportLeft;
+    }
+    st.pending_armada = {true, cur_epoch, pkt.cid, pkt.planet, pkt.wave, pkt.leader, pkt.bombers};
+    return GuestStartAction::QueueCallback;
+}
+
+inline bool guest_on_armada_cancel(ArmadaState& st, uint32_t cid, uint8_t leader, uint8_t wave, uint32_t cur_epoch,
+                                   uint8_t my_id)
+{
+    if (leader != my_id)
+        return false;
+    bool pending_match = st.pending_armada.valid && st.pending_armada.cid == cid &&
+                         st.pending_armada.leader == my_id && st.pending_armada.wave == wave;
+    bool running_match = st.guest_wave_on && st.guest_wave_cid == cid && st.guest_wave_num == wave;
+    if (!pending_match && !running_match)
+        return false;
+    if (pending_match)
+        st.pending_armada = {};
+    bool queued_abort = false;
+    if (running_match) {
+        if (st.wave_mission)
+            queued_abort = queue_raid_abort(st, cur_epoch, false, st.wave_mission, st.guest_wave_planet);
+        clear_guest_running_wave(st);
+    }
+    return queued_abort;
+}
+
+inline GuestFlushAction guest_prepare_pending_start(ArmadaState& st, bool is_host, bool is_connected,
+                                                    uint32_t cur_epoch, uint8_t my_id, bool in_space,
+                                                    uint32_t my_place, uint32_t host_place, PendingGuestArmada& out)
+{
+    if (!st.pending_armada.valid)
+        return GuestFlushAction::None;
+    out = st.pending_armada;
+    st.pending_armada = {};
+    if (is_host || !is_connected || st.guest_wave_on ||
+        !guest_pending_matches_contract(out, st.contract, cur_epoch, my_id))
+        return GuestFlushAction::None;
+    uint32_t target_place = out.planet | 0x40000000u;
+    if (!in_space || my_place != target_place || host_place == target_place)
+        return GuestFlushAction::ReportLeft;
+    return GuestFlushAction::StartRaid;
+}
+
+inline void guest_commit_started_wave(ArmadaState& st, const PendingGuestArmada& pa, double now)
+{
+    st.guest_wave_on = true;
+    st.guest_wave_cid = pa.cid;
+    st.guest_wave_planet = pa.planet;
+    st.guest_wave_epoch = pa.epoch;
+    st.guest_wave_num = pa.wave;
+    st.guest_wave_t = now;
+    st.guest_wave_last_alive = now;
+    st.guest_wave_last_report = 0.0;
+    st.guest_wave_ships = false;
+    st.guest_wave_result = 0;
+    st.seen.clear();
+    st.alive.clear();
 }
 
 // Query used by space_allies::helper_raids() so delegated Guest Armada waves on mirrored Host

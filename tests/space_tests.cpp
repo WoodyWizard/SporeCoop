@@ -24,6 +24,7 @@
 #include "space_rivals_logic.h"
 #include "space_trade.h"
 #include "squadron_logic.h"
+#include "wire/space_contracts.h"
 #include "wire/space_core.h"
 #include "wire/space_diplomacy.h"
 #include "wire/space_planets.h"
@@ -4949,6 +4950,349 @@ int main()
             CHECK(!contract_has_zero_progress(st, true));
             CHECK(!host_accept(st, 3, 81.0, 600.0));
             CHECK(st.contract.crew.size() == 2);
+        }
+    }
+    // BUG-2177: Space Armada guest must validate pending delegated wave launches separately from
+    // running waves by world, contract, wave, target, and leader, and recheck at callback execution.
+    {
+        printf("Space Armada delegated wave pending-launch validation and callback ordering (BUG-2177)\n");
+        using namespace spacecontracts;
+        constexpr uint32_t kStar = 0x000017u;
+        constexpr uint32_t kPlanet = 0x01000017u;
+        constexpr uint32_t kOtherPlanet = 0x01000022u;
+        constexpr uint32_t kPlace = 0x40000000u | kPlanet;
+        constexpr uint32_t kEpoch = 9u;
+
+        auto make_active = [&](uint32_t id, uint8_t wave = 1, uint32_t planet = kPlanet,
+                               std::vector<uint8_t> crew = {1, 2}, uint8_t state = S_ACTIVE) {
+            Contract c;
+            c.id = id;
+            c.type = T_ARMADA;
+            c.state = state;
+            c.needed = 2;
+            c.deadline = 220.0;
+            c.crew = std::move(crew);
+            c.targets.push_back({kStar, 0, planet});
+            c.wave = wave;
+            c.waves = 2;
+            return c;
+        };
+
+        // Round-trip K_STATE through the real wire::space_contracts::State codec.
+        auto wire_roundtrip_state = [](const Contract& src, double now) {
+            wire::space_contracts::State wmsg;
+            wmsg.id = src.id;
+            wmsg.type = src.type;
+            wmsg.state = src.state;
+            wmsg.reason = src.reason;
+            wmsg.needed = src.needed;
+            wmsg.money = src.money;
+            wmsg.tool = src.tool;
+            wmsg.secs = (uint32_t)std::max(0, (int)std::ceil(src.deadline - now));
+            wmsg.crew = src.crew;
+            for (const auto& tg : src.targets)
+                wmsg.targets.push_back({tg.star, tg.done, tg.planet});
+            wmsg.wave = src.wave;
+            wmsg.waves = src.waves;
+            wmsg.left = src.left;
+            wmsg.up = src.up;
+            net::Writer w;
+            wmsg.write(w);
+            wire::space_contracts::State rmsg;
+            net::Reader r(w.data.data(), w.data.size());
+            CHECK(rmsg.read(r) && r.ok());
+            Contract out;
+            out.id = rmsg.id;
+            out.type = rmsg.type;
+            out.state = rmsg.state;
+            out.reason = rmsg.reason;
+            out.needed = rmsg.needed;
+            out.money = rmsg.money;
+            out.tool = rmsg.tool;
+            out.deadline = now + rmsg.secs;
+            out.crew = std::move(rmsg.crew);
+            for (const auto& tg : rmsg.targets)
+                out.targets.push_back({tg.star, tg.done, tg.planet});
+            out.wave = rmsg.wave;
+            out.waves = rmsg.waves;
+            out.left = rmsg.left;
+            out.up = rmsg.up;
+            return out;
+        };
+
+        struct GuestNode {
+            uint8_t id = 1;
+            uint32_t epoch = kEpoch;
+            bool in_space = true;
+            bool connected = true;
+            uint32_t place = kPlace;
+            uint32_t host_place = 0;
+            bool raid_succeeds = true;
+            bool callback_queued = false;
+            int raids = 0;
+            int left_reports = 0;
+            int fake_mission = 0;
+            ArmadaState st;
+
+            void recv_state(const Contract& c) { guest_on_state_snapshot(st, c, epoch, id); }
+
+            void recv_start(const ArmadaStartPacket& pkt)
+            {
+                bool aborted = false;
+                auto act = guest_on_armada_start(st, pkt, epoch, id, in_space, place, host_place, aborted);
+                if (act == GuestStartAction::ReportLeft)
+                    left_reports++;
+                else if (act == GuestStartAction::QueueCallback)
+                    callback_queued = true;
+            }
+
+            void recv_cancel(uint32_t cid, uint8_t leader, uint8_t wave)
+            {
+                guest_on_armada_cancel(st, cid, leader, wave, epoch, id);
+            }
+
+            void flush(double now)
+            {
+                if (!callback_queued)
+                    return;
+                callback_queued = false;
+                PendingGuestArmada pa;
+                auto act = guest_prepare_pending_start(st, false, connected, epoch, id, in_space, place, host_place,
+                                                       pa);
+                if (act == GuestFlushAction::None)
+                    return;
+                if (act == GuestFlushAction::ReportLeft) {
+                    left_reports++;
+                    return;
+                }
+                if (raid_succeeds) {
+                    raids++;
+                    st.wave_mission = &fake_mission;
+                    guest_commit_started_wave(st, pa, now);
+                } else {
+                    left_reports++;
+                }
+            }
+        };
+
+        // 1. Control: START -> flush -> matching K_STATE produces 1 raid and stays active on repeat K_STATE.
+        {
+            ArmadaState host_st;
+            host_st.contract = make_active(17);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(host_st, 0u, 1, 2, 35.0, pkt));
+            Contract snap = wire_roundtrip_state(host_st.contract, 35.0);
+
+            GuestNode g1;
+            g1.st.contract = make_active(17);
+            g1.recv_start(pkt);
+            CHECK(g1.st.pending_armada.valid && g1.callback_queued);
+            g1.flush(35.0);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.st.guest_wave_cid == 17 && g1.left_reports == 0);
+            g1.recv_state(snap);
+            g1.recv_state(snap);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.st.pending_aborts.empty());
+        }
+
+        // 2. Regression (Order A): Host sends START + matching K_STATE + repeat K_STATE before callback
+        // flushes -> pending launch survives matching states, flushes into 1 raid, no duplicate on repeat.
+        {
+            ArmadaState host_st;
+            host_st.contract = make_active(17);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(host_st, 0u, 1, 2, 35.0, pkt));
+            Contract snap = wire_roundtrip_state(host_st.contract, 35.0);
+
+            GuestNode g1;
+            g1.st.contract = make_active(17);
+            g1.recv_start(pkt);
+            g1.recv_state(snap);
+            CHECK(g1.st.pending_armada.valid);
+            g1.recv_state(snap);
+            CHECK(g1.st.pending_armada.valid);
+            g1.flush(35.0);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.st.guest_wave_cid == 17 && g1.left_reports == 0);
+
+            // Repeat K_STATE and duplicate START after launch must not spawn a second raid.
+            g1.recv_state(snap);
+            g1.recv_start(pkt);
+            g1.flush(36.0);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.st.pending_aborts.empty());
+        }
+
+        // 3. Regression (Order B): matching K_STATE -> START -> repeat K_STATE -> flush produces 1 raid.
+        {
+            ArmadaState host_st;
+            host_st.contract = make_active(18);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(host_st, 0u, 1, 2, 40.0, pkt));
+            Contract snap = wire_roundtrip_state(host_st.contract, 40.0);
+
+            GuestNode g1;
+            g1.st.contract = make_active(18, 0, kPlanet, {1}, S_OFFERED);
+            g1.recv_state(snap);
+            g1.recv_start(pkt);
+            CHECK(g1.st.pending_armada.valid && g1.callback_queued);
+            g1.recv_state(snap);
+            CHECK(g1.st.pending_armada.valid);
+            g1.flush(40.0);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.st.guest_wave_cid == 18 && g1.left_reports == 0);
+        }
+
+        // 4. Two on-site guests: both receive START + K_STATE in one batch; only selected leader launches.
+        {
+            ArmadaState host_st;
+            host_st.contract = make_active(19);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(host_st, 0u, 1, 2, 45.0, pkt));
+            Contract snap = wire_roundtrip_state(host_st.contract, 45.0);
+
+            GuestNode g1{1}, g2{2};
+            g1.st.contract = snap;
+            g2.st.contract = snap;
+            g1.recv_start(pkt);
+            g1.recv_state(snap);
+            g2.recv_start(pkt);
+            g2.recv_state(snap);
+            g1.flush(45.0);
+            g2.flush(45.0);
+            CHECK(g1.raids == 1 && g1.st.guest_wave_on && g1.left_reports == 0);
+            CHECK(g2.raids == 0 && !g2.st.guest_wave_on && !g2.st.pending_armada.valid && g2.left_reports == 0);
+        }
+
+        // 5. Takeover cases: (a) Host CANCEL before flush, (b) Host arrives on planet before flush,
+        // (c) Host reassigns START to Guest 2 before Guest 1 flushes, (d) Host CANCEL after flush.
+        {
+            // 5a: op 3 CANCEL before flush cancels pending launch cleanly.
+            GuestNode g1{1};
+            Contract c = make_active(20);
+            g1.st.contract = c;
+            g1.recv_start({20, 1, kPlanet, 1, 2});
+            g1.recv_state(c);
+            g1.recv_cancel(20, 1, 1);
+            CHECK(!g1.st.pending_armada.valid);
+            g1.flush(50.0);
+            CHECK(g1.raids == 0 && !g1.st.guest_wave_on);
+
+            // 5b: Host arrives on target planet before callback executes -> no raid, reports left/status=3.
+            GuestNode g1b{1};
+            g1b.st.contract = c;
+            g1b.recv_start({20, 1, kPlanet, 1, 2});
+            g1b.recv_state(c);
+            g1b.host_place = kPlace;
+            g1b.flush(50.0);
+            CHECK(g1b.raids == 0 && !g1b.st.guest_wave_on && g1b.left_reports == 1);
+
+            // 5c: Re-delegation to Guest 2 cancels Guest 1's pending launch before flush.
+            GuestNode g1c{1}, g2c{2};
+            g1c.st.contract = c;
+            g2c.st.contract = c;
+            g1c.recv_start({20, 1, kPlanet, 1, 2});
+            g1c.recv_state(c);
+            CHECK(g1c.st.pending_armada.valid);
+            g1c.recv_start({20, 2, kPlanet, 1, 2});
+            g2c.recv_start({20, 2, kPlanet, 1, 2});
+            g2c.recv_state(c);
+            CHECK(!g1c.st.pending_armada.valid);
+            g1c.flush(50.0);
+            g2c.flush(50.0);
+            CHECK(g1c.raids == 0 && !g1c.st.guest_wave_on);
+            CHECK(g2c.raids == 1 && g2c.st.guest_wave_on);
+
+            // 5d: op 3 CANCEL after flush aborts running wave mission once.
+            g2c.recv_cancel(20, 2, 1);
+            CHECK(!g2c.st.guest_wave_on && g2c.st.pending_aborts.size() == 1 &&
+                  g2c.st.pending_aborts[0].mission == &g2c.fake_mission);
+        }
+
+        // 6. Failure, contract replacement, wave/target/crew mismatch, raid start failure, and departure.
+        {
+            Contract c = make_active(21);
+            // 6a: FAILED state cancels pending launch.
+            GuestNode ga{1};
+            ga.st.contract = c;
+            ga.recv_start({21, 1, kPlanet, 1, 2});
+            ga.recv_state(make_active(21, 1, kPlanet, {1, 2}, S_FAILED));
+            CHECK(!ga.st.pending_armada.valid);
+            ga.flush(60.0);
+            CHECK(ga.raids == 0 && ga.left_reports == 0);
+
+            // 6b: Replaced contract ID cancels pending launch.
+            GuestNode gb{1};
+            gb.st.contract = c;
+            gb.recv_start({21, 1, kPlanet, 1, 2});
+            gb.recv_state(make_active(22));
+            CHECK(!gb.st.pending_armada.valid);
+            gb.flush(60.0);
+            CHECK(gb.raids == 0);
+
+            // 6c: Wave mismatch cancels pending launch.
+            GuestNode gc{1};
+            gc.st.contract = c;
+            gc.recv_start({21, 1, kPlanet, 1, 2});
+            gc.recv_state(make_active(21, 2));
+            CHECK(!gc.st.pending_armada.valid);
+            gc.flush(60.0);
+            CHECK(gc.raids == 0);
+
+            // 6d: Target planet mismatch cancels pending launch.
+            GuestNode gd{1};
+            gd.st.contract = c;
+            gd.recv_start({21, 1, kPlanet, 1, 2});
+            gd.recv_state(make_active(21, 1, kOtherPlanet));
+            CHECK(!gd.st.pending_armada.valid);
+            gd.flush(60.0);
+            CHECK(gd.raids == 0);
+
+            // 6e: Leader removed from crew cancels pending launch.
+            GuestNode ge{1};
+            ge.st.contract = c;
+            ge.recv_start({21, 1, kPlanet, 1, 2});
+            ge.recv_state(make_active(21, 1, kPlanet, {2, 3}));
+            CHECK(!ge.st.pending_armada.valid);
+            ge.flush(60.0);
+            CHECK(ge.raids == 0);
+
+            // 6f: Native start_raid() failure reports status=3 once (BUG-1733 control).
+            GuestNode gf{1};
+            gf.st.contract = c;
+            gf.raid_succeeds = false;
+            gf.recv_start({21, 1, kPlanet, 1, 2});
+            gf.recv_state(c);
+            gf.flush(60.0);
+            CHECK(gf.raids == 0 && !gf.st.guest_wave_on && gf.left_reports == 1);
+
+            // 6g: Guest leaves target planet before callback executes -> no raid, reports status=3 once.
+            GuestNode gg{1};
+            gg.st.contract = c;
+            gg.recv_start({21, 1, kPlanet, 1, 2});
+            gg.recv_state(c);
+            gg.place = 0u;
+            gg.flush(60.0);
+            CHECK(gg.raids == 0 && !gg.st.guest_wave_on && gg.left_reports == 1);
+        }
+
+        // 7. World replacement: epoch advances before flush or before state refresh -> no raid, no status.
+        {
+            Contract c = make_active(25);
+            GuestNode g1{1};
+            g1.st.contract = c;
+            g1.recv_start({25, 1, kPlanet, 1, 2});
+            g1.recv_state(c);
+            CHECK(g1.st.pending_armada.valid);
+            g1.epoch = kEpoch + 1u;
+            g1.flush(70.0);
+            CHECK(g1.raids == 0 && !g1.st.guest_wave_on && g1.left_reports == 0);
+
+            // Also verify matching state arriving after world replacement invalidates old pending launch.
+            GuestNode g2{1};
+            g2.st.contract = c;
+            g2.recv_start({25, 1, kPlanet, 1, 2});
+            g2.epoch = kEpoch + 1u;
+            g2.recv_state(c);
+            CHECK(!g2.st.pending_armada.valid);
+            g2.flush(70.0);
+            CHECK(g2.raids == 0 && !g2.st.guest_wave_on && g2.left_reports == 0);
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);

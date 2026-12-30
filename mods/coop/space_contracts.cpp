@@ -1170,30 +1170,20 @@ static bool g_armada_start_queued = false;
 static void flush_guest_armada_start(void*)
 {
     g_armada_start_queued = false;
-    if (!g_pending_armada.valid)
+    PendingGuestArmada pa;
+    uint32_t place = spaceext::in_space() ? my_place() : 0u;
+    uint32_t host_place = place_of_player(0);
+    auto act = spacecontracts::guest_prepare_pending_start(g_rt, host(), connected(), spaceext::world_epoch(),
+                                                           spaceext::my_id(), spaceext::in_space(), place, host_place,
+                                                           pa);
+    if (act == spacecontracts::GuestFlushAction::None)
         return;
-    PendingGuestArmada pa = g_pending_armada;
-    g_pending_armada = {};
-    if (host() || !connected() || g_guest_wave_on || pa.epoch != spaceext::world_epoch() ||
-        pa.cid != g.id || g.state != S_ACTIVE || g.type != T_ARMADA)
-        return;
-    if (!spaceext::in_space() || my_place() != (pa.planet | 0x40000000u)) {
+    if (act == spacecontracts::GuestFlushAction::ReportLeft) {
         guest_armada_send_progress(pa.cid, pa.wave, 0, 3);
         return;
     }
     if (start_raid(std::max<int>(1, std::min<int>(6, (int)pa.bombers)))) {
-        double t = now();
-        g_guest_wave_on = true;
-        g_guest_wave_cid = pa.cid;
-        g_guest_wave_planet = pa.planet;
-        g_guest_wave_num = pa.wave;
-        g_guest_wave_t = t;
-        g_guest_wave_last_alive = t;
-        g_guest_wave_last_report = 0.0;
-        g_guest_wave_ships = false;
-        g_guest_wave_result = 0;
-        g_seen.clear();
-        g_alive.clear();
+        spacecontracts::guest_commit_started_wave(g_rt, pa, now());
     } else {
         // BUG-1733: report failure (status=3) instead of stalling Host for 180 s.
         guest_armada_send_progress(pa.cid, pa.wave, 0, 3);
@@ -1227,20 +1217,11 @@ static void guest_armada_tick(double t)
 {
     if (!g_guest_wave_on)
         return;
-    if (g.state != S_ACTIVE || g.type != T_ARMADA || g.id != g_guest_wave_cid || g.targets.empty()) {
-        // Pass 3 (SGA-14): Abort lingering delegated wave raid when contract ends or cancels.
-        if (g_wave_mission) {
+    if (!spacecontracts::guest_running_matches_contract(g_rt, g, spaceext::world_epoch(), spaceext::my_id())) {
+        // Pass 3 (SGA-14): Abort lingering delegated wave raid when contract ends, cancels, or mismatches.
+        if (g_wave_mission)
             defer_abort_mission(g_wave_mission, g_guest_wave_planet);
-            g_wave_mission = nullptr;
-        }
-        g_wave_away_result = 0;
-        g_wave_resumed = false;
-        g_toughened.clear();
-        g_guest_wave_on = false;
-        g_guest_wave_cid = 0;
-        g_guest_wave_planet = 0;
-        g_seen.clear();
-        g_alive.clear();
+        spacecontracts::clear_guest_running_wave(g_rt);
         return;
     }
     uint32_t target_place = g_guest_wave_planet | 0x40000000u;
@@ -1250,15 +1231,9 @@ static void guest_armada_tick(double t)
     if (place != target_place || place_of_player(0) == target_place) {
         uint32_t cid = g_guest_wave_cid;
         uint8_t wave = g_guest_wave_num;
-        if (g_wave_mission) {
+        if (g_wave_mission)
             defer_abort_mission(g_wave_mission, g_guest_wave_planet);
-            g_wave_mission = nullptr;
-        }
-        g_guest_wave_on = false;
-        g_guest_wave_cid = 0;
-        g_guest_wave_planet = 0;
-        g_seen.clear();
-        g_alive.clear();
+        spacecontracts::clear_guest_running_wave(g_rt);
         guest_armada_send_progress(cid, wave, 0, 3); // left planet or Host took over
         return;
     }
@@ -1298,19 +1273,9 @@ static void guest_armada_tick(double t)
         uint32_t cid = g_guest_wave_cid;
         uint8_t wave = g_guest_wave_num;
         // Pass 3 (SGA-14): Abort and clear g_wave_mission on delegated wave finish/timeout/abort.
-        if (g_wave_mission) {
+        if (g_wave_mission)
             defer_abort_mission(g_wave_mission, g_guest_wave_planet);
-            g_wave_mission = nullptr;
-        }
-        g_guest_wave_result = 0;
-        g_wave_away_result = 0;
-        g_wave_resumed = false;
-        g_toughened.clear();
-        g_guest_wave_on = false;
-        g_guest_wave_cid = 0;
-        g_guest_wave_planet = 0;
-        g_seen.clear();
-        g_alive.clear();
+        spacecontracts::clear_guest_running_wave(g_rt);
         guest_armada_send_progress(cid, wave, 0, outcome);
         return;
     }
@@ -1763,26 +1728,10 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (!read_state(r, c, t))
             return;
         announce(g, c);
-        g = c;
-        g_contract_epoch = c.state != S_NONE ? spaceext::world_epoch() : 0;
-        // Pass 3 (SGA-14): Abort lingering delegated wave mission immediately when contract ends/cancels on Guest.
-        if (c.state != S_ACTIVE || c.type != T_ARMADA || c.id != g_guest_wave_cid) {
-            if (g_wave_mission) {
-                defer_abort_mission(g_wave_mission, g_guest_wave_planet);
-                g_wave_mission = nullptr;
-            }
-            if (g_guest_wave_on) {
-                g_guest_wave_on = false;
-                g_seen.clear();
-                g_alive.clear();
-            }
-            g_guest_wave_cid = 0;
-            g_guest_wave_planet = 0;
-            g_pending_armada = {};
-            g_wave_away_result = 0;
-            g_wave_resumed = false;
-            g_toughened.clear();
-        }
+        uint32_t cur_ep = spaceext::world_epoch();
+        g_contract_epoch = c.state != S_NONE ? cur_ep : 0;
+        if (spacecontracts::guest_on_state_snapshot(g_rt, c, cur_ep, spaceext::my_id()))
+            schedule_pending_aborts();
     } else if (kind == K_ACCEPT && host()) {
         wire::space_contracts::Accept m;
         if (m.read(r) && m.id == g.id)
@@ -1794,26 +1743,32 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     } else if (kind == K_ARMADA_WAVE) {
         uint8_t op = r.u8();
         uint32_t cid = r.u32();
-        if (!r.ok() || cid != g.id || g.state != S_ACTIVE || g.type != T_ARMADA)
+        if (!r.ok())
             return;
         if (op == 1 && !host() && origin == 0) {
             uint8_t leader = r.u8();
             uint32_t planet = r.u32();
             uint8_t wave = r.u8();
             uint8_t bombers = r.u8();
-            if (!r.ok() || leader != spaceext::my_id() || !planet || g_guest_wave_on)
+            if (!r.ok())
                 return;
-            if (!spaceext::in_space() || my_place() != (planet | 0x40000000u)) {
+            spacecontracts::ArmadaStartPacket pkt{cid, leader, planet, wave, bombers};
+            bool queued_abort = false;
+            uint32_t place = spaceext::in_space() ? my_place() : 0u;
+            auto act = spacecontracts::guest_on_armada_start(g_rt, pkt, spaceext::world_epoch(), spaceext::my_id(),
+                                                             spaceext::in_space(), place, place_of_player(0),
+                                                             queued_abort);
+            if (queued_abort)
+                schedule_pending_aborts();
+            if (act == spacecontracts::GuestStartAction::ReportLeft) {
                 guest_armada_send_progress(cid, wave, 0, 3);
-                return;
-            }
-            // BUG-1735: defer start_raid() out of Present onto the game's main loop with world_epoch check.
-            g_pending_armada = {true, spaceext::world_epoch(), cid, planet, wave, leader, bombers};
-            if (!g_armada_start_queued && H) {
+            } else if (act == spacecontracts::GuestStartAction::QueueCallback && !g_armada_start_queued && H) {
                 g_armada_start_queued = true;
                 H->run_outside_frame(flush_guest_armada_start, nullptr);
             }
         } else if (op == 2 && host() && origin == g_remote_armada_leader) {
+            if (cid != g.id || g.state != S_ACTIVE || g.type != T_ARMADA)
+                return;
             uint8_t wave = r.u8();
             uint8_t alive_n = r.u8();
             uint8_t st = r.u8();
@@ -1848,21 +1803,11 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             // BUG-1787 (SPACE-09): Host arrived on the target planet and cancelled our delegated wave.
             uint8_t leader = r.u8();
             uint8_t wave = r.u8();
-            if (!r.ok() || leader != spaceext::my_id() || wave != g.wave)
+            if (!r.ok())
                 return;
-            g_pending_armada = {};
-            if (g_wave_mission) {
-                defer_abort_mission(g_wave_mission, g_guest_wave_planet);
-                g_wave_mission = nullptr;
-            }
-            g_wave_away_result = 0;
-            g_wave_resumed = false;
-            g_toughened.clear();
-            g_guest_wave_on = false;
-            g_guest_wave_cid = 0;
-            g_guest_wave_planet = 0;
-            g_seen.clear();
-            g_alive.clear();
+            if (spacecontracts::guest_on_armada_cancel(g_rt, cid, leader, wave, spaceext::world_epoch(),
+                                                       spaceext::my_id()))
+                schedule_pending_aborts();
         }
     }
 }
@@ -2196,8 +2141,9 @@ bool guest_armada_active_on(uint32_t planet)
 {
     if (!planet || host())
         return false;
-    return (g_guest_wave_on && g_guest_wave_planet == planet) ||
-           (g_pending_armada.valid && g_pending_armada.planet == planet);
+    uint32_t ep = spaceext::world_epoch();
+    return (g_guest_wave_on && g_guest_wave_planet == planet && g_rt.guest_wave_epoch == ep) ||
+           (g_pending_armada.valid && g_pending_armada.planet == planet && g_pending_armada.epoch == ep);
 }
 } // namespace spacecontracts
 
