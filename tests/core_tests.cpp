@@ -3347,12 +3347,19 @@ int main()
         CHECK(!strcmp(guest_world_status_key(false, false, true),
                       "Left Space to the galaxy menu - load a Space save or ask the host to click Send my world"));
 
-        // Coop UI: modal occlusion and edit suppression
+        // Coop UI: modal occlusion and edit suppression (including BUG-2240 IgnoreMouse click-through modals)
         CHECK(coop_ui::modal_rect_contains_point(150, 200, 100.f, 100.f, 300.f, 300.f));
         CHECK(coop_ui::modal_rect_contains_point(100, 100, 100.f, 100.f, 300.f, 300.f));
         CHECK(!coop_ui::modal_rect_contains_point(300, 200, 100.f, 100.f, 300.f, 300.f));
         CHECK(!coop_ui::modal_rect_contains_point(50, 200, 100.f, 100.f, 300.f, 300.f));
         CHECK(!coop_ui::modal_rect_contains_point(150, 200, 300.f, 100.f, 100.f, 300.f)); // invalid rect
+        // BUG-2240: full-screen CRG_ClaimNest wrapper (fl=0x53: Visible|Enabled|IgnoreMouse|AlwaysInFront) must NOT occlude
+        CHECK(!coop_ui::modal_window_occludes_point(720, 540, 0x53u, 0.f, 0.f, 1440.f, 1080.f));
+        // Hidden modal (fl=0x42: Enabled|AlwaysInFront, !Visible) must NOT occlude
+        CHECK(!coop_ui::modal_window_occludes_point(720, 540, 0x42u, 0.f, 0.f, 1440.f, 1080.f));
+        // Real interactive modal ("game saved" fl=0x43: Visible|Enabled|AlwaysInFront, !IgnoreMouse) occludes inside only
+        CHECK(coop_ui::modal_window_occludes_point(700, 540, 0x43u, 530.f, 532.f, 909.f, 548.f));
+        CHECK(!coop_ui::modal_window_occludes_point(640, 692, 0x43u, 530.f, 532.f, 909.f, 548.f));
         CHECK(!coop_ui::should_suppress_locked_edit(false, false));
         CHECK(coop_ui::should_suppress_locked_edit(true, false));
         CHECK(coop_ui::should_suppress_locked_edit(false, true));

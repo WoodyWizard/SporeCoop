@@ -697,12 +697,35 @@ static void* game_modal()
     return m;
 }
 
+// BUG-2240: A click-through modal container (kFlagIgnoreMouse, e.g. full-screen CRG_ClaimNest caption wrapper
+// fl=0x53 covering 0..1440 x 0..1080) does not itself intercept clicks on F9; still check visible interactive
+// descendants so real native dialog boxes inside a click-through modal wrapper remain protected.
+static bool modal_occludes_tree(Win w, int cx, int cy, int depth, int& budget)
+{
+    if (!w || w == D.root || depth >= 16 || budget <= 0 || !gamefixes::modal_alive(w))
+        return false;
+    budget--;
+    const uint32_t fl = sui::flags(w);
+    if ((fl & sui::kFlagVisible) == 0)
+        return false;
+    if ((fl & sui::kFlagIgnoreMouse) == 0) {
+        Rect mr = sui::screen_rect(w);
+        if (modal_window_occludes_point(cx, cy, fl, mr.x1, mr.y1, mr.x2, mr.y2))
+            return true;
+    }
+    for (Win c : sui::children(w)) {
+        if (budget <= 0)
+            break;
+        if (modal_occludes_tree(c, cx, cy, depth + 1, budget))
+            return true;
+    }
+    return false;
+}
+
 static bool modal_occludes_point(Win modal, int cx, int cy)
 {
-    if (!modal || !gamefixes::modal_alive(modal))
-        return false;
-    Rect mr = sui::screen_rect(modal);
-    return modal_rect_contains_point(cx, cy, mr.x1, mr.y1, mr.x2, mr.y2);
+    int budget = 128;
+    return modal_occludes_tree(modal, cx, cy, 0, budget);
 }
 
 // Verified EP1 cWindowManager vtable 0x01440868 slot 0x48 (0x00957D10): IWindow* GetFocus(int context) ret 4.

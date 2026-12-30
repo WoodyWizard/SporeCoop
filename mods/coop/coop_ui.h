@@ -60,6 +60,17 @@ inline bool modal_rect_contains_point(int cx, int cy, float x1, float y1, float 
     return (float)cx >= x1 && (float)cx < x2 && (float)cy >= y1 && (float)cy < y2;
 }
 
+// BUG-2240: Click-through modals (e.g. full-screen CRG_ClaimNest caption wrapper with kFlagIgnoreMouse 0x10)
+// and hidden windows (!kFlagVisible 0x01) do not themselves intercept mouse clicks at (cx, cy).
+inline bool modal_window_occludes_point(int cx, int cy, uint32_t win_flags, float x1, float y1, float x2, float y2)
+{
+    constexpr uint32_t kVisible = 0x01u;
+    constexpr uint32_t kIgnoreMouse = 0x10u;
+    if ((win_flags & kVisible) == 0 || (win_flags & kIgnoreMouse) != 0)
+        return false;
+    return modal_rect_contains_point(cx, cy, x1, y1, x2, y2);
+}
+
 inline bool should_suppress_locked_edit(bool native_modal_focused, bool click_occluded_by_modal)
 {
     return native_modal_focused || click_occluded_by_modal;

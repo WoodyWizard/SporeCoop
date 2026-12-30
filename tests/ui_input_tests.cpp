@@ -865,6 +865,53 @@ static void test_bug2234_reassigned_dynamic_row_click()
     }
 }
 
+static void test_bug2240_ignoremouse_modal_occlusion()
+{
+    printf("BUG-2240: IgnoreMouse full-screen caption modal does not occlude F9 locked clicks\n");
+
+    // 1. Regression: full-screen CRG_ClaimNest caption wrapper (fl=0x53, IgnoreMouse set) must not occlude.
+    {
+        FakeClickEnv env;
+        coop_ui::LockedClickController ctl;
+        env.ctl = &ctl;
+        FakeWidget ready{{500, 400, 620, 430}, "I'm ready"};
+        int clicks = 0;
+        env.add_button(&ready, [&] { clicks++; }, /*is_vote=*/true);
+
+        env.click_x = 560; env.click_y = 415;
+        env.m_modal_occludes = coop_ui::modal_window_occludes_point(
+            env.click_x, env.click_y, 0x53u, 0.f, 0.f, 1440.f, 1080.f);
+        CHECK(!env.m_modal_occludes);
+        ctl.tick(true, 1.00, env);
+        CHECK(ctl.has_pending());
+        ctl.tick(false, 1.51, env);
+        env.flush_outside();
+        CHECK(clicks == 1);
+        CHECK(ctl.locked_clicks == 1);
+    }
+
+    // 2. Control: real visible non-IgnoreMouse modal ("game saved" fl=0x43) covering click point DOES occlude.
+    {
+        FakeClickEnv env;
+        coop_ui::LockedClickController ctl;
+        env.ctl = &ctl;
+        FakeWidget ready{{500, 520, 620, 550}, "I'm ready"};
+        int clicks = 0;
+        env.add_button(&ready, [&] { clicks++; }, /*is_vote=*/true);
+
+        env.click_x = 560; env.click_y = 540;
+        env.m_modal_occludes = coop_ui::modal_window_occludes_point(
+            env.click_x, env.click_y, 0x43u, 530.f, 532.f, 909.f, 548.f);
+        CHECK(env.m_modal_occludes);
+        ctl.tick(true, 1.00, env);
+        CHECK(!ctl.has_pending());
+        ctl.tick(false, 1.51, env);
+        env.flush_outside();
+        CHECK(clicks == 0);
+        CHECK(ctl.locked_clicks == 0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -872,6 +919,7 @@ int main()
     test_bug2235_two_queued_fallback_clicks();
     test_bug2236_queued_typing_isolation();
     test_bug2234_reassigned_dynamic_row_click();
+    test_bug2240_ignoremouse_modal_occlusion();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }
