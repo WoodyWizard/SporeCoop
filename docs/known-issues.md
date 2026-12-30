@@ -983,3 +983,9 @@ Save Creature Rivals with the host, 31 historical guest keys and a new guest sor
 lost on reload. Separately, a snapshot exceeding 256 KiB can retain only the new owner marker. Both saves
 return success.
 See [BUG-2233](tickets/BUG-2233-creature-rivals-can-silently-omit-a-live-guest-at.md) for evidence and controls.
+## Repeated outside-frame wakeups bypass the frame budget even without task requeueing (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2219"></a>
+
+Queue 24 independent short outside-frame tasks. Dispatch all pending window messages before advancing the
+frame. Each wake can spend another full budget.
+See [BUG-2219](tickets/BUG-2219-repeated-outside-frame-wakeups-bypass-the-frame.md) for evidence and controls.
