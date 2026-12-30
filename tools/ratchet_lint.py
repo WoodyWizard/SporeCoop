@@ -409,6 +409,49 @@ def check_guard(srcs):
 
 # ---------------- lifecycle ----------------
 
+def _ns_enclosing(src, pos):
+    """Namespace at byte offset `pos` in `src` (from top-level ns_spans)."""
+    for a, b, ns in src.ns_spans:
+        if a <= pos <= b:
+            return ns
+    return ''
+
+
+def _ns_prefixes(ns):
+    """Outer-to-inner chain from `ns` up to global '', e.g. 'a::b' -> ['a::b', 'a', '']."""
+    parts = [p for p in ns.split('::') if p]
+    out = []
+    for i in range(len(parts), 0, -1):
+        out.append('::'.join(parts[:i]))
+    out.append('')
+    return out
+
+
+def _reg_matches_handler(reg_ns, arg_text, fns, name, file_handlers):
+    """Return True if a lifecycle registration in `reg_ns` refers to handler `fns::name` (BUG-2217)."""
+    pat = re.compile(r'(?<![.\w])(?<!->)(::)?((?:[A-Za-z_]\w*::)*)' + re.escape(name) + r'\b')
+    for m in pat.finditer(arg_text):
+        lead, qual = m.group(1), m.group(2).rstrip(':')
+        if lead:
+            if fns == qual:
+                return True
+        elif qual:
+            if fns == qual:
+                return True
+            for p in _ns_prefixes(reg_ns):
+                if p and fns == f'{p}::{qual}':
+                    return True
+        else:
+            # Unqualified reference: C++ lookup checks reg_ns outward to global, stopping if a nearer
+            # enclosing scope declares `name` in this file.
+            for scope in _ns_prefixes(reg_ns):
+                if scope == fns:
+                    return True
+                if (scope, name) in file_handlers:
+                    break
+    return False
+
+
 def check_lifecycle(srcs):
     found = {}
     detail = []
@@ -424,7 +467,9 @@ def check_lifecycle(srcs):
                     if not depth:
                         break
                 k += 1
-            regs.append(s.code[m.end():k])
+            regs.append((_ns_enclosing(s, m.start()), s.code[m.end():k]))
+        candidates = []
+        file_handlers = set()
         for a, b, ns, head in s.bodies:
             m = re.search(r'\b((?:\w+::)*)(on_\w+)\s*\([^()]*\)\s*(?:const\s*)?(?:noexcept\s*)?$', head)
             if not m or not LIFE_NAME.match(m.group(2)):
@@ -434,9 +479,12 @@ def check_lifecycle(srcs):
             name = m.group(2)
             fns = '::'.join(x for x in (ns, m.group(1).rstrip(':')) if x)
             line = s.line_at(a - len(head) + m.start(2))
+            file_handlers.add((fns, name))
+            candidates.append((fns, name, line))
+        for fns, name, line in candidates:
             if LIFE_MARK in s.comment(line) or LIFE_MARK in s.comment(line - 1):
                 continue
-            if any(re.search(r'\b' + name + r'\b', r) for r in regs):
+            if any(_reg_matches_handler(rns, rtxt, fns, name, file_handlers) for rns, rtxt in regs):
                 continue
             k = key(fns, s, name)
             found[k] = found.get(k, 0) + 1
@@ -586,6 +634,11 @@ PLANTS = {
                              'ratchet_lint guard: FAIL mods/coop/c4.cpp:5: g_in_take'),
     'lifecycle': ('mods/coop/d.cpp', 'namespace d {\nstatic int g_n;\nvoid on_player_leave(int id)\n{\n    g_n = id;\n}\n}\n',
                   'ratchet_lint lifecycle: FAIL mods/coop/d.cpp:3: d::on_player_leave'),
+    'lifecycle_sibling_ns': ('mods/coop/d2.cpp',
+                             'namespace alpha {\nvoid on_player_leave(int) {}\n'
+                             'LIFECYCLE_HOOK("alpha.leave", lifecycle::kPlayerLeave, 0, [](const lifecycle::Ctx& c){ on_player_leave(c.player); }, false);\n}\n'
+                             'namespace beta {\nvoid on_player_leave(int) {}\n}\n',
+                             'ratchet_lint lifecycle: FAIL mods/coop/d2.cpp:6: beta::on_player_leave'),
 }
 
 
@@ -615,6 +668,43 @@ def self_test():
         print(f'ratchet_lint self-test: FAIL the clean tree fails:\n{out}')
         bad += 1
     shutil.rmtree(d)
+    # BUG-2217: sibling namespaces in one file both registered (unqualified or qualified) must pass;
+    # split across two files with beta unregistered must fail just like combined.
+    for label, files, want_rc, want_text in (
+        ('sibling_both_reg', {
+            'mods/coop/sib.cpp': (
+                'namespace alpha {\nvoid on_player_leave(int) {}\n'
+                'LIFECYCLE_HOOK("alpha.leave", lifecycle::kPlayerLeave, 0, [](const lifecycle::Ctx& c){ on_player_leave(c.player); }, false);\n}\n'
+                'namespace beta {\nvoid on_player_leave(int) {}\n'
+                'LIFECYCLE_HOOK("beta.leave", lifecycle::kPlayerLeave, 0, [](const lifecycle::Ctx& c){ on_player_leave(c.player); }, false);\n}\n'
+            ),
+        }, 0, ''),
+        ('sibling_cross_qual', {
+            'mods/coop/sibq.cpp': (
+                'namespace beta {\nvoid on_player_leave(int) {}\n}\n'
+                'namespace alpha {\nvoid on_player_leave(int) {}\n'
+                'LIFECYCLE_HOOK("alpha.leave", lifecycle::kPlayerLeave, 0, [](const lifecycle::Ctx& c){ on_player_leave(c.player); beta::on_player_leave(c.player); }, false);\n}\n'
+            ),
+        }, 0, ''),
+        ('sibling_split_missing', {
+            'mods/coop/alpha_split.cpp': (
+                'namespace alpha {\nvoid on_player_leave(int) {}\n'
+                'LIFECYCLE_HOOK("alpha.leave", lifecycle::kPlayerLeave, 0, [](const lifecycle::Ctx& c){ on_player_leave(c.player); }, false);\n}\n'
+            ),
+            'mods/coop/beta_split.cpp': 'namespace beta {\nvoid on_player_leave(int) {}\n}\n',
+        }, 1, 'beta::on_player_leave'),
+    ):
+        d = tree()
+        for rel, text in files.items():
+            p = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, 'w') as fh:
+                fh.write(text)
+        rc, out = lint(d)
+        if rc != want_rc or (want_text and want_text not in out):
+            print(f'ratchet_lint self-test: FAIL {label} (rc={rc}, want={want_rc}):\n{out}')
+            bad += 1
+        shutil.rmtree(d)
     for name, plant in PLANTS.items():
         d = tree(plant)
         rc, out = lint(d)
