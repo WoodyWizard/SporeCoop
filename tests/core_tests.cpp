@@ -727,6 +727,182 @@ static void lifecycle_hooks()
         fanout() = saved_f;
         state() = saved_s;
     }
+    // BUG-2214: immediate fire() and deferred pump_game() must share the same FIFO pending queue
+    // so nested events execute behind earlier queued transitions while preserving per-event game_ok
+    // and stale-hook cancellation across leave-then-join and join-then-leave for one slot.
+    {
+        Fanout saved_f = fanout();
+        State saved_s = state();
+
+        // 1. Core 1, 2, 3 (and 2-level 1, 2, 3, 4, 5) FIFO parity between immediate and deferred dispatch
+        static std::string s_seq;
+        static bool s_deep;
+        auto run_fifo = [](bool defer, bool deep) -> std::string {
+            fanout() = Fanout{};
+            state() = State{};
+            s_seq.clear();
+            s_deep = deep;
+            HookReg start("start", kWorldChange, -1,
+                          [](const Ctx&) {
+                              fire_player(true, kPlayerJoin, 1);
+                              fire_player(true, kPlayerJoin, 2);
+                          },
+                          true);
+            HookReg reenter("reenter", kPlayerJoin, 1,
+                            [](const Ctx& c) {
+                                s_seq += char('0' + c.player);
+                                if (c.player == 1) {
+                                    fire_player(true, kPlayerJoin, 3);
+                                    if (s_deep)
+                                        fire_player(true, kPlayerJoin, 4);
+                                } else if (s_deep && c.player == 2) {
+                                    fire_player(true, kPlayerJoin, 5);
+                                }
+                            },
+                            false);
+            Ctx wc;
+            wc.event = kWorldChange;
+            fire(wc, !defer);
+            pump_game();
+            CHECK(fanout().pending.empty());
+            CHECK(!fanout().running);
+            return s_seq;
+        };
+        CHECK(run_fifo(false, false) == "123"); // control: immediate dispatch
+        CHECK(run_fifo(true, false) == "123");  // regression: deferred dispatch (was "132")
+        CHECK(run_fifo(false, true) == "12345");
+        CHECK(run_fifo(true, true) == "12345");
+
+        // 2. Per-event game_ok permission is preserved when draining queued nested events
+        static std::vector<std::string> s_perm;
+        for (bool defer : {false, true}) {
+            fanout() = Fanout{};
+            state() = State{};
+            s_perm.clear();
+            HookReg start("start", kWorldChange, -1,
+                          [](const Ctx&) {
+                              Ctx j1;
+                              j1.event = kPlayerJoin;
+                              j1.player = 1;
+                              fire(j1, false); // needs_game must defer to next pump_game()
+                              Ctx j2;
+                              j2.event = kPlayerJoin;
+                              j2.player = 2;
+                              fire(j2, true); // needs_game must execute immediately during drain
+                          },
+                          true);
+            HookReg j_sync("j.sync", kPlayerJoin, 0,
+                           [](const Ctx& c) { s_perm.push_back("sync:" + std::to_string(c.player)); }, false);
+            HookReg j_game("j.game", kPlayerJoin, 1,
+                           [](const Ctx& c) { s_perm.push_back("game:" + std::to_string(c.player)); }, true);
+            Ctx wc;
+            wc.event = kWorldChange;
+            fire(wc, !defer);
+            if (defer)
+                pump_game();
+            // After initial drain: sync:1, sync:2, game:2 ran; game:1 is still queued (game_ok=false preserved)
+            CHECK((s_perm == std::vector<std::string>{"sync:1", "sync:2", "game:2"}));
+            CHECK(fanout().game_queue.size() == 1);
+            CHECK(fanout().pending.empty() && !fanout().running);
+            pump_game();
+            CHECK((s_perm == std::vector<std::string>{"sync:1", "sync:2", "game:2", "game:1"}));
+            CHECK(fanout().game_queue.empty());
+        }
+
+        // 3. Leave-then-join and join-then-leave for one slot with nested events in both immediate & deferred paths
+        static std::vector<std::string> s_slot_log;
+        static bool s_leave_first;
+        for (bool leave_first : {true, false}) {
+            for (bool defer : {false, true}) {
+                fanout() = Fanout{};
+                state() = State{};
+                s_slot_log.clear();
+                s_leave_first = leave_first;
+                HookReg start("start", kWorldChange, -1,
+                              [](const Ctx&) {
+                                  if (s_leave_first) {
+                                      fire_player(true, kPlayerLeave, 1);
+                                      fire_player(true, kPlayerJoin, 1);
+                                  } else {
+                                      fire_player(true, kPlayerJoin, 1);
+                                      fire_player(true, kPlayerLeave, 1);
+                                  }
+                              },
+                              true);
+                HookReg l_sync("l.sync", kPlayerLeave, 0,
+                               [](const Ctx& c) {
+                                   s_slot_log.push_back("leave_sync:" + std::to_string(c.player));
+                                   if (s_leave_first && c.player == 1)
+                                       fire_player(true, kPlayerLeave, 2);
+                               },
+                               false);
+                HookReg l_game("l.game", kPlayerLeave, 1,
+                               [](const Ctx& c) { s_slot_log.push_back("leave_game:" + std::to_string(c.player)); },
+                               true);
+                HookReg j_sync("j.sync", kPlayerJoin, 0,
+                               [](const Ctx& c) {
+                                   s_slot_log.push_back("join_sync:" + std::to_string(c.player));
+                                   if (!s_leave_first && c.player == 1)
+                                       fire_player(true, kPlayerJoin, 2);
+                               },
+                               false);
+                HookReg j_game("j.game", kPlayerJoin, 1,
+                               [](const Ctx& c) { s_slot_log.push_back("join_game:" + std::to_string(c.player)); },
+                               true);
+                Ctx wc;
+                wc.event = kWorldChange;
+                fire(wc, !defer);
+                if (defer)
+                    pump_game();
+                // Next pump drains surviving needs_game hooks (superseded slot 1 hook must have been purged)
+                pump_game();
+                CHECK(fanout().game_queue.empty() && fanout().pending.empty() && !fanout().running);
+                if (leave_first) {
+                    CHECK((s_slot_log == std::vector<std::string>{"leave_sync:1", "join_sync:1", "leave_sync:2",
+                                                                  "join_game:1", "leave_game:2"}));
+                } else {
+                    CHECK((s_slot_log == std::vector<std::string>{"join_sync:1", "leave_sync:1", "join_sync:2",
+                                                                  "leave_game:1", "join_game:2"}));
+                }
+            }
+        }
+
+        // 4. Local slot incarnation (Ctx::join_serial) reaches both sync and deferred player hooks
+        {
+            static std::vector<std::pair<std::string, uint32_t>> s_ser_log;
+            fanout() = Fanout{};
+            state() = State{};
+            s_ser_log.clear();
+            HookReg js("j.ser_sync", kPlayerJoin, 0,
+                       [](const Ctx& c) { s_ser_log.push_back({"j_sync:" + std::to_string(c.player), c.join_serial}); },
+                       false);
+            HookReg jg("j.ser_game", kPlayerJoin, 1,
+                       [](const Ctx& c) { s_ser_log.push_back({"j_game:" + std::to_string(c.player), c.join_serial}); },
+                       true);
+            HookReg ls("l.ser_sync", kPlayerLeave, 0,
+                       [](const Ctx& c) { s_ser_log.push_back({"l_sync:" + std::to_string(c.player), c.join_serial}); },
+                       false);
+            HookReg lg("l.ser_game", kPlayerLeave, 1,
+                       [](const Ctx& c) { s_ser_log.push_back({"l_game:" + std::to_string(c.player), c.join_serial}); },
+                       true);
+            CHECK(!fire_player(false, kPlayerJoin, 2, 17u));
+            CHECK(fire_player(true, kPlayerLeave, 1, 10u));
+            CHECK(fire_player(true, kPlayerJoin, 1, 11u));
+            CHECK(fire_player(true, kPlayerJoin, 2)); // default join_serial == 0
+            pump_game();
+            const std::vector<std::pair<std::string, uint32_t>> expect = {
+                {"l_sync:1", 10u},
+                {"j_sync:1", 11u},
+                {"j_sync:2", 0u},
+                {"j_game:1", 11u},
+                {"j_game:2", 0u},
+            };
+            CHECK(s_ser_log == expect);
+        }
+
+        fanout() = saved_f;
+        state() = saved_s;
+    }
     fanout() = saved;
     table() = saved_table;
 }

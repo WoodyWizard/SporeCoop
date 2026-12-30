@@ -282,6 +282,7 @@ struct Ctx {
     uint32_t to_world = 0;
     int8_t from_stage = -1, to_stage = -1;
     uint8_t why = 0;              // kWorldChange: world_id::Why (the log, coop.lifecycle)
+    uint32_t join_serial = 0;     // kPlayerJoin / kPlayerLeave: local slot incarnation (Remote::join_serial)
 };
 
 using HookFn = void (*)(const Ctx&);
@@ -431,6 +432,18 @@ inline void run_event(const Ctx& c, bool game_ok)
         reset((Scope)scope, f.state_resets);
 }
 
+// BUG-2214: single FIFO pending queue drain shared by fire() and pump_game(). Must run while fanout().running
+// is true so nested fire() calls append behind previously queued events and preserve each event's game_ok flag.
+inline void drain_pending()
+{
+    Fanout& f = fanout();
+    while (!f.pending.empty()) {
+        auto p = f.pending.front();
+        f.pending.pop_front();
+        run_event(p.first, p.second);
+    }
+}
+
 // one event for every hook of it (see above). Inside a fan-out it is queued and runs after it.
 inline void fire(const Ctx& c, bool game_ok)
 {
@@ -441,24 +454,21 @@ inline void fire(const Ctx& c, bool game_ok)
         return;
     }
     RunGuard guard(f.running);
-    run_event(c, game_ok);
-    while (!f.pending.empty()) { // (a hook may fire again: pop front before dispatch)
-        auto p = f.pending.front();
-        f.pending.pop_front();
-        run_event(p.first, p.second);
-    }
+    f.pending.push_back({c, game_ok});
+    drain_pending();
 }
 
 // BUG-1533: kPlayerJoin / kPlayerLeave were declared and listed but never fired (a hook on them was never called). The
 // session glue's join / leave callbacks fire them for `id` (inside g_sess.update(): game_ok false). False when the
 // switch is off (`coop.fix core.player_events off`, 0.7.16.1): nothing fired, the caller makes the hand calls.
-inline bool fire_player(bool fix, uint8_t event, uint8_t id)
+inline bool fire_player(bool fix, uint8_t event, uint8_t id, uint32_t join_serial = 0)
 {
     if (!fix || (event != kPlayerJoin && event != kPlayerLeave))
         return false;
     Ctx c;
     c.event = event;
     c.player = id;
+    c.join_serial = join_serial;
     fire(c, false);
     return true;
 }
@@ -468,21 +478,14 @@ inline bool fire_player(bool fix, uint8_t event, uint8_t id)
 inline void pump_game()
 {
     Fanout& f = fanout();
-    if (f.running || f.game_queue.empty())
+    if (f.running || (f.game_queue.empty() && f.pending.empty()))
         return;
-    {
-        RunGuard guard(f.running);
-        auto q = std::move(f.game_queue);
-        f.game_queue.clear();
-        for (auto& [i, c] : q)
-            call_hook(i, c);
-    }
-    if (!f.pending.empty()) { // fire() calls of those hooks
-        auto p = std::move(f.pending);
-        f.pending.clear();
-        for (auto& [c, ok] : p)
-            fire(c, ok);
-    }
+    RunGuard guard(f.running);
+    auto q = std::move(f.game_queue);
+    f.game_queue.clear();
+    for (auto& [i, c] : q)
+        call_hook(i, c);
+    drain_pending();
 }
 
 // "<order> <name> <events> [game] calls=N faults=M\n" per hook, in the order of `event` (0: every hook)
