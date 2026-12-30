@@ -2669,7 +2669,9 @@ static void test_hang_apply()
     double now = H->time_seconds();
     for (size_t i = 0; i < g_test_hang.size();) {
         auto& h = g_test_hang[i];
-        bool live = creature_listed(h.c) && object_alive(h.c) && (!h.serial || object_serial(h.c) == h.serial);
+        // BUG-2246: test_hang is used for both Creature creatures (0x18EB45E) and Tribe citizens (0x18EB4B7).
+        bool live = (creature_listed(h.c) || listed(h.c, 0x18EB4B7u)) && object_alive(h.c) &&
+                    (!h.serial || object_serial(h.c) == h.serial);
         if (now > h.until || !live) {
             if (live)
                 air_hold(h.c, false);
