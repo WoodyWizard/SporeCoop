@@ -822,9 +822,10 @@ void* target_village(void* o)
     return (!t || t == player_tribe()) ? nullptr : t;
 }
 
-// BUG-1561: defined in tribe.cpp (keeps tribe_internal.h untouched)
+// BUG-1561 / BUG-2166: defined in tribe.cpp (keeps tribe_internal.h untouched)
 extern bool g_guest_social_fix;
 bool host_social_play(uint8_t from, uint32_t slot, const std::vector<uint16_t>& ids);
+void baby_on_host_receipt(uint8_t from, const net::Vec3& pos, const tribe_logic::BabyReceipt& receipt);
 // BUG-1564: defined in tribe_abilities.cpp.
 bool queue_consequence_ability(uint8_t from, int type);
 
@@ -843,10 +844,12 @@ void host_command(uint8_t from, net::Reader& r)
     const int action = (int)cmd.action;
     const Target tgt{cmd.target.kind, cmd.target.id, cmd.target.noun, cmd.target.pos};
     const net::Vec3& pos = cmd.pos;
-    if (kind == CMD_BABY) { // BUG-0671
+    if (kind == CMD_BABY) { // BUG-0671 / BUG-2166
+        tribe_logic::BabyReceipt receipt{};
         if (g_guest_baby_fix && from != 0 && game::mode_id() == modes::kTribe && C.sess &&
-            net::is_player(*C.sess, from) && !own_world::peer_elsewhere(from))
-            baby_on_host(from, pos);
+            net::is_player(*C.sess, from) && !own_world::peer_elsewhere(from) &&
+            tribe_logic::read_baby_receipt(r, receipt))
+            baby_on_host_receipt(from, pos, receipt);
         else
             g_cmds_rejected++;
         return;

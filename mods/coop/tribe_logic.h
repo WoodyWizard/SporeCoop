@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <utility>
@@ -2777,15 +2778,23 @@ struct BabySlotIncarnation {
     bool matches(uint32_t inc) const { return inc != 0 && current == inc; }
 };
 
-// BUG-2160: Tribe Together baby purchase queue bound to buyer slot incarnation (join_serial).
-// Pending buys, CMD_BABY asks, and unmatched newborn tags cannot transfer across slot reuse;
-// departing buyers reconcile any already-paid cancelled request once before clearing slot state,
-// and in-flight relayed hut effects are tombstoned so delayed callbacks suppress cleanly.
+struct SettledBabyReceipt {
+    uint8_t buyer = 0xFF;
+    uint32_t incarnation = 0;
+    uint32_t buy_id = 0;
+};
+
+// BUG-2160 / BUG-2166: Tribe Together baby purchase queue bound to buyer slot incarnation (join_serial)
+// and per-purchase receipt deduplication. Pending buys, CMD_BABY asks, and unmatched newborn tags cannot
+// transfer across slot reuse; departing buyers reconcile any already-paid cancelled request once before
+// clearing slot state, and in-flight relayed hut effects are tombstoned so delayed callbacks suppress cleanly.
 struct TogetherBabyState {
+    static constexpr size_t kMaxSettledReceipts = 64;
     std::array<BabySlotIncarnation, kBabySlotCount> slots{};
     std::vector<TogetherBabyBuy> buys;
     std::vector<TogetherBabyAsk> asks;
     std::vector<TogetherBabyMade> made;
+    std::vector<SettledBabyReceipt> settled_receipts;
     int32_t pending_departure_refund = 0;
 
     void on_world_change()
@@ -2793,6 +2802,7 @@ struct TogetherBabyState {
         buys.clear();
         asks.clear();
         made.clear();
+        settled_receipts.clear();
         pending_departure_refund = 0;
     }
 
@@ -2855,6 +2865,10 @@ struct TogetherBabyState {
         made.erase(std::remove_if(made.begin(), made.end(),
                                   [&](const TogetherBabyMade& m) { return m.buyer == id; }),
                    made.end());
+        settled_receipts.erase(
+            std::remove_if(settled_receipts.begin(), settled_receipts.end(),
+                           [&](const SettledBabyReceipt& r) { return r.buyer == id; }),
+            settled_receipts.end());
 
         const size_t cancelled_purchases = std::max(n_buys, n_asks);
         const size_t already_paid = std::min(cancelled_purchases, std::max(paid_buys, paid_asks));
@@ -3043,6 +3057,349 @@ struct TogetherBabyState {
             asks.erase(asks.begin() + i);
         }
         return due;
+    }
+
+    // Check whether a non-zero receipt buy_id is already pending or already settled for (buyer, incarnation).
+    bool is_receipt_known(uint8_t buyer, uint32_t inc, uint32_t buy_id) const
+    {
+        if (buy_id == 0 || buyer == 0xFF || inc == 0)
+            return false;
+        for (const auto& a : asks)
+            if (a.from == buyer && a.incarnation == inc && a.buy_id == buy_id)
+                return true;
+        for (const auto& r : settled_receipts)
+            if (r.buyer == buyer && r.incarnation == inc && r.buy_id == buy_id)
+                return true;
+        return false;
+    }
+
+    void record_settled_receipt(uint8_t buyer, uint32_t inc, uint32_t buy_id)
+    {
+        if (buy_id == 0 || buyer == 0xFF || inc == 0)
+            return;
+        for (const auto& r : settled_receipts)
+            if (r.buyer == buyer && r.incarnation == inc && r.buy_id == buy_id)
+                return;
+        if (settled_receipts.size() >= kMaxSettledReceipts)
+            settled_receipts.erase(settled_receipts.begin());
+        settled_receipts.push_back({buyer, inc, buy_id});
+    }
+
+    // Bind a 10-food guest payment onto the oldest unpaid active guest purchase (buy or waiting ask) when
+    // unambiguous (only one active guest buyer currently has an unpaid pending purchase).
+    bool bind_payment_to_single_unpaid_purchase(double now)
+    {
+        buys.erase(std::remove_if(buys.begin(), buys.end(),
+                                  [&](const TogetherBabyBuy& b) { return now - b.t > kBuyKeepWindow; }),
+                   buys.end());
+        uint8_t unique_buyer = 0xFF;
+        int buy_idx = -1;
+        int ask_idx = -1;
+        for (size_t i = 0; i < buys.size(); i++) {
+            const auto& b = buys[i];
+            if (b.cancelled || b.paid || b.from == 0 || b.from == 0xFF || !slot_matches(b.from, b.incarnation))
+                continue;
+            if (unique_buyer == 0xFF) {
+                unique_buyer = b.from;
+                buy_idx = (int)i;
+            } else if (unique_buyer != b.from) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < asks.size(); i++) {
+            const auto& a = asks[i];
+            if (a.paid || a.from == 0 || a.from == 0xFF || !slot_matches(a.from, a.incarnation))
+                continue;
+            if (unique_buyer == 0xFF) {
+                unique_buyer = a.from;
+                ask_idx = (int)i;
+            } else if (unique_buyer != a.from) {
+                return false;
+            } else if (ask_idx < 0) {
+                ask_idx = (int)i;
+            }
+        }
+        if (buy_idx >= 0) {
+            buys[(size_t)buy_idx].paid = true;
+            return true;
+        }
+        if (ask_idx >= 0) {
+            asks[(size_t)ask_idx].paid = true;
+            return true;
+        }
+        return false;
+    }
+};
+
+// Optional trailing backward-compatible receipt appended to MSG_TRIBE_CMD(CMD_BABY) after pos (BUG-2166).
+constexpr uint32_t kBabyReceiptMagic = 0x52424254u; // "TBBR"
+constexpr size_t kBabyReceiptBytes = 10;
+
+struct BabyReceipt {
+    bool present = false;
+    uint32_t buy_id = 0;
+    uint16_t paid_food = 0;
+};
+
+inline void write_baby_receipt(net::Writer& w, uint32_t buy_id, uint16_t paid_food)
+{
+    if (buy_id == 0)
+        return;
+    w.u32(kBabyReceiptMagic);
+    w.u32(buy_id);
+    w.u16(paid_food);
+}
+
+inline bool read_baby_receipt(net::Reader& r, BabyReceipt& out)
+{
+    out = {};
+    if (r.left() < kBabyReceiptBytes)
+        return true;
+    net::Reader peek = r;
+    const uint32_t magic = peek.u32();
+    const uint32_t buy_id = peek.u32();
+    const uint16_t paid_food = peek.u16();
+    if (!peek.ok() || magic != kBabyReceiptMagic)
+        return true;
+    if (buy_id == 0)
+        return false;
+    r = peek;
+    out.present = true;
+    out.buy_id = buy_id;
+    out.paid_food = paid_food;
+    return true;
+}
+
+// Parse cumulative guest food totals ("from_guests=+<gained>/<spent>") from shared::status() for the
+// "shared food=" line so Tribe Together separates guest spends from simultaneous guest/host food gains (BUG-2166).
+inline bool parse_shared_food_totals(const std::string& status, double& gained, double& spent)
+{
+    size_t pos = 0;
+    while (pos < status.size()) {
+        size_t nl = status.find('\n', pos);
+        const size_t end = (nl == std::string::npos) ? status.size() : nl;
+        if (end - pos >= 12 && status.compare(pos, 12, "shared food=") == 0) {
+            const size_t fg = status.find("from_guests=+", pos);
+            if (fg == std::string::npos || fg >= end)
+                return false;
+            const char* p = status.c_str() + fg + 13;
+            char* slash = nullptr;
+            const double g = std::strtod(p, &slash);
+            if (!slash || slash == p || *slash != '/')
+                return false;
+            char* after = nullptr;
+            const double s = std::strtod(slash + 1, &after);
+            if (!after || after == slash + 1)
+                return false;
+            if (!std::isfinite(g) || !std::isfinite(s) || g < -0.5 || s > 0.5)
+                return false;
+            gained = g < 0.0 ? 0.0 : g;
+            spent = s > 0.0 ? 0.0 : s;
+            return true;
+        }
+        if (nl == std::string::npos)
+            break;
+        pos = nl + 1;
+    }
+    return false;
+}
+
+struct TogetherFoodCredit {
+    double t = 0.0;
+    int32_t amount = 0;
+    uint8_t buyer = 0xFF;     // 0xFF = unattributed guest spend; != 0xFF = bound to (buyer, incarnation)
+    uint32_t incarnation = 0;
+};
+
+// BUG-2166: Separate guest food spends from simultaneous gains via cumulative shared guest totals, clamp
+// against floor spoofing, bind unambiguous baby payments to buyer incarnation, and prevent cross-buyer reuse.
+struct TogetherFoodTracker {
+    static constexpr double kCreditKeepWindow = 20.0;
+    int32_t last_food = -1;
+    bool have_shared_totals = false;
+    double last_shared_gained = 0.0;
+    double last_shared_spent = 0.0;
+    std::vector<TogetherFoodCredit> credits;
+
+    void reset()
+    {
+        last_food = -1;
+        have_shared_totals = false;
+        last_shared_gained = 0.0;
+        last_shared_spent = 0.0;
+        credits.clear();
+    }
+
+    void sync_after_host_food_change(int32_t new_food) { last_food = new_food; }
+
+    void prune(double now)
+    {
+        credits.erase(std::remove_if(credits.begin(), credits.end(),
+                                     [&](const TogetherFoodCredit& d) {
+                                         return d.amount <= 0 || now - d.t > kCreditKeepWindow;
+                                     }),
+                      credits.end());
+    }
+
+    void push_credit(int32_t amount, double now, uint8_t buyer, uint32_t incarnation)
+    {
+        if (amount <= 0)
+            return;
+        if (credits.size() >= 32)
+            credits.erase(credits.begin());
+        credits.push_back({now, amount, buyer, incarnation});
+    }
+
+    void note_guest_spend(uint8_t buyer, uint32_t incarnation, int32_t amount, double now)
+    {
+        if (amount >= 8 && buyer != 0 && buyer != 0xFF && incarnation != 0)
+            push_credit(amount, now, buyer, incarnation);
+        prune(now);
+    }
+
+    int32_t sample_food(int32_t cur_food, bool has_shared, double shared_gained, double shared_spent, double now,
+                        TogetherBabyState* babies)
+    {
+        int32_t added = 0;
+        if (has_shared) {
+            if (!have_shared_totals) {
+                have_shared_totals = true;
+                last_shared_gained = shared_gained;
+                last_shared_spent = shared_spent;
+                last_food = cur_food;
+                prune(now);
+                return 0;
+            }
+            if (shared_gained < last_shared_gained - 0.5 || shared_spent > last_shared_spent + 0.5) {
+                // External counter reset: re-baseline without creating spurious credits.
+                last_shared_gained = shared_gained;
+                last_shared_spent = shared_spent;
+                last_food = cur_food;
+                prune(now);
+                return 0;
+            }
+            const double gained_d = std::max(0.0, shared_gained - last_shared_gained);
+            const double spent_d = std::max(0.0, last_shared_spent - shared_spent);
+            if (spent_d >= 0.5) {
+                const int32_t base_food = last_food >= 0 ? last_food : cur_food;
+                const int32_t max_payable = std::max<int32_t>(0, base_food + (int32_t)std::llround(gained_d));
+                int32_t credit = std::min((int32_t)std::llround(spent_d), max_payable);
+                if (credit >= 8) {
+                    added = credit;
+                    if (babies) {
+                        while (credit >= kTogetherBabyCost && babies->bind_payment_to_single_unpaid_purchase(now))
+                            credit -= kTogetherBabyCost;
+                    }
+                    if (credit > 0)
+                        push_credit(credit, now, 0xFF, 0u);
+                }
+            }
+            last_shared_gained = shared_gained;
+            last_shared_spent = shared_spent;
+            last_food = cur_food;
+            prune(now);
+            return added;
+        }
+        // Fallback when shared::status() is unavailable (only before shared totals have been baselined).
+        if (!have_shared_totals && last_food >= 0 && cur_food < last_food) {
+            int32_t drop = last_food - cur_food;
+            if (drop >= 8) {
+                added = drop;
+                if (babies) {
+                    while (drop >= kTogetherBabyCost && babies->bind_payment_to_single_unpaid_purchase(now))
+                        drop -= kTogetherBabyCost;
+                }
+                if (drop > 0)
+                    push_credit(drop, now, 0xFF, 0u);
+            }
+        }
+        last_food = cur_food;
+        prune(now);
+        return added;
+    }
+
+    bool consume_for(uint8_t buyer, uint32_t incarnation, int32_t cost, double now, bool allow_unattributed = true)
+    {
+        if (cost <= 0)
+            return true;
+        prune(now);
+        const bool match_bound = (buyer != 0xFF && incarnation != 0);
+        int32_t avail = 0;
+        for (const auto& d : credits) {
+            if (d.amount <= 0)
+                continue;
+            if (match_bound && d.buyer == buyer && d.incarnation == incarnation)
+                avail += d.amount;
+            else if (allow_unattributed && d.buyer == 0xFF)
+                avail += d.amount;
+        }
+        if (avail < cost)
+            return false;
+        int32_t need = cost;
+        // Pass 1: consume credits strictly bound to (buyer, incarnation) first.
+        if (match_bound) {
+            for (auto it = credits.begin(); it != credits.end() && need > 0;) {
+                if (it->buyer == buyer && it->incarnation == incarnation) {
+                    int32_t take = std::min(it->amount, need);
+                    it->amount -= take;
+                    need -= take;
+                    it = (it->amount <= 0) ? credits.erase(it) : std::next(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        // Pass 2: consume unattributed guest credits (never another buyer's bound credits).
+        if (need > 0 && allow_unattributed) {
+            for (auto it = credits.begin(); it != credits.end() && need > 0;) {
+                if (it->buyer == 0xFF) {
+                    int32_t take = std::min(it->amount, need);
+                    it->amount -= take;
+                    need -= take;
+                    it = (it->amount <= 0) ? credits.erase(it) : std::next(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        return need == 0;
+    }
+
+    bool consume_unattributed_only(int32_t cost, double now) { return consume_for(0xFF, 0u, cost, now, true); }
+
+    // For TogetherBabyState::on_player_leave: when max_food > 0, consume up to max_food from credits bound to
+    // (buyer, incarnation) in kTogetherBabyCost multiples; when max_food < 0, discard all remaining bound credits.
+    int32_t consume_or_retire_player(uint8_t buyer, uint32_t incarnation, int32_t max_food)
+    {
+        if (buyer == 0xFF || incarnation == 0)
+            return 0;
+        if (max_food < 0) {
+            credits.erase(std::remove_if(credits.begin(), credits.end(),
+                                         [&](const TogetherFoodCredit& d) {
+                                             return d.buyer == buyer && d.incarnation == incarnation;
+                                         }),
+                          credits.end());
+            return 0;
+        }
+        if (max_food < kTogetherBabyCost)
+            return 0;
+        int32_t avail = 0;
+        for (const auto& d : credits)
+            if (d.buyer == buyer && d.incarnation == incarnation && d.amount > 0)
+                avail += d.amount;
+        int32_t take_total = std::min(max_food, (avail / kTogetherBabyCost) * kTogetherBabyCost);
+        int32_t need = take_total;
+        for (auto it = credits.begin(); it != credits.end() && need > 0;) {
+            if (it->buyer == buyer && it->incarnation == incarnation) {
+                int32_t take = std::min(it->amount, need);
+                it->amount -= take;
+                need -= take;
+                it = (it->amount <= 0) ? credits.erase(it) : std::next(it);
+            } else {
+                ++it;
+            }
+        }
+        return take_total - need;
     }
 };
 
