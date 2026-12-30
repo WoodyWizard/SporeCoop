@@ -717,6 +717,161 @@ static void test_bug2185_pending_solo_slot_reuse()
     assert(q.held_for(1) == 0u);
 }
 
+static void test_bug2188_owed_goal_reporter_exemption()
+{
+    using namespace social_logic;
+
+    // Helper simulating host_goal_pay deduplication + delayed OwedGoal payout.
+    auto run_payout = [](const OwedGoalReporter& rep, const std::vector<uint8_t>& guests, const SlotTable& slots,
+                         const std::map<uint8_t, std::string>& keys, const std::map<uint8_t, bool>& live,
+                         const std::map<uint8_t, bool>& elsewhere, std::map<std::pair<uint64_t, int>, bool>& paid,
+                         uint64_t sp_key, int outcome, int dna, std::map<uint8_t, int>& credited) {
+        const bool rep_slot_elsewhere = elsewhere.count(rep.slot) ? elsewhere.at(rep.slot) : false;
+        if (rep.same_occupant_elsewhere(slots, rep_slot_elsewhere))
+            return false;
+        auto gid = std::make_pair(sp_key, outcome);
+        if (paid.count(gid))
+            return false;
+        paid[gid] = true;
+        auto key_of = [&](uint8_t id) -> std::string {
+            auto it = keys.find(id);
+            return it != keys.end() ? it->second : std::string{};
+        };
+        auto is_else = [&](uint8_t id) -> bool {
+            auto it = elsewhere.find(id);
+            return it != elsewhere.end() && it->second;
+        };
+        auto has_live = [&](uint8_t id) -> bool {
+            auto it = live.find(id);
+            return it != live.end() && it->second;
+        };
+        const uint8_t exempt = rep.resolve_exempt_slot(guests, slots, key_of, is_else);
+        for (uint8_t id : select_own_progress_goal_recipients(guests, exempt, has_live, is_else))
+            credited[id] += dna;
+        return true;
+    };
+
+    // 1) Replacement guest B takes slot 1 unreported: NO exemption for B, valid teammate 2 gets 25 once, peer 3 gets 0.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 10);
+        slots.on_join(2, 11);
+        slots.on_join(3, 12);
+        OwedGoalReporter rep{1, tok_a, "tok:A"};
+
+        // A leaves, replacement B joins slot 1 (unreported).
+        slots.on_leave(1);
+        slots.on_join(1, 13);
+        std::map<uint8_t, std::string> keys{{1, "tok:B"}, {2, "tok:P2"}, {3, "tok:P3"}};
+        std::map<uint8_t, bool> live{{1, false}, {2, true}, {3, false}};
+        std::map<uint8_t, bool> elsewhere{};
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        assert(run_payout(rep, {1, 2, 3}, slots, keys, live, elsewhere, paid, 0x123u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 25 && credited[3] == 0);
+
+        // Repeating the same goal pays no additional DNA.
+        assert(!run_payout(rep, {1, 2, 3}, slots, keys, live, elsewhere, paid, 0x123u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 25 && credited[3] == 0);
+    }
+
+    // 2) Replacement guest B with empty keys (legacy/no-key): still NO exemption for B.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 20);
+        slots.on_join(2, 21);
+        OwedGoalReporter rep{1, tok_a, ""};
+        slots.on_leave(1);
+        slots.on_join(1, 22);
+        std::map<uint8_t, std::string> keys;
+        std::map<uint8_t, bool> live{{1, false}, {2, true}};
+        std::map<uint8_t, bool> elsewhere;
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        assert(run_payout(rep, {1, 2}, slots, keys, live, elsewhere, paid, 0x222u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 25);
+    }
+
+    // 3) Replacement guest B in slot 1 is elsewhere: must NOT block valid team credit for live teammate 2.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 30);
+        slots.on_join(2, 31);
+        OwedGoalReporter rep{1, tok_a, "tok:A"};
+        slots.on_leave(1);
+        slots.on_join(1, 32);
+        std::map<uint8_t, std::string> keys{{1, "tok:B"}, {2, "tok:P2"}};
+        std::map<uint8_t, bool> live{{1, false}, {2, true}};
+        std::map<uint8_t, bool> elsewhere{{1, true}, {2, false}};
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        assert(run_payout(rep, {1, 2}, slots, keys, live, elsewhere, paid, 0x333u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 25);
+    }
+
+    // 4) Genuine rejoin of reporter A in slot 1 (unreported after rejoin): A receives 25 once, teammate 2 gets 25 once.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 40);
+        slots.on_join(2, 41);
+        slots.on_join(3, 42);
+        OwedGoalReporter rep{1, tok_a, "tok:A"};
+        slots.on_leave(1);
+        slots.on_join(1, 43); // A reconnects in slot 1
+        std::map<uint8_t, std::string> keys{{1, "tok:A"}, {2, "tok:P2"}, {3, "tok:P3"}};
+        std::map<uint8_t, bool> live{{1, false}, {2, true}, {3, false}};
+        std::map<uint8_t, bool> elsewhere;
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        assert(run_payout(rep, {1, 2, 3}, slots, keys, live, elsewhere, paid, 0x444u, 6, 25, credited));
+        assert(credited[1] == 25 && credited[2] == 25 && credited[3] == 0);
+        assert(!run_payout(rep, {1, 2, 3}, slots, keys, live, elsewhere, paid, 0x444u, 6, 25, credited));
+        assert(credited[1] == 25 && credited[2] == 25 && credited[3] == 0);
+    }
+
+    // 5) Genuine rejoin of reporter A into slot 3 while replacement B occupies slot 1: only A and teammate 2 get 25.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 50);
+        slots.on_join(2, 51);
+        OwedGoalReporter rep{1, tok_a, "tok:A"};
+        slots.on_leave(1);
+        slots.on_join(1, 52); // B takes slot 1
+        slots.on_join(3, 53); // A rejoins in slot 3
+        std::map<uint8_t, std::string> keys{{1, "tok:B"}, {2, "tok:P2"}, {3, "tok:A"}};
+        std::map<uint8_t, bool> live{{1, false}, {2, true}, {3, false}};
+        std::map<uint8_t, bool> elsewhere;
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        assert(run_payout(rep, {1, 2, 3}, slots, keys, live, elsewhere, paid, 0x555u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 25 && credited[3] == 25);
+    }
+
+    // 6) Reporter A stays connected (unreported) vs moves elsewhere (BUG-0420 preserved) vs stays disconnected.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 60);
+        slots.on_join(2, 61);
+        OwedGoalReporter rep{1, tok_a, "tok:A"};
+        std::map<uint8_t, std::string> keys{{1, "tok:A"}, {2, "tok:P2"}};
+        std::map<uint8_t, bool> live{{1, false}, {2, true}};
+        std::map<uint8_t, bool> elsewhere_a{{1, true}, {2, false}};
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        // Same continuous reporter moved elsewhere -> skipped.
+        assert(!run_payout(rep, {1, 2}, slots, keys, live, elsewhere_a, paid, 0x666u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 0);
+        // Same continuous reporter in host world -> both A and live teammate 2 receive 25 once.
+        std::map<uint8_t, bool> elsewhere_none;
+        assert(run_payout(rep, {1, 2}, slots, keys, live, elsewhere_none, paid, 0x666u, 6, 25, credited));
+        assert(credited[1] == 25 && credited[2] == 25);
+        // Reporter disconnected completely -> live teammate 2 still receives team reward for a different goal.
+        slots.on_leave(1);
+        assert(run_payout(rep, {2}, slots, keys, live, elsewhere_none, paid, 0x777u, 5, 25, credited));
+        assert(credited[1] == 25 && credited[2] == 50);
+    }
+}
+
 int main()
 {
     test_meter_queue();
@@ -727,5 +882,6 @@ int main()
     test_meter_seq_and_proxy_guards();
     test_bug2142_deferred_migrate_slot_reuse();
     test_bug2185_pending_solo_slot_reuse();
+    test_bug2188_owed_goal_reporter_exemption();
     std::puts("social_tests: OK");
 }

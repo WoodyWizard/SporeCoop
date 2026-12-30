@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <string>
 #include <vector>
 
 namespace social_logic {
@@ -782,6 +783,54 @@ struct SoloPendingQueue {
         defer_gen++;
     }
 };
+
+// BUG-2188: Bind delayed K_GOAL reporter exemption to the original participant (incarnation + stable key)
+// so a replacement guest taking the freed slot never inherits the reporter's live_dna exemption, while
+// genuine rejoin, remaining live teammates, host credit, and deduplication continue to work.
+struct OwedGoalReporter {
+    uint8_t slot = 0;
+    SlotToken token{};
+    std::string player_key;
+
+    template <typename PlayerKeyFn, typename ElsewhereFn>
+    uint8_t resolve_exempt_slot(const std::vector<uint8_t>& connected_guests, const SlotTable& slots,
+                                PlayerKeyFn&& key_of, ElsewhereFn&& is_elsewhere) const
+    {
+        if (slot != 0 && slots.matches(slot, token)) {
+            for (uint8_t id : connected_guests) {
+                if (id == slot)
+                    return is_elsewhere(id) ? uint8_t(0) : id;
+            }
+        }
+        if (!player_key.empty()) {
+            for (uint8_t id : connected_guests) {
+                if (id != 0 && !is_elsewhere(id) && key_of(id) == player_key)
+                    return id;
+            }
+        }
+        return 0;
+    }
+
+    bool same_occupant_elsewhere(const SlotTable& slots, bool slot_elsewhere) const
+    {
+        return slot != 0 && slots.matches(slot, token) && slot_elsewhere;
+    }
+};
+
+template <typename LiveDnaFn, typename ElsewhereFn>
+inline std::vector<uint8_t> select_own_progress_goal_recipients(const std::vector<uint8_t>& connected_guests,
+                                                                uint8_t exempt_guest, LiveDnaFn&& has_live_dna,
+                                                                ElsewhereFn&& is_elsewhere)
+{
+    std::vector<uint8_t> out;
+    for (uint8_t id : connected_guests) {
+        if (id == 0 || is_elsewhere(id))
+            continue;
+        if ((exempt_guest != 0 && id == exempt_guest) || has_live_dna(id))
+            out.push_back(id);
+    }
+    return out;
+}
 
 } // namespace social_logic
 

@@ -876,13 +876,13 @@ struct OwedGoal {
     ResourceKey k;
     int outcome;
     float dna;
-    uint8_t from = 0;
+    social_logic::OwedGoalReporter reporter{};
 };
 static std::vector<OwedGoal> g_goal_owed;
 static uint32_t g_goal_owed_paid = 0;
 static std::map<std::pair<uint64_t, int>, bool> g_goal_paid; // host: (species, outcome) paid
 
-// GD-27 (BUG-1809): in Creature Together + own_progress, credit species ally/extinct Goal Card bonuses
+// GD-27 (BUG-1809) / BUG-2188: in Creature Together + own_progress, credit species ally/extinct Goal Card bonuses
 // to all same-world teammates so trailing players are not starved out of the stage-end evolution gate.
 static void share_own_progress_goal(int outcome, float dna, uint8_t include_guest = 0)
 {
@@ -890,14 +890,18 @@ static void share_own_progress_goal(int outcome, float dna, uint8_t include_gues
         (outcome != 5 && outcome != 6) || !std::isfinite(dna) || dna <= 0.f || dna >= 10000.f)
         return;
     const uint8_t cause = (outcome == 6) ? own_progress::kGainFriend : own_progress::kGainHunt;
-    for (const auto& p : C.sess->players()) {
-        if (p.id == 0)
-            continue;
-        float live_d = 0.f;
-        const bool same_world = (p.id == include_guest) || own_progress::live_dna(p.id, live_d);
-        if (same_world)
-            own_progress::give_gain(p.id, dna, cause);
-    }
+    std::vector<uint8_t> guest_ids;
+    for (const auto& p : C.sess->players())
+        if (p.id != 0)
+            guest_ids.push_back(p.id);
+    for (uint8_t id : social_logic::select_own_progress_goal_recipients(
+             guest_ids, include_guest,
+             [](uint8_t pid) {
+                 float live_d = 0.f;
+                 return own_progress::live_dna(pid, live_d);
+             },
+             [](uint8_t pid) { return own_world::peer_elsewhere(pid); }))
+        own_progress::give_gain(id, dna, cause);
 }
 
 static void drain_own_progress_goal_dna_task(void*)
@@ -3424,15 +3428,25 @@ void tick(double now)
     // BUG-1660: enable cSpeciesRelationshipManager table sync in Tribe Stage as well as Creature Stage.
     if (!in_creature && !in_tribe)
         return;
-    if (in_creature && is_host() && !g_goal_owed.empty()) { // BUG-0205: rewards that came while we had no creature
+    if (in_creature && is_host() && !g_goal_owed.empty()) { // BUG-0205 / BUG-2188: rewards that came while we had no creature
         auto owed = std::move(g_goal_owed);
         g_goal_owed.clear();
-        for (auto& o : owed)
-            if (!own_world::peer_elsewhere(o.from) && goal_outcome(o.k) == o.outcome && host_goal_pay(o.k, o.outcome)) {
+        for (auto& o : owed) {
+            if (o.reporter.same_occupant_elsewhere(g_slots, own_world::peer_elsewhere(o.reporter.slot)))
+                continue;
+            if (goal_outcome(o.k) == o.outcome && host_goal_pay(o.k, o.outcome)) {
                 float shown_dna = o.dna;
                 if (own_progress::active() && !creature_rivals::active()) {
                     pay_host_own_progress_goal(o.dna);
-                    share_own_progress_goal(o.outcome, o.dna, o.from);
+                    std::vector<uint8_t> guest_ids;
+                    for (const auto& p : C.sess->players())
+                        if (p.id != 0)
+                            guest_ids.push_back(p.id);
+                    const uint8_t exempt = o.reporter.resolve_exempt_slot(
+                        guest_ids, g_slots,
+                        [](uint8_t id) { return C.sess ? C.sess->player_key(id) : std::string{}; },
+                        [](uint8_t id) { return own_world::peer_elsewhere(id); });
+                    share_own_progress_goal(o.outcome, o.dna, exempt);
                 } else {
                     shown_dna = pay_host_together_dna(o.dna); // CC-04 + CC-16
                 }
@@ -3446,6 +3460,7 @@ void tick(double now)
                     C.feed(b);
                 }
             }
+        }
     }
     if (in_creature && is_host()) {
         host_prompt_tick(now);
@@ -3975,8 +3990,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         constexpr float kMaxGoalDna = 150.f;
         bool sane = r.ok() && std::isfinite(dna) && dna > 0.f && dna <= kMaxGoalDna && (outcome == 5 || outcome == 6);
         if (sane && !game::avatar() && g_goal_owe_fix) {
-            if (g_goal_owed.size() < 64)
-                g_goal_owed.push_back({k, outcome, dna, from});
+            if (g_goal_owed.size() < 64) {
+                social_logic::OwedGoalReporter rep{from, g_slots.bind_or_current(from),
+                                                   C.sess ? C.sess->player_key(from) : std::string{}};
+                g_goal_owed.push_back({k, outcome, dna, std::move(rep)});
+            }
             return;
         }
         if (sane && goal_outcome(k) == outcome && game::avatar() && host_goal_pay(k, outcome)) {
