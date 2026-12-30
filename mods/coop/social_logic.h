@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include "net/protocol.h"
+
 namespace social_logic {
 
 // the events a guest's own game makes that the host's game replays: 0 adult killed, 3 one creature impressed, 5 young
@@ -831,6 +833,341 @@ inline std::vector<uint8_t> select_own_progress_goal_recipients(const std::vecto
     }
     return out;
 }
+
+// BUG-2196: Per-guest, per-away-period solo species handoff with bounded editing wait and negotiated ACK.
+constexpr double kSoloReturnWindowS = 25.0;      // active-in-Creature window once the guest is back with the host
+constexpr double kSoloEditorWaitMaxS = 600.0;    // bounded total wait while the guest stays in an editor/load
+constexpr double kSoloAckRetryS = 2.0;           // retry cadence when talking to an ACK-capable host
+constexpr double kSoloAckMaxWaitS = 30.0;        // bounded guest wait for acceptance
+constexpr double kSoloLegacyAckFallbackS = kSoloHoldS; // 3.0 s fallback when talking to a legacy <= 0.8.15 host
+constexpr uint16_t kSoloTailMagic = 0x534Cu;     // 'SL': optional trailer on Guest -> Host K_SOLO (ignored by <= 0.8.15)
+constexpr uint16_t kSoloAckMagic = 0x534Bu;      // 'SK': Host -> Guest K_SOLO ACK id (ignored by <= 0.8.15 guests)
+
+enum class SoloAckStatus : uint8_t { Accepted = 1, Rejected = 2, RetryLater = 3 };
+enum class SoloBatchDecision : uint8_t { Accept = 0, DuplicateAck = 1, RetryLater = 2, Reject = 3 };
+
+inline void write_solo_batch(net::Writer& w, uint8_t k_solo_kind, const std::vector<SoloEvent>& events,
+                             uint32_t batch_id)
+{
+    w.u8(k_solo_kind);
+    w.u16(0); // common MSG_SOCIAL header id: none
+    const size_t n = std::min(events.size(), kSoloMax);
+    w.u8(static_cast<uint8_t>(n));
+    for (size_t i = 0; i < n; ++i) {
+        const auto& e = events[i];
+        w.u8(e.event);
+        w.u32(e.key[0]);
+        w.u32(e.key[1]);
+        w.u32(e.key[2]);
+        w.u16(e.count);
+    }
+    if (batch_id != 0) {
+        w.u16(kSoloTailMagic);
+        w.u32(batch_id);
+    }
+}
+
+inline bool read_solo_batch_body(net::Reader& r, std::vector<SoloEvent>& out, uint32_t& out_batch_id)
+{
+    out.clear();
+    out_batch_id = 0;
+    const uint8_t n = r.u8();
+    if (!r.ok() || n > kSoloMax)
+        return false;
+    out.reserve(n);
+    for (uint8_t i = 0; i < n && r.ok(); ++i) {
+        SoloEvent e{};
+        e.event = r.u8();
+        e.key[0] = r.u32();
+        e.key[1] = r.u32();
+        e.key[2] = r.u32();
+        e.count = r.u16();
+        out.push_back(e);
+    }
+    if (!r.ok())
+        return false;
+    if (r.left() >= 6) {
+        const uint16_t magic = r.u16();
+        const uint32_t bid = r.u32();
+        if (r.ok() && magic == kSoloTailMagic && bid != 0)
+            out_batch_id = bid;
+    }
+    return r.ok();
+}
+
+inline void write_solo_ack(net::Writer& w, uint8_t k_solo_kind, uint32_t batch_id, SoloAckStatus status)
+{
+    w.u8(k_solo_kind);
+    w.u16(kSoloAckMagic);
+    w.u32(batch_id);
+    w.u8(static_cast<uint8_t>(status));
+}
+
+inline bool read_solo_ack_body(uint16_t id, net::Reader& r, uint32_t& out_batch_id, SoloAckStatus& out_status)
+{
+    if (id != kSoloAckMagic)
+        return false;
+    const uint32_t bid = r.u32();
+    const uint8_t st = r.u8();
+    if (!r.ok() || bid == 0 || st < 1 || st > 3)
+        return false;
+    out_batch_id = bid;
+    out_status = static_cast<SoloAckStatus>(st);
+    return true;
+}
+
+struct GuestSoloWindow {
+    uint32_t away_epoch = 0;
+    SlotToken owner{};
+    double host_returned_at = -1e9;
+    double last_tick_at = -1e9;
+    double guest_here_s = 0.0;
+    bool was_here = false;
+    bool handoff_done = false;
+    uint32_t accepted_batch_id = 0;
+};
+
+struct HostSoloWindows {
+    static constexpr size_t kSlots = 8;
+    uint32_t away_epoch = 0;
+    bool host_was_away = false;
+    double host_returned_at = -1e9;
+    GuestSoloWindow by_slot[kSlots]{};
+
+    template <typename PeerHereFn>
+    bool step_host(bool host_away_now, double now, const std::vector<uint8_t>& connected_guests, SlotTable& slots,
+                   PeerHereFn&& is_peer_here)
+    {
+        if (host_away_now) {
+            host_was_away = true;
+            return false;
+        }
+        if (host_was_away) {
+            host_was_away = false;
+            host_returned_at = now;
+            away_epoch++;
+            if (away_epoch == 0)
+                away_epoch = 1;
+            bool present[kSlots]{};
+            for (uint8_t id : connected_guests) {
+                if (id == 0 || id >= kSlots)
+                    continue;
+                present[id] = true;
+                const bool here = is_peer_here(id);
+                by_slot[id] = {away_epoch, slots.bind_or_current(id), now, now, 0.0, here, false, 0u};
+            }
+            for (size_t id = 1; id < kSlots; ++id)
+                if (!present[id])
+                    by_slot[id] = {};
+            return true;
+        }
+        for (uint8_t id : connected_guests) {
+            if (id == 0 || id >= kSlots)
+                continue;
+            GuestSoloWindow& w = by_slot[id];
+            if (w.away_epoch == 0 || w.away_epoch != away_epoch || w.handoff_done)
+                continue;
+            if (!slots.matches(id, w.owner)) {
+                w = {};
+                continue;
+            }
+            const bool now_here = is_peer_here(id);
+            if (w.was_here && w.last_tick_at >= 0.0 && now > w.last_tick_at)
+                w.guest_here_s += (now - w.last_tick_at);
+            w.was_here = now_here;
+            w.last_tick_at = now;
+        }
+        return false;
+    }
+
+    SoloBatchDecision evaluate_batch(uint8_t from, double now, uint32_t batch_id, bool host_in_creature,
+                                     bool host_ready_services, bool peer_elsewhere, bool peer_here,
+                                     const SlotTable& slots) const
+    {
+        if (from == 0 || from >= kSlots || peer_elsewhere)
+            return SoloBatchDecision::Reject;
+        if (!host_in_creature || !host_ready_services)
+            return batch_id != 0 ? SoloBatchDecision::RetryLater : SoloBatchDecision::Reject;
+        const GuestSoloWindow& w = by_slot[from];
+        if (w.away_epoch == 0 || w.away_epoch != away_epoch || !slots.matches(from, w.owner))
+            return SoloBatchDecision::Reject;
+        if (w.handoff_done) {
+            if (batch_id != 0 && w.accepted_batch_id == batch_id)
+                return SoloBatchDecision::DuplicateAck;
+            return SoloBatchDecision::Reject;
+        }
+        const double total_elapsed = now - w.host_returned_at;
+        if (total_elapsed < 0.0 || total_elapsed > kSoloEditorWaitMaxS)
+            return SoloBatchDecision::Reject;
+        double eff_here = w.guest_here_s;
+        if (w.was_here && peer_here && w.last_tick_at >= 0.0 && now > w.last_tick_at)
+            eff_here += (now - w.last_tick_at);
+        if (eff_here > kSoloReturnWindowS)
+            return SoloBatchDecision::Reject;
+        return SoloBatchDecision::Accept;
+    }
+
+    void mark_accepted(uint8_t from, uint32_t batch_id)
+    {
+        if (from > 0 && from < kSlots) {
+            by_slot[from].handoff_done = true;
+            by_slot[from].accepted_batch_id = batch_id;
+        }
+    }
+
+    void forget_player(uint8_t id)
+    {
+        if (id < kSlots)
+            by_slot[id] = {};
+    }
+
+    void reset()
+    {
+        away_epoch = 0;
+        host_was_away = false;
+        host_returned_at = -1e9;
+        for (auto& w : by_slot)
+            w = {};
+    }
+};
+
+struct GuestSoloHandoff {
+    SoloEvents staged;
+    std::vector<SoloEvent> inflight;
+    uint32_t batch_id = 0;
+    uint32_t next_batch_id = 1;
+    double first_sent_at = -1.0;
+    double last_sent_at = -1.0;
+    double retry_after = -1.0;
+    double accepted_at = -1.0;
+    bool host_supports_ack = false;
+
+    bool has_pending() const { return !staged.empty() || !inflight.empty(); }
+    bool add(const uint32_t key[3], int event) { return staged.add(key, event); }
+
+    bool hold_table(bool fix, bool host_away, double now, double table_rx_at) const
+    {
+        if (!fix)
+            return false;
+        if (host_away || !staged.empty() || !inflight.empty())
+            return true;
+        if (accepted_at >= 0.0 && table_rx_at <= accepted_at && now - accepted_at < kSoloHoldS)
+            return true;
+        return false;
+    }
+
+    bool poll_send(bool in_creature, bool host_away, bool host_reads_solo, double now, double table_rx_at,
+                   std::vector<SoloEvent>& out_events, uint32_t& out_batch_id, bool* dropped_old_host = nullptr)
+    {
+        if (!in_creature || host_away)
+            return false;
+        if (!host_reads_solo) {
+            if (has_pending()) {
+                if (dropped_old_host)
+                    *dropped_old_host = true;
+                staged.clear();
+                inflight.clear();
+                batch_id = 0;
+                first_sent_at = last_sent_at = retry_after = -1.0;
+            }
+            return false;
+        }
+        if (!inflight.empty() && !staged.empty()) {
+            SoloEvents merged;
+            merged.v = std::move(inflight);
+            inflight.clear();
+            for (const auto& e : staged.v) {
+                for (uint16_t i = 0; i < e.count; ++i)
+                    merged.add(e.key, e.event);
+            }
+            staged.dropped += merged.dropped;
+            staged.clear();
+            inflight = std::move(merged.v);
+            batch_id = 0;
+        }
+        if (inflight.empty()) {
+            if (staged.empty())
+                return false;
+            inflight = std::move(staged.v);
+            staged.clear();
+            batch_id = 0;
+        }
+        if (batch_id == 0) {
+            batch_id = next_batch_id++;
+            if (batch_id == 0)
+                batch_id = next_batch_id++;
+            first_sent_at = now;
+            last_sent_at = now;
+            retry_after = now + kSoloAckRetryS;
+            out_events = inflight;
+            out_batch_id = batch_id;
+            return true;
+        }
+        if (!host_supports_ack) {
+            if ((table_rx_at > first_sent_at && now - first_sent_at >= 0.5) ||
+                now - first_sent_at >= kSoloLegacyAckFallbackS) {
+                accepted_at = first_sent_at;
+                inflight.clear();
+                batch_id = 0;
+                first_sent_at = last_sent_at = retry_after = -1.0;
+            }
+            return false;
+        }
+        if (now - first_sent_at >= kSoloAckMaxWaitS) {
+            inflight.clear();
+            batch_id = 0;
+            first_sent_at = last_sent_at = retry_after = -1.0;
+            return false;
+        }
+        if (retry_after >= 0.0 && now >= retry_after) {
+            last_sent_at = now;
+            retry_after = now + kSoloAckRetryS;
+            out_events = inflight;
+            out_batch_id = batch_id;
+            return true;
+        }
+        return false;
+    }
+
+    bool on_ack(uint32_t ack_batch_id, SoloAckStatus status, double now)
+    {
+        host_supports_ack = true;
+        if (inflight.empty() || ack_batch_id == 0 || ack_batch_id != batch_id)
+            return false;
+        if (status == SoloAckStatus::Accepted) {
+            accepted_at = now;
+            inflight.clear();
+            batch_id = 0;
+            first_sent_at = last_sent_at = retry_after = -1.0;
+            return true;
+        }
+        if (status == SoloAckStatus::Rejected) {
+            inflight.clear();
+            batch_id = 0;
+            first_sent_at = last_sent_at = retry_after = -1.0;
+            return true;
+        }
+        if (status == SoloAckStatus::RetryLater) {
+            retry_after = now + 1.0;
+            return true;
+        }
+        return false;
+    }
+
+    void reset_world()
+    {
+        staged.clear();
+        inflight.clear();
+        batch_id = 0;
+        first_sent_at = last_sent_at = retry_after = accepted_at = -1.0;
+    }
+
+    void reset_session()
+    {
+        reset_world();
+        host_supports_ack = false;
+    }
+};
 
 } // namespace social_logic
 

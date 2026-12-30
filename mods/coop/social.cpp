@@ -155,18 +155,15 @@ COOP_FIX("social.world_gate", "BUG-0420", g_world_fix, "creature: a guest in ano
 static uint32_t g_table_forgot = 0;
 static double g_table_rx_at = 0; // BUG-0699 diagnostics: when the host's last table came
 
-// BUG-1527: a guest's own species events while the host is away (social_logic.h). `coop.fix social.solo_table off`:
+// BUG-1527 / BUG-2196: a guest's own species events while the host is away (social_logic.h). `coop.fix social.solo_table off`:
 // the host's last table written over them every 0.5 s, nothing sent (0.7.16.1)
 static bool g_solo_fix = true;
 COOP_FIX("social.solo_table", "BUG-1527", g_solo_fix, "creature: a guest's kills and impressions while the host is away count on its card and reach the host's game when it is back");
-static social_logic::SoloEvents g_solo;      // guest: kept while the host is away
-static double g_solo_sent_at = -1;           // guest: when it sent them (the host's next table is taken after it)
+static social_logic::GuestSoloHandoff g_solo_handoff; // guest: staged + inflight until host acceptance
 static uint32_t g_solo_kept = 0, g_solo_sent = 0, g_solo_old_host = 0; // guest
 static uint32_t g_solo_applied = 0, g_solo_refused = 0;                 // host
-// BUG-2016: host tracks away/handover window and deduplicates (player, species, event) per away return.
-static bool g_host_was_away = false;
-static double g_host_returned_at = -1e9;
-static uint32_t g_host_away_epoch = 0;
+// BUG-2016 / BUG-2196: host tracks per-guest away-return windows and deduplicates (player, species, event) per away return.
+static social_logic::HostSoloWindows g_solo_windows;
 static std::set<std::tuple<uint8_t, uint32_t, uint8_t>> g_solo_dedup;
 // CC-04 / BUG-2185: defer K_SOLO ApplyEvent / fallback and own_progress goal DNA writes out of Present(),
 // binding each queued solo entry to the sender's slot incarnation so slot reuse never credits a newcomer.
@@ -184,11 +181,8 @@ static uint32_t g_social_defer_gen = 1;
 LIFECYCLE_STATE(
     "social.solo", lifecycle::kSession | lifecycle::kWorld, &g_solo_fix,
     [] {
-        g_solo.clear();
-        g_solo_sent_at = -1;
-        g_host_was_away = false;
-        g_host_returned_at = -1e9;
-        g_host_away_epoch = 0;
+        g_solo_handoff.reset_world();
+        g_solo_windows.reset();
         g_solo_dedup.clear();
         g_solo_pending.reset();
         g_pending_own_goal_dna.clear();
@@ -196,13 +190,14 @@ LIFECYCLE_STATE(
         g_social_defer_gen++;
     },
     []() -> size_t {
-        return g_solo.v.size() + g_solo_dedup.size() + g_solo_pending.entries.size() + g_pending_own_goal_dna.size();
+        return g_solo_handoff.staged.v.size() + g_solo_handoff.inflight.size() + g_solo_dedup.size() +
+               g_solo_pending.entries.size() + g_pending_own_goal_dna.size();
     });
 static bool host_away() { return C.host_away && C.host_away(); }
 static void send_solo(double now);
 static bool enforce_ok(double now)
 {
-    return social_logic::enforce_now(g_solo_fix, is_guest() && host_away(), now, g_solo_sent_at, g_table_rx_at);
+    return !g_solo_handoff.hold_table(g_solo_fix, is_guest() && host_away(), now, g_table_rx_at);
 }
 
 // BUG-0699: the host looked at its species table once a second: a kill, an impression or an alliance reached the
@@ -845,7 +840,7 @@ static void SK_THISCALL h_RelEvent(void* mgr, int event, void* key, void* creatu
     // BUG-1527: the guest's own game's event while the host is away (a mirror's was dropped above)
     if (key && social_logic::keep_own(g_solo_fix, is_guest(), host_away(), false) &&
         !(creature_rivals::active() && creature_rivals::is_player_home_species(*(const uint32_t*)key)) &&
-        g_solo.add((const uint32_t*)key, event))
+        g_solo_handoff.add((const uint32_t*)key, event))
         g_solo_kept++;
     rec = (a_RelRecord && key && mgr) ? thiscall<uint32_t*>(a_RelRecord, (uint8_t*)mgr + 0x20, key) : nullptr;
     if (is_host() && key && event == 3 && rec &&
@@ -1990,9 +1985,11 @@ static void on_social_player_event(const lifecycle::Ctx& c)
 {
     if (c.event == lifecycle::kPlayerLeave) {
         g_solo_pending.forget_player(c.player);
+        g_solo_windows.forget_player(c.player);
         g_slots.on_leave(c.player);
     } else if (c.event == lifecycle::kPlayerJoin) {
         g_solo_pending.forget_player(c.player);
+        g_solo_windows.forget_player(c.player);
         g_slots.on_join(c.player, c.join_serial);
     }
 }
@@ -2006,6 +2003,7 @@ PLAYER_STATE(
         g_pre_holds.erase(id);
         std::erase_if(g_pending, [id](const Pending& p) { return p.player == id; });
         g_solo_pending.forget_player(id);
+        g_solo_windows.forget_player(id);
         g_slots.on_leave(id);
         for (auto it = g_solo_dedup.begin(); it != g_solo_dedup.end();)
             it = (std::get<0>(*it) == id) ? g_solo_dedup.erase(it) : std::next(it);
@@ -3414,16 +3412,15 @@ void tick(double now)
     if (!C.sess)
         return;
     if (is_host()) {
-        // BUG-2016: track genuine host away/pause cycles so host_solo only accepts events after a real away return.
+        // BUG-2016 / BUG-2196: track per-guest away/return cycles so editing guests keep a bounded handoff window.
         bool away_now = !in_creature || host_busy::local_ui_pause_why() != 0;
-        if (away_now) {
-            g_host_was_away = true;
-        } else if (g_host_was_away) {
-            g_host_was_away = false;
-            g_host_returned_at = now;
-            g_host_away_epoch++;
+        std::vector<uint8_t> guest_ids;
+        for (const auto& p : C.sess->players())
+            if (p.id != 0)
+                guest_ids.push_back(p.id);
+        if (g_solo_windows.step_host(away_now, now, guest_ids, g_slots,
+                                     [](uint8_t pid) { return own_world::peer_here(pid); }))
             g_solo_dedup.clear();
-        }
     }
     // BUG-1660: enable cSpeciesRelationshipManager table sync in Tribe Stage as well as Creature Stage.
     if (!in_creature && !in_tribe)
@@ -3492,38 +3489,42 @@ void tick(double now)
                     herds_follow_table();
             }
         }
-        if (in_creature && !g_solo.empty() && !host_away()) // BUG-1527: the host is back
+        if (in_creature && g_solo_handoff.has_pending() && !host_away()) // BUG-1527 / BUG-2196: the host is back
             send_solo(now);
     }
 }
 
-// BUG-1527: the guest's own events of an away time go to a host that reads them (creature 1.3); an older host never
-// gets them (its table wins, as in 0.7.16.1)
+// BUG-1527 / BUG-2196: the guest's own events of an away time go to a host that reads them (creature 1.3); an older
+// host never gets them (its table wins, as in 0.7.16.1). Retain until host acknowledgement (or legacy fallback).
 static void send_solo(double now)
 {
     bool has = false;
     std::vector<net::FamilyRev> f;
-    if (!C.sess || !C.sess->host_families(has, f) ||
-        !net::compat::has_minor(f, has, (uint8_t)net::Family::creature, 1, social_logic::kSoloMinor)) {
-        g_solo_old_host++;
-        g_solo.clear();
+    const bool host_reads_solo =
+        C.sess && C.sess->host_families(has, f) &&
+        net::compat::has_minor(f, has, (uint8_t)net::Family::creature, 1, social_logic::kSoloMinor);
+    std::vector<social_logic::SoloEvent> batch;
+    uint32_t batch_id = 0;
+    bool dropped_old = false;
+    if (!g_solo_handoff.poll_send(true, false, host_reads_solo, now, g_table_rx_at, batch, batch_id, &dropped_old)) {
+        if (dropped_old)
+            g_solo_old_host++;
         return;
     }
-    net::Writer w;
-    w.u8(K_SOLO);
-    w.u16(0); // (the common header's id: none)
-    w.u8((uint8_t)g_solo.v.size());
-    for (auto& e : g_solo.v) {
+    if (!C.sess)
+        return;
+    std::vector<social_logic::SoloEvent> wire_events;
+    wire_events.reserve(batch.size());
+    for (const auto& e : batch) {
         creations::Key hk = creations::host_species({e.key[0], e.key[1], e.key[2]}); // a host creation's key here -> its own
-        w.u8(e.event);
-        w.u32(hk.instance); w.u32(hk.type); w.u32(hk.group);
-        w.u16(e.count);
+        wire_events.push_back({{hk.instance, hk.type, hk.group}, e.event, e.count});
     }
+    net::Writer w;
+    social_logic::write_solo_batch(w, K_SOLO, wire_events, batch_id);
     C.sess->send_reliable_to(0, net::MSG_SOCIAL, w);
-    H->log(M, SK_INFO, "social: %zu own species event(s) of the host's away time sent to the host (BUG-1527)", g_solo.v.size());
-    g_solo.clear();
+    H->log(M, SK_INFO, "social: %zu own species event(s) of the host's away time sent to the host (batch=%u, BUG-1527/2196)",
+           wire_events.size(), batch_id);
     g_solo_sent++;
-    g_solo_sent_at = now;
 }
 
 // ApplyEvent (0xBA4A00) bails out on creature == nullptr for event 0 (adult kill) and unconditionally
@@ -3717,25 +3718,41 @@ static void drain_pending_solo()
 }
 
 // host: a guest's own events replayed through the game's ApplyEvent (the extinction, the alliance, the cards follow)
+static void send_solo_ack(uint8_t to, uint32_t batch_id, social_logic::SoloAckStatus st)
+{
+    if (!C.sess || to == 0 || batch_id == 0)
+        return;
+    net::Writer aw;
+    social_logic::write_solo_ack(aw, K_SOLO, batch_id, st);
+    C.sess->send_reliable_to(to, net::MSG_SOCIAL, aw);
+}
+
 static void host_solo(uint8_t from, net::Reader& r)
 {
-    uint8_t n = r.u8();
     std::vector<social_logic::SoloEvent> v;
-    for (int i = 0; i < n && i < (int)social_logic::kSoloMax && r.ok(); i++) {
-        social_logic::SoloEvent e{};
-        e.event = r.u8();
-        e.key[0] = r.u32(); e.key[1] = r.u32(); e.key[2] = r.u32();
-        e.count = r.u16();
-        v.push_back(e);
-    }
-    bool crivals = creature_rivals::active();
-    void* mgr = rel_mgr();
-    double now = H ? H->time_seconds() : 0.0;
-    // BUG-2016: require a real recent host-away / handover return window and sender in host's world, and deduplicate (player, species, event).
-    bool away_window = g_host_away_epoch > 0 && g_host_returned_at >= 0.0 && (now - g_host_returned_at) <= 25.0;
-    if (!r.ok() || n > social_logic::kSoloMax || !game::in_creature_stage() || (!crivals && (!mgr || !a_RelEvent)) ||
-        !away_window || own_world::peer_elsewhere(from)) {
+    uint32_t batch_id = 0;
+    if (!social_logic::read_solo_batch_body(r, v, batch_id)) {
         g_solo_refused++;
+        send_solo_ack(from, batch_id, social_logic::SoloAckStatus::Rejected);
+        return;
+    }
+    const bool crivals = creature_rivals::active();
+    void* mgr = rel_mgr();
+    const double now = H ? H->time_seconds() : 0.0;
+    const auto decision = g_solo_windows.evaluate_batch(
+        from, now, batch_id, game::in_creature_stage(), crivals || (mgr != nullptr && a_RelEvent != 0),
+        own_world::peer_elsewhere(from), own_world::peer_here(from), g_slots);
+    if (decision == social_logic::SoloBatchDecision::DuplicateAck) {
+        send_solo_ack(from, batch_id, social_logic::SoloAckStatus::Accepted);
+        return;
+    }
+    if (decision == social_logic::SoloBatchDecision::RetryLater) {
+        send_solo_ack(from, batch_id, social_logic::SoloAckStatus::RetryLater);
+        return;
+    }
+    if (decision != social_logic::SoloBatchDecision::Accept) {
+        g_solo_refused++;
+        send_solo_ack(from, batch_id, social_logic::SoloAckStatus::Rejected);
         return;
     }
     const uint32_t world = game::world_epoch();
@@ -3753,6 +3770,8 @@ static void host_solo(uint8_t from, net::Reader& r)
         if (g_solo_pending.push(from, world, owner, e))
             queued_any = true;
     }
+    g_solo_windows.mark_accepted(from, batch_id);
+    send_solo_ack(from, batch_id, social_logic::SoloAckStatus::Accepted);
     if (queued_any && !g_solo_pending.queued) {
         g_solo_pending.queued = true;
         if (!sk_post_outside_frame(H, []() { drain_pending_solo(); }))
@@ -3809,8 +3828,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             host_act(from, msg.id, msg.ability_type, msg.key, msg.pts, msg.seq);
         return;
     }
-    if (kind == K_SOLO && is_host() && from != 0) { // BUG-1527
+    if (kind == K_SOLO && is_host() && from != 0) { // BUG-1527 / BUG-2196
         host_solo(from, r);
+        return;
+    }
+    if (kind == K_SOLO && is_guest() && from == 0) { // BUG-2196: host acknowledgement for guest K_SOLO batch
+        uint32_t ack_batch = 0;
+        social_logic::SoloAckStatus st{};
+        if (social_logic::read_solo_ack_body(id, r, ack_batch, st))
+            g_solo_handoff.on_ack(ack_batch, st, H ? H->time_seconds() : 0.0);
         return;
     }
     if (kind == K_ENGAGE && is_host() && from != 0) {
@@ -4150,8 +4176,11 @@ static void reset_social_state(bool session_end)
     g_host_social_npc = {};
     g_host_social_at = -100;
     g_pending.clear();
-    g_solo.clear(); // BUG-1527
-    g_solo_sent_at = -1;
+    if (session_end)
+        g_solo_handoff.reset_session(); // BUG-1527 / BUG-2196
+    else
+        g_solo_handoff.reset_world();
+    g_solo_windows.reset();
     g_solo_dedup.clear();
     g_solo_pending.reset(); // BUG-2185
     g_pending_own_goal_dna.clear();
@@ -4204,12 +4233,18 @@ std::string status()
 std::string solo_dump()
 {
     char b[300];
-    snprintf(b, sizeof b, "solo: fix=%d host_away=%d kept=%u entries=%zu dropped=%u sent=%u old_host=%u applied=%u refused=%u\n",
-             (int)g_solo_fix, (int)host_away(), g_solo_kept, g_solo.v.size(), g_solo.dropped, g_solo_sent, g_solo_old_host,
+    snprintf(b, sizeof b,
+             "solo: fix=%d host_away=%d kept=%u entries=%zu inflight=%zu dropped=%u sent=%u old_host=%u applied=%u refused=%u\n",
+             (int)g_solo_fix, (int)host_away(), g_solo_kept, g_solo_handoff.staged.v.size(),
+             g_solo_handoff.inflight.size(), g_solo_handoff.staged.dropped, g_solo_sent, g_solo_old_host,
              g_solo_applied, g_solo_refused);
     std::string s = b;
-    for (auto& e : g_solo.v) {
+    for (auto& e : g_solo_handoff.staged.v) {
         snprintf(b, sizeof b, "solo event %u species %08X x%u\n", e.event, e.key[0], e.count);
+        s += b;
+    }
+    for (auto& e : g_solo_handoff.inflight) {
+        snprintf(b, sizeof b, "solo inflight event %u species %08X x%u\n", e.event, e.key[0], e.count);
         s += b;
     }
     return s;
@@ -4329,7 +4364,7 @@ bool debug_event(uint32_t inst, int event)
     bool native = apply_species_event(mgr, event, k);
     if (!native && social_logic::keep_own(g_solo_fix, is_guest(), host_away(), false)) {
         const uint32_t raw[3] = {k.instance, k.type, k.group};
-        if (g_solo.add(raw, event))
+        if (g_solo_handoff.add(raw, event))
             g_solo_kept++;
     }
     return true;

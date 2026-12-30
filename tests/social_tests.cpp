@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <set>
+#include <tuple>
 #include "lifecycle.h"
 #include "player_life.h"
 #include "social_logic.h"
@@ -872,6 +874,218 @@ static void test_bug2188_owed_goal_reporter_exemption()
     }
 }
 
+static void test_bug2196_delayed_solo_handoff()
+{
+    using namespace social_logic;
+    constexpr uint8_t kSoloKind = 6;
+    const uint32_t sp[3] = {0x123u, 0x456u, 0x789u};
+
+    // Helper: run a full Host <-> Guest delayed editor return at `delay` seconds after host returns.
+    auto run_editor_return = [&](double delay) {
+        SlotTable slots;
+        HostSoloWindows host_win;
+        GuestSoloHandoff guest;
+        std::set<std::tuple<uint8_t, uint32_t, uint8_t>> dedup;
+        slots.on_join(1, 10);
+
+        // Host enters editor at t=50; guest kills 1 adult (event 0) and impresses 1 creature (event 3) while host away.
+        host_win.step_host(true, 50.0, {1}, slots, [](uint8_t) { return true; });
+        assert(guest.add(sp, 0) && guest.add(sp, 3));
+
+        // Guest enters Creature Editor before host returns at t=60 (peer_here(1) == false while editing).
+        assert(host_win.step_host(false, 60.0, {1}, slots, [](uint8_t) { return false; }));
+        dedup.clear();
+
+        // Guest stays editing until t = 60 + delay.
+        const double ret = 60.0 + delay;
+        host_win.step_host(false, ret - 0.5, {1}, slots, [](uint8_t) { return false; });
+        std::vector<SoloEvent> tx;
+        uint32_t bid = 0;
+        assert(!guest.poll_send(false, false, true, ret - 0.5, 59.0, tx, bid));
+        assert(guest.has_pending());
+
+        // Guest exits editor at `ret`: submits batch while retaining it until host ACK.
+        assert(guest.poll_send(true, false, true, ret, 59.0, tx, bid));
+        assert(tx.size() == 2 && bid != 0);
+        assert(guest.has_pending()); // Retained until confirmed accepted!
+        assert(guest.hold_table(true, false, ret, 59.0));
+
+        // Encode -> decode K_SOLO wire payload.
+        net::Writer w;
+        write_solo_batch(w, kSoloKind, tx, bid);
+        net::Reader r(w.data.data(), w.data.size());
+        assert(r.u8() == kSoloKind && r.u16() == 0);
+        std::vector<SoloEvent> rx;
+        uint32_t rx_bid = 0;
+        assert(read_solo_batch_body(r, rx, rx_bid) && rx.size() == 2 && rx_bid == bid);
+
+        // Host evaluates and accepts batch, queuing both hunt (0) and social (3) events once.
+        const auto dec = host_win.evaluate_batch(1, ret, rx_bid, true, true, false, true, slots);
+        assert(dec == SoloBatchDecision::Accept);
+        int kills = 0, imps = 0;
+        for (const auto& e : rx) {
+            assert(entry_ok(e));
+            assert(dedup.insert({1, e.key[0], e.event}).second);
+            if (e.event == 0)
+                kills += e.count;
+            else if (e.event == 3)
+                imps += e.count;
+        }
+        host_win.mark_accepted(1, rx_bid);
+        assert(kills == 1 && imps == 1);
+
+        // Host sends K_SOLO ACK Accepted; guest confirms and discards inflight batch.
+        net::Writer aw;
+        write_solo_ack(aw, kSoloKind, rx_bid, SoloAckStatus::Accepted);
+        net::Reader ar(aw.data.data(), aw.data.size());
+        assert(ar.u8() == kSoloKind);
+        uint16_t ack_id = ar.u16();
+        uint32_t ack_bid = 0;
+        SoloAckStatus ack_st{};
+        assert(read_solo_ack_body(ack_id, ar, ack_bid, ack_st));
+        assert(ack_bid == bid && ack_st == SoloAckStatus::Accepted);
+        assert(guest.on_ack(ack_bid, ack_st, ret + 0.05));
+        assert(!guest.has_pending());
+        // Guest holds old pre-replay table until fresh MSG_SPECIES arrives after acceptance.
+        assert(guest.hold_table(true, false, ret + 0.1, 59.0));
+        assert(!guest.hold_table(true, false, ret + 0.3, ret + 0.25));
+
+        // Replaying the exact same batch_id returns DuplicateAck with zero double-credit.
+        assert(host_win.evaluate_batch(1, ret + 0.2, rx_bid, true, true, false, true, slots) ==
+               SoloBatchDecision::DuplicateAck);
+        // Replaying a different batch_id in the same away period is rejected.
+        assert(host_win.evaluate_batch(1, ret + 0.2, rx_bid + 1, true, true, false, true, slots) ==
+               SoloBatchDecision::Reject);
+    };
+
+    // 1) Delayed editor return at 25.0 s, 25.01 s, and 60.0 s all succeed once on both cards.
+    run_editor_return(25.0);
+    run_editor_return(25.01);
+    run_editor_return(60.0);
+
+    // 2) Host transiently not ready when K_SOLO arrives -> RetryLater -> guest retains and retries cleanly.
+    {
+        SlotTable slots;
+        HostSoloWindows host_win;
+        GuestSoloHandoff guest;
+        slots.on_join(1, 20);
+        host_win.step_host(true, 10.0, {1}, slots, [](uint8_t) { return true; });
+        assert(guest.add(sp, 0));
+        std::vector<SoloEvent> tx;
+        uint32_t bid = 0;
+        assert(guest.poll_send(true, false, true, 20.0, 10.0, tx, bid));
+        assert(host_win.evaluate_batch(1, 20.0, bid, false, true, false, true, slots) ==
+               SoloBatchDecision::RetryLater);
+        assert(guest.on_ack(bid, SoloAckStatus::RetryLater, 20.05));
+        assert(guest.has_pending());
+        assert(!guest.poll_send(true, false, true, 20.5, 10.0, tx, bid)); // respects 1 s retry backoff
+        host_win.step_host(false, 21.0, {1}, slots, [](uint8_t) { return true; });
+        assert(guest.poll_send(true, false, true, 21.1, 10.0, tx, bid));
+        assert(host_win.evaluate_batch(1, 21.1, bid, true, true, false, true, slots) == SoloBatchDecision::Accept);
+        host_win.mark_accepted(1, bid);
+        assert(guest.on_ack(bid, SoloAckStatus::Accepted, 21.15));
+        assert(!guest.has_pending());
+    }
+
+    // 3) Bounds still hold: active in Creature stage > 25 s expires, and total editing wait > 600 s expires.
+    {
+        SlotTable slots;
+        HostSoloWindows host_win;
+        slots.on_join(1, 30);
+        slots.on_join(2, 31);
+        host_win.step_host(true, 50.0, {1, 2}, slots, [](uint8_t) { return true; });
+        host_win.step_host(false, 60.0, {1, 2}, slots, [](uint8_t id) { return id == 1; }); // 1 here, 2 editing
+        host_win.step_host(false, 85.0, {1, 2}, slots, [](uint8_t id) { return id == 1; });
+        assert(host_win.evaluate_batch(1, 85.0, 1, true, true, false, true, slots) == SoloBatchDecision::Accept);
+        assert(host_win.evaluate_batch(1, 85.01, 1, true, true, false, true, slots) == SoloBatchDecision::Reject);
+        // Guest 2 (still editing) is still accepted at 600 s, rejected at 600.01 s.
+        assert(host_win.evaluate_batch(2, 660.0, 1, true, true, false, false, slots) == SoloBatchDecision::Accept);
+        assert(host_win.evaluate_batch(2, 660.01, 1, true, true, false, false, slots) == SoloBatchDecision::Reject);
+    }
+
+    // 4) World change clears both guest retained batch and host windows; slot reuse grants no window to replacement.
+    {
+        SlotTable slots;
+        HostSoloWindows host_win;
+        GuestSoloHandoff guest;
+        slots.on_join(1, 40);
+        host_win.step_host(true, 10.0, {1}, slots, [](uint8_t) { return true; });
+        assert(guest.add(sp, 3));
+        host_win.step_host(false, 20.0, {1}, slots, [](uint8_t) { return false; });
+        std::vector<SoloEvent> tx;
+        uint32_t bid = 0;
+        assert(guest.poll_send(true, false, true, 50.0, 10.0, tx, bid));
+        // World change on guest drops inflight batch.
+        guest.reset_world();
+        assert(!guest.has_pending());
+        // World change on host drops windows.
+        host_win.reset();
+        assert(host_win.evaluate_batch(1, 50.0, bid, true, true, false, true, slots) == SoloBatchDecision::Reject);
+        // Slot replacement after host return gets no window.
+        host_win.step_host(true, 60.0, {1}, slots, [](uint8_t) { return true; });
+        host_win.step_host(false, 70.0, {1}, slots, [](uint8_t) { return false; });
+        host_win.forget_player(1);
+        slots.on_leave(1);
+        slots.on_join(1, 41);
+        assert(host_win.evaluate_batch(1, 75.0, 1, true, true, false, true, slots) == SoloBatchDecision::Reject);
+    }
+
+    // 5) Legacy peers in both directions:
+    // 5a) Legacy 0.8.15 guest (no trailer, batch_id=0) -> new host at 60 s editing return succeeds cleanly.
+    {
+        SlotTable slots;
+        HostSoloWindows host_win;
+        slots.on_join(1, 50);
+        host_win.step_host(true, 50.0, {1}, slots, [](uint8_t) { return true; });
+        host_win.step_host(false, 60.0, {1}, slots, [](uint8_t) { return false; });
+        net::Writer w;
+        write_solo_batch(w, kSoloKind, {{{sp[0], sp[1], sp[2]}, 0, 1}}, 0); // legacy format (no trailer)
+        net::Reader r(w.data.data(), w.data.size());
+        assert(r.u8() == kSoloKind && r.u16() == 0);
+        std::vector<SoloEvent> rx;
+        uint32_t rx_bid = 99;
+        assert(read_solo_batch_body(r, rx, rx_bid) && rx.size() == 1 && rx_bid == 0);
+        assert(host_win.evaluate_batch(1, 120.0, rx_bid, true, true, false, true, slots) == SoloBatchDecision::Accept);
+        host_win.mark_accepted(1, rx_bid);
+        assert(host_win.evaluate_batch(1, 120.1, rx_bid, true, true, false, true, slots) == SoloBatchDecision::Reject);
+    }
+    // 5b) New guest (with trailer) -> legacy 0.8.15 host (ignores trailer, sends no ACK): legacy parser reads
+    // exact entries and guest releases retained batch after fallback window without spamming retries.
+    {
+        GuestSoloHandoff guest;
+        assert(guest.add(sp, 0) && guest.add(sp, 3));
+        std::vector<SoloEvent> tx;
+        uint32_t bid = 0;
+        assert(guest.poll_send(true, false, true, 70.0, 60.0, tx, bid));
+        assert(bid != 0 && guest.has_pending());
+        // Simulate legacy 0.8.15 host parser stopping after n entries.
+        net::Writer w;
+        write_solo_batch(w, kSoloKind, tx, bid);
+        net::Reader lr(w.data.data(), w.data.size());
+        assert(lr.u8() == kSoloKind && lr.u16() == 0);
+        uint8_t ln = lr.u8();
+        assert(ln == 2);
+        for (uint8_t i = 0; i < ln; ++i) {
+            (void)lr.u8();
+            (void)lr.u32();
+            (void)lr.u32();
+            (void)lr.u32();
+            (void)lr.u16();
+        }
+        assert(lr.ok() && lr.left() == 6); // trailing magic + batch_id safely ignored by legacy host
+        // Without ACK, guest does not spam retries and clears cleanly after kSoloLegacyAckFallbackS (3 s).
+        assert(!guest.poll_send(true, false, true, 71.0, 60.0, tx, bid));
+        assert(guest.has_pending());
+        assert(!guest.poll_send(true, false, true, 73.0, 60.0, tx, bid));
+        assert(!guest.has_pending());
+        // Pre-1.3 host drops staged events immediately.
+        assert(guest.add(sp, 0));
+        bool dropped_old = false;
+        assert(!guest.poll_send(true, false, false, 75.0, 60.0, tx, bid, &dropped_old));
+        assert(dropped_old && !guest.has_pending());
+    }
+}
+
 int main()
 {
     test_meter_queue();
@@ -883,5 +1097,6 @@ int main()
     test_bug2142_deferred_migrate_slot_reuse();
     test_bug2185_pending_solo_slot_reuse();
     test_bug2188_owed_goal_reporter_exemption();
+    test_bug2196_delayed_solo_handoff();
     std::puts("social_tests: OK");
 }
