@@ -2216,3 +2216,5 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2242](BUG-2242-tribe-party-difficulty-scales-down-synthetic-hut-fell.md) | fixed | bug | Tribe | 2026-12-29 | 0.8.15 | Tribe Together party difficulty scales down synthetic hut destruction during away conquest |
 | [BUG-2243](BUG-2243-together-mode-civ-failed-build-refunds-blocked-afte.md) | fixed | bug | Civ | 2026-12-30 | 0.8.15 | Together-mode Civ failed-build refunds are blocked after external shared wealth gains |
 | [BUG-2244](BUG-2244-cell-refused-tiles-world-open-lifecycle-reset-wipes.md) | fixed | bug | Cell | 2026-12-30 | 0.8.15 | Cell refused_tiles world-open lifecycle reset wipes RebuildLevel tiles before solo_refill_start |
+| [BUG-2245](BUG-2245-space-ship-mirror-creation-livelocks-on-kdesignnotow.md) | fixed | bug | Space, Civ | 2026-12-30 | 0.8.16 | Space ship mirror creation livelocks for 50+ seconds on kDesignNotOwn retry cooldown |
+| [BUG-2246](BUG-2246-game-test-hang-apply-evicts-tribe-citizens.md) | fixed | bug | Tribe | 2026-12-30 | 0.8.16 | game::test_hang_apply immediately evicts Tribe citizens by checking only kCreatureNoun |
