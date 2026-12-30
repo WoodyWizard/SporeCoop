@@ -2126,6 +2126,8 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2152](BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals credits the host for guest conquests after a session restart |
 | [BUG-2153](BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) | open | bug | All | 2026-12-29 |  | A temporary settings read failure can replace a saved world preset with defaults |
 | [BUG-2154](BUG-2154-adventure-a-departed-captain-can-revive-the-lead.md) | open | bug | Adventure | 2026-12-29 |  | A departed Adventure captain can revive the leader through a lingering puppet |
+| [BUG-2155](BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) | open | desync | Tribe | 2026-12-29 |  | Tribe Rivals drops earned guest totem segments during a pending save |
 | [BUG-2156](BUG-2156-party-difficulty-tooltips-advertise-the-wrong-au.md) | open | bug | UI | 2026-12-29 |  | Party difficulty tooltips advertise the wrong auto scaling in Adventures |
 | [BUG-2157](BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) | open | bug | UI | 2026-12-29 |  | Guests can lose the next mode from the vote banner across different languages |
-| [BUG-2155](BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) | open | desync | Tribe | 2026-12-29 |  | Tribe Rivals drops earned guest totem segments during a pending save |
+| [BUG-2163](BUG-2163-reclaiming-a-governor-role-on-reconnect-restarts.md) | open | bug | Civ | 2026-12-29 |  | Reclaiming a governor role on reconnect restarts the cooldown only on the guest |
+| [BUG-2164](BUG-2164-a-returning-economic-governor-cannot-reclaim-the.md) | open | bug | Civ | 2026-12-29 |  | A returning economic governor cannot reclaim the role one F9 click at a time |

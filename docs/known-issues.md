@@ -488,3 +488,17 @@ See [BUG-2157](tickets/BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann
 <a id="issue-coop-2155"></a>
 
 Complete a new guest alliance while a host save is pending. If the totem task runs before the save clears, the recorded alliance can outlive its missing segment. See [BUG-2155](tickets/BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) for the reproduction and controls.
+
+## Reclaiming a governor role on reconnect restarts the cooldown only on the guest (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2163"></a>
+
+Choose military at 100 seconds, reconnect and reclaim it at 200, then try to switch at 221. The client can block
+another 99 seconds after the host cooldown expires.
+See [BUG-2163](tickets/BUG-2163-reclaiming-a-governor-role-on-reconnect-restarts.md) for evidence and controls.
+
+## A returning economic governor cannot reclaim the role one F9 click at a time (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2164"></a>
+
+Rejoin as a former economic governor during cooldown. Let each F9 click finish. Either arrow returns to none,
+while a direct request for the old economic role succeeds.
+See [BUG-2164](tickets/BUG-2164-a-returning-economic-governor-cannot-reclaim-the.md) for evidence and controls.
