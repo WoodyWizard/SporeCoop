@@ -595,3 +595,8 @@ After six successful automatic formations, let a newcomer join when the only eli
 <a id="issue-coop-2174"></a>
 
 An exception opening a test log ended a worker with two cases unreported. The lab counted only the first pass and returned 0. See [BUG-2174](tickets/BUG-2174-lab-reports-success-when-a-worker-exits-with-tes.md) for the controls and limits.
+
+## Lab accepts an empty lane set and negative counts can exceed the configured cap (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2175"></a>
+
+The runner accepted an empty set of lanes as a passing run with zero tests. A negative count also selected nine IDs under a six-lane limit in an isolated scheduler probe. See [BUG-2175](tickets/BUG-2175-lab-accepts-an-empty-lane-set-and-negative-count.md) for the controls and limits.
