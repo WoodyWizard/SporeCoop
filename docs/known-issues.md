@@ -1010,3 +1010,10 @@ See [BUG-2225](tickets/BUG-2225-a-frame-only-test-task-blocks-unrelated-main-thr
 Click a dynamic Space row under the input lock. Replace its action on the next refresh while keeping the
 same button caption. The fallback can invoke the replacement.
 See [BUG-2234](tickets/BUG-2234-an-f9-fallback-click-follows-a-reassigned-row-du.md) for evidence and controls.
+
+## Two queued F9 fallback clicks can execute the later button twice (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2235"></a>
+
+With input locked, resolve two different fallback clicks before running either queued handler. Both
+invoke the later button.
+See [BUG-2235](tickets/BUG-2235-two-queued-f9-fallback-clicks-can-execute-the-la.md) for evidence and controls.
