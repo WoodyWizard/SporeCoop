@@ -3,8 +3,16 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <set>
+#include <tuple>
+#include "lifecycle.h"
+#include "player_life.h"
 #include "social_logic.h"
 #include "wire/creature_social.h"
+
+#define NEST_PURE_HELPERS_ONLY
+#include "nest.cpp"
+#undef NEST_PURE_HELPERS_ONLY
 
 static void test_meter_queue()
 {
@@ -529,6 +537,696 @@ static void test_meter_seq_and_proxy_guards()
     }
 }
 
+static void test_bug2142_deferred_migrate_slot_reuse()
+{
+    using namespace nest;
+    const net::Vec3 target{200.f, 10.f, 10.f};
+    g_migrate.reset_session(g_pending_migrate);
+
+    // 1) Replace guest A (slot 1) with guest B (slot 1) BEFORE the nest streams in.
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 10);
+    lifecycle::pump_game();
+    const MigrateSlotToken tok_a = g_migrate.slots.bind_or_current(1);
+    assert(tok_a.gen != 0 && tok_a.join_serial == 10);
+    const DeferredMigrateTask t_init = g_migrate.enqueue(1, tok_a, target, 25.f, 10.0, false, 1);
+    assert(t_init.id != 0);
+    assert(g_migrate.take_valid(t_init, true, 1, g_pending_migrate));
+    // Nest not yet streamed -> stash pending migration owned by A's incarnation.
+    g_pending_migrate = {true, 1, target, 25.f, 10.0, 10.5, 0.0, tok_a};
+    assert(player_life::held(1).find("nest.migration 1") != std::string::npos);
+
+    // A leaves before streaming completes; waiting migration is cancelled immediately.
+    player_life::forget_all(1);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 10);
+    lifecycle::pump_game();
+    assert(!g_pending_migrate.active);
+    assert(player_life::held(1).empty());
+
+    // B joins slot 1 and the nest loads at t = 20 -> no pending migration remains for B.
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 11);
+    lifecycle::pump_game();
+    assert(!g_pending_migrate.active);
+    assert(g_migrate.step_pending(g_pending_migrate, 20.0, true, false, true) == PendingTickAction::None);
+
+    // 2) Replace guest A (slot 1) with guest B (slot 1) AFTER scheduling a detached callback.
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 20);
+    lifecycle::pump_game();
+    const MigrateSlotToken tok_a2 = g_migrate.slots.bind_or_current(1);
+    const DeferredMigrateTask t_detached = g_migrate.enqueue(1, tok_a2, target, 25.f, 20.0, false, 1);
+    assert(t_detached.id != 0);
+    assert(player_life::held(1).find("nest.migration 1") != std::string::npos);
+    // Before the detached callback executes, A leaves and B takes slot 1.
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 20);
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 21);
+    lifecycle::pump_game();
+    assert(!g_migrate.take_valid(t_detached, true, 1, g_pending_migrate));
+    assert(player_life::held(1).empty());
+
+    // Also test a detached retry callback (from_pending = true) invalidated by slot reuse.
+    const MigrateSlotToken tok_b2 = g_migrate.slots.bind_or_current(1);
+    g_pending_migrate = {true, 1, target, 25.f, 25.0, 25.5, 0.0, tok_b2};
+    assert(g_migrate.step_pending(g_pending_migrate, 26.0, true, false, true) == PendingTickAction::Retry);
+    const DeferredMigrateTask t_retry = g_migrate.enqueue(1, g_pending_migrate.owner, target, 25.f, 26.0, true, 1);
+    assert(t_retry.id != 0 && g_migrate.has_pending_retry());
+    // Join-only replacement (even without leave) changes slot incarnation and cancels queued work.
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 22);
+    lifecycle::pump_game();
+    assert(!g_pending_migrate.active);
+    assert(!g_migrate.take_valid(t_retry, true, 1, g_pending_migrate));
+
+    // 3) Replace guest during 2-second sender-position retry (sender_until > 0).
+    const MigrateSlotToken tok_c = g_migrate.slots.bind_or_current(1);
+    assert(g_pending_migrate.check_sender(false, 1, target, 25.f, 30.0, true, 250.f, tok_c) == SenderCheck::Retry);
+    assert(g_pending_migrate.active && g_pending_migrate.sender_until == 32.0 && g_pending_migrate.owner == tok_c);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 22);
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 23);
+    lifecycle::pump_game();
+    assert(!g_pending_migrate.active);
+
+    // 4) Adjacent control: another player's waiting migration and detached callback survive slot 1 departure.
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 2, 40);
+    lifecycle::pump_game();
+    const MigrateSlotToken tok_p2 = g_migrate.slots.bind_or_current(2);
+    g_pending_migrate = {true, 2, target, 25.f, 40.0, 40.5, 0.0, tok_p2};
+    const DeferredMigrateTask t_p2 = g_migrate.enqueue(2, tok_p2, target, 25.f, 40.5, true, 1);
+    assert(t_p2.id != 0);
+    player_life::forget_all(1);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 23);
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 24);
+    lifecycle::pump_game();
+    assert(g_pending_migrate.active && g_pending_migrate.from == 2 && g_pending_migrate.owner == tok_p2);
+    assert(g_migrate.take_valid(t_p2, true, 1, g_pending_migrate));
+    g_pending_migrate = {};
+
+    // 5) Adjacent control: same guest succeeds within 60 s, and original 60 s streaming timeout still expires.
+    g_pending_migrate = {true, 2, target, 25.f, 10.0, 10.5, 0.0, tok_p2};
+    assert(g_migrate.step_pending(g_pending_migrate, 70.0, true, false, true) == PendingTickAction::Retry);
+    assert(g_pending_migrate.active);
+    assert(g_migrate.step_pending(g_pending_migrate, 70.01, true, false, true) == PendingTickAction::Dropped);
+    assert(!g_pending_migrate.active);
+
+    // 6) Adjacent control: host-originated relay (from == 0) survives guest departure.
+    const MigrateSlotToken tok_host = g_migrate.slots.bind_or_current(0);
+    const DeferredMigrateTask t_host = g_migrate.enqueue(0, tok_host, target, 25.f, 80.0, false, 1);
+    assert(t_host.id != 0);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 24);
+    lifecycle::pump_game();
+    assert(g_migrate.take_valid(t_host, true, 1, g_pending_migrate));
+
+    // 7) World change clears pending/queued work while retaining connected slot incarnation;
+    // session end clears incarnations monotonically so stale tasks never match after reconnect.
+    const DeferredMigrateTask t_w = g_migrate.enqueue(2, tok_p2, target, 25.f, 85.0, false, 1);
+    g_pending_migrate = {true, 2, target, 25.f, 85.0, 85.5, 0.0, tok_p2};
+    g_migrate.reset_world(g_pending_migrate);
+    assert(!g_pending_migrate.active && !g_migrate.take_valid(t_w, true, 1, g_pending_migrate));
+    assert(g_migrate.slots.matches(2, tok_p2));
+    const DeferredMigrateTask t_s = g_migrate.enqueue(2, tok_p2, target, 25.f, 90.0, false, 2);
+    g_migrate.reset_session(g_pending_migrate);
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 2, 40); // same join_serial in a fresh session
+    lifecycle::pump_game();
+    assert(!g_migrate.take_valid(t_s, true, 2, g_pending_migrate));
+    g_migrate.reset_session(g_pending_migrate);
+}
+
+static void test_bug2185_pending_solo_slot_reuse()
+{
+    using namespace social_logic;
+    SlotTable slots;
+    SoloPendingQueue q;
+    const SoloEvent imp_a{{0x123u, 0x456u, 0x789u}, 3, 1};
+    const SoloEvent imp_p2{{0xABCu, 0x456u, 0x789u}, 3, 2};
+
+    // 1) Reuse slot 1 BEFORE drain: A's queued solo event must be retired on leave and reported in held before leave.
+    const SlotToken tok_a = slots.on_join(1, 100);
+    const SlotToken tok_p2 = slots.on_join(2, 101);
+    assert(q.push(1, 7, tok_a, imp_a));
+    assert(q.push(2, 7, tok_p2, imp_p2));
+    assert(q.held_for(1) == 1u);
+    assert(q.held_for(2) == 1u);
+
+    // Player 1 leaves; player 2's queued event must survive while player 1's is retired.
+    assert(q.forget_player(1) == 1u);
+    slots.on_leave(1);
+    assert(q.held_for(1) == 0u);
+    assert(q.held_for(2) == 1u);
+    // Replacement B joins slot 1 before drain.
+    const SlotToken tok_b = slots.on_join(1, 102);
+    (void)tok_b;
+    auto batch1 = q.detach();
+    size_t applied_1 = 0, applied_2 = 0;
+    for (const auto& p : batch1) {
+        if (!q.entry_valid(p, 7, slots, false))
+            continue;
+        if (p.from == 1)
+            applied_1 += p.e.count;
+        else if (p.from == 2)
+            applied_2 += p.e.count;
+    }
+    assert(applied_1 == 0u && applied_2 == 2u);
+
+    // 2) Reuse slot 1 AFTER detachment (batch already moved out before leave/join): neither empty slot nor B gets credited.
+    const SlotToken tok_b2 = slots.bind_or_current(1);
+    assert(q.push(1, 7, tok_b2, imp_a));
+    assert(q.push(2, 7, tok_p2, imp_p2));
+    auto detached = q.detach();
+    // Slot 1 becomes empty -> peer_elsewhere(1) is false for an empty slot (host_world.h:187-190),
+    // yet entry_valid must still reject detached entry for slot 1 while keeping slot 2.
+    slots.on_leave(1);
+    assert(!q.entry_valid(detached[0], 7, slots, false));
+    assert(q.entry_valid(detached[1], 7, slots, false));
+    // Replacement C takes slot 1 in the same world -> still rejected!
+    slots.on_join(1, 103);
+    assert(!q.entry_valid(detached[0], 7, slots, false));
+    assert(q.entry_valid(detached[1], 7, slots, false));
+
+    // 3) World teardown clears queued entries and invalidates detached batches while keeping active slots.
+    const SlotToken tok_c = slots.bind_or_current(1);
+    assert(q.push(1, 7, tok_c, imp_a));
+    auto detached_w = q.detach();
+    q.reset(); // world change
+    assert(!q.entry_valid(detached_w[0], 7, slots, false));
+    assert(!q.entry_valid(detached_w[0], 8, slots, false));
+    assert(slots.matches(1, tok_c));
+    assert(q.push(1, 8, tok_c, imp_a));
+    assert(q.held_for(1) == 1u);
+
+    // 4) Session teardown clears queued entries, bumps defer_gen, and invalidates active slot incarnations.
+    auto detached_s = q.detach();
+    q.reset();
+    slots.clear_active();
+    slots.on_join(1, 103); // same join_serial in a new session must not match old token
+    assert(!q.entry_valid(detached_s[0], 8, slots, false));
+    assert(q.held_for(1) == 0u);
+}
+
+static void test_bug2188_owed_goal_reporter_exemption()
+{
+    using namespace social_logic;
+
+    // Helper simulating host_goal_pay deduplication + delayed OwedGoal payout.
+    auto run_payout = [](const OwedGoalReporter& rep, const std::vector<uint8_t>& guests, const SlotTable& slots,
+                         const std::map<uint8_t, std::string>& keys, const std::map<uint8_t, bool>& live,
+                         const std::map<uint8_t, bool>& elsewhere, std::map<std::pair<uint64_t, int>, bool>& paid,
+                         uint64_t sp_key, int outcome, int dna, std::map<uint8_t, int>& credited) {
+        const bool rep_slot_elsewhere = elsewhere.count(rep.slot) ? elsewhere.at(rep.slot) : false;
+        if (rep.same_occupant_elsewhere(slots, rep_slot_elsewhere))
+            return false;
+        auto gid = std::make_pair(sp_key, outcome);
+        if (paid.count(gid))
+            return false;
+        paid[gid] = true;
+        auto key_of = [&](uint8_t id) -> std::string {
+            auto it = keys.find(id);
+            return it != keys.end() ? it->second : std::string{};
+        };
+        auto is_else = [&](uint8_t id) -> bool {
+            auto it = elsewhere.find(id);
+            return it != elsewhere.end() && it->second;
+        };
+        auto has_live = [&](uint8_t id) -> bool {
+            auto it = live.find(id);
+            return it != live.end() && it->second;
+        };
+        const uint8_t exempt = rep.resolve_exempt_slot(guests, slots, key_of, is_else);
+        for (uint8_t id : select_own_progress_goal_recipients(guests, exempt, has_live, is_else))
+            credited[id] += dna;
+        return true;
+    };
+
+    // 1) Replacement guest B takes slot 1 unreported: NO exemption for B, valid teammate 2 gets 25 once, peer 3 gets 0.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 10);
+        slots.on_join(2, 11);
+        slots.on_join(3, 12);
+        OwedGoalReporter rep{1, tok_a, "tok:A"};
+
+        // A leaves, replacement B joins slot 1 (unreported).
+        slots.on_leave(1);
+        slots.on_join(1, 13);
+        std::map<uint8_t, std::string> keys{{1, "tok:B"}, {2, "tok:P2"}, {3, "tok:P3"}};
+        std::map<uint8_t, bool> live{{1, false}, {2, true}, {3, false}};
+        std::map<uint8_t, bool> elsewhere{};
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        assert(run_payout(rep, {1, 2, 3}, slots, keys, live, elsewhere, paid, 0x123u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 25 && credited[3] == 0);
+
+        // Repeating the same goal pays no additional DNA.
+        assert(!run_payout(rep, {1, 2, 3}, slots, keys, live, elsewhere, paid, 0x123u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 25 && credited[3] == 0);
+    }
+
+    // 2) Replacement guest B with empty keys (legacy/no-key): still NO exemption for B.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 20);
+        slots.on_join(2, 21);
+        OwedGoalReporter rep{1, tok_a, ""};
+        slots.on_leave(1);
+        slots.on_join(1, 22);
+        std::map<uint8_t, std::string> keys;
+        std::map<uint8_t, bool> live{{1, false}, {2, true}};
+        std::map<uint8_t, bool> elsewhere;
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        assert(run_payout(rep, {1, 2}, slots, keys, live, elsewhere, paid, 0x222u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 25);
+    }
+
+    // 3) Replacement guest B in slot 1 is elsewhere: must NOT block valid team credit for live teammate 2.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 30);
+        slots.on_join(2, 31);
+        OwedGoalReporter rep{1, tok_a, "tok:A"};
+        slots.on_leave(1);
+        slots.on_join(1, 32);
+        std::map<uint8_t, std::string> keys{{1, "tok:B"}, {2, "tok:P2"}};
+        std::map<uint8_t, bool> live{{1, false}, {2, true}};
+        std::map<uint8_t, bool> elsewhere{{1, true}, {2, false}};
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        assert(run_payout(rep, {1, 2}, slots, keys, live, elsewhere, paid, 0x333u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 25);
+    }
+
+    // 4) Genuine rejoin of reporter A in slot 1 (unreported after rejoin): A receives 25 once, teammate 2 gets 25 once.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 40);
+        slots.on_join(2, 41);
+        slots.on_join(3, 42);
+        OwedGoalReporter rep{1, tok_a, "tok:A"};
+        slots.on_leave(1);
+        slots.on_join(1, 43); // A reconnects in slot 1
+        std::map<uint8_t, std::string> keys{{1, "tok:A"}, {2, "tok:P2"}, {3, "tok:P3"}};
+        std::map<uint8_t, bool> live{{1, false}, {2, true}, {3, false}};
+        std::map<uint8_t, bool> elsewhere;
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        assert(run_payout(rep, {1, 2, 3}, slots, keys, live, elsewhere, paid, 0x444u, 6, 25, credited));
+        assert(credited[1] == 25 && credited[2] == 25 && credited[3] == 0);
+        assert(!run_payout(rep, {1, 2, 3}, slots, keys, live, elsewhere, paid, 0x444u, 6, 25, credited));
+        assert(credited[1] == 25 && credited[2] == 25 && credited[3] == 0);
+    }
+
+    // 5) Genuine rejoin of reporter A into slot 3 while replacement B occupies slot 1: only A and teammate 2 get 25.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 50);
+        slots.on_join(2, 51);
+        OwedGoalReporter rep{1, tok_a, "tok:A"};
+        slots.on_leave(1);
+        slots.on_join(1, 52); // B takes slot 1
+        slots.on_join(3, 53); // A rejoins in slot 3
+        std::map<uint8_t, std::string> keys{{1, "tok:B"}, {2, "tok:P2"}, {3, "tok:A"}};
+        std::map<uint8_t, bool> live{{1, false}, {2, true}, {3, false}};
+        std::map<uint8_t, bool> elsewhere;
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        assert(run_payout(rep, {1, 2, 3}, slots, keys, live, elsewhere, paid, 0x555u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 25 && credited[3] == 25);
+    }
+
+    // 6) Reporter A stays connected (unreported) vs moves elsewhere (BUG-0420 preserved) vs stays disconnected.
+    {
+        SlotTable slots;
+        const SlotToken tok_a = slots.on_join(1, 60);
+        slots.on_join(2, 61);
+        OwedGoalReporter rep{1, tok_a, "tok:A"};
+        std::map<uint8_t, std::string> keys{{1, "tok:A"}, {2, "tok:P2"}};
+        std::map<uint8_t, bool> live{{1, false}, {2, true}};
+        std::map<uint8_t, bool> elsewhere_a{{1, true}, {2, false}};
+        std::map<std::pair<uint64_t, int>, bool> paid;
+        std::map<uint8_t, int> credited;
+        // Same continuous reporter moved elsewhere -> skipped.
+        assert(!run_payout(rep, {1, 2}, slots, keys, live, elsewhere_a, paid, 0x666u, 6, 25, credited));
+        assert(credited[1] == 0 && credited[2] == 0);
+        // Same continuous reporter in host world -> both A and live teammate 2 receive 25 once.
+        std::map<uint8_t, bool> elsewhere_none;
+        assert(run_payout(rep, {1, 2}, slots, keys, live, elsewhere_none, paid, 0x666u, 6, 25, credited));
+        assert(credited[1] == 25 && credited[2] == 25);
+        // Reporter disconnected completely -> live teammate 2 still receives team reward for a different goal.
+        slots.on_leave(1);
+        assert(run_payout(rep, {2}, slots, keys, live, elsewhere_none, paid, 0x777u, 5, 25, credited));
+        assert(credited[1] == 25 && credited[2] == 50);
+    }
+}
+
+static void test_bug2196_delayed_solo_handoff()
+{
+    using namespace social_logic;
+    constexpr uint8_t kSoloKind = 6;
+    const uint32_t sp[3] = {0x123u, 0x456u, 0x789u};
+
+    // Helper: run a full Host <-> Guest delayed editor return at `delay` seconds after host returns.
+    auto run_editor_return = [&](double delay) {
+        SlotTable slots;
+        HostSoloWindows host_win;
+        GuestSoloHandoff guest;
+        std::set<std::tuple<uint8_t, uint32_t, uint8_t>> dedup;
+        slots.on_join(1, 10);
+
+        // Host enters editor at t=50; guest kills 1 adult (event 0) and impresses 1 creature (event 3) while host away.
+        host_win.step_host(true, 50.0, {1}, slots, [](uint8_t) { return true; });
+        assert(guest.add(sp, 0) && guest.add(sp, 3));
+
+        // Guest enters Creature Editor before host returns at t=60 (peer_here(1) == false while editing).
+        assert(host_win.step_host(false, 60.0, {1}, slots, [](uint8_t) { return false; }));
+        dedup.clear();
+
+        // Guest stays editing until t = 60 + delay.
+        const double ret = 60.0 + delay;
+        host_win.step_host(false, ret - 0.5, {1}, slots, [](uint8_t) { return false; });
+        std::vector<SoloEvent> tx;
+        uint32_t bid = 0;
+        assert(!guest.poll_send(false, false, true, ret - 0.5, 59.0, tx, bid));
+        assert(guest.has_pending());
+
+        // Guest exits editor at `ret`: submits batch while retaining it until host ACK.
+        assert(guest.poll_send(true, false, true, ret, 59.0, tx, bid));
+        assert(tx.size() == 2 && bid != 0);
+        assert(guest.has_pending()); // Retained until confirmed accepted!
+        assert(guest.hold_table(true, false, ret, 59.0));
+
+        // Encode -> decode K_SOLO wire payload.
+        net::Writer w;
+        write_solo_batch(w, kSoloKind, tx, bid);
+        net::Reader r(w.data.data(), w.data.size());
+        assert(r.u8() == kSoloKind && r.u16() == 0);
+        std::vector<SoloEvent> rx;
+        uint32_t rx_bid = 0;
+        assert(read_solo_batch_body(r, rx, rx_bid) && rx.size() == 2 && rx_bid == bid);
+
+        // Host evaluates and accepts batch, queuing both hunt (0) and social (3) events once.
+        const auto dec = host_win.evaluate_batch(1, ret, rx_bid, true, true, false, true, slots);
+        assert(dec == SoloBatchDecision::Accept);
+        int kills = 0, imps = 0;
+        for (const auto& e : rx) {
+            assert(entry_ok(e));
+            assert(dedup.insert({1, e.key[0], e.event}).second);
+            if (e.event == 0)
+                kills += e.count;
+            else if (e.event == 3)
+                imps += e.count;
+        }
+        host_win.mark_accepted(1, rx_bid);
+        assert(kills == 1 && imps == 1);
+
+        // Host sends K_SOLO ACK Accepted; guest confirms and discards inflight batch.
+        net::Writer aw;
+        write_solo_ack(aw, kSoloKind, rx_bid, SoloAckStatus::Accepted);
+        net::Reader ar(aw.data.data(), aw.data.size());
+        assert(ar.u8() == kSoloKind);
+        uint16_t ack_id = ar.u16();
+        uint32_t ack_bid = 0;
+        SoloAckStatus ack_st{};
+        assert(read_solo_ack_body(ack_id, ar, ack_bid, ack_st));
+        assert(ack_bid == bid && ack_st == SoloAckStatus::Accepted);
+        assert(guest.on_ack(ack_bid, ack_st, ret + 0.05));
+        assert(!guest.has_pending());
+        // Guest holds old pre-replay table until fresh MSG_SPECIES arrives after acceptance.
+        assert(guest.hold_table(true, false, ret + 0.1, 59.0));
+        assert(!guest.hold_table(true, false, ret + 0.3, ret + 0.25));
+
+        // Replaying the exact same batch_id returns DuplicateAck with zero double-credit.
+        assert(host_win.evaluate_batch(1, ret + 0.2, rx_bid, true, true, false, true, slots) ==
+               SoloBatchDecision::DuplicateAck);
+        // Replaying a different batch_id in the same away period is rejected.
+        assert(host_win.evaluate_batch(1, ret + 0.2, rx_bid + 1, true, true, false, true, slots) ==
+               SoloBatchDecision::Reject);
+    };
+
+    // 1) Delayed editor return at 25.0 s, 25.01 s, and 60.0 s all succeed once on both cards.
+    run_editor_return(25.0);
+    run_editor_return(25.01);
+    run_editor_return(60.0);
+
+    // 2) Host transiently not ready when K_SOLO arrives -> RetryLater -> guest retains and retries cleanly.
+    {
+        SlotTable slots;
+        HostSoloWindows host_win;
+        GuestSoloHandoff guest;
+        slots.on_join(1, 20);
+        host_win.step_host(true, 10.0, {1}, slots, [](uint8_t) { return true; });
+        assert(guest.add(sp, 0));
+        std::vector<SoloEvent> tx;
+        uint32_t bid = 0;
+        assert(guest.poll_send(true, false, true, 20.0, 10.0, tx, bid));
+        assert(host_win.evaluate_batch(1, 20.0, bid, false, true, false, true, slots) ==
+               SoloBatchDecision::RetryLater);
+        assert(guest.on_ack(bid, SoloAckStatus::RetryLater, 20.05));
+        assert(guest.has_pending());
+        assert(!guest.poll_send(true, false, true, 20.5, 10.0, tx, bid)); // respects 1 s retry backoff
+        host_win.step_host(false, 21.0, {1}, slots, [](uint8_t) { return true; });
+        assert(guest.poll_send(true, false, true, 21.1, 10.0, tx, bid));
+        assert(host_win.evaluate_batch(1, 21.1, bid, true, true, false, true, slots) == SoloBatchDecision::Accept);
+        host_win.mark_accepted(1, bid);
+        assert(guest.on_ack(bid, SoloAckStatus::Accepted, 21.15));
+        assert(!guest.has_pending());
+    }
+
+    // 3) Bounds still hold: active in Creature stage > 25 s expires, and total editing wait > 600 s expires.
+    {
+        SlotTable slots;
+        HostSoloWindows host_win;
+        slots.on_join(1, 30);
+        slots.on_join(2, 31);
+        host_win.step_host(true, 50.0, {1, 2}, slots, [](uint8_t) { return true; });
+        host_win.step_host(false, 60.0, {1, 2}, slots, [](uint8_t id) { return id == 1; }); // 1 here, 2 editing
+        host_win.step_host(false, 85.0, {1, 2}, slots, [](uint8_t id) { return id == 1; });
+        assert(host_win.evaluate_batch(1, 85.0, 1, true, true, false, true, slots) == SoloBatchDecision::Accept);
+        assert(host_win.evaluate_batch(1, 85.01, 1, true, true, false, true, slots) == SoloBatchDecision::Reject);
+        // Guest 2 (still editing) is still accepted at 600 s, rejected at 600.01 s.
+        assert(host_win.evaluate_batch(2, 660.0, 1, true, true, false, false, slots) == SoloBatchDecision::Accept);
+        assert(host_win.evaluate_batch(2, 660.01, 1, true, true, false, false, slots) == SoloBatchDecision::Reject);
+    }
+
+    // 4) World change clears both guest retained batch and host windows; slot reuse grants no window to replacement.
+    {
+        SlotTable slots;
+        HostSoloWindows host_win;
+        GuestSoloHandoff guest;
+        slots.on_join(1, 40);
+        host_win.step_host(true, 10.0, {1}, slots, [](uint8_t) { return true; });
+        assert(guest.add(sp, 3));
+        host_win.step_host(false, 20.0, {1}, slots, [](uint8_t) { return false; });
+        std::vector<SoloEvent> tx;
+        uint32_t bid = 0;
+        assert(guest.poll_send(true, false, true, 50.0, 10.0, tx, bid));
+        // World change on guest drops inflight batch.
+        guest.reset_world();
+        assert(!guest.has_pending());
+        // World change on host drops windows.
+        host_win.reset();
+        assert(host_win.evaluate_batch(1, 50.0, bid, true, true, false, true, slots) == SoloBatchDecision::Reject);
+        // Slot replacement after host return gets no window.
+        host_win.step_host(true, 60.0, {1}, slots, [](uint8_t) { return true; });
+        host_win.step_host(false, 70.0, {1}, slots, [](uint8_t) { return false; });
+        host_win.forget_player(1);
+        slots.on_leave(1);
+        slots.on_join(1, 41);
+        assert(host_win.evaluate_batch(1, 75.0, 1, true, true, false, true, slots) == SoloBatchDecision::Reject);
+    }
+
+    // 5) Legacy peers in both directions:
+    // 5a) Legacy 0.8.15 guest (no trailer, batch_id=0) -> new host at 60 s editing return succeeds cleanly.
+    {
+        SlotTable slots;
+        HostSoloWindows host_win;
+        slots.on_join(1, 50);
+        host_win.step_host(true, 50.0, {1}, slots, [](uint8_t) { return true; });
+        host_win.step_host(false, 60.0, {1}, slots, [](uint8_t) { return false; });
+        net::Writer w;
+        write_solo_batch(w, kSoloKind, {{{sp[0], sp[1], sp[2]}, 0, 1}}, 0); // legacy format (no trailer)
+        net::Reader r(w.data.data(), w.data.size());
+        assert(r.u8() == kSoloKind && r.u16() == 0);
+        std::vector<SoloEvent> rx;
+        uint32_t rx_bid = 99;
+        assert(read_solo_batch_body(r, rx, rx_bid) && rx.size() == 1 && rx_bid == 0);
+        assert(host_win.evaluate_batch(1, 120.0, rx_bid, true, true, false, true, slots) == SoloBatchDecision::Accept);
+        host_win.mark_accepted(1, rx_bid);
+        assert(host_win.evaluate_batch(1, 120.1, rx_bid, true, true, false, true, slots) == SoloBatchDecision::Reject);
+    }
+    // 5b) New guest (with trailer) -> legacy 0.8.15 host (ignores trailer, sends no ACK): legacy parser reads
+    // exact entries and guest releases retained batch after fallback window without spamming retries.
+    {
+        GuestSoloHandoff guest;
+        assert(guest.add(sp, 0) && guest.add(sp, 3));
+        std::vector<SoloEvent> tx;
+        uint32_t bid = 0;
+        assert(guest.poll_send(true, false, true, 70.0, 60.0, tx, bid));
+        assert(bid != 0 && guest.has_pending());
+        // Simulate legacy 0.8.15 host parser stopping after n entries.
+        net::Writer w;
+        write_solo_batch(w, kSoloKind, tx, bid);
+        net::Reader lr(w.data.data(), w.data.size());
+        assert(lr.u8() == kSoloKind && lr.u16() == 0);
+        uint8_t ln = lr.u8();
+        assert(ln == 2);
+        for (uint8_t i = 0; i < ln; ++i) {
+            (void)lr.u8();
+            (void)lr.u32();
+            (void)lr.u32();
+            (void)lr.u32();
+            (void)lr.u16();
+        }
+        assert(lr.ok() && lr.left() == 6); // trailing magic + batch_id safely ignored by legacy host
+        // Without ACK, guest does not spam retries and clears cleanly after kSoloLegacyAckFallbackS (3 s).
+        assert(!guest.poll_send(true, false, true, 71.0, 60.0, tx, bid));
+        assert(guest.has_pending());
+        assert(!guest.poll_send(true, false, true, 73.0, 60.0, tx, bid));
+        assert(!guest.has_pending());
+        // Pre-1.3 host drops staged events immediately.
+        assert(guest.add(sp, 0));
+        bool dropped_old = false;
+        assert(!guest.poll_send(true, false, false, 75.0, 60.0, tx, bid, &dropped_old));
+        assert(dropped_old && !guest.has_pending());
+    }
+}
+
+static void test_bug2202_species_snapshot_limit()
+{
+    using namespace social_logic;
+    auto id_map = [](uint32_t inst, uint32_t, uint32_t) { return inst; };
+
+    auto make_native = [](size_t count) {
+        std::vector<SpeciesRow> rows;
+        rows.reserve(count);
+        // Little-endian memcmp compares low byte of key[0] first; keep low byte in 0x10..0xEF so we can place
+        // a synthetic home key strictly before all native rows (low byte 0x01) or strictly after all (low byte 0xFF).
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t inst = (static_cast<uint32_t>(i + 1) << 8) | 0x20u;
+            rows.push_back({{inst, 1u, 2u}, 3, 0, 0, 0});
+        }
+        return rows;
+    };
+
+    const uint32_t home_first[3] = {0x00000001u, 1u, 2u}; // sorts strictly before every native row
+    const uint32_t home_last[3] = {0xFFFFFFFFu, 1u, 2u};  // sorts strictly after every native row
+
+    // 1) 511 and 512 native rows plus missing home sorted FIRST and LAST on capable reader (513 limit).
+    for (size_t n_native : {size_t(511), size_t(512)}) {
+        for (const uint32_t* hk : {home_first, home_last}) {
+            auto native = make_native(n_native);
+            bool added = false;
+            auto snap = build_species_snapshot(native, true, hk, &added);
+            assert(added);
+            assert(snap.size() == n_native + 1);
+            assert(snap.size() <= kSpeciesSnapshotMax);
+            if (hk == home_first)
+                assert(snap.front().key[0] == hk[0] && snap.front().relation == 6);
+            else
+                assert(snap.back().key[0] == hk[0] && snap.back().relation == 6);
+
+            net::Writer w;
+            assert(write_species_table(w, snap, kSpeciesSnapshotMax));
+            net::Reader r(w.data.data(), w.data.size());
+            std::vector<SpeciesRow> decoded;
+            assert(decode_species_table(r, decoded, id_map, kSpeciesSnapshotMax));
+            assert(r.left() == 0); // full payload consumed
+            assert(decoded == snap);
+            const bool home_allied = std::any_of(decoded.begin(), decoded.end(), [&](const SpeciesRow& row) {
+                return row.key[0] == hk[0] && row.relation == 6;
+            });
+            assert(home_allied);
+
+            // Legacy 512-row reader: 512 rows succeed cleanly; 513 rows MUST be rejected (no silent partial table).
+            net::Reader r_leg(w.data.data(), w.data.size());
+            std::vector<SpeciesRow> leg_out;
+            const bool leg_ok = decode_species_table(r_leg, leg_out, id_map, kSpeciesLegacyMax);
+            if (n_native == 511) {
+                assert(leg_ok && r_leg.left() == 0 && leg_out == snap);
+            } else {
+                assert(!leg_ok && leg_out.empty());
+            }
+        }
+    }
+
+    // 2) Host-side peer capability tracking prevents sending a 513-row table to a legacy 512-limit reader.
+    {
+        SpeciesPeerCaps caps;
+        assert(caps.limit_for(1) == kSpeciesLegacyMax);
+        assert(caps.can_send(1, 512));
+        assert(!caps.can_send(1, 513)); // no silent partial legacy table!
+
+        net::Writer cw;
+        write_species_cap(cw, static_cast<uint16_t>(kSpeciesSnapshotMax));
+        net::Reader cr(cw.data.data(), cw.data.size());
+        assert(cr.u8() == kSocialKindCaps);
+        const uint16_t cid = cr.u16();
+        uint16_t advertised = 0;
+        assert(read_species_cap_body(cid, cr, advertised) && advertised == kSpeciesSnapshotMax && cr.left() == 0);
+        assert(caps.note_cap(1, advertised));
+        assert(caps.limit_for(1) == kSpeciesSnapshotMax);
+        assert(caps.can_send(1, 513));
+
+        // Slot departure clears capability back to legacy default for next occupant.
+        caps.forget(1);
+        assert(caps.limit_for(1) == kSpeciesLegacyMax);
+        assert(!caps.can_send(1, 513));
+    }
+
+    // 3) 512 native rows where home is ALREADY present updates relation=6 in place (stays 512 rows, works everywhere).
+    {
+        auto native = make_native(512);
+        const uint32_t existing_home[3] = {native[250].key[0], native[250].key[1], native[250].key[2]};
+        bool added = false;
+        auto snap = build_species_snapshot(native, true, existing_home, &added);
+        assert(added && snap.size() == 512);
+        net::Writer w;
+        assert(write_species_table(w, snap, kSpeciesLegacyMax));
+        net::Reader r(w.data.data(), w.data.size());
+        std::vector<SpeciesRow> decoded;
+        assert(decode_species_table(r, decoded, id_map, kSpeciesLegacyMax));
+        assert(r.left() == 0 && decoded.size() == 512);
+    }
+
+    // 4) Oversized (514), truncated, and trailing-garbage payloads are rejected without publishing partial data.
+    {
+        net::Writer w_over;
+        w_over.u16(514);
+        for (int i = 0; i < 514; ++i) {
+            w_over.u32((uint32_t)(i + 1));
+            w_over.u32(1);
+            w_over.u32(2);
+            w_over.u32(3);
+            w_over.u32(0);
+            w_over.u32(0);
+            w_over.u32(0);
+        }
+        net::Reader r_over(w_over.data.data(), w_over.data.size());
+        std::vector<SpeciesRow> out;
+        assert(!decode_species_table(r_over, out, id_map, kSpeciesSnapshotMax) && out.empty());
+
+        auto snap2 = build_species_snapshot(make_native(2), false, nullptr);
+        net::Writer w_ok;
+        assert(write_species_table(w_ok, snap2));
+        // Truncated payload
+        net::Reader r_trunc(w_ok.data.data(), w_ok.data.size() - 4);
+        assert(!decode_species_table(r_trunc, out, id_map, kSpeciesSnapshotMax) && out.empty());
+        // Trailing garbage byte
+        w_ok.u8(0xAA);
+        net::Reader r_trail(w_ok.data.data(), w_ok.data.size());
+        assert(!decode_species_table(r_trail, out, id_map, kSpeciesSnapshotMax) && out.empty());
+    }
+
+    // 5) Guest local_species alias expansion preserves host key + local alias while consuming exact wire bytes.
+    {
+        auto snap = build_species_snapshot(make_native(512), true, home_last);
+        net::Writer w;
+        assert(write_species_table(w, snap, kSpeciesSnapshotMax));
+        net::Reader r(w.data.data(), w.data.size());
+        std::vector<SpeciesRow> decoded;
+        auto map_one = [&](uint32_t inst, uint32_t, uint32_t) {
+            return inst == home_last[0] ? 0x00DEAD01u : inst;
+        };
+        assert(decode_species_table(r, decoded, map_one, kSpeciesSnapshotMax));
+        assert(r.left() == 0 && decoded.size() == 514); // 513 wire rows + 1 local alias
+    }
+}
+
 int main()
 {
     test_meter_queue();
@@ -537,5 +1235,10 @@ int main()
     test_solo_events_and_keep_own();
     test_pack_owners_and_recruit();
     test_meter_seq_and_proxy_guards();
+    test_bug2142_deferred_migrate_slot_reuse();
+    test_bug2185_pending_solo_slot_reuse();
+    test_bug2188_owed_goal_reporter_exemption();
+    test_bug2196_delayed_solo_handoff();
+    test_bug2202_species_snapshot_limit();
     std::puts("social_tests: OK");
 }

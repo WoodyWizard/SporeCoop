@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "creature_rivals_logic.h"
+#include "social_logic.h"
 #define CREATURE_RIVALS_PURE_HELPERS_ONLY
 #include "creature_rivals.h"
 #include "player_store.h"
@@ -1452,6 +1453,56 @@ int main()
         std::reverse(migs.begin(), migs.end());
         uint32_t m_rev = select_migration_nest(migs, 0.f, 0.f, 0.f, 2, {}, {});
         assert(m_fwd == 200u && m_rev == m_fwd);
+    }
+    // BUG-2185: Queued solo species events in Creature Rivals must never credit a cleared or reused slot.
+    {
+        PerPlayerSpeciesTables tables;
+        social_logic::SlotTable slots;
+        social_logic::SoloPendingQueue q;
+        const uint32_t sp[3] = {0x1234u, 0x2B978C46u, 0x40626200u};
+        const uint32_t sp2[3] = {0x5678u, 0x2B978C46u, 0x40626200u};
+        const social_logic::SoloEvent ev1{{sp[0], sp[1], sp[2]}, 3, 1};
+        const social_logic::SoloEvent ev2{{sp2[0], sp2[1], sp2[2]}, 3, 1};
+
+        auto apply_batch = [&](const std::vector<social_logic::PendingSoloEntry>& batch, uint32_t cur_world) {
+            for (const auto& p : batch) {
+                if (!q.entry_valid(p, cur_world, slots, false))
+                    continue;
+                for (uint16_t i = 0; i < p.e.count; ++i)
+                    tables.record_impress(p.from, p.e.key);
+            }
+        };
+
+        // Case 1: slot 1 leaves and is replaced before drain; slot 2 stays.
+        const auto tok_a = slots.on_join(1, 10);
+        const auto tok_p2 = slots.on_join(2, 11);
+        assert(q.push(1, 7, tok_a, ev1));
+        assert(q.push(2, 7, tok_p2, ev2));
+        assert(q.held_for(1) == 1u);
+        q.forget_player(1);
+        slots.on_leave(1);
+        tables.clear_player(1);
+        slots.on_join(1, 12);
+        apply_batch(q.detach(), 7);
+        assert(tables.by_player[1][sp[0]].impressed == 0u);
+        assert(tables.by_player[2][sp2[0]].impressed == 1u);
+
+        // Case 2: slot 1 leaves and is replaced AFTER detachment.
+        const auto tok_b = slots.bind_or_current(1);
+        assert(q.push(1, 7, tok_b, ev1));
+        auto detached = q.detach();
+        slots.on_leave(1);
+        tables.clear_player(1);
+        slots.on_join(1, 13);
+        apply_batch(detached, 7);
+        assert(tables.by_player[1][sp[0]].impressed == 0u);
+
+        // Case 3: world change suppresses detached credit for still-connected slot 2.
+        assert(q.push(2, 7, tok_p2, ev2));
+        auto detached_w = q.detach();
+        q.reset();
+        apply_batch(detached_w, 8);
+        assert(tables.by_player[2][sp2[0]].impressed == 1u);
     }
     test_store_limits_and_markers_bug2233();
     std::printf("creature_rivals_tests: all passed\n");

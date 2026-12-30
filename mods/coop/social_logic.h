@@ -14,8 +14,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
+#include <string>
 #include <vector>
+
+#include "net/protocol.h"
 
 namespace social_logic {
 
@@ -648,6 +652,682 @@ inline bool should_suppress_can_hunt(bool is_host, bool in_creature, bool hunter
         return hunter_owner < 32u && ((target_species_social_mask & (1u << hunter_owner)) != 0u);
     }
     return false;
+}
+
+// BUG-2185: Per-slot occupant incarnation tracking and pending solo species event queue.
+struct SlotToken {
+    uint32_t gen = 0;         // monotonic local incarnation for this slot (nonzero while occupied/bound)
+    uint32_t join_serial = 0; // lifecycle::Ctx::join_serial when known (0 if synthetic/unbound)
+    bool operator==(const SlotToken&) const = default;
+    explicit operator bool() const { return gen != 0; }
+};
+
+struct SlotIncarnation {
+    uint32_t gen = 0;
+    uint32_t join_serial = 0;
+    uint32_t next_gen = 1;
+
+    SlotToken bind_or_current()
+    {
+        if (gen == 0) {
+            gen = next_gen++;
+            if (gen == 0)
+                gen = next_gen++;
+        }
+        return {gen, join_serial};
+    }
+    SlotToken on_join(uint32_t serial)
+    {
+        gen = next_gen++;
+        if (gen == 0)
+            gen = next_gen++;
+        join_serial = serial;
+        return {gen, join_serial};
+    }
+    void on_leave()
+    {
+        gen = 0;
+        join_serial = 0;
+    }
+    bool matches(const SlotToken& tok) const
+    {
+        return tok.gen != 0 && gen == tok.gen && join_serial == tok.join_serial;
+    }
+};
+
+struct SlotTable {
+    static constexpr size_t kSlots = 8;
+    SlotIncarnation slots[kSlots]{};
+
+    SlotToken bind_or_current(uint8_t id)
+    {
+        return (id > 0 && id < kSlots) ? slots[id].bind_or_current() : SlotToken{};
+    }
+    SlotToken current(uint8_t id) const
+    {
+        return (id > 0 && id < kSlots && slots[id].gen != 0) ? SlotToken{slots[id].gen, slots[id].join_serial}
+                                                             : SlotToken{};
+    }
+    SlotToken on_join(uint8_t id, uint32_t serial)
+    {
+        return (id > 0 && id < kSlots) ? slots[id].on_join(serial) : SlotToken{};
+    }
+    void on_leave(uint8_t id)
+    {
+        if (id > 0 && id < kSlots)
+            slots[id].on_leave();
+    }
+    bool matches(uint8_t id, const SlotToken& tok) const
+    {
+        return id > 0 && id < kSlots && slots[id].matches(tok);
+    }
+    void clear_active()
+    {
+        for (auto& s : slots)
+            s.on_leave();
+    }
+};
+
+struct PendingSoloEntry {
+    uint8_t from = 0;
+    uint32_t world = 0;
+    uint32_t gen = 0;
+    SlotToken owner{};
+    SoloEvent e{};
+};
+
+struct SoloPendingQueue {
+    static constexpr size_t kMaxEntries = 128;
+    std::vector<PendingSoloEntry> entries;
+    bool queued = false;
+    uint32_t defer_gen = 1;
+
+    bool push(uint8_t from, uint32_t world, SlotToken owner, const SoloEvent& e)
+    {
+        if (!owner || entries.size() >= kMaxEntries)
+            return false;
+        entries.push_back({from, world, defer_gen, owner, e});
+        return true;
+    }
+
+    size_t forget_player(uint8_t id)
+    {
+        const size_t before = entries.size();
+        std::erase_if(entries, [id](const PendingSoloEntry& p) { return p.from == id; });
+        return before - entries.size();
+    }
+
+    size_t held_for(uint8_t id) const
+    {
+        size_t n = 0;
+        for (const auto& p : entries)
+            n += (p.from == id) ? 1u : 0u;
+        return n;
+    }
+
+    std::vector<PendingSoloEntry> detach()
+    {
+        queued = false;
+        std::vector<PendingSoloEntry> out;
+        out.swap(entries);
+        return out;
+    }
+
+    bool entry_valid(const PendingSoloEntry& p, uint32_t cur_world, const SlotTable& slots,
+                     bool peer_elsewhere) const
+    {
+        return p.gen == defer_gen && p.world == cur_world && !peer_elsewhere && slots.matches(p.from, p.owner);
+    }
+
+    void reset()
+    {
+        entries.clear();
+        queued = false;
+        defer_gen++;
+    }
+};
+
+// BUG-2188: Bind delayed K_GOAL reporter exemption to the original participant (incarnation + stable key)
+// so a replacement guest taking the freed slot never inherits the reporter's live_dna exemption, while
+// genuine rejoin, remaining live teammates, host credit, and deduplication continue to work.
+struct OwedGoalReporter {
+    uint8_t slot = 0;
+    SlotToken token{};
+    std::string player_key;
+
+    template <typename PlayerKeyFn, typename ElsewhereFn>
+    uint8_t resolve_exempt_slot(const std::vector<uint8_t>& connected_guests, const SlotTable& slots,
+                                PlayerKeyFn&& key_of, ElsewhereFn&& is_elsewhere) const
+    {
+        if (slot != 0 && slots.matches(slot, token)) {
+            for (uint8_t id : connected_guests) {
+                if (id == slot)
+                    return is_elsewhere(id) ? uint8_t(0) : id;
+            }
+        }
+        if (!player_key.empty()) {
+            for (uint8_t id : connected_guests) {
+                if (id != 0 && !is_elsewhere(id) && key_of(id) == player_key)
+                    return id;
+            }
+        }
+        return 0;
+    }
+
+    bool same_occupant_elsewhere(const SlotTable& slots, bool slot_elsewhere) const
+    {
+        return slot != 0 && slots.matches(slot, token) && slot_elsewhere;
+    }
+};
+
+template <typename LiveDnaFn, typename ElsewhereFn>
+inline std::vector<uint8_t> select_own_progress_goal_recipients(const std::vector<uint8_t>& connected_guests,
+                                                                uint8_t exempt_guest, LiveDnaFn&& has_live_dna,
+                                                                ElsewhereFn&& is_elsewhere)
+{
+    std::vector<uint8_t> out;
+    for (uint8_t id : connected_guests) {
+        if (id == 0 || is_elsewhere(id))
+            continue;
+        if ((exempt_guest != 0 && id == exempt_guest) || has_live_dna(id))
+            out.push_back(id);
+    }
+    return out;
+}
+
+// BUG-2196: Per-guest, per-away-period solo species handoff with bounded editing wait and negotiated ACK.
+constexpr double kSoloReturnWindowS = 25.0;      // active-in-Creature window once the guest is back with the host
+constexpr double kSoloEditorWaitMaxS = 600.0;    // bounded total wait while the guest stays in an editor/load
+constexpr double kSoloAckRetryS = 2.0;           // retry cadence when talking to an ACK-capable host
+constexpr double kSoloAckMaxWaitS = 30.0;        // bounded guest wait for acceptance
+constexpr double kSoloLegacyAckFallbackS = kSoloHoldS; // 3.0 s fallback when talking to a legacy <= 0.8.15 host
+constexpr uint16_t kSoloTailMagic = 0x534Cu;     // 'SL': optional trailer on Guest -> Host K_SOLO (ignored by <= 0.8.15)
+constexpr uint16_t kSoloAckMagic = 0x534Bu;      // 'SK': Host -> Guest K_SOLO ACK id (ignored by <= 0.8.15 guests)
+
+enum class SoloAckStatus : uint8_t { Accepted = 1, Rejected = 2, RetryLater = 3 };
+enum class SoloBatchDecision : uint8_t { Accept = 0, DuplicateAck = 1, RetryLater = 2, Reject = 3 };
+
+inline void write_solo_batch(net::Writer& w, uint8_t k_solo_kind, const std::vector<SoloEvent>& events,
+                             uint32_t batch_id)
+{
+    w.u8(k_solo_kind);
+    w.u16(0); // common MSG_SOCIAL header id: none
+    const size_t n = std::min(events.size(), kSoloMax);
+    w.u8(static_cast<uint8_t>(n));
+    for (size_t i = 0; i < n; ++i) {
+        const auto& e = events[i];
+        w.u8(e.event);
+        w.u32(e.key[0]);
+        w.u32(e.key[1]);
+        w.u32(e.key[2]);
+        w.u16(e.count);
+    }
+    if (batch_id != 0) {
+        w.u16(kSoloTailMagic);
+        w.u32(batch_id);
+    }
+}
+
+inline bool read_solo_batch_body(net::Reader& r, std::vector<SoloEvent>& out, uint32_t& out_batch_id)
+{
+    out.clear();
+    out_batch_id = 0;
+    const uint8_t n = r.u8();
+    if (!r.ok() || n > kSoloMax)
+        return false;
+    out.reserve(n);
+    for (uint8_t i = 0; i < n && r.ok(); ++i) {
+        SoloEvent e{};
+        e.event = r.u8();
+        e.key[0] = r.u32();
+        e.key[1] = r.u32();
+        e.key[2] = r.u32();
+        e.count = r.u16();
+        out.push_back(e);
+    }
+    if (!r.ok())
+        return false;
+    if (r.left() >= 6) {
+        const uint16_t magic = r.u16();
+        const uint32_t bid = r.u32();
+        if (r.ok() && magic == kSoloTailMagic && bid != 0)
+            out_batch_id = bid;
+    }
+    return r.ok();
+}
+
+inline void write_solo_ack(net::Writer& w, uint8_t k_solo_kind, uint32_t batch_id, SoloAckStatus status)
+{
+    w.u8(k_solo_kind);
+    w.u16(kSoloAckMagic);
+    w.u32(batch_id);
+    w.u8(static_cast<uint8_t>(status));
+}
+
+inline bool read_solo_ack_body(uint16_t id, net::Reader& r, uint32_t& out_batch_id, SoloAckStatus& out_status)
+{
+    if (id != kSoloAckMagic)
+        return false;
+    const uint32_t bid = r.u32();
+    const uint8_t st = r.u8();
+    if (!r.ok() || bid == 0 || st < 1 || st > 3)
+        return false;
+    out_batch_id = bid;
+    out_status = static_cast<SoloAckStatus>(st);
+    return true;
+}
+
+struct GuestSoloWindow {
+    uint32_t away_epoch = 0;
+    SlotToken owner{};
+    double host_returned_at = -1e9;
+    double last_tick_at = -1e9;
+    double guest_here_s = 0.0;
+    bool was_here = false;
+    bool handoff_done = false;
+    uint32_t accepted_batch_id = 0;
+};
+
+struct HostSoloWindows {
+    static constexpr size_t kSlots = 8;
+    uint32_t away_epoch = 0;
+    bool host_was_away = false;
+    double host_returned_at = -1e9;
+    GuestSoloWindow by_slot[kSlots]{};
+
+    template <typename PeerHereFn>
+    bool step_host(bool host_away_now, double now, const std::vector<uint8_t>& connected_guests, SlotTable& slots,
+                   PeerHereFn&& is_peer_here)
+    {
+        if (host_away_now) {
+            host_was_away = true;
+            return false;
+        }
+        if (host_was_away) {
+            host_was_away = false;
+            host_returned_at = now;
+            away_epoch++;
+            if (away_epoch == 0)
+                away_epoch = 1;
+            bool present[kSlots]{};
+            for (uint8_t id : connected_guests) {
+                if (id == 0 || id >= kSlots)
+                    continue;
+                present[id] = true;
+                const bool here = is_peer_here(id);
+                by_slot[id] = {away_epoch, slots.bind_or_current(id), now, now, 0.0, here, false, 0u};
+            }
+            for (size_t id = 1; id < kSlots; ++id)
+                if (!present[id])
+                    by_slot[id] = {};
+            return true;
+        }
+        for (uint8_t id : connected_guests) {
+            if (id == 0 || id >= kSlots)
+                continue;
+            GuestSoloWindow& w = by_slot[id];
+            if (w.away_epoch == 0 || w.away_epoch != away_epoch || w.handoff_done)
+                continue;
+            if (!slots.matches(id, w.owner)) {
+                w = {};
+                continue;
+            }
+            const bool now_here = is_peer_here(id);
+            if (w.was_here && w.last_tick_at >= 0.0 && now > w.last_tick_at)
+                w.guest_here_s += (now - w.last_tick_at);
+            w.was_here = now_here;
+            w.last_tick_at = now;
+        }
+        return false;
+    }
+
+    SoloBatchDecision evaluate_batch(uint8_t from, double now, uint32_t batch_id, bool host_in_creature,
+                                     bool host_ready_services, bool peer_elsewhere, bool peer_here,
+                                     const SlotTable& slots) const
+    {
+        if (from == 0 || from >= kSlots || peer_elsewhere)
+            return SoloBatchDecision::Reject;
+        if (!host_in_creature || !host_ready_services)
+            return batch_id != 0 ? SoloBatchDecision::RetryLater : SoloBatchDecision::Reject;
+        const GuestSoloWindow& w = by_slot[from];
+        if (w.away_epoch == 0 || w.away_epoch != away_epoch || !slots.matches(from, w.owner))
+            return SoloBatchDecision::Reject;
+        if (w.handoff_done) {
+            if (batch_id != 0 && w.accepted_batch_id == batch_id)
+                return SoloBatchDecision::DuplicateAck;
+            return SoloBatchDecision::Reject;
+        }
+        const double total_elapsed = now - w.host_returned_at;
+        if (total_elapsed < 0.0 || total_elapsed > kSoloEditorWaitMaxS)
+            return SoloBatchDecision::Reject;
+        double eff_here = w.guest_here_s;
+        if (w.was_here && peer_here && w.last_tick_at >= 0.0 && now > w.last_tick_at)
+            eff_here += (now - w.last_tick_at);
+        if (eff_here > kSoloReturnWindowS)
+            return SoloBatchDecision::Reject;
+        return SoloBatchDecision::Accept;
+    }
+
+    void mark_accepted(uint8_t from, uint32_t batch_id)
+    {
+        if (from > 0 && from < kSlots) {
+            by_slot[from].handoff_done = true;
+            by_slot[from].accepted_batch_id = batch_id;
+        }
+    }
+
+    void forget_player(uint8_t id)
+    {
+        if (id < kSlots)
+            by_slot[id] = {};
+    }
+
+    void reset()
+    {
+        away_epoch = 0;
+        host_was_away = false;
+        host_returned_at = -1e9;
+        for (auto& w : by_slot)
+            w = {};
+    }
+};
+
+struct GuestSoloHandoff {
+    SoloEvents staged;
+    std::vector<SoloEvent> inflight;
+    uint32_t batch_id = 0;
+    uint32_t next_batch_id = 1;
+    double first_sent_at = -1.0;
+    double last_sent_at = -1.0;
+    double retry_after = -1.0;
+    double accepted_at = -1.0;
+    bool host_supports_ack = false;
+
+    bool has_pending() const { return !staged.empty() || !inflight.empty(); }
+    bool add(const uint32_t key[3], int event) { return staged.add(key, event); }
+
+    bool hold_table(bool fix, bool host_away, double now, double table_rx_at) const
+    {
+        if (!fix)
+            return false;
+        if (host_away || !staged.empty() || !inflight.empty())
+            return true;
+        if (accepted_at >= 0.0 && table_rx_at <= accepted_at && now - accepted_at < kSoloHoldS)
+            return true;
+        return false;
+    }
+
+    bool poll_send(bool in_creature, bool host_away, bool host_reads_solo, double now, double table_rx_at,
+                   std::vector<SoloEvent>& out_events, uint32_t& out_batch_id, bool* dropped_old_host = nullptr)
+    {
+        if (!in_creature || host_away)
+            return false;
+        if (!host_reads_solo) {
+            if (has_pending()) {
+                if (dropped_old_host)
+                    *dropped_old_host = true;
+                staged.clear();
+                inflight.clear();
+                batch_id = 0;
+                first_sent_at = last_sent_at = retry_after = -1.0;
+            }
+            return false;
+        }
+        if (!inflight.empty() && !staged.empty()) {
+            SoloEvents merged;
+            merged.v = std::move(inflight);
+            inflight.clear();
+            for (const auto& e : staged.v) {
+                for (uint16_t i = 0; i < e.count; ++i)
+                    merged.add(e.key, e.event);
+            }
+            staged.dropped += merged.dropped;
+            staged.clear();
+            inflight = std::move(merged.v);
+            batch_id = 0;
+        }
+        if (inflight.empty()) {
+            if (staged.empty())
+                return false;
+            inflight = std::move(staged.v);
+            staged.clear();
+            batch_id = 0;
+        }
+        if (batch_id == 0) {
+            batch_id = next_batch_id++;
+            if (batch_id == 0)
+                batch_id = next_batch_id++;
+            first_sent_at = now;
+            last_sent_at = now;
+            retry_after = now + kSoloAckRetryS;
+            out_events = inflight;
+            out_batch_id = batch_id;
+            return true;
+        }
+        if (!host_supports_ack) {
+            if ((table_rx_at > first_sent_at && now - first_sent_at >= 0.5) ||
+                now - first_sent_at >= kSoloLegacyAckFallbackS) {
+                accepted_at = first_sent_at;
+                inflight.clear();
+                batch_id = 0;
+                first_sent_at = last_sent_at = retry_after = -1.0;
+            }
+            return false;
+        }
+        if (now - first_sent_at >= kSoloAckMaxWaitS) {
+            inflight.clear();
+            batch_id = 0;
+            first_sent_at = last_sent_at = retry_after = -1.0;
+            return false;
+        }
+        if (retry_after >= 0.0 && now >= retry_after) {
+            last_sent_at = now;
+            retry_after = now + kSoloAckRetryS;
+            out_events = inflight;
+            out_batch_id = batch_id;
+            return true;
+        }
+        return false;
+    }
+
+    bool on_ack(uint32_t ack_batch_id, SoloAckStatus status, double now)
+    {
+        host_supports_ack = true;
+        if (inflight.empty() || ack_batch_id == 0 || ack_batch_id != batch_id)
+            return false;
+        if (status == SoloAckStatus::Accepted) {
+            accepted_at = now;
+            inflight.clear();
+            batch_id = 0;
+            first_sent_at = last_sent_at = retry_after = -1.0;
+            return true;
+        }
+        if (status == SoloAckStatus::Rejected) {
+            inflight.clear();
+            batch_id = 0;
+            first_sent_at = last_sent_at = retry_after = -1.0;
+            return true;
+        }
+        if (status == SoloAckStatus::RetryLater) {
+            retry_after = now + 1.0;
+            return true;
+        }
+        return false;
+    }
+
+    void reset_world()
+    {
+        staged.clear();
+        inflight.clear();
+        batch_id = 0;
+        first_sent_at = last_sent_at = retry_after = accepted_at = -1.0;
+    }
+
+    void reset_session()
+    {
+        reset_world();
+        host_supports_ack = false;
+    }
+};
+
+// BUG-2202: Unified species snapshot limits including the synthetic allied home row, complete-payload codec,
+// and explicit legacy-peer limit handling without silent partial truncation.
+constexpr size_t kSpeciesNativeMax = 512;
+constexpr size_t kSpeciesSnapshotMax = kSpeciesNativeMax + 1; // 512 native rows + 1 synthetic home row
+constexpr size_t kSpeciesLegacyMax = 512;                     // hard loop bound of <= 0.8.15 readers
+constexpr uint8_t kSocialKindCaps = 12;                       // MSG_SOCIAL capability ping (ignored by <= 0.8.15 hosts)
+constexpr uint16_t kSpeciesCapMagic = 0x5350u;                // 'SP'
+
+struct SpeciesRow {
+    uint32_t key[3]{};
+    int32_t relation = 0;
+    uint32_t x = 0, impressed = 0, killed = 0;
+    bool operator==(const SpeciesRow& o) const
+    {
+        return std::memcmp(key, o.key, sizeof key) == 0 && relation == o.relation && x == o.x &&
+               impressed == o.impressed && killed == o.killed;
+    }
+};
+
+template <typename Row>
+inline std::vector<Row> build_species_snapshot(std::vector<Row> native_rows, bool ensure_home_allied,
+                                               const uint32_t home_key[3], bool* out_home_added = nullptr)
+{
+    if (out_home_added)
+        *out_home_added = false;
+    if (native_rows.size() > kSpeciesNativeMax)
+        native_rows.resize(kSpeciesNativeMax);
+    if (ensure_home_allied && home_key && home_key[0] != 0) {
+        bool found = false;
+        for (auto& r : native_rows) {
+            if (std::memcmp(r.key, home_key, sizeof r.key) == 0) {
+                if (r.relation != 6) {
+                    r.relation = 6;
+                    if (out_home_added)
+                        *out_home_added = true;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found && native_rows.size() < kSpeciesSnapshotMax) {
+            native_rows.push_back({{home_key[0], home_key[1], home_key[2]}, 6, 0, 0, 0});
+            if (out_home_added)
+                *out_home_added = true;
+        }
+    }
+    std::sort(native_rows.begin(), native_rows.end(), [](const Row& a, const Row& b) {
+        return std::memcmp(a.key, b.key, sizeof a.key) < 0;
+    });
+    return native_rows;
+}
+
+template <typename Row>
+inline bool write_species_table(net::Writer& w, const std::vector<Row>& t, size_t max_rows = kSpeciesSnapshotMax)
+{
+    if (t.size() > max_rows || t.size() > kSpeciesSnapshotMax)
+        return false;
+    w.u16(static_cast<uint16_t>(t.size()));
+    for (const auto& r : t) {
+        w.u32(r.key[0]);
+        w.u32(r.key[1]);
+        w.u32(r.key[2]);
+        w.u32(static_cast<uint32_t>(r.relation));
+        w.u32(r.x);
+        w.u32(r.impressed);
+        w.u32(r.killed);
+    }
+    return true;
+}
+
+// Decode a complete MSG_SPECIES payload. Rejects any snapshot whose declared count exceeds `max_rows`,
+// is truncated, or leaves trailing unread bytes so a partial prefix is never silently published.
+template <typename Row, typename MapLocalFn>
+inline bool decode_species_table(net::Reader& r, std::vector<Row>& out, MapLocalFn&& local_instance_of,
+                                 size_t max_rows = kSpeciesSnapshotMax)
+{
+    out.clear();
+    const uint16_t n = r.u16();
+    if (!r.ok() || n > max_rows || n > kSpeciesSnapshotMax)
+        return false;
+    std::vector<Row> parsed;
+    parsed.reserve(n);
+    for (uint16_t i = 0; i < n && r.ok(); ++i) {
+        Row s{};
+        s.key[0] = r.u32();
+        s.key[1] = r.u32();
+        s.key[2] = r.u32();
+        s.relation = static_cast<int32_t>(r.u32());
+        s.x = r.u32();
+        s.impressed = r.u32();
+        s.killed = r.u32();
+        if (!r.ok())
+            return false;
+        parsed.push_back(s);
+        const uint32_t lk_inst = local_instance_of(s.key[0], s.key[1], s.key[2]);
+        if (lk_inst != s.key[0]) {
+            s.key[0] = lk_inst;
+            parsed.push_back(s);
+        }
+    }
+    if (!r.ok() || r.left() != 0)
+        return false;
+    out = std::move(parsed);
+    return true;
+}
+
+struct SpeciesPeerCaps {
+    static constexpr size_t kSlots = 8;
+    size_t max_rows[kSlots]{}; // 0 = legacy default (kSpeciesLegacyMax = 512)
+
+    size_t limit_for(uint8_t id) const
+    {
+        if (id == 0 || id >= kSlots || max_rows[id] < kSpeciesLegacyMax)
+            return kSpeciesLegacyMax;
+        return std::min(max_rows[id], kSpeciesSnapshotMax);
+    }
+
+    bool note_cap(uint8_t id, uint16_t advertised_rows)
+    {
+        if (id == 0 || id >= kSlots || advertised_rows < kSpeciesLegacyMax)
+            return false;
+        const size_t clamped = std::min<size_t>(advertised_rows, kSpeciesSnapshotMax);
+        const bool raised = clamped > limit_for(id);
+        max_rows[id] = clamped;
+        return raised;
+    }
+
+    bool can_send(uint8_t id, size_t row_count) const { return row_count <= limit_for(id); }
+
+    void forget(uint8_t id)
+    {
+        if (id < kSlots)
+            max_rows[id] = 0;
+    }
+
+    void reset()
+    {
+        for (auto& m : max_rows)
+            m = 0;
+    }
+};
+
+inline void write_species_cap(net::Writer& w, uint16_t max_rows = static_cast<uint16_t>(kSpeciesSnapshotMax))
+{
+    w.u8(kSocialKindCaps);
+    w.u16(kSpeciesCapMagic);
+    w.u16(max_rows);
+}
+
+inline bool read_species_cap_body(uint16_t id, net::Reader& r, uint16_t& out_max_rows)
+{
+    if (id != kSpeciesCapMagic)
+        return false;
+    const uint16_t rows = r.u16();
+    if (!r.ok() || rows < kSpeciesLegacyMax)
+        return false;
+    out_max_rows = rows;
+    return true;
 }
 
 } // namespace social_logic

@@ -1,14 +1,96 @@
 #include "nest.h"
 #include "lifecycle.h"
 #include "net/interp.h"
+#include "player_life.h"
 
 #include <algorithm>
+#include <vector>
 
 namespace nest {
 
 static constexpr float kMaxMigrateDna = 50.f; // Spore Creature stage migration goals award 25 or 50 DNA
 static constexpr float kMigrateSenderMaxDist = 80.f;
 static constexpr float kMigrateDeferredSenderMaxDist = 120.f;
+
+// BUG-2142: per-slot participant incarnation binding so waiting and detached Together nest migrations
+// cannot survive requester departure or attach to a replacement occupant in the same slot.
+struct MigrateSlotToken {
+    uint32_t gen = 0;         // monotonic local generation for this slot (nonzero while occupied/bound)
+    uint32_t join_serial = 0; // lifecycle::Ctx::join_serial when known (0 if synthetic/unbound)
+    bool operator==(const MigrateSlotToken&) const = default;
+};
+
+struct MigrateSlotState {
+    uint32_t gen = 0;
+    uint32_t join_serial = 0;
+    uint32_t next_gen = 1;
+
+    MigrateSlotToken bind_or_current()
+    {
+        if (gen == 0) {
+            gen = next_gen++;
+            if (gen == 0)
+                gen = next_gen++;
+        }
+        return {gen, join_serial};
+    }
+
+    MigrateSlotToken on_join(uint32_t serial)
+    {
+        gen = next_gen++;
+        if (gen == 0)
+            gen = next_gen++;
+        join_serial = serial;
+        return {gen, join_serial};
+    }
+
+    void on_leave()
+    {
+        gen = 0;
+        join_serial = 0;
+    }
+
+    bool matches(const MigrateSlotToken& tok) const
+    {
+        return tok.gen != 0 && gen == tok.gen && join_serial == tok.join_serial;
+    }
+};
+
+struct MigrateSlots {
+    static constexpr size_t kSlots = 8;
+    MigrateSlotState slots[kSlots]{};
+
+    MigrateSlotToken bind_or_current(uint8_t id)
+    {
+        if (id == 0)
+            return {1u, 0u}; // host-originated migration on guest has no guest slot
+        return id < kSlots ? slots[id].bind_or_current() : MigrateSlotToken{};
+    }
+
+    MigrateSlotToken on_join(uint8_t id, uint32_t serial)
+    {
+        return (id > 0 && id < kSlots) ? slots[id].on_join(serial) : MigrateSlotToken{};
+    }
+
+    void on_leave(uint8_t id)
+    {
+        if (id > 0 && id < kSlots)
+            slots[id].on_leave();
+    }
+
+    bool matches(uint8_t id, const MigrateSlotToken& tok) const
+    {
+        if (id == 0)
+            return true;
+        return id < kSlots && slots[id].matches(tok);
+    }
+
+    void clear_active()
+    {
+        for (auto& s : slots)
+            s.on_leave();
+    }
+};
 
 // BUG-2023: stash kKindMigrate if received outside Creature Stage or before the target nest streams in, and retry in tick().
 enum class SenderCheck { Accept, Retry, Reject };
@@ -20,6 +102,7 @@ struct PendingMigrate {
     double at = 0.0;
     double next_try = 0.0;
     double sender_until = 0.0;
+    MigrateSlotToken owner{};
 
     bool sender_expired(double now) const { return sender_until > 0 && now >= sender_until; }
 
@@ -29,13 +112,14 @@ struct PendingMigrate {
     }
 
     SenderCheck check_sender(bool pending, uint8_t player, const net::Vec3& target, float award,
-                             double now, bool have_sender, float distance)
+                             double now, bool have_sender, float distance,
+                             MigrateSlotToken req_owner = {})
     {
         if (have_sender && distance <= max_dist(pending))
             return SenderCheck::Accept;
         // Start the sender wait once the nest is loaded, even if streaming already took a retry.
         if (!pending)
-            *this = {true, player, target, std::clamp(award, 0.f, kMaxMigrateDna), now};
+            *this = {true, player, target, std::clamp(award, 0.f, kMaxMigrateDna), now, 0.0, 0.0, req_owner};
         if (!sender_until) {
             next_try = now + 0.1;
             sender_until = now + 2.0;
@@ -49,6 +133,168 @@ LIFECYCLE_STATE("nest.migration_sender", lifecycle::kSession | lifecycle::kWorld
     if (g_pending_migrate.sender_until)
         g_pending_migrate = {};
 }, []() -> size_t { return g_pending_migrate.active && g_pending_migrate.sender_until; });
+
+struct DeferredMigrateTask {
+    uint64_t id = 0;
+    uint8_t from = 0;
+    MigrateSlotToken owner{};
+    net::Vec3 pos{};
+    float wire_dna = 0.f;
+    double now = 0.0;
+    bool from_pending = false;
+    uint32_t world_epoch = 0;
+    uint32_t gen = 0;
+};
+
+enum class PendingTickAction { None, Dropped, SenderExpired, Retry };
+
+struct MigrateDispatchState {
+    MigrateSlots slots;
+    std::vector<DeferredMigrateTask> queued;
+    uint64_t next_task_id = 1;
+    uint32_t defer_gen = 1;
+
+    bool has_pending_retry() const
+    {
+        for (const auto& t : queued)
+            if (t.from_pending)
+                return true;
+        return false;
+    }
+
+    DeferredMigrateTask enqueue(uint8_t from, MigrateSlotToken owner, const net::Vec3& pos, float wire_dna,
+                                double now, bool from_pending, uint32_t world_epoch)
+    {
+        if (!slots.matches(from, owner))
+            return {};
+        std::erase_if(queued, [&](const DeferredMigrateTask& t) {
+            return t.from == from && t.from_pending == from_pending;
+        });
+        if (queued.size() >= 8)
+            return {};
+        DeferredMigrateTask t{};
+        t.id = next_task_id++;
+        if (t.id == 0)
+            t.id = next_task_id++;
+        t.from = from;
+        t.owner = owner;
+        t.pos = pos;
+        t.wire_dna = wire_dna;
+        t.now = now;
+        t.from_pending = from_pending;
+        t.world_epoch = world_epoch;
+        t.gen = defer_gen;
+        queued.push_back(t);
+        return t;
+    }
+
+    bool take_valid(const DeferredMigrateTask& t, bool connected, uint32_t cur_world_epoch,
+                    const PendingMigrate& pending)
+    {
+        bool found = false;
+        for (auto it = queued.begin(); it != queued.end(); ++it) {
+            if (it->id == t.id) {
+                queued.erase(it);
+                found = true;
+                break;
+            }
+        }
+        if (!found || t.id == 0 || t.gen != defer_gen || !connected)
+            return false;
+        if (t.world_epoch && cur_world_epoch != t.world_epoch)
+            return false;
+        if (!slots.matches(t.from, t.owner))
+            return false;
+        if (t.from_pending && (!pending.active || pending.from != t.from || pending.owner != t.owner))
+            return false;
+        return true;
+    }
+
+    PendingTickAction step_pending(PendingMigrate& pending, double now, bool has_session, bool rivals_active,
+                                   bool can_retry_in_game, uint8_t* expired_from = nullptr) const
+    {
+        if (!pending.active)
+            return PendingTickAction::None;
+        if (!has_session || rivals_active || !slots.matches(pending.from, pending.owner) ||
+            (!pending.sender_until && now - pending.at > 60.0)) {
+            pending = {};
+            return PendingTickAction::Dropped;
+        }
+        if (pending.sender_expired(now)) {
+            if (expired_from)
+                *expired_from = pending.from;
+            pending = {};
+            return PendingTickAction::SenderExpired;
+        }
+        if (!has_pending_retry() && can_retry_in_game && now >= pending.next_try) {
+            pending.next_try = now + (pending.sender_until ? 0.1 : 0.5);
+            return PendingTickAction::Retry;
+        }
+        return PendingTickAction::None;
+    }
+
+    void cancel_player(uint8_t id, PendingMigrate& pending)
+    {
+        if (id == 0)
+            return;
+        if (pending.active && pending.from == id)
+            pending = {};
+        std::erase_if(queued, [id](const DeferredMigrateTask& t) { return t.from == id; });
+    }
+
+    size_t held_for(uint8_t id, const PendingMigrate& pending) const
+    {
+        if (id == 0)
+            return 0;
+        size_t n = (pending.active && pending.from == id) ? 1u : 0u;
+        for (const auto& t : queued)
+            if (t.from == id)
+                n++;
+        return n;
+    }
+
+    void on_leave(uint8_t id, PendingMigrate& pending)
+    {
+        if (id == 0)
+            return;
+        cancel_player(id, pending);
+        slots.on_leave(id);
+    }
+
+    void on_join(uint8_t id, uint32_t join_serial, PendingMigrate& pending)
+    {
+        if (id == 0)
+            return;
+        cancel_player(id, pending);
+        slots.on_join(id, join_serial);
+    }
+
+    void reset_world(PendingMigrate& pending)
+    {
+        ++defer_gen;
+        queued.clear();
+        pending = {};
+    }
+
+    void reset_session(PendingMigrate& pending)
+    {
+        reset_world(pending);
+        slots.clear_active();
+    }
+};
+static MigrateDispatchState g_migrate;
+
+static void on_migrate_player_event(const lifecycle::Ctx& c)
+{
+    if (c.event == lifecycle::kPlayerLeave)
+        g_migrate.on_leave(c.player, g_pending_migrate);
+    else if (c.event == lifecycle::kPlayerJoin)
+        g_migrate.on_join(c.player, c.join_serial, g_pending_migrate);
+}
+LIFECYCLE_HOOK("nest.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -88, on_migrate_player_event, false);
+PLAYER_STATE(
+    "nest.migration", [](uint8_t id) { g_migrate.on_leave(id, g_pending_migrate); },
+    [](uint8_t id) -> size_t { return g_migrate.held_for(id, g_pending_migrate); });
 
 } // namespace nest
 
@@ -384,17 +630,6 @@ CALL_GUARD("nest.local_migrate", g_in_local_migrate);
 
 // Pass 3 (CC-04 / PRB-08): defer Present()-originated apply_migrate and K_MATE_CALL engine mutations onto run_outside_frame.
 static uint32_t g_nest_defer_gen = 1;
-struct DeferredMigrateTask {
-    bool queued = false;
-    uint8_t from = 0;
-    net::Vec3 pos{};
-    float wire_dna = 0.f;
-    double now = 0.0;
-    bool from_pending = false;
-    uint32_t world_epoch = 0;
-    uint32_t gen = 0;
-};
-static DeferredMigrateTask g_defer_migrate;
 struct DeferredMateCall {
     game::LiveRef best_ref{};
     game::LiveRef sender_ref{};
@@ -1448,9 +1683,12 @@ static void ground_tick(double now)
         it = now - it->second.seen > 10.0 ? g_still.erase(it) : std::next(it);
 }
 
-static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded, double now, bool from_pending)
+static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded, double now, bool from_pending,
+                          MigrateSlotToken owner)
 {
     if (creature_rivals::active() || !o_JoinNestHerd)
+        return true;
+    if (!g_migrate.slots.matches(from, owner))
         return true;
     if (is_host() && from != 0 && own_world::peer_elsewhere(from))
         return true;
@@ -1458,7 +1696,7 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
         return true;
     if (!game::in_creature_stage() || !game::avatar() || game::leaving_stage()) {
         if (!from_pending) {
-            g_pending_migrate = {true, from, pos, std::clamp(dna_awarded, 0.f, kMaxMigrateDna), now, now + 0.5};
+            g_pending_migrate = {true, from, pos, std::clamp(dna_awarded, 0.f, kMaxMigrateDna), now, now + 0.5, 0.0, owner};
             if (H && M)
                 H->log(M, SK_INFO,
                        "nest: stashed Together nest migration at (%.1f %.1f %.1f) until Creature Stage resumes (BUG-2023)",
@@ -1472,7 +1710,7 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
     void* nestObj = game::find_object(kNestNoun, pos, 30.f);
     if (!nestObj || !skg::readable(nestObj, 0x12C)) {
         if (!from_pending) {
-            g_pending_migrate = {true, from, pos, std::clamp(dna_awarded, 0.f, kMaxMigrateDna), now, now + 0.5};
+            g_pending_migrate = {true, from, pos, std::clamp(dna_awarded, 0.f, kMaxMigrateDna), now, now + 0.5, 0.0, owner};
             if (H && M)
                 H->log(M, SK_INFO,
                        "nest: nest at (%.1f %.1f %.1f) not streamed yet: stashed migration for retry (BUG-2023)",
@@ -1505,7 +1743,8 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
             }
         }
         const float sdist = have_sender ? net::dist(sender_pos, nest_pos) : 1e9f;
-        const auto check = g_pending_migrate.check_sender(from_pending, from, pos, dna_awarded, now, have_sender, sdist);
+        const auto check =
+            g_pending_migrate.check_sender(from_pending, from, pos, dna_awarded, now, have_sender, sdist, owner);
         if (check == SenderCheck::Retry)
             return false;
         if (check == SenderCheck::Reject) {
@@ -1632,28 +1871,26 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
     return true;
 }
 
-static void apply_migrate_task(void*)
+static void run_deferred_migrate(const DeferredMigrateTask& t)
 {
-    DeferredMigrateTask t = g_defer_migrate;
-    g_defer_migrate.queued = false;
-    if (t.gen != g_nest_defer_gen || (t.from_pending && !g_pending_migrate.active) || !C.sess || !C.sess->connected())
+    const bool connected = C.sess && C.sess->connected();
+    if (!g_migrate.take_valid(t, connected, game::world_epoch(), g_pending_migrate))
         return;
-    if (t.world_epoch && game::world_epoch() != t.world_epoch)
-        return;
-    if (apply_migrate(t.from, t.pos, t.wire_dna, t.now, t.from_pending))
-        g_pending_migrate = {};
+    if (apply_migrate(t.from, t.pos, t.wire_dna, t.now, t.from_pending, t.owner)) {
+        if (t.from_pending ||
+            (g_pending_migrate.active && g_pending_migrate.from == t.from && g_pending_migrate.owner == t.owner))
+            g_pending_migrate = {};
+    }
 }
 
-static void queue_apply_migrate(uint8_t from, const net::Vec3& pos, float wire_dna, double now, bool from_pending)
+static void queue_apply_migrate(uint8_t from, const net::Vec3& pos, float wire_dna, double now, bool from_pending,
+                                MigrateSlotToken owner)
 {
-    const bool already = g_defer_migrate.queued;
-    g_defer_migrate = {true, from, pos, wire_dna, now, from_pending, game::world_epoch(), g_nest_defer_gen};
-    if (H && H->run_outside_frame) {
-        if (!already)
-            H->run_outside_frame(apply_migrate_task, nullptr);
-    } else {
-        apply_migrate_task(nullptr);
-    }
+    DeferredMigrateTask t = g_migrate.enqueue(from, owner, pos, wire_dna, now, from_pending, game::world_epoch());
+    if (t.id == 0)
+        return;
+    if (!sk_post_outside_frame(H, [t]() { run_deferred_migrate(t); }))
+        run_deferred_migrate(t);
 }
 
 static void drain_mate_calls_task(void*)
@@ -1688,19 +1925,19 @@ void tick(double now)
 {
     if (!a_SetState || !a_Snap || !a_CreateInstance || !a_DestroyInstance || !a_NounGet)
         return;
-    if (g_pending_migrate.active) {
-        if (!C.sess || creature_rivals::active() ||
-            (!g_pending_migrate.sender_until && now - g_pending_migrate.at > 60.0)) {
-            g_pending_migrate = {};
-        } else if (g_pending_migrate.sender_expired(now)) {
-            H->log(M, SK_WARN, "nest: rejected remote Together nest migration from player %u: sender not near within 2 s",
-                   (unsigned)g_pending_migrate.from);
-            g_pending_migrate = {};
-        } else if (!g_defer_migrate.queued && game::in_creature_stage() && game::avatar() &&
-                   now >= g_pending_migrate.next_try) {
-            g_pending_migrate.next_try = now + (g_pending_migrate.sender_until ? 0.1 : 0.5);
+    {
+        uint8_t expired_from = 0;
+        const auto act = g_migrate.step_pending(
+            g_pending_migrate, now, C.sess != nullptr, creature_rivals::active(),
+            game::in_creature_stage() && game::avatar() != nullptr, &expired_from);
+        if (act == PendingTickAction::SenderExpired) {
+            if (H && M)
+                H->log(M, SK_WARN, "nest: rejected remote Together nest migration from player %u: sender not near within 2 s",
+                       (unsigned)expired_from);
+        } else if (act == PendingTickAction::Retry) {
             // Pass 3 (CC-04): defer apply_migrate outside Present().
-            queue_apply_migrate(g_pending_migrate.from, g_pending_migrate.pos, g_pending_migrate.dna, now, true);
+            queue_apply_migrate(g_pending_migrate.from, g_pending_migrate.pos, g_pending_migrate.dna, now, true,
+                                g_pending_migrate.owner);
         }
     }
     if (is_host()) {
@@ -1746,8 +1983,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (!is_host() && own_world::elsewhere())
             return;
         double now = H ? H->time_seconds() : 0.0;
+        MigrateSlotToken owner = g_migrate.slots.bind_or_current(from);
         // Pass 3 (CC-04): defer apply_migrate (o_JoinNestHerd + GoalManager_CompleteGoal) outside Present().
-        queue_apply_migrate(from, pos, dna_awarded, now, false);
+        queue_apply_migrate(from, pos, dna_awarded, now, false, owner);
     } else if (kind == kKindMateCall && is_host() && from != 0 && from < 8 && game::in_creature_stage()) {
         net::Vec3 pos{r.f32(), r.f32(), r.f32()};
         if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
@@ -1833,10 +2071,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
 }
 
-static void reset_nest_caches()
+static void reset_nest_caches(bool session_end)
 {
     ++g_nest_defer_gen;
-    g_defer_migrate = {};
+    if (session_end)
+        g_migrate.reset_session(g_pending_migrate);
+    else
+        g_migrate.reset_world(g_pending_migrate);
     g_defer_mate_calls.clear();
     g_defer_mate_scheduled = false;
     g_still.clear();
@@ -1850,13 +2091,12 @@ static void reset_nest_caches()
     g_last_mate_call_tx = -100.0;
     for (double& t : g_mate_call_rx)
         t = 0.0;
-    g_pending_migrate = PendingMigrate{};
     g_guest_mig_fallback = PendingGuestMigDna{};
 }
 
 void on_session_end()
 {
-    reset_nest_caches();
+    reset_nest_caches(true);
     clear_mirrors();
     g_own.clear();
     g_last_snap_rx = -100;
@@ -1866,7 +2106,7 @@ LIFECYCLE_HOOK("nest.session", lifecycle::kSessionEnd, -88, [](const lifecycle::
 
 void on_world_change()
 {
-    reset_nest_caches();
+    reset_nest_caches(false);
     clear_mirrors(); // BUG-0833 / BUG-1858: destroy/release all live egg mirrors before clearing
     g_own.clear();
     g_last_snap_rx = -100;
