@@ -722,3 +722,10 @@ See [BUG-2195](tickets/BUG-2195-a-covered-notification-expires-during-a-long-gap
 Deliver the host's periodic table and a later declaration of war or peace for the same NPC before
 the guest drains its inbox. The guest restores the earlier relationship. See
 [BUG-2191](tickets/BUG-2191-space-diplomacy-replays-an-older-host-snapshot-a.md) for both delivery orders.
+
+## Guest pack sync treats an unperformed posse or UI addition as complete (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2189"></a>
+
+Deliver a guest pack binding while the first outside-frame addition lacks a UI or
+noun manager. Restore that service and refresh the same list. The missed call stays skipped.
+See [BUG-2189](tickets/BUG-2189-guest-pack-sync-treats-an-unperformed-posse-or-u.md) for evidence and controls.
