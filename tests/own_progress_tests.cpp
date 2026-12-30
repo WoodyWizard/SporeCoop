@@ -1,7 +1,12 @@
 // Own progress regressions for Cell and Creature. No game required.
 #include <cstdio>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
 
 #include "own_progress_logic.h"
+#include "player_store.h"
 #include "revive_logic.h"
 
 using namespace own_progress;
@@ -120,12 +125,295 @@ static void queued_rewards()
     CHECK(gains.owed == 0 && game.dna == 120);
 }
 
+// Exercise the actual own_progress store callbacks (recs_load, recs_save, recs_adopt, host_record) with StoreHost.
+namespace own_progress_store_harness {
+namespace net {
+enum class Role { None, Host, Client };
+}
+struct FakePlayer {
+    uint8_t id = 0;
+    std::string name;
+};
+struct FakeSession {
+    net::Role r = net::Role::Host;
+    std::vector<FakePlayer> roster{{0, "Host"}, {1, "Guest"}, {2, "Guest2"}};
+    net::Role role() const { return r; }
+    const std::vector<FakePlayer>& players() const { return roster; }
+};
+static FakeSession g_sess;
+struct {
+    FakeSession* sess = &g_sess;
+} C;
+struct FakeHost {
+    void log(int, int, const char*, ...) {}
+};
+static FakeHost g_host_log, *H = &g_host_log;
+static constexpr int M = 1, SK_INFO = 0;
+
+namespace store {
+static pstore::StoreHost active;
+static pstore::Store* world() { return active.open ? &active.cur : nullptr; }
+static std::string world_name() { return active.open ? active.cur.world : ""; }
+static uint32_t serial() { return active.serial; }
+static std::string key_of(uint8_t id)
+{
+    if (id == 0)
+        return "host";
+    if (id == 1)
+        return "s:0000000000000001";
+    if (id == 2)
+        return "s:0000000000000002";
+    return "";
+}
+} // namespace store
+
+namespace own_progress {
+using ::own_progress::decode;
+using ::own_progress::encode;
+using ::own_progress::kCreature;
+using ::own_progress::kStoreVersion;
+using ::own_progress::Record;
+using ::own_progress::restore_for;
+using ::own_progress::sane;
+using ::own_progress::Values;
+using store::key_of;
+struct DebtGuard {
+    uint32_t gen = 0;
+};
+static std::map<std::string, Record> g_recs;
+static std::map<std::string, DebtGuard> g_debt_guard;
+static uint32_t g_store_serial = 0;
+static unsigned g_loaded = 0, g_saved = 0;
+static uint32_t g_cur_world = 27;
+static uint32_t world_now() { return g_cur_world; }
+#define OWN_PROGRESS_STORE_ONLY
+#include "own_progress.cpp"
+#undef OWN_PROGRESS_STORE_ONLY
+} // namespace own_progress
+} // namespace own_progress_store_harness
+
+// BUG-2227: first named store binding (via first save or first tick) must preserve provisional current-world progress
+// collected before the slot resolved, merge with any previously saved record, and still discard unrelated progress on a
+// genuine campaign switch.
+static void first_store_binding_bug2227()
+{
+    using namespace own_progress_store_harness;
+    using namespace own_progress_store_harness::own_progress;
+    namespace st = own_progress_store_harness::store;
+
+    const std::string slot_a = "game1/planet.spo";
+    const std::string slot_b = "game2/planet.spo"; // Same planet name in another folder.
+    const std::string k1 = st::key_of(1);
+    const std::string k2 = st::key_of(2);
+    auto noop = [](auto&&...) {};
+
+    std::map<std::string, std::string> disk;
+    auto read_fn = [&](const std::string& w, std::string& out) {
+        auto it = disk.find(w);
+        if (it == disk.end())
+            return pstore::Got::Missing;
+        out = it->second;
+        return pstore::Got::Text;
+    };
+    auto reset_all = [&]() {
+        disk.clear();
+        st::active = {};
+        g_sess.r = own_progress_store_harness::net::Role::Host;
+        g_cur_world = 27;
+        reset_session_store_binding();
+        g_debt_guard.clear();
+        g_loaded = 0;
+        g_saved = 0;
+    };
+    auto open_tick = [&](const std::string& slot) {
+        st::active.tick(slot, "planet.spo", false, false, 1.0, true, read_fn, noop, noop, noop, noop);
+        recs_load();
+    };
+    auto do_save = [&](const std::string& slot) -> pstore::Store {
+        auto& h = st::active;
+        bool ok = h.after_save(
+            slot, "planet.spo", false, false, 3.0, true, read_fn, noop, noop, noop, noop,
+            []() { recs_load(); },
+            [&]() {
+                recs_save(h.cur, 3);
+                h.cur.put_world("other", 1, {23});
+            },
+            [&]() {
+                std::string text;
+                if (h.prepare_write(false, true, 3, text) != pstore::StoreHost::WritePrep::Ready)
+                    return false;
+                return h.write_sync(text, [&](const std::string& w, const std::string& data) {
+                    disk[w] = data;
+                    return true;
+                });
+            });
+        CHECK(ok);
+        pstore::Store parsed;
+        CHECK(parsed.parse(disk[slot], slot) == pstore::Parsed::Ok);
+        return parsed;
+    };
+
+    const Values v234{kCreature, 234.f, 301.f, 0, 0, 2};
+    CHECK(sane(v234));
+
+    // 1. Report 234 DNA BEFORE first named save opens slot A -> must survive in memory AND in parsed save.
+    {
+        reset_all();
+        host_record(1, v234);
+        CHECK(g_recs.count(k1) == 1 && restore_for(&g_recs.at(k1), g_cur_world, kCreature) &&
+              restore_for(&g_recs.at(k1), g_cur_world, kCreature)->dna == 234.f);
+        pstore::Store saved_a = do_save(slot_a);
+        CHECK(g_recs.count(k1) == 1 && restore_for(&g_recs.at(k1), g_cur_world, kCreature) &&
+              restore_for(&g_recs.at(k1), g_cur_world, kCreature)->dna == 234.f);
+        const pstore::Record* r = saved_a.get(k1, pstore::kRecProgress);
+        Record row;
+        CHECK(r != nullptr && decode(r->data, row) && row.v.dna == 234.f && row.v.bar == 301.f && row.v.level == 2);
+    }
+
+    // 2. Report 234 DNA BEFORE first tick opens slot A -> must survive in memory and subsequent save.
+    {
+        reset_all();
+        host_record(1, v234);
+        open_tick(slot_a);
+        CHECK(g_recs.count(k1) == 1 && restore_for(&g_recs.at(k1), g_cur_world, kCreature) &&
+              restore_for(&g_recs.at(k1), g_cur_world, kCreature)->dna == 234.f);
+        pstore::Store saved_a = do_save(slot_a);
+        const pstore::Record* r = saved_a.get(k1, pstore::kRecProgress);
+        Record row;
+        CHECK(r != nullptr && decode(r->data, row) && row.v.dna == 234.f);
+    }
+
+    // 3. Adjacent control: opening slot A first, then reporting 234 DNA, preserves it in both memory and save.
+    {
+        reset_all();
+        open_tick(slot_a);
+        host_record(1, v234);
+        pstore::Store saved_a = do_save(slot_a);
+        const pstore::Record* r = saved_a.get(k1, pstore::kRecProgress);
+        Record row;
+        CHECK(g_recs.count(k1) == 1 && r != nullptr && decode(r->data, row) && row.v.dna == 234.f);
+    }
+
+    // 4. First bind merge rule: disk already has older record (dna=100, debt=10) for k1 and offline k2 (dna=400);
+    //    provisional live report (dna=234) for k1 must preserve 234 DNA, retain disk debt 10, AND keep offline k2!
+    {
+        reset_all();
+        pstore::Store seed;
+        seed.reset(slot_a);
+        Record old_k1{27, Values{kCreature, 100.f, 150.f, 0, 0, 1}, 10.f};
+        Record old_k2{27, Values{kCreature, 400.f, 500.f, 0, 0, 3}, 0.f};
+        CHECK(seed.put(k1, "Guest", pstore::kRecProgress, kStoreVersion, encode(old_k1), 1));
+        CHECK(seed.put(k2, "Guest2", pstore::kRecProgress, kStoreVersion, encode(old_k2), 1));
+        disk[slot_a] = seed.text();
+
+        host_record(1, v234);
+        pstore::Store saved_a = do_save(slot_a);
+        const pstore::Record* r1 = saved_a.get(k1, pstore::kRecProgress);
+        const pstore::Record* r2 = saved_a.get(k2, pstore::kRecProgress);
+        Record row1, row2;
+        CHECK(r1 && decode(r1->data, row1) && row1.v.dna == 234.f && row1.debt == 10.f);
+        CHECK(r2 && decode(r2->data, row2) && row2.v.dna == 400.f);
+    }
+
+    // 5. Genuine campaign switch A -> B (same planet name AND same place ID 27!): A's 234 DNA MUST NOT enter B.
+    {
+        reset_all();
+        open_tick(slot_a);
+        host_record(1, v234);
+        do_save(slot_a);
+
+        // Direct switch to B via save (or tick) with identical planet name and world_now()==27.
+        pstore::Store saved_b = do_save(slot_b);
+        CHECK(g_recs.count(k1) == 0);
+        CHECK(saved_b.get(k1, pstore::kRecProgress) == nullptr);
+        // Slot A on disk stays intact with 234 DNA.
+        pstore::Store check_a;
+        Record row_a;
+        CHECK(check_a.parse(disk[slot_a], slot_a) == pstore::Parsed::Ok);
+        CHECK(check_a.get(k1, pstore::kRecProgress) && decode(check_a.get(k1, pstore::kRecProgress)->data, row_a) &&
+              row_a.v.dna == 234.f);
+    }
+
+    // 6. Unsaved world 1 collects 234 DNA, exits without saving (world change), then existing slot B opens with the
+    //    same place ID 27: world 1's obsolete provisional record MUST NOT leak into slot B!
+    {
+        reset_all();
+        host_record(1, v234);
+        reset_world_store_binding();
+        pstore::Store saved_b = do_save(slot_b);
+        CHECK(g_recs.count(k1) == 0);
+        CHECK(saved_b.get(k1, pstore::kRecProgress) == nullptr);
+    }
+
+    // 7. Bound slot A -> world change -> new unsaved campaign C reports 150 DNA -> first save opens slot B:
+    //    A's 234 DNA is discarded while C's 150 DNA survives in memory and on disk!
+    {
+        reset_all();
+        open_tick(slot_a);
+        host_record(1, v234);
+        do_save(slot_a);
+
+        // Close A and start new unsaved world generation C.
+        st::active.tick("", "", false, false, 2.0, true, read_fn, noop, noop, noop, noop);
+        reset_world_store_binding();
+        const Values v150{kCreature, 150.f, 200.f, 0, 0, 1};
+        host_record(1, v150);
+        pstore::Store saved_b = do_save(slot_b);
+        const pstore::Record* rb = saved_b.get(k1, pstore::kRecProgress);
+        Record row_b;
+        CHECK(g_recs.count(k1) == 1 && rb && decode(rb->data, row_b) && row_b.v.dna == 150.f);
+    }
+
+    // 8. Debt-only provisional charge before first bind merges with saved progress; same-slot reopen does not double-add
+    //    disk debt; recs_adopt moves provisional record cleanly; unbound recs_save refuses to write.
+    {
+        reset_all();
+        pstore::Store seed;
+        seed.reset(slot_a);
+        Record old_k1{27, Values{kCreature, 100.f, 150.f, 0, 0, 1}, 10.f};
+        CHECK(seed.put(k1, "Guest", pstore::kRecProgress, kStoreVersion, encode(old_k1), 1));
+        disk[slot_a] = seed.text();
+
+        // Unbound recs_save must write nothing.
+        pstore::Store foreign;
+        foreign.reset(slot_b);
+        sync_store_before_mutation();
+        apply_debt_charge(g_recs[k1], k1, 25.f);
+        recs_save(foreign, 2);
+        CHECK(foreign.get(k1, pstore::kRecProgress) == nullptr);
+
+        // First bind merges debt 10 + 25 = 35 while keeping saved 100 DNA!
+        pstore::Store saved_a = do_save(slot_a);
+        Record row1;
+        CHECK(saved_a.get(k1, pstore::kRecProgress) && decode(saved_a.get(k1, pstore::kRecProgress)->data, row1));
+        CHECK(row1.v.dna == 100.f && row1.debt == 35.f);
+
+        // Same-slot hold + live update + reopen must preserve new 300 DNA WITHOUT double-adding disk debt 35!
+        st::active.set_hold(true);
+        const Values v300{kCreature, 300.f, 350.f, 0, 0, 3};
+        host_record(1, v300);
+        pstore::Store saved_a2 = do_save(slot_a);
+        CHECK(saved_a2.get(k1, pstore::kRecProgress) && decode(saved_a2.get(k1, pstore::kRecProgress)->data, row1));
+        CHECK(row1.v.dna == 300.f && row1.debt == 35.f);
+
+        // Adopt moves provisional record too.
+        reset_all();
+        host_record(1, v234);
+        recs_adopt(k1, k2);
+        pstore::Store saved_ad = do_save(slot_a);
+        CHECK(saved_ad.get(k1, pstore::kRecProgress) == nullptr);
+        CHECK(saved_ad.get(k2, pstore::kRecProgress) && decode(saved_ad.get(k2, pstore::kRecProgress)->data, row1) &&
+              row1.v.dna == 234.f);
+    }
+}
+
 int main()
 {
     queued_rewards();
     restore_retries();
     world_changes();
     table_switches();
+    first_store_binding_bug2227();
     // VA-P1-16: brain-level side effects (max posse size clamped 0..3 and evolve button threshold >= 4)
     CHECK(brain_max_posse_size(-1) == 0);
     CHECK(brain_max_posse_size(0) == 0);

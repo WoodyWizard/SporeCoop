@@ -1,4 +1,5 @@
 // Own progress in the Cell and Creature stages (own_progress.h, BUG-1469; idea from PR #209 by IltonBJSilva).
+#ifndef OWN_PROGRESS_STORE_ONLY
 #include "own_progress.h"
 
 #include <windows.h>
@@ -297,8 +298,59 @@ bool all_full(std::string* waiting)
     }
     return own_progress::all_full(players_now(), m, C.sess->my_id(), waiting);
 }
+#endif // OWN_PROGRESS_STORE_ONLY
 
 static std::string g_recs_store_world;
+static uint32_t g_world_gen = 1;
+static uint32_t g_bound_world_gen = 0;
+static std::map<std::string, uint32_t> g_provisional_gen;
+
+// BUG-2227: merge a verified current-world provisional record with a previously saved record on disk.
+// Live current-world values take precedence over older disk values; when merging at the first bind of a
+// world generation, pre-existing disk debt is preserved alongside any provisional revive charges.
+static Record merge_provisional_record(const Record& disk, const Record& prov, bool add_disk_debt)
+{
+    const bool same_world = !prov.world || !disk.world || disk.world == prov.world;
+    if (sane(prov.v)) {
+        Record out = prov;
+        if (add_disk_debt && same_world && disk.debt > 0.f)
+            out.debt = std::min(revive::kMaxDebt, disk.debt + prov.debt);
+        return out;
+    }
+    if (sane(disk.v) && same_world) {
+        Record out = disk;
+        if (add_disk_debt)
+            out.debt = std::min(revive::kMaxDebt, disk.debt + prov.debt);
+        else if (prov.debt > 0.f)
+            out.debt = prov.debt;
+        return out;
+    }
+    return prov;
+}
+
+static void reset_world_store_binding()
+{
+    if (++g_world_gen == 0)
+        g_world_gen = 1;
+    g_provisional_gen.clear();
+}
+
+static void reset_session_store_binding()
+{
+    g_recs.clear();
+    g_provisional_gen.clear();
+    g_recs_store_world.clear();
+    g_store_serial = 0;
+    g_bound_world_gen = 0;
+    if (++g_world_gen == 0)
+        g_world_gen = 1;
+}
+
+static void note_record_mutation(const std::string& key)
+{
+    if (!store::world())
+        g_provisional_gen[key] = g_world_gen;
+}
 
 // ---- host: the store record `progress` (docs/01-architecture.md#arch-player-store)
 static void recs_load()
@@ -307,33 +359,76 @@ static void recs_load()
     uint32_t ser = store::serial();
     if (!s || ser == g_store_serial)
         return;
-    g_store_serial = ser;
     const std::string cur_world_name = store::world_name();
-    if (cur_world_name != g_recs_store_world) {
-        g_recs.clear();
-        g_recs_store_world = cur_world_name;
+    if (cur_world_name.empty())
+        return;
+    const uint32_t cur_w = world_now();
+    const bool same_slot = !g_recs_store_world.empty() && cur_world_name == g_recs_store_world;
+    const bool same_gen = (g_bound_world_gen == g_world_gen);
+    const bool allow_provisional = same_slot || !same_gen;
+    const bool first_bind_of_gen = !same_slot || !same_gen;
+
+    std::map<std::string, Record> next;
+    std::set<std::string> merged_prov;
+    if (same_slot && same_gen) {
+        // Same slot reopened within the same live world generation: keep players seen since the last save.
+        for (const auto& [k, r] : g_recs)
+            if (!s->get(k, pstore::kRecProgress))
+                next[k] = r;
     }
-    std::map<std::string, Record> keep; // a player seen since the last save in this world, without a stored record, stays
-    for (auto& [k, r] : g_recs)
-        if (!s->get(k, pstore::kRecProgress))
-            keep[k] = r;
-    g_recs = keep;
+    if (allow_provisional) {
+        for (const auto& [k, gen] : g_provisional_gen) {
+            if (gen != g_world_gen)
+                continue;
+            auto it = g_recs.find(k);
+            if (it == g_recs.end())
+                continue;
+            Record r = it->second;
+            if (cur_w && r.world && r.world != cur_w)
+                continue;
+            if (!r.world && cur_w)
+                r.world = cur_w;
+            next[k] = r;
+            merged_prov.insert(k);
+        }
+    }
+    if (!same_slot) {
+        for (auto it = g_debt_guard.begin(); it != g_debt_guard.end();)
+            it = merged_prov.count(it->first) ? std::next(it) : g_debt_guard.erase(it);
+    }
+
     int n = 0;
-    for (auto& [k, p] : s->players) {
+    for (const auto& [k, p] : s->players) {
         const pstore::Record* r = s->get(k, pstore::kRecProgress);
         Record x;
         if (r && r->ver == kStoreVersion && decode(r->data, x)) {
-            g_recs[k] = x;
+            if (merged_prov.count(k))
+                next[k] = merge_provisional_record(x, next[k], first_bind_of_gen);
+            else
+                next[k] = x;
             n++;
         }
     }
+    g_recs = std::move(next);
+    g_provisional_gen.clear();
+    g_recs_store_world = cur_world_name;
+    g_bound_world_gen = g_world_gen;
+    g_store_serial = ser;
     g_loaded += n;
     if (n && H && M)
         H->log(M, SK_INFO, "own progress: %d player record(s) read from the store of %s", n, cur_world_name.c_str());
 }
+static void sync_store_before_mutation()
+{
+    if (store::world() && store::serial() != g_store_serial)
+        recs_load();
+}
 static void recs_save(pstore::Store& s, int64_t now)
 {
     if (!C.sess || C.sess->role() != net::Role::Host)
+        return;
+    if (&s != store::world() || !g_store_serial || g_store_serial != store::serial() ||
+        g_recs_store_world.empty() || g_recs_store_world != s.world)
         return;
     const uint32_t cur_w = world_now();
     for (auto& [k, r] : g_recs) {
@@ -356,23 +451,42 @@ static void recs_adopt(const std::string& from, const std::string& to)
         g_recs[to] = it->second;
         g_recs.erase(it);
     }
+    auto pit = g_provisional_gen.find(from);
+    if (pit != g_provisional_gen.end() && from != to) {
+        g_provisional_gen[to] = pit->second;
+        g_provisional_gen.erase(pit);
+    }
     auto git = g_debt_guard.find(from);
     if (git != g_debt_guard.end() && from != to) {
         g_debt_guard[to] = git->second;
         g_debt_guard.erase(git);
     }
 }
+#ifndef OWN_PROGRESS_STORE_ONLY
 static bool g_store_reg = store::add({pstore::kRecProgress, recs_save, recs_adopt, recs_load});
+#endif
 
 static void host_record(uint8_t player, const Values& v)
 {
-    Record& r = g_recs[key_of(player)];
+    sync_store_before_mutation();
+    const std::string pkey = key_of(player);
+    Record& r = g_recs[pkey];
     const uint32_t w = world_now();
     if (!w && r.world)
         return; // Keep the known record intact until the next world has an identity.
     r.bind_world(w);
     r.v = v; // (the debt column stays within the same world: WP-R1)
+    note_record_mutation(pkey);
 }
+static bool apply_debt_charge(Record& r, const std::string& pkey, float amount)
+{
+    r.bind_world(world_now());
+    const bool had_debt = r.debt > 0.f;
+    r.debt = std::min(revive::kMaxDebt, r.debt + amount);
+    note_record_mutation(pkey);
+    return had_debt;
+}
+#ifndef OWN_PROGRESS_STORE_ONLY
 
 // ---- WP-R1 (BUG-1472): the revive's progress debt
 static const char* kHostKey = "host"; // store::key_of(0) (store.h): the host's own record
@@ -416,6 +530,7 @@ static void send_debt(uint8_t to, uint8_t op, float amount, uint32_t gen = 0)
 }
 static Record& host_own_record()
 {
+    sync_store_before_mutation();
     Record& r = g_recs[kHostKey];
     Values v;
     if (local_values(v) && sane(v)) { // (a record that is not a stage's own values does not decode: never written)
@@ -424,6 +539,7 @@ static Record& host_own_record()
             return r;
         r.bind_world(w);
         r.v = v;
+        note_record_mutation(kHostKey);
     }
     return r;
 }
@@ -465,12 +581,11 @@ void charge_debt(uint8_t player, float amount)
 {
     if (!is_host() || !(amount > 0) || !revive::sane_debt(amount))
         return;
+    sync_store_before_mutation();
     const uint8_t me = C.sess->my_id();
     const std::string pkey = player == me ? std::string(kHostKey) : key_of(player);
     Record& r = player == me ? host_own_record() : g_recs[pkey];
-    r.bind_world(world_now());
-    const bool had_debt = r.debt > 0.f;
-    r.debt = std::min(revive::kMaxDebt, r.debt + amount);
+    const bool had_debt = apply_debt_charge(r, pkey, amount);
     if (player != me) {
         DebtGuard& dg = debt_guard_for(pkey);
         dg.gen++;
@@ -1225,9 +1340,7 @@ void on_message(uint8_t from, net::Reader& r)
 
 static void on_session_end()
 {
-    g_recs.clear();      // BUG-1751: never leak non-stable "id:N" records or debt across sessions
-    g_recs_store_world.clear();
-    g_store_serial = 0;  // BUG-1751: force re-hydration from per-world store on next hosted session
+    reset_session_store_binding(); // BUG-1751, BUG-2227: clear store binding and non-stable records across sessions
     ++g_deferred_gains_gen;
     g_deferred_gains.clear();
     g_live.clear();
@@ -1258,6 +1371,7 @@ static void on_session_end()
 LIFECYCLE_HOOK("own_progress.session", lifecycle::kSessionEnd, -10, [](const lifecycle::Ctx&) { on_session_end(); }, false);
 WORLD_STATE("own_progress.world", nullptr,
             [] {
+                reset_world_store_binding();
                 ++g_deferred_gains_gen;
                 g_deferred_gains.clear();
                 g_live.clear(); // BUG-1893: no revive fee or progress from a previous world.
@@ -1278,7 +1392,7 @@ WORLD_STATE("own_progress.world", nullptr,
             []() -> size_t {
                 return g_deferred_gains.size() + g_live.size() + g_table.size() + g_gate.pending + g_left_food.size() +
                        (g_bank > 0) + (g_guest_gains.awaiting_debt ? 1 : 0) + (g_guest_gains.owed > 0.f ? 1 : 0) +
-                       (g_debt > 0.f ? 1 : 0) + g_debt_guard.size();
+                       (g_debt > 0.f ? 1 : 0) + g_debt_guard.size() + g_provisional_gen.size();
             });
 // registered below (kPlayerJoin, BUG-1533); with core.player_events off session_glue.cpp's cb.player_join calls it
 void on_player_join(uint8_t id)
@@ -1384,3 +1498,4 @@ std::string status()
 }
 
 } // namespace own_progress
+#endif // OWN_PROGRESS_STORE_ONLY

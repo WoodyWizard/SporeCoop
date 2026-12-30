@@ -3,6 +3,7 @@
 // DNA a guest earned while the host was away (BUG-0829) and a guest's own spends (BUG-0466). The portable rules are in
 // dna_route.h, dna_ledger.h and dna_pace.h; the messages are handled in the session callbacks, the totals are sent from
 // the frame, the away state is coop.cpp's host_away_tick.
+#ifndef DNA_STORE_BOOK_ONLY
 #include <deque>
 
 #include "coop_state.h"
@@ -515,16 +516,18 @@ std::string dna_wallet_key(uint8_t id)
 // BUG-1713 (CRE-14): clear pending hunt credits on session end / world change
 LIFECYCLE_STATE("dna.credit", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { dna_ledger::g_credit.reset(); },
                 []() -> size_t { return dna_ledger::g_credit.pending(); });
-// BUG-1715 (CRE-36): erase fallback ephemeral "id:<n>" wallets on leave and session end so slot-reusing peers
-// without stable keys never inherit a departed player's wallet.
+// BUG-1715 (CRE-36) / BUG-2226: erase ephemeral wallets on leave, rebind world generation on world change,
+// and clear the wallet book and slot binding on session end so wallets never cross sessions or slots.
+static void book_reset_world();
+static void book_reset_session();
+static void book_sync_before_mutation();
+static void book_note_mutation(const std::string& key);
 LIFECYCLE_HOOK("dna.ephemeral_wallet_leave", lifecycle::kPlayerLeave, 0,
                [](const lifecycle::Ctx& c) { g_book.w.erase("id:" + std::to_string(c.player)); }, false);
 LIFECYCLE_HOOK("dna.ephemeral_wallet_session", lifecycle::kSessionEnd, 0,
-               [](const lifecycle::Ctx&) {
-                   for (auto it = g_book.w.begin(); it != g_book.w.end();)
-                       it = (it->first.rfind("id:", 0) == 0) ? g_book.w.erase(it) : std::next(it);
-               },
-               false);
+               [](const lifecycle::Ctx&) { book_reset_session(); }, false);
+LIFECYCLE_HOOK("dna.wallet_world", lifecycle::kWorldChange, 0,
+               [](const lifecycle::Ctx&) { book_reset_world(); }, false);
 // host: the world of the stage played (an editor keeps it)
 static uint32_t wallet_world() { return g_wstate.stage_world ? g_wstate.stage_world : g_world; }
 static int host_brain_level()
@@ -535,10 +538,13 @@ static int host_brain_level()
 // host: guest `id`'s own Creature budget (first sight: max(host_now, stage-progress floor), GD-55)
 float dna_own_budget(uint8_t id)
 {
+    book_sync_before_mutation();
     bool made = false;
     const int lv = host_brain_level();
-    float b = g_book.budget(dna_wallet_key(id), wallet_world(), game::dna(), &made, lv);
+    const std::string key = dna_wallet_key(id);
+    float b = g_book.budget(key, wallet_world(), game::dna(), &made, lv);
     if (made) {
+        book_note_mutation(key);
         g_own_firsts++;
         LOG("dna: %s's own DNA starts at %.0f (host %.0f, brain %d, world %08X, GD-55)", g_sess.name_of(id).c_str(), b,
             game::dna(), lv, wallet_world());
@@ -568,8 +574,10 @@ void dna_adjust_guest_own_wallet(uint8_t pid, float delta)
         return;
     if (!dna_own_wallet(pid, net::Family::creature))
         return;
+    const std::string key = dna_wallet_key(pid);
     float before = dna_own_budget(pid);
-    float after = g_book.add(dna_wallet_key(pid), wallet_world(), delta, game::dna(), host_brain_level());
+    float after = g_book.add(key, wallet_world(), delta, game::dna(), host_brain_level());
+    book_note_mutation(key);
     LOG("dna: adjusted %s's own Creature wallet by %+.0f (carryover): %.0f -> %.0f (CC-06)",
         g_sess.name_of(pid).c_str(), delta, before, after);
 }
@@ -584,8 +592,10 @@ void dna_credit_guest_bonus(uint8_t pid, float amt)
     if (own_progress::active() || creature_rivals::use_own_progress())
         return;
     if (dna_own_wallet(pid, net::Family::creature)) {
+        const std::string key = dna_wallet_key(pid);
         float before = dna_own_budget(pid);
-        float after = g_book.add(dna_wallet_key(pid), wallet_world(), amt, game::dna(), host_brain_level());
+        float after = g_book.add(key, wallet_world(), amt, game::dna(), host_brain_level());
+        book_note_mutation(key);
         LOG("dna: credited +%.0f bonus to %s's own Creature wallet: %.0f -> %.0f (EARLY-01)", amt,
             g_sess.name_of(pid).c_str(), before, after);
     } else if (game::mode_id() == modes::kCreature && game::avatar()) {
@@ -602,8 +612,10 @@ void dna_credit_guest_bonus(uint8_t pid, float amt)
 // host: a guest's own spend (d < 0): its wallet only
 void dna_own_spend(uint8_t id, float d)
 {
+    const std::string key = dna_wallet_key(id);
     float before = dna_own_budget(id);
-    float after = g_book.add(dna_wallet_key(id), wallet_world(), d, game::dna(), host_brain_level());
+    float after = g_book.add(key, wallet_world(), d, game::dna(), host_brain_level());
+    book_note_mutation(key);
     g_own_spends++;
     LOG("dna: %s spent %.0f of its own DNA: %.0f -> %.0f (the host's stays %.0f)", g_sess.name_of(id).c_str(), -d, before,
         after, game::dna());
@@ -611,9 +623,12 @@ void dna_own_spend(uint8_t id, float d)
 // host, Cell: guest `id`'s own spent count (first sight: the host's count)
 int dna_own_cell_spent(uint8_t id, int host_spent)
 {
+    book_sync_before_mutation();
     bool made = false;
-    int v = g_book.spent(dna_wallet_key(id), wallet_world(), host_spent, &made);
+    const std::string key = dna_wallet_key(id);
+    int v = g_book.spent(key, wallet_world(), host_spent, &made);
     if (made) {
+        book_note_mutation(key);
         g_own_firsts++;
         LOG("dna: %s's own Cell DNA starts with the host's spent count %d (world %08X)", g_sess.name_of(id).c_str(), v,
             wallet_world());
@@ -622,48 +637,142 @@ int dna_own_cell_spent(uint8_t id, int host_spent)
 }
 int dna_own_cell_spend(uint8_t id, int spent, int host_spent, int max_spent)
 {
+    const std::string key = dna_wallet_key(id);
     int before = dna_own_cell_spent(id, host_spent);
-    int after = g_book.spend_cell(dna_wallet_key(id), wallet_world(), spent, host_spent, max_spent);
+    int after = g_book.spend_cell(key, wallet_world(), spent, host_spent, max_spent);
+    book_note_mutation(key);
     g_own_spends++;
     LOG("dna: %s's own cell editor spent %d: its spent count %d -> %d (the host's stays %d)", g_sess.name_of(id).c_str(),
         spent, before, after, host_spent);
     return after;
 }
+#endif // DNA_STORE_BOOK_ONLY
 
-// the store: every guest's wallet beside the host's save ("dna.own" v1), read when the host's world opens
+static std::string g_book_world;
+static uint32_t g_book_world_gen = 1;
+static uint32_t g_book_bound_gen = 0;
+static std::map<std::string, uint32_t> g_book_provisional_gen;
+
+static void book_reset_world()
+{
+    if (++g_book_world_gen == 0)
+        g_book_world_gen = 1;
+    g_book_provisional_gen.clear();
+    g_book.restart();
+}
+static void book_reset_session()
+{
+    g_book.clear();
+    g_book_world.clear();
+    g_book_serial = 0;
+    g_book_bound_gen = 0;
+    g_book_provisional_gen.clear();
+    if (++g_book_world_gen == 0)
+        g_book_world_gen = 1;
+}
+static void book_note_mutation(const std::string& key)
+{
+    if (!store::world())
+        g_book_provisional_gen[key] = g_book_world_gen;
+}
+static bool book_is_bound_to(const pstore::Store& s)
+{
+    return &s == store::world() && g_book_serial != 0 && g_book_serial == store::serial() &&
+           !g_book_world.empty() && g_book_world == s.world;
+}
+
+// the store: every guest's wallet beside the host's save ("dna.own" v1), bound to the verified slot and session (BUG-2226)
 static void book_load()
 {
     pstore::Store* s = store::world();
-    uint32_t ser = store::serial();
-    if (!s || ser == g_book_serial)
+    const uint32_t ser = store::serial();
+    if (!s || !ser)
         return;
-    g_book_serial = ser;
+    const std::string cur_world = store::world_name();
+    if (cur_world.empty())
+        return;
+    if (ser == g_book_serial && cur_world == g_book_world)
+        return;
+
+    const bool same_slot = !g_book_world.empty() && cur_world == g_book_world;
+    const bool same_gen = (g_book_bound_gen == g_book_world_gen);
+    const bool allow_provisional = same_slot || !same_gen;
+    const uint32_t cur_w = wallet_world();
+
     std::map<std::string, dna_own::Wallet> keep;
-    for (auto& [k, x] : g_book.w) // a wallet the store has no record of (a guest seen since the last save) stays
-        if (!s->get(k, dna_own::kStoreFeature))
-            keep[k] = x;
+    std::map<std::string, dna_own::Wallet> live_override;
+    if (g_own_dna_store_fix) {
+        if (same_slot && same_gen) {
+            for (const auto& [k, x] : g_book.w) {
+                if (!s->get(k, dna_own::kStoreFeature))
+                    keep[k] = x;
+                else if (auto pit = g_book_provisional_gen.find(k);
+                         pit != g_book_provisional_gen.end() && pit->second == g_book_world_gen)
+                    live_override[k] = x;
+            }
+        } else if (allow_provisional) {
+            for (const auto& [k, gen] : g_book_provisional_gen) {
+                if (gen != g_book_world_gen)
+                    continue;
+                auto it = g_book.w.find(k);
+                if (it == g_book.w.end() || s->get(k, dna_own::kStoreFeature))
+                    continue;
+                dna_own::Wallet w = it->second;
+                if (cur_w && w.creature.world && w.creature.world != cur_w)
+                    w.creature = {};
+                if (cur_w && w.cell.world && w.cell.world != cur_w)
+                    w.cell = {};
+                if (w.creature.world || w.cell.world)
+                    keep[k] = w;
+            }
+        }
+    }
+
     g_book.clear();
+    g_book_provisional_gen.clear();
+    g_book_world = cur_world;
+    g_book_serial = ser;
+    g_book_bound_gen = g_book_world_gen;
     if (!g_own_dna_store_fix) {
         LOG("dna: the host's world opened: every guest's own DNA starts again (creature.own_dna_store off)");
         return;
     }
-    g_book.w = keep;
+    g_book.w = std::move(keep);
     int n = 0;
     for (auto& [k, p] : s->players) {
         const pstore::Record* r = s->get(k, dna_own::kStoreFeature);
         dna_own::Wallet x;
         if (r && r->ver == dna_own::kStoreVersion && dna_own::decode(r->data, x)) {
-            g_book.w[k] = x;
+            if (auto oit = live_override.find(k); oit != live_override.end())
+                g_book.w[k] = oit->second;
+            else
+                g_book.w[k] = x;
             n++;
             g_own_loaded++;
         }
     }
     if (n)
-        LOG("dna: the guests' own DNA of %d players read from the store of %s", n, store::world_name().c_str());
+        LOG("dna: the guests' own DNA of %d players read from the store of %s", n, cur_world.c_str());
+}
+static void book_sync_before_mutation()
+{
+    if (store::world() && (store::serial() != g_book_serial || store::world_name() != g_book_world))
+        book_load();
+}
+static void book_adopt(const std::string& from, const std::string& to)
+{
+    g_book.adopt(from, to);
+    auto pit = g_book_provisional_gen.find(from);
+    if (pit != g_book_provisional_gen.end() && from != to) {
+        g_book_provisional_gen[to] = pit->second;
+        g_book_provisional_gen.erase(pit);
+    }
 }
 static void book_save(pstore::Store& s, int64_t now)
 {
     if (!g_own_dna_store_fix || g_sess.role() != net::Role::Host)
+        return;
+    if (!book_is_bound_to(s))
         return;
     for (auto& [k, x] : g_book.w) {
         if (k.rfind("s:", 0) != 0)
@@ -675,8 +784,8 @@ static void book_save(pstore::Store& s, int64_t now)
         s.put(k, name, dna_own::kStoreFeature, dna_own::kStoreVersion, dna_own::encode(x), now);
     }
 }
-static bool g_book_reg = store::add({dna_own::kStoreFeature, book_save,
-                                     [](const std::string& from, const std::string& to) { g_book.adopt(from, to); },
+#ifndef DNA_STORE_BOOK_ONLY
+static bool g_book_reg = store::add({dna_own::kStoreFeature, book_save, book_adopt,
                                      book_load}); // BUG-1850: wire Feature::opened so reloaded saves populate ledger
 
 // BUG-1850: in Own Wallet mode (all.shared_dna == 0), advance evolution_bar by `bar_step` (1/N paced when
@@ -685,8 +794,7 @@ static void dna_apply_own_wallet_gain_now(float raw, float bar_step)
 {
     if (!(raw > 0.f) || !std::isfinite(raw))
         return;
-    if (store::serial() != g_book_serial)
-        book_load(); // BUG-1868: ensure ledger matches current world store so bar_step is never dropped after load
+    book_sync_before_mutation(); // BUG-1868: ensure ledger matches current world store so bar_step is never dropped after load
     const float step = (std::isfinite(bar_step) && bar_step > 0.f) ? std::min(bar_step, raw) : raw;
     if (g_mode == modes::kCreature && game::avatar() && store::serial() == g_book_serial)
         g_book.observe(game::evolution_bar(), wallet_world(), store::serial());
@@ -1062,3 +1170,4 @@ float dna_own::charge_departed_wallet(const std::string& key, uint32_t world)
     }
     return fee;
 }
+#endif // DNA_STORE_BOOK_ONLY
