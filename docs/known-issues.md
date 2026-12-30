@@ -989,3 +989,10 @@ See [BUG-2233](tickets/BUG-2233-creature-rivals-can-silently-omit-a-live-guest-a
 Queue 24 independent short outside-frame tasks. Dispatch all pending window messages before advancing the
 frame. Each wake can spend another full budget.
 See [BUG-2219](tickets/BUG-2219-repeated-outside-frame-wakeups-bypass-the-frame.md) for evidence and controls.
+
+## Dropping queued mod callbacks at unload leaves owned co-op actions unreleased (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2221"></a>
+
+Queue an F9 action with captured state, release the original row and drop the pending callback during
+reload. The queue empties but the captured state stays allocated.
+See [BUG-2221](tickets/BUG-2221-dropping-queued-mod-callbacks-at-unload-leaves-o.md) for evidence and controls.

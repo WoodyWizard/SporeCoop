@@ -2203,3 +2203,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2232](BUG-2232-saving-a-civ-campaign-outside-a-host-session-era.md) | open | bug | Civ | 2026-12-29 |  | Saving a Civ campaign outside a host session erases persisted rival nation claims |
 | [BUG-2233](BUG-2233-creature-rivals-can-silently-omit-a-live-guest-at.md) | open | bug | Creature | 2026-12-29 |  | Creature Rivals can silently omit a live guest at the world record limits |
 | [BUG-2219](BUG-2219-repeated-outside-frame-wakeups-bypass-the-frame.md) | open | bug | All | 2026-12-29 |  | Repeated outside-frame wakeups bypass the frame budget even without task requeueing |
+| [BUG-2221](BUG-2221-dropping-queued-mod-callbacks-at-unload-leaves-o.md) | open | bug | All | 2026-12-29 |  | Dropping queued mod callbacks at unload leaves owned co-op actions unreleased |
