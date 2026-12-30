@@ -1,4 +1,5 @@
 // Shared Rivals mode runtime module (WP-R1 of 0.8.0, BUG-0794, docs/11-rivals.md sections 11.2, 11.4-11.8).
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 #include "rivals.h"
 
 #include <algorithm>
@@ -50,6 +51,7 @@ static bool g_together_relations_guard = true;
 COOP_FIX("rivals.together_guard", "BUG-1623", g_together_relations_guard,
          "rivals: block player war/relations and hide Rivals-only race/influence/NPC diplomacy rows in Together stages");
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 static State g_state;
 static Config g_lobby_config;            // BUG-1579: lobby's configured preset preserved across loaded Together saves
 static bool g_lobby_dist_edited = false; // BUG-2021: explicit lobby BaseDistance edit preserved over save load
@@ -65,6 +67,7 @@ static double g_last_broadcast = 0.0;
 static double g_last_tick_sync = 0.0;
 static double g_last_tick_now = 0.0; // GD-03 / GD-17: frame dt for planner clock pause & offline timer ticks
 static uint32_t g_tx = 0, g_rx = 0, g_bad = 0, g_store_reads = 0, g_store_writes = 0;
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 static NpcInfluenceCallback g_npc_cb;
 static NpcInfluenceCallback g_npc_stage_cb[kStages];
 static FactionMsgHandler g_faction_cb[kStages];
@@ -85,6 +88,7 @@ static StageHooks* active_stage_hooks(Stage s)
 }
 
 // Per-world persistence (store.cpp "rivals.state" v1)
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 static PersistedWorld g_persisted;
 static std::string g_persisted_world;
 static uint32_t g_store_serial = 0;
@@ -100,6 +104,7 @@ static Stage g_last_active_stage = Stage::None; // Remember stage while host is 
 
 static constexpr const char* kStoreFeature = "rivals.state";
 static constexpr uint16_t kStoreVer = 1;
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static double now_s() { return H ? H->time_seconds() : 0.0; }
 static bool connected() { return C.sess && C.sess->connected(); }
@@ -179,6 +184,7 @@ static bool peer_reads_rivals(uint8_t id)
     return wire::rivals::peer_reads(has, fams);
 }
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 static int active_player_count()
 {
     if (!C.sess)
@@ -199,6 +205,7 @@ static void fill_present(bool present[kMaxPlayers])
         present[my_id() < kMaxPlayers ? my_id() : 0] = true;
     }
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static void emit_notice(const std::string& msg)
 {
@@ -238,6 +245,7 @@ static void send_event_to_guests(uint8_t code, uint8_t a, uint8_t b, int32_t val
     }
 }
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 static void sync_persisted_from_state()
 {
     if (!is_host())
@@ -318,6 +326,7 @@ static void sync_persisted_from_state()
     g_persisted.history = g_state.chronicle.history;
 }
 
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 static void erase_persisted_payout_for_slot(uint8_t player_id)
 {
     if (!valid_player(player_id))
@@ -405,6 +414,7 @@ static void persist_slot_before_leave(uint8_t id)
     }
     g_slot_keys[id].clear();
 }
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static void apply_persisted_for_present_players()
 {
@@ -564,6 +574,7 @@ static void apply_persisted_for_present_players()
     }
     g_host_persisted_applied = true;
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static void host_broadcast(bool bump_rev = true, int only_peer = -1)
 {
@@ -606,6 +617,7 @@ static void host_broadcast(bool bump_rev = true, int only_peer = -1)
     }
     g_last_broadcast = now;
 }
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static void maybe_apply_persisted_on_host_start()
 {
@@ -621,6 +633,7 @@ static void maybe_apply_persisted_on_host_start()
 
 static void apply_handoff_to_open_store(pstore::Store* w, PersistedWorld pw, const char* via_tag)
 {
+    bool switched_world = !g_race_store_world.empty() && g_race_store_world != w->world;
     g_has_pending_handoff = false;
     g_together_save_suppressed = false;
     g_host_persisted_applied = false;
@@ -630,6 +643,19 @@ static void apply_handoff_to_open_store(pstore::Store* w, PersistedWorld pw, con
     g_race_store_world = w->world;
     g_race_world = modes::current_world();
     g_store_serial = store::serial();
+    if (switched_world) {
+        bool pres[kMaxPlayers];
+        fill_present(pres);
+        g_state.race.reset(current_stage());
+        for (int i = 0; i < kMaxPlayers; i++) {
+            g_state.race.players[i].present = pres[i];
+            g_catchup_skipped[i] = false;
+        }
+        g_state.inf.reset_all();
+        g_state.draft.reset_all();
+        g_state.chronicle.reset();
+        g_stage_rewarded_keys.clear();
+    }
     g_state.config = g_persisted.config;
     if (g_lobby_dist_edited) {
         g_state.config.base_distance = g_lobby_config.base_distance;
@@ -711,8 +737,10 @@ static void disk_load_if_opened()
         g_state.rel.reset();
         g_state.chronicle.reset();
         g_state.race.reset(current_stage());
-        g_state.inf.reset_stage();
-        g_state.draft.reset_active();
+        for (int i = 0; i < kMaxPlayers; i++)
+            g_catchup_skipped[i] = false;
+        g_state.inf.reset_all();
+        g_state.draft.reset_all();
         g_stage_rewarded_keys.clear();
         if (H && M && had_rivals)
             H->log(M, SK_INFO,
@@ -734,14 +762,16 @@ static void disk_load_if_opened()
             g_race_store_world = w->world;
             bool changed = false;
             if (switched_world) {
-                // EARLY-04: switching to a genuinely different world/save must reset race/stage state.
+                // EARLY-04 / BUG-2186: switching to a genuinely different world/save must retire all world-owned state.
                 bool pres[kMaxPlayers];
                 fill_present(pres);
                 g_state.race.reset(current_stage());
-                for (int i = 0; i < kMaxPlayers; i++)
+                for (int i = 0; i < kMaxPlayers; i++) {
                     g_state.race.players[i].present = pres[i];
-                g_state.inf.reset_stage();
-                g_state.draft.reset_active();
+                    g_catchup_skipped[i] = false;
+                }
+                g_state.inf.reset_all();
+                g_state.draft.reset_all();
                 g_state.rel.reset();
                 g_state.chronicle.reset();
                 g_stage_rewarded_keys.clear();
@@ -771,10 +801,14 @@ static void disk_load_if_opened()
             bool pres[kMaxPlayers];
             fill_present(pres);
             g_state.race.reset(current_stage());
-            for (int i = 0; i < kMaxPlayers; i++)
+            for (int i = 0; i < kMaxPlayers; i++) {
                 g_state.race.players[i].present = pres[i];
-            g_state.inf.reset_stage();
-            g_state.draft.reset_active();
+                g_catchup_skipped[i] = false;
+            }
+            // BUG-2186: clear all prior-campaign Influence, pending draft rewards, and Chronicle before applying destination.
+            g_state.inf.reset_all();
+            g_state.draft.reset_all();
+            g_state.chronicle.reset();
             g_stage_rewarded_keys.clear();
             g_race_world = modes::current_world();
         }
@@ -833,6 +867,7 @@ static void disk_save(pstore::Store& s, int64_t now)
     s.put_world(kStoreFeature, kStoreVer, g_persisted.encode());
     g_store_writes++;
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static void disk_adopt(const std::string& from, const std::string& to)
 {
@@ -1748,6 +1783,7 @@ LIFECYCLE_HOOK("rivals.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave
                },
                false);
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 void on_stage_change(uint32_t from_mode, uint32_t to_mode)
 {
     if (!g_rivals_core_fix)
@@ -1765,6 +1801,7 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
                                     (from_mode == modes::kLoad && (same_store_world || cur_world == g_race_world)));
         bool world_changed = !from_editor_or_load && cur_world != 0 && g_race_world != 0 && cur_world != g_race_world;
         if (world_changed) {
+            g_persisted.inf_by_key.clear();
             g_persisted.payout_by_key.clear();
             g_persisted.finish_rank_by_key.clear();
             g_persisted.protections_by_key.clear();
@@ -1802,6 +1839,7 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
         g_last_active_stage = Stage::Space;
     }
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 // ---- Public API ----
 bool enabled() { return g_rivals_core_fix; }
@@ -3288,3 +3326,4 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
 }
 
 } // namespace rivals
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY

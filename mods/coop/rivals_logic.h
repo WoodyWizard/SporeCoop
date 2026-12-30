@@ -1638,9 +1638,14 @@ struct State {
         if (!valid_stage(to_s) || (!force_reset && to_s == race.stage))
             return false;
         race.reset(to_s);
-        inf.reset_stage();
-        if (force_reset)
-            draft.reset_active();
+        if (force_reset) {
+            // BUG-2186: confirmed world/campaign replacement clears all Influence and pending draft rewards.
+            inf.reset_all();
+            draft.reset_all();
+        } else {
+            // Same-campaign stage graduation preserves carryover Influence (capped at 50) and pending draft payouts.
+            inf.reset_stage();
+        }
         if (present) {
             for (int i = 0; i < kMaxPlayers; i++)
                 race.players[i].present = present[i];
