@@ -151,6 +151,8 @@ PLAYER_STATE("spacecoop",
              [](uint8_t id) {
                  g_partner_down.erase(id);
                  g_last_star.erase(id);
+                 g_partner_ufo_flags.on_player_leave(id);
+                 g_paced_world_replay.erase_peer(id);
                  if (id < 64)
                      g_tut_last_peers &= ~(1ull << id);
                  for (auto it = g_partner_mission_claimed.begin(); it != g_partner_mission_claimed.end();)
@@ -159,7 +161,8 @@ PLAYER_STATE("spacecoop",
                      it = it->second.info.origin == id ? g_partner_events.erase(it) : std::next(it);
              },
              [](uint8_t id) -> size_t {
-                 size_t n = g_partner_down.count(id) + g_last_star.count(id);
+                 size_t n = g_partner_down.count(id) + g_last_star.count(id) + g_partner_ufo_flags.held(id) +
+                            g_paced_world_replay.held(id);
                  for (const auto& [pl, cl] : g_partner_mission_claimed)
                      if (cl.origin == id)
                          n++;
@@ -2480,15 +2483,57 @@ static void tut_sync_tick(double now)
 
 static spacelogic::EpochSet g_destroyed_planets; // BUG-1785 (SPACE-02): Host ledger of Planet-Bustered planets for rejoin replay
 constexpr size_t kDestroyedPlanetsMax = 128;
-static std::unordered_map<uint64_t, std::string> g_custom_renames; // BUG-1787 (SPACE-21): ((is_star<<32)|id) -> UTF-8 name
-static uint32_t g_custom_renames_epoch = 0;
-constexpr size_t kCustomRenamesMax = 256;
+PacedWorldReplay g_paced_world_replay; // BUG-2199: key-paced terraforming & custom rename replay with send-time resolution
 std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames; // off-star planet renames awaiting generation
 uint32_t g_pending_planet_renames_epoch = 0;
-std::unordered_map<uint8_t, uint16_t> g_partner_ufo_flags; // BUG-1785 (VIS-16): peer -> active 10-bit UFO flag mask
-std::unordered_map<uint8_t, std::pair<void*, uint16_t>> g_partner_ufo_flags_applied;
+PartnerUfoFlagSync g_partner_ufo_flags; // BUG-1785 / BUG-2136: unified pending/confirmed partner UFO flags
 double g_rally_flag_until = 0.0; // BUG-1785 (SPACE-16): auto-expire Rally Call bit 3
 uint32_t g_rally_flag_epoch = 0;
+
+static game::LiveRef resolve_partner_ufo_ref(uint8_t peer_id)
+{
+    void* pup = squadron::puppet_of(peer_id);
+    if (!modes::space_puppet_ok(pup))
+        return {};
+    game::LiveRef ref = game::live_ref(pup, spacelogic::kUfoNoun);
+    if (!ref || !ref.serial)
+        return {};
+    return ref;
+}
+
+static void flush_partner_ufo_flags_task(void* user)
+{
+    const uint32_t token = (uint32_t)(uintptr_t)user;
+    const bool ready = g_tools_sync_fix && o_UFOSetFlag && in_space() && connected();
+    const uint32_t ep = spaceext::world_epoch();
+    g_partner_ufo_flags.flush(token, ready, ep, resolve_partner_ufo_ref, [](void* ship, uint32_t bit, uint8_t on) {
+        callguard::Hold g(g_applying_tool_fx);
+        o_UFOSetFlag(ship, bit, on);
+    });
+}
+
+static void post_partner_ufo_flags_flush(uint32_t token)
+{
+    if (H)
+        H->run_outside_frame(flush_partner_ufo_flags_task, (void*)(uintptr_t)token);
+    else
+        g_partner_ufo_flags.cancel_pending();
+}
+
+void sync_partner_ufo_flags_peer(uint8_t peer_id)
+{
+    if (!g_tools_sync_fix || !o_UFOSetFlag)
+        return;
+    g_partner_ufo_flags.sync_peer(peer_id, spaceext::world_epoch(), resolve_partner_ufo_ref,
+                                  post_partner_ufo_flags_flush);
+}
+
+void sync_partner_ufo_flags()
+{
+    if (!g_tools_sync_fix || !o_UFOSetFlag)
+        return;
+    g_partner_ufo_flags.sync_all(spaceext::world_epoch(), resolve_partner_ufo_ref, post_partner_ufo_flags_flush);
+}
 
 void record_destroyed_planet(uint32_t pid)
 {
@@ -2501,30 +2546,19 @@ void record_custom_rename(uint8_t is_star, uint32_t id, const std::string& name)
 {
     if (!id || name.empty() || !connected() || C.sess->role() != net::Role::Host)
         return;
-    uint32_t ep = spaceext::world_epoch();
-    if (g_custom_renames_epoch != ep) {
-        g_custom_renames.clear();
-        g_custom_renames_epoch = ep;
-    }
-    uint64_t k = ((uint64_t)(is_star ? 1u : 0u) << 32) | id;
-    if (g_custom_renames.count(k) || g_custom_renames.size() < kCustomRenamesMax)
-        g_custom_renames[k] = name;
+    g_paced_world_replay.put_rename(spaceext::world_epoch(), is_star, id, name, g_terra_kept);
 }
 
 // BUG-1736: Consolidated, deduplicated, paced per-peer unicast replay queue for K_STAR_SPECIES, K_STAR_GEN,
-// K_TERRA_REC, destroyed planets (SPACE-02), and custom renames (SPACE-21) on guest join/rejoin so 3-4p joins
-// never burst thousands of reliable packets synchronously.
+// and destroyed planets (SPACE-02); terraforming records and custom renames are key-paced through
+// g_paced_world_replay (BUG-2199) so live updates are resolved at send time and never rolled back.
 struct PeerReplayState {
     std::deque<std::pair<uint32_t, wire::Key3>> species;
     std::deque<spacelogic::StarGenParams> star_gen;
-    std::deque<std::pair<uint32_t, TerraVals>> terra;
     std::deque<uint32_t> busters;
-    std::deque<std::pair<uint64_t, std::string>> renames;
     bool species_queued = false;
     bool star_gen_queued = false;
-    bool terra_queued = false;
     bool busters_queued = false;
-    bool renames_queued = false;
 };
 static std::unordered_map<uint8_t, PeerReplayState> g_peer_replay;
 static double g_peer_replay_last = 0.0;
@@ -2546,18 +2580,7 @@ static void enqueue_rename_replay(uint8_t peer)
 {
     if (!connected() || C.sess->role() != net::Role::Host || peer == 0)
         return;
-    auto& pr = g_peer_replay[peer];
-    if (pr.renames_queued)
-        return;
-    pr.renames_queued = true;
-    uint32_t ep = spaceext::world_epoch();
-    if (g_custom_renames_epoch != ep) {
-        g_custom_renames.clear();
-        g_custom_renames_epoch = ep;
-        return;
-    }
-    for (const auto& [k, nm] : g_custom_renames)
-        pr.renames.emplace_back(k, nm);
+    g_paced_world_replay.enqueue_renames(spaceext::world_epoch(), peer, g_terra_kept);
 }
 
 static void enqueue_star_species_replay(uint8_t peer)
@@ -2594,46 +2617,46 @@ static void enqueue_terra_replay(uint8_t peer, uint32_t star_only)
 {
     if (!connected() || !g_terra_late_fix || C.sess->role() != net::Role::Host || peer == 0)
         return;
-    auto& pr = g_peer_replay[peer];
-    if (!star_only) {
-        if (pr.terra_queued)
-            return;
-        pr.terra_queued = true;
-    }
-    for (const auto& [id, t] : g_terra_kept)
-        if (!star_only || (id & 0xFFFFFFu) == star_only)
-            pr.terra.emplace_back(id, t);
+    g_paced_world_replay.enqueue_terra(spaceext::world_epoch(), peer, star_only, g_terra_kept);
 }
 
 static void peer_replay_tick(double now)
 {
-    if (!connected() || C.sess->role() != net::Role::Host || g_peer_replay.empty())
+    if (!connected() || C.sess->role() != net::Role::Host ||
+        (g_peer_replay.empty() && g_paced_world_replay.peers.empty()))
         return;
     if (now - g_peer_replay_last < 0.1)
         return;
     g_peer_replay_last = now;
+    const uint32_t ep = spaceext::world_epoch();
+    g_paced_world_replay.sync_epoch(ep, g_terra_kept);
     std::unordered_set<uint8_t> alive_peers;
     for (const auto& pl : C.sess->players())
         if (pl.id != 0)
             alive_peers.insert(pl.id);
     for (auto it = g_peer_replay.begin(); it != g_peer_replay.end();) {
-        uint8_t peer = it->first;
-        if (!alive_peers.count(peer)) {
+        if (!alive_peers.count(it->first))
             it = g_peer_replay.erase(it);
-            continue;
-        }
-        auto& pr = it->second;
+        else
+            ++it;
+    }
+    g_paced_world_replay.prune_dead_peers(alive_peers);
+    for (uint8_t peer : alive_peers) {
         // pending_to() returns reliable message count, not bytes.
-        if (C.sess->pending_to(peer) < 256u) {
+        if (C.sess->pending_to(peer) >= 256u)
+            continue;
+        auto pit = g_peer_replay.find(peer);
+        if (pit != g_peer_replay.end()) {
+            auto& pr = pit->second;
             for (int i = 0; i < 4 && !pr.star_gen.empty(); i++) {
                 send_star_gen_to(peer, pr.star_gen.front());
                 pr.star_gen.pop_front();
             }
-            for (int i = 0; i < 4 && !pr.terra.empty(); i++) {
-                auto [pid, tv] = pr.terra.front();
-                pr.terra.pop_front();
-                send_terra_rec_to(peer, pid, tv);
-            }
+        }
+        g_paced_world_replay.drain_terra_peer(ep, peer, g_terra_kept,
+                                              [peer](uint32_t pid, const TerraVals& tv) { send_terra_rec_to(peer, pid, tv); });
+        if (pit != g_peer_replay.end()) {
+            auto& pr = pit->second;
             for (int i = 0; i < 8 && !pr.species.empty(); i++) {
                 auto [sid, k] = pr.species.front();
                 pr.species.pop_front();
@@ -2648,17 +2671,15 @@ static void peer_replay_tick(double now)
                 w.f32(0.f); w.f32(0.f); w.f32(0.f);
                 send_to(peer, K_SUPERWEAPON, w);
             }
-            for (int i = 0; i < 4 && !pr.renames.empty(); i++) {
-                auto [k, nm] = pr.renames.front();
-                pr.renames.pop_front();
+        }
+        g_paced_world_replay.drain_renames_peer(
+            ep, peer, g_terra_kept, [peer](uint8_t is_star, uint32_t id, const std::string& nm) {
                 net::Writer w;
-                w.u8((uint8_t)(k >> 32));
-                w.u32((uint32_t)(k & 0xFFFFFFFFu));
+                w.u8(is_star);
+                w.u32(id);
                 w.str8(nm);
                 send_to(peer, K_ENTITY_RENAME, w);
-            }
-        }
-        ++it;
+            });
     }
 }
 
@@ -2687,7 +2708,7 @@ static void terra_late_tick(double now)
     g_terra_late_last = now;
     uint32_t ep = spaceext::world_epoch();
     if (ep != g_terra_epoch) { // another Space world: other planets
-        g_terra_kept.clear();
+        g_paced_world_replay.sync_epoch(ep, g_terra_kept);
         g_terra_pending.clear();
         g_terra_partner_star.clear();
         g_peer_replay.clear();
@@ -4123,34 +4144,10 @@ static void world_tools_tick()
             });
         }
     }
-    // BUG-1785 (VIS-16): re-apply active partner UFO flags (cloak/shield) whenever their puppet spawns/transitions here.
-    if (g_tools_sync_fix && o_UFOSetFlag && !g_partner_ufo_flags.empty()) {
-        for (const auto& [peer_id, mask] : g_partner_ufo_flags) {
-            void* pup = squadron::puppet_of(peer_id);
-            if (!modes::space_puppet_ok(pup)) {
-                g_partner_ufo_flags_applied.erase(peer_id);
-                continue;
-            }
-            auto it = g_partner_ufo_flags_applied.find(peer_id);
-            if (it == g_partner_ufo_flags_applied.end() || it->second.first != pup || it->second.second != mask) {
-                uint16_t prev = (it != g_partner_ufo_flags_applied.end() && it->second.first == pup) ? it->second.second : 0u;
-                g_partner_ufo_flags_applied[peer_id] = {pup, mask};
-                defer_world_op([peer_id, mask, prev]() {
-                    if (!g_tools_sync_fix || !o_UFOSetFlag)
-                        return;
-                    void* p = squadron::puppet_of(peer_id);
-                    if (!modes::space_puppet_ok(p))
-                        return;
-                    callguard::Hold g(g_applying_tool_fx);
-                    for (uint32_t b = 0; b < 10; b++) {
-                        uint16_t bit = (uint16_t)(1u << b);
-                        if ((mask & bit) != (prev & bit))
-                            o_UFOSetFlag(p, b, (mask & bit) ? 1u : 0u);
-                    }
-                });
-            }
-        }
-    }
+    // BUG-1785 / BUG-2136: reconcile active partner UFO flags (cloak/shield) via one pending/confirmed path
+    // whenever puppets spawn, replace at the same address, or recover from a cancelled flush.
+    if (g_tools_sync_fix && o_UFOSetFlag && !g_partner_ufo_flags.empty())
+        sync_partner_ufo_flags();
     uint32_t pid = active_planet_id_now();
     if (!pid || !a_Context || cdecl_call<int>(a_Context) != 0)
         return;
@@ -5335,18 +5332,15 @@ void on_session_end()
     g_raid_since.clear();
     g_terra_planet = 0;
     g_terra_rec_place = 0; // BUG-0883
-    g_terra_kept.clear();  // BUG-1155
+    g_paced_world_replay.clear_all(g_terra_kept); // BUG-1155 / BUG-2199
     g_terra_pending.clear();
     g_terra_partner_star.clear();
     g_peer_replay.clear();
     g_pending_busters.clear();
     g_destroyed_planets.clear();
-    g_custom_renames.clear();
-    g_custom_renames_epoch = 0;
     g_pending_planet_renames.clear();
     g_pending_planet_renames_epoch = 0;
-    g_partner_ufo_flags.clear();
-    g_partner_ufo_flags_applied.clear();
+    g_partner_ufo_flags.on_session_end();
     g_rally_flag_until = 0.0;
     g_rally_flag_epoch = 0;
     {
@@ -5404,11 +5398,10 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    g_pending_destroy_cities.clear();
                    g_pending_busters.clear();
                    g_destroyed_planets.clear();
-                   g_custom_renames.clear();
-                   g_custom_renames_epoch = 0;
+                   g_paced_world_replay.clear_all(g_terra_kept);
                    g_pending_planet_renames.clear();
                    g_pending_planet_renames_epoch = 0;
-                   g_partner_ufo_flags_applied.clear();
+                   g_partner_ufo_flags.on_world_change();
                    g_rally_flag_until = 0.0;
                    g_rally_flag_epoch = 0;
                    g_deferred_world_ops.clear();
@@ -5424,8 +5417,8 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
 LIFECYCLE_HOOK("spacecoop.star_gen_join", lifecycle::kPlayerJoin, 10,
                [](const lifecycle::Ctx& c) {
                    g_peer_replay.erase(c.player);
-                   g_partner_ufo_flags.erase(c.player);
-                   g_partner_ufo_flags_applied.erase(c.player);
+                   g_paced_world_replay.erase_peer(c.player);
+                   g_partner_ufo_flags.on_player_join(c.player);
                    replay_star_gen_to(c.player);
                    replay_star_species_to(c.player);
                    enqueue_buster_replay(c.player);
@@ -5433,8 +5426,9 @@ LIFECYCLE_HOOK("spacecoop.star_gen_join", lifecycle::kPlayerJoin, 10,
                }, false); // SP-14 / BUG-1626 / BUG-1736 / BUG-1785 / BUG-1787: paced unicast replay on guest join
 LIFECYCLE_HOOK("spacecoop.ufo_flags_leave", lifecycle::kPlayerLeave, 10,
                [](const lifecycle::Ctx& c) {
-                   g_partner_ufo_flags.erase(c.player);
-                   g_partner_ufo_flags_applied.erase(c.player);
+                   g_peer_replay.erase(c.player);
+                   g_paced_world_replay.erase_peer(c.player);
+                   g_partner_ufo_flags.on_player_leave(c.player);
                    g_aoe_repair_rx_at.erase(c.player);
                    g_mind_erase_rx_at.erase(c.player);
                    g_adv_dbpf_tx.erase_peer(c.player);

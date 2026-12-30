@@ -32,6 +32,7 @@
 #include "own_world.h"
 #include "rivals.h"
 #include "space_allies.h"
+#include "space_diplomacy.h"
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_rivals.h"
@@ -53,21 +54,6 @@ namespace diplo {
 static const SkHost* H;
 static SkMod* M;
 
-enum Kind : uint8_t {
-    K_EVENT = 30,
-    K_STATE = 31,
-    K_SNAP = 32,
-    K_ASK = 33,
-    K_CONTACT = 34,
-    K_TRIBUTE = 35,
-    K_STAR_OWNER = 36,
-    K_TRADE_ROUTE = 37,
-    K_HIRED_RAID = 38,
-};
-// Rec::flags besides war / alliance: the two levels of a first contact (cPlayer flags, see contact_flags)
-constexpr uint32_t kMet = 0x10;       // cPlayer 0x20: met (cEmpire_MakeContact, arriving at its star)
-constexpr uint32_t kContacted = 0x20; // cPlayer 0x02: contacted (cEmpire_SetContactedByPlayer, the first-contact talk)
-enum What : uint8_t { W_WAR = 1, W_ALLY = 2, W_PEACE = 3, W_BREAK = 4, W_RESET = 5, W_RESET_RECONTACT = 6 };
 // Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
 // cPlayer::SetWarFlag20(int empireId, char value) = 0x00C7BDC0 (thiscall void(void*, uint32_t, uint8_t), ret 8;
 // clears/sets bit 0x20 in cPlayer+0x11D8 mPlayerSpecificEmpireData; called at 0x0102D041 in TryPeaceOffer).
@@ -171,16 +157,8 @@ COOP_FIX("space.tribute_clear_gate", "BUG-1825", g_tribute_clear_gate_fix,
 static uint32_t g_tribute_noop_clears = 0;
 static uint32_t g_tribute_tx, g_tribute_rx, g_tribute_suppressed, g_tribute_undone;
 
-struct Out {
-    uint8_t kind;
-    uint32_t npc;
-    uint8_t first;
-    uint32_t ev; // event id, or What for K_STATE
-    float scale;
-    std::string name; // the empire's name in the sender's copy (names and species are chosen per copy)
-};
 static std::vector<Out> g_out;            // collected by the hooks, sent by the tick
-static std::vector<std::pair<uint8_t, Out>> g_in; // (origin, message) to replay outside the frame
+static CausalInbox g_inbox;               // BUG-2191: causally ordered deltas + completed snapshots (partial chunks separate)
 static spacelogic::EpochQueue<std::function<void()>> g_ops_in; // BUG-1667 / BUG-1699: epoch-tagged bounded star owner / trade route / hired raid ops
 constexpr size_t kOpsMax = 128;
 static bool g_in_task;
@@ -200,9 +178,7 @@ static uint32_t g_sent_ev, g_sent_state, g_got_ev, g_got_state, g_snaps_sent, g_
 // came in) and are replayed once the game is back in Space. Off: dropped (before).
 static bool g_keep_fix = true;
 COOP_FIX("diplomacy.keep_away", "BUG-0544", g_keep_fix, "space: a partner's diplomacy changes made while I am out of Space are kept for me");
-static uint32_t g_in_epoch;              // spaceext::world_epoch() the messages of g_in came in
 static uint32_t g_kept_away, g_dropped_away;
-constexpr size_t kKeepMax = 512;
 static std::string g_last_notice;
 static std::vector<std::string> g_log; // last messages (coop.space diplomacy log)
 
@@ -348,12 +324,6 @@ static uint32_t contact_of(uint32_t pol)
     return it == v.end() ? 0 : it->second;
 }
 static bool contacted(uint32_t pol) { return contact_of(pol) & kMet; }
-
-struct Rec {
-    uint32_t npc;
-    uint32_t flags; // bit 0 war, bit 1 alliance, kMet, kContacted
-    std::vector<std::pair<uint32_t, float>> ev; // sorted by id
-};
 
 static std::vector<Rec> my_table()
 {
@@ -1307,7 +1277,8 @@ static bool reconcile(const Rec& h, bool asked)
         return false;
     }
     auto it = g_recent.find(h.npc);
-    if (!asked && it != g_recent.end() && now_s() - it->second < 8) {
+    if (recent_local_action_guards_reconcile(asked, it != g_recent.end(), now_s(),
+                                             it != g_recent.end() ? it->second : 0.0)) {
         char buf[96];
         snprintf(buf, sizeof buf, "%08X: own change %.1f s ago, kept", h.npc, now_s() - it->second);
         log_line(buf);
@@ -1365,67 +1336,62 @@ static bool reconcile(const Rec& h, bool asked)
     return changed;
 }
 
-static std::vector<Rec> g_snap_in; // chunks of the host's table until the last one
-static bool g_snap_asked;         // it answers our Resync: the host had our messages before it
-static void apply_snapshot()
+static void apply_snapshot(const CompletedSnap& snap)
 {
+    const bool asked = snap.reply_to == spaceext::my_id();
     uint32_t n = 0;
     std::vector<uint32_t> hostset;
-    for (auto& h : g_snap_in) {
+    hostset.reserve(snap.recs.size());
+    for (const auto& h : snap.recs) {
         hostset.push_back(h.npc);
-        if (reconcile(h, g_snap_asked))
+        if (reconcile(h, asked))
             n++;
     }
     std::sort(hostset.begin(), hostset.end());
     for (auto& mine : my_table()) // ours only: events or a state the host's copy does not have
         if (!(mine.flags & (kMet | kContacted)) && busy(mine) && !std::binary_search(hostset.begin(), hostset.end(), mine.npc) &&
-            reconcile(Rec{mine.npc, 0, {}}, g_snap_asked))
+            reconcile(Rec{mine.npc, 0, {}}, asked))
             n++;
     g_fixed += n;
     g_snaps_got++;
     char buf[96];
-    snprintf(buf, sizeof buf, "host table: %u empires, %u fixed", (unsigned)g_snap_in.size(), n);
+    snprintf(buf, sizeof buf, "host table: %u empires, %u fixed", (unsigned)snap.recs.size(), n);
     log_line(buf);
-    g_snap_in.clear();
 }
 
-static bool g_snap_ready;
 static void send_snapshot(uint8_t reply_to);
 static void inbox_task(void*)
 {
     g_in_task = false;
+    const uint32_t ep = spaceext::world_epoch();
     if (!active() || !sharing()) { // not in Space (loading, another stage): entering Space asks again
-        uint32_t ep = spaceext::world_epoch();
         if (g_ops_in.epoch != ep || !g_keep_fix || !sharing())
             g_ops_in.clear();
-        if (g_keep_fix && sharing() && ((!g_in.empty() && g_in_epoch == ep) || (!g_ops_in.empty() && g_ops_in.epoch == ep))) {
-            if (g_in_epoch != ep) {
-                g_dropped_away += (uint32_t)g_in.size();
-                g_in.clear();
+        g_inbox.clear_partial_snap();
+        if (g_keep_fix && sharing()) {
+            g_dropped_away += g_inbox.prune_other_epochs(ep);
+            if (!g_inbox.empty() || !g_ops_in.empty()) {
+                g_kept_away = (uint32_t)(g_inbox.size() + g_ops_in.size()); // the same Space world: replayed when we are back (tick)
+                return;
             }
-            g_kept_away = (uint32_t)(g_in.size() + g_ops_in.size()); // the same Space world: replayed when we are back (tick)
-            g_snap_in.clear();
-            g_snap_ready = false;
-            return;
         }
-        g_dropped_away += (uint32_t)g_in.size();
-        g_in.clear();
-        g_snap_in.clear();
-        g_snap_ready = false;
+        g_dropped_away += g_inbox.clear_stream();
         return;
     }
-    if (g_in_epoch != spaceext::world_epoch()) { // kept for a world that is gone
-        g_dropped_away += (uint32_t)g_in.size();
-        g_in.clear();
-    }
-    if (g_kept_away && !g_in.empty())
-        log_line(std::to_string(g_in.size()) + " partner changes made while out of Space replayed");
+    g_dropped_away += g_inbox.prune_other_epochs(ep);
+    if (g_kept_away && !g_inbox.empty())
+        log_line(std::to_string(g_inbox.size()) + " partner changes made while out of Space replayed");
     g_kept_away = 0;
-    auto in = std::move(g_in);
-    g_in.clear();
+    auto items = g_inbox.take_stream(ep, g_dropped_away);
     callguard::Depth ra(spaceext::remote_action_depth());
     callguard::Hold applying(g_applying);
-    for (auto& [from, m] : in) {
+    for (auto& item : items) {
+        if (item.is_snapshot) {
+            apply_snapshot(item.snap);
+            continue;
+        }
+        const uint8_t from = item.origin;
+        const Out& m = item.msg;
         if (m.kind == K_EVENT)
             apply_event(from, m);
         else if (m.kind == K_STATE)
@@ -1442,10 +1408,6 @@ static void inbox_task(void*)
             g_applying = true;
         }
     }
-    if (g_snap_ready) {
-        g_snap_ready = false;
-        apply_snapshot();
-    }
     if (!g_ops_in.empty()) {
         auto ops = g_ops_in.take_if_epoch(spaceext::world_epoch());
         for (auto& fn : ops)
@@ -1461,16 +1423,7 @@ static void queue_op(std::function<void()> fn)
 // a partner's message to replay (outside the frame)
 static void queue_in(uint8_t origin, const Out& m)
 {
-    if (g_in.empty() || g_in_epoch != spaceext::world_epoch()) {
-        g_dropped_away += (uint32_t)g_in.size(); // (another Space world: they meant the old one)
-        g_in.clear();
-        g_in_epoch = spaceext::world_epoch();
-    }
-    if (g_in.size() >= kKeepMax) {
-        g_in.erase(g_in.begin());
-        g_dropped_away++;
-    }
-    g_in.push_back({origin, m});
+    g_inbox.push_msg(spaceext::world_epoch(), origin, m, g_dropped_away);
     schedule();
 }
 
@@ -1582,41 +1535,11 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             return;
         wire::space_diplomacy::Snap msg;
         if (!msg.read(r) || !spacelogic::is_valid_dip_snap_counts(msg.recs.size())) { // a cut or oversized chunk
-            if (!g_snap_ready)
-                g_snap_in.clear();
+            g_inbox.clear_partial_snap();
             return;
         }
-        bool last = msg.last != 0;
-        uint8_t reply_to = msg.reply_to;
-        std::vector<Rec> part;
-        for (auto& m : msg.recs) {
-            if (m.ev.size() > wire::space_diplomacy::kMaxEvents)
-                continue;
-            Rec h{m.npc, m.flags & (3 | kMet | kContacted), {}};
-            bool bad_float = false;
-            for (auto& e : m.ev) {
-                if (!std::isfinite(e.second)) {
-                    bad_float = true;
-                    break;
-                }
-                h.ev.push_back({e.first, e.second});
-            }
-            if (bad_float)
-                continue;
-            std::sort(h.ev.begin(), h.ev.end());
-            part.push_back(std::move(h));
-        }
-        constexpr size_t kMaxSnapIn = 512;
-        for (auto& h : part) {
-            if (g_snap_in.size() >= kMaxSnapIn)
-                break;
-            g_snap_in.push_back(std::move(h));
-        }
-        if (last) {
-            g_snap_ready = true;
-            g_snap_asked = reply_to == spaceext::my_id();
+        if (g_inbox.push_snap_chunk(spaceext::world_epoch(), msg, g_dropped_away))
             schedule();
-        }
     } else if (kind == K_ASK) {
         if (spaceext::is_host()) { // after the messages that came before it (same queue)
             queue_in(origin, Out{K_ASK, 0, origin, 0, 0, {}});
@@ -1871,7 +1794,7 @@ static void tick(double now)
         g_out.clear();
         return;
     }
-    if (g_kept_away && (!g_in.empty() || !g_ops_in.empty()) && !g_in_task)
+    if (g_kept_away && (!g_inbox.empty() || !g_ops_in.empty()) && !g_in_task)
         schedule(); // back in Space: the partners' changes kept meanwhile (BUG-0544 / BUG-1733)
     // Pass 3 (SGA-16): Once lifted off a non-surviving captured planet, downgrade it off-planet via a
     // dedicated outside-frame callback (never latches queued if g_ops_in is cleared).
@@ -1929,7 +1852,7 @@ static void tick(double now)
     }
     g_out.clear();
     // (not while partners' changes wait to be replayed: the table would not have them yet)
-    if (spaceext::is_host() && active() && now - g_last_snap > 20 && (g_in.empty() || !g_keep_fix))
+    if (spaceext::is_host() && active() && now - g_last_snap > 20 && (g_inbox.empty() || !g_keep_fix))
         send_snapshot(0xFF);
 }
 
@@ -1937,10 +1860,8 @@ static void tick(double now)
 static void on_session_end()
 {
     g_out.clear();
-    g_in.clear();
+    g_inbox.clear_all();
     g_ops_in.clear();
-    g_snap_in.clear();
-    g_snap_ready = false;
     g_recent.clear();
     g_tribute_paid_until.clear();
     g_tribute_refused_at.clear();
@@ -2003,7 +1924,7 @@ static std::string status()
              " mirror_breaks_blocked=%u attitude_skipped=%u",
              a_ApplyEv && o_ApplyEv ? "on" : "no hooks", g_sent_ev, g_sent_state, g_sent_reset, g_sent_contact, g_got_ev,
              g_got_state, g_got_reset, g_got_contact, g_snaps_sent,
-             g_snaps_got, g_fixed, g_unknown, g_skipped_rivals, (unsigned)(g_kept_away ? g_in.size() : 0), g_dropped_away,
+             g_snaps_got, g_fixed, g_unknown, g_skipped_rivals, (unsigned)(g_kept_away ? g_inbox.size() : 0), g_dropped_away,
              g_tribute_tx, g_tribute_rx, g_tribute_suppressed, g_tribute_undone, g_tribute_noop_clears,
              g_mirror_breaks_blocked, g_mirror_attitude_skipped);
     return b;

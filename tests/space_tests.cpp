@@ -19,6 +19,9 @@
 #include "ship_editor_logic.h"
 #include "space_allies.h"
 #include "space_contracts.h"
+#include "space_diplomacy.h"
+#define SPACE_DISPATCH_PORTABLE_ONLY
+#include "space_dispatch_internal.h"
 #include "space_finale.h"
 #include "space_kept.h"
 #include "space_logic.h"
@@ -6716,6 +6719,669 @@ int main()
             CHECK(!h.q.empty());
             h.q.reset_session();
             CHECK(h.q.empty());
+        }
+    }
+    {
+        printf("Space partner ship UFO flags single path, LiveRef replacement, and cancellation (BUG-2136)\n");
+        struct SimShip {
+            uint32_t serial = 1;
+            uint16_t mask = 0;
+        };
+        struct SimHarness {
+            spacecoop::PartnerUfoFlagSync sync;
+            SimShip ship{};
+            bool present = true;
+            bool ready = true;
+            uint32_t epoch = 2;
+            uint32_t my_place = 22;
+            int setter_calls = 0;
+            std::vector<uint32_t> queued_tokens;
+
+            game::LiveRef resolve(uint8_t id)
+            {
+                if (id != 1u || !present)
+                    return {};
+                return game::LiveRef{&ship, ship.serial, spacelogic::kUfoNoun};
+            }
+
+            void post(uint32_t tok) { queued_tokens.push_back(tok); }
+
+            void on_msg(uint8_t peer, uint32_t place, uint8_t bit, bool on)
+            {
+                if (sync.on_flag_update(peer, bit, on) && place == my_place) {
+                    sync.sync_peer(
+                        peer, epoch, [&](uint8_t id) { return resolve(id); },
+                        [&](uint32_t tok) { post(tok); });
+                }
+            }
+
+            void tick()
+            {
+                sync.sync_all(
+                    epoch, [&](uint8_t id) { return resolve(id); },
+                    [&](uint32_t tok) { post(tok); });
+            }
+
+            size_t flush_all()
+            {
+                auto toks = std::move(queued_tokens);
+                queued_tokens.clear();
+                size_t total = 0;
+                for (uint32_t tok : toks) {
+                    total += sync.flush(
+                        tok, ready, epoch, [&](uint8_t id) { return resolve(id); },
+                        [&](void* p, uint32_t bit, uint8_t on) {
+                            auto* s = static_cast<SimShip*>(p);
+                            ++setter_calls;
+                            if (on)
+                                s->mask |= (uint16_t)(1u << bit);
+                            else
+                                s->mask &= (uint16_t)~(1u << bit);
+                        });
+                }
+                return total;
+            }
+        };
+
+        // 1. Single bit change + tick before flush gives exactly ONE setter call.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            h.tick();
+            CHECK(h.queued_tokens.size() == 1u);
+            CHECK(h.setter_calls == 0 && h.ship.mask == 0u);
+            CHECK(!h.sync.peers.at(1u).has_applied);
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+            CHECK(h.sync.peers.at(1u).has_applied && h.sync.peers.at(1u).applied_mask == 2u);
+            // Subsequent ticks do not re-apply.
+            h.tick();
+            CHECK(h.queued_tokens.empty());
+            CHECK(h.flush_all() == 0u && h.setter_calls == 1);
+
+            // 2. Replace ship at the SAME address with new serial and NO intervening empty frame -> receives mask 2 once.
+            h.setter_calls = 0;
+            h.ship.serial = 2u;
+            h.ship.mask = 0u;
+            h.tick();
+            CHECK(h.queued_tokens.size() == 1u);
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+            CHECK(h.sync.peers.at(1u).applied_ship.serial == 2u && h.sync.peers.at(1u).applied_mask == 2u);
+
+            // 3. Adjacent control: intervening empty frame resets applied state and re-applies once on return.
+            h.setter_calls = 0;
+            h.present = false;
+            h.tick();
+            CHECK(!h.sync.peers.at(1u).has_applied);
+            h.present = true;
+            h.ship.mask = 0u; // simulate freshly spawned puppet even if serial matches
+            h.tick();
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+
+            // Turning bit off applies once and commits confirmed mask 0.
+            h.setter_calls = 0;
+            h.on_msg(1u, 22u, 1u, false);
+            h.tick();
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 0u && h.sync.peers.at(1u).applied_mask == 0u);
+        }
+
+        // 4. Cancellation (brief !in_space() exit before flush) leaves confirmed unset and retries cleanly.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            h.tick();
+            h.ready = false;
+            CHECK(h.flush_all() == 0u);
+            CHECK(h.setter_calls == 0 && h.ship.mask == 0u);
+            CHECK(!h.sync.peers.at(1u).has_applied && !h.sync.peers.at(1u).pending);
+            h.ready = true;
+            h.tick();
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+        }
+
+        // 5. External cancellation (dropped callback + stale token ignored) retries cleanly.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            uint32_t stale_tok = h.queued_tokens.back();
+            h.sync.cancel_pending();
+            // Stale token executes late -> ignored, no write.
+            CHECK(h.sync.flush(
+                      stale_tok, true, h.epoch, [&](uint8_t id) { return h.resolve(id); },
+                      [&](void*, uint32_t, uint8_t) { ++h.setter_calls; }) == 0u);
+            CHECK(h.setter_calls == 0 && h.ship.mask == 0u);
+            h.queued_tokens.clear();
+            h.tick();
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+        }
+
+        // 6. Ship replaced BEFORE flush executes -> stale pending rejected, next tick retries on new ship once.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            h.ship.serial = 2u;
+            h.ship.mask = 0u;
+            CHECK(h.flush_all() == 0u);
+            CHECK(h.setter_calls == 0 && h.ship.mask == 0u && !h.sync.peers.at(1u).has_applied);
+            h.tick();
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 2u);
+        }
+
+        // 7. Player slot reuse before flush: departed player's queued flag never touches replacement ship.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            h.tick();
+            h.sync.on_player_leave(1u);
+            CHECK(h.sync.held(1u) == 0u);
+            h.sync.on_player_join(1u);
+            h.ship.serial = 2u;
+            h.ship.mask = 0u;
+            CHECK(h.flush_all() == 0u);
+            CHECK(h.setter_calls == 0 && h.ship.mask == 0u);
+
+            // Replacement player toggling bit 2 before flush applies only bit 2 once.
+            h.on_msg(1u, 22u, 1u, true);
+            h.sync.on_player_leave(1u);
+            h.sync.on_player_join(1u);
+            h.ship.serial = 3u;
+            h.ship.mask = 0u;
+            h.on_msg(1u, 22u, 2u, true);
+            CHECK(h.flush_all() == 1u);
+            CHECK(h.setter_calls == 1 && h.ship.mask == 4u);
+        }
+
+        // 8. Coalescing before flush (toggle ON then OFF = 0 calls; two bits ON = 2 calls) + world/session reset.
+        {
+            SimHarness h;
+            h.on_msg(1u, 22u, 1u, true);
+            h.on_msg(1u, 22u, 1u, false);
+            CHECK(h.flush_all() == 0u && h.setter_calls == 0 && h.ship.mask == 0u);
+
+            h.on_msg(1u, 22u, 1u, true);
+            h.on_msg(1u, 22u, 2u, true);
+            CHECK(h.flush_all() == 2u && h.setter_calls == 2 && h.ship.mask == 6u);
+
+            // World change invalidates applied + old flush token, then re-applies on new epoch.
+            h.setter_calls = 0;
+            h.sync.on_world_change();
+            h.epoch = 3u;
+            h.ship.serial = 4u;
+            h.ship.mask = 0u;
+            h.tick();
+            CHECK(h.flush_all() == 2u && h.setter_calls == 2 && h.ship.mask == 6u);
+
+            // Session end clears all state.
+            h.sync.on_session_end();
+            CHECK(h.sync.empty() && h.sync.held(1u) == 0u);
+        }
+    }
+    {
+        printf("Space diplomacy causal snapshot vs delta replay ordering (BUG-2191)\n");
+        using namespace diplo;
+        namespace wdip = wire::space_diplomacy;
+
+        struct SimDiplo {
+            CausalInbox inbox;
+            uint32_t epoch = 5;
+            uint8_t my_id = 1;
+            double now = 40.0;
+            uint32_t dropped = 0;
+            uint32_t snaps_applied = 0;
+            uint32_t states_applied = 0;
+            uint32_t resets_applied = 0;
+            std::map<uint32_t, uint32_t> flags;
+            std::map<uint32_t, double> recent;
+            std::string calls;
+
+            void feed_state(uint8_t origin, const wdip::State& st)
+            {
+                net::Writer w;
+                st.write(w);
+                net::Reader r(w.data.data(), w.data.size());
+                wdip::State dec;
+                CHECK(dec.read(r) && !r.left());
+                inbox.push_msg(epoch, origin, Out{K_STATE, dec.npc, dec.first, dec.what, 0.f, dec.name}, dropped);
+            }
+
+            bool feed_snap(const wdip::Snap& sn)
+            {
+                net::Writer w;
+                sn.write(w);
+                net::Reader r(w.data.data(), w.data.size());
+                wdip::Snap dec;
+                if (!dec.read(r) || !spacelogic::is_valid_dip_snap_counts(dec.recs.size())) {
+                    inbox.clear_partial_snap();
+                    return false;
+                }
+                return inbox.push_snap_chunk(epoch, dec, dropped);
+            }
+
+            void drain()
+            {
+                auto items = inbox.take_stream(epoch, dropped);
+                for (const auto& item : items) {
+                    if (item.is_snapshot) {
+                        const bool asked = item.snap.reply_to == my_id;
+                        for (const auto& rec : item.snap.recs) {
+                            auto rit = recent.find(rec.npc);
+                            if (recent_local_action_guards_reconcile(asked, rit != recent.end(), now,
+                                                                     rit != recent.end() ? rit->second : 0.0)) {
+                                continue;
+                            }
+                            uint32_t& lf = flags[rec.npc];
+                            uint32_t hf = rec.flags & 3u;
+                            if ((lf & 2u) && !(hf & 2u)) {
+                                lf &= ~2u;
+                                calls += "B";
+                            }
+                            if ((lf & 1u) && !(hf & 1u)) {
+                                lf &= ~1u;
+                                calls += "P";
+                            }
+                            if ((hf & 1u) && !(lf & 1u)) {
+                                lf |= 1u;
+                                calls += "W";
+                            }
+                            if ((hf & 2u) && !(lf & 2u)) {
+                                lf |= 2u;
+                                calls += "A";
+                            }
+                        }
+                        ++snaps_applied;
+                    } else if (item.msg.kind == K_STATE) {
+                        uint32_t& lf = flags[item.msg.npc];
+                        if (item.msg.ev == W_WAR) {
+                            lf |= 1u;
+                            calls += "W";
+                            ++states_applied;
+                        } else if (item.msg.ev == W_PEACE) {
+                            lf &= ~1u;
+                            calls += "P";
+                            ++states_applied;
+                        } else if (item.msg.ev == W_RESET || item.msg.ev == W_RESET_RECONTACT) {
+                            lf &= ~3u;
+                            calls += "R";
+                            ++resets_applied;
+                        }
+                    }
+                }
+            }
+        };
+
+        constexpr uint32_t kNpc = 17u;
+        // 1. Neutral baseline: snapshot(neutral) then war before drain -> war wins (no opposing P).
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 0u;
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            d.feed_state(0, wdip::State{kNpc, 0, W_WAR, "Empire"});
+            d.drain();
+            CHECK(d.snaps_applied == 1u && d.states_applied == 1u);
+            CHECK(d.flags[kNpc] == 1u && d.calls == "W");
+        }
+        // 2. Neutral baseline: war then correcting snapshot(neutral) before drain -> snapshot wins.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 0u;
+            d.feed_state(0, wdip::State{kNpc, 0, W_WAR, "Empire"});
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            d.drain();
+            CHECK(d.snaps_applied == 1u && d.states_applied == 1u);
+            CHECK(d.flags[kNpc] == 0u && d.calls == "WP");
+        }
+        // 3. Wartime baseline (peace variant A): snapshot(war) then W_PEACE before drain -> peace wins.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 1u;
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet | 1u, {}}}}));
+            d.feed_state(0, wdip::State{kNpc, 0, W_PEACE, "Empire"});
+            d.drain();
+            CHECK(d.snaps_applied == 1u && d.states_applied == 1u);
+            CHECK(d.flags[kNpc] == 0u && d.calls == "P");
+        }
+        // 4. Wartime baseline (peace variant B): W_PEACE then correcting snapshot(war) before drain -> war wins.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 1u;
+            d.feed_state(0, wdip::State{kNpc, 0, W_PEACE, "Empire"});
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet | 1u, {}}}}));
+            d.drain();
+            CHECK(d.snaps_applied == 1u && d.states_applied == 1u);
+            CHECK(d.flags[kNpc] == 1u && d.calls == "PW");
+        }
+        // 5. TryPeaceOffer reset variant (W_RESET_RECONTACT) in both orders before drain.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 1u;
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet | 1u, {}}}}));
+            d.feed_state(0, wdip::State{kNpc, 0, W_RESET_RECONTACT, "Empire"});
+            d.drain();
+            CHECK(d.flags[kNpc] == 0u && d.calls == "R" && d.resets_applied == 1u);
+
+            SimDiplo d2;
+            d2.flags[kNpc] = 1u;
+            d2.feed_state(0, wdip::State{kNpc, 0, W_RESET_RECONTACT, "Empire"});
+            CHECK(d2.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet | 1u, {}}}}));
+            d2.drain();
+            CHECK(d2.flags[kNpc] == 1u && d2.calls == "RW" && d2.resets_applied == 1u);
+        }
+        // 6. Adjacent control: separate drains preserve the later update identically.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 0u;
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            d.drain();
+            d.feed_state(0, wdip::State{kNpc, 0, W_WAR, "Empire"});
+            d.drain();
+            CHECK(d.flags[kNpc] == 1u && d.calls == "W");
+        }
+        // 7. Partial chunks stay outside the causal stream and survive an intermediate drain.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 0u;
+            d.flags[18u] = 0u;
+            CHECK(!d.feed_snap(wdip::Snap{0, 0xFF, {{18u, kMet | 2u, {}}}}));
+            CHECK(d.inbox.empty() && d.inbox.partial_snap.size() == 1u);
+            // Intervening drain does NOT apply or discard the partial chunk.
+            d.drain();
+            CHECK(d.snaps_applied == 0u && d.inbox.partial_snap.size() == 1u);
+            // Complete the multi-chunk snapshot, then queue W_WAR before drain -> war wins, ally from chunk 1 kept.
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            d.feed_state(0, wdip::State{kNpc, 0, W_WAR, "Empire"});
+            CHECK(d.inbox.partial_snap.empty() && d.inbox.size() == 2u);
+            d.drain();
+            CHECK(d.snaps_applied == 1u && d.flags[18u] == 2u && d.flags[kNpc] == 1u && d.calls == "AW");
+
+            // Bad/oversized chunk clears only partial assembly, not already-completed queued snapshots.
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            CHECK(d.inbox.size() == 1u);
+            CHECK(!d.feed_snap(wdip::Snap{0, 0xFF, {{18u, kMet, {}}}}));
+            CHECK(d.inbox.partial_snap.size() == 1u);
+            wdip::Snap bad;
+            bad.last = 0;
+            bad.reply_to = 0xFF;
+            bad.recs.resize(kMaxSnapIn + 1u);
+            CHECK(!d.inbox.push_snap_chunk(d.epoch, bad, d.dropped));
+            CHECK(d.inbox.partial_snap.empty() && d.inbox.size() == 1u);
+        }
+        // 8. Local-action guard and per-snapshot reply_to isolation in the same receive pass.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 1u;
+            d.recent[kNpc] = 36.0; // 4s ago (< 8s guard)
+            // Periodic snapshot (reply_to = 0xFF) arrives first, then asked Resync snapshot (reply_to = my_id=1).
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            d.drain();
+            CHECK(d.flags[kNpc] == 1u && d.calls.empty()); // periodic guarded!
+
+            // Batch periodic (neutral, guarded) then asked Resync (neutral, overrides guard).
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            CHECK(d.feed_snap(wdip::Snap{1, d.my_id, {{kNpc, kMet, {}}}}));
+            CHECK(d.inbox.size() == 2u);
+            CHECK(d.inbox.stream[0].snap.reply_to == 0xFF && d.inbox.stream[1].snap.reply_to == d.my_id);
+            d.drain();
+            CHECK(d.flags[kNpc] == 0u && d.calls == "P");
+        }
+        // 9. Caps (kMaxSnapIn = 512, kKeepMax = 512) and per-item world epoch isolation.
+        {
+            SimDiplo d;
+            wdip::Snap big1{0, 0xFF, {}}, big2{1, 0xFF, {}};
+            for (uint32_t i = 1; i <= 300; i++)
+                big1.recs.push_back({i, kMet, {}});
+            for (uint32_t i = 301; i <= 600; i++)
+                big2.recs.push_back({i, kMet, {}});
+            CHECK(!d.inbox.push_snap_chunk(d.epoch, big1, d.dropped));
+            CHECK(d.inbox.push_snap_chunk(d.epoch, big2, d.dropped));
+            CHECK(d.inbox.stream.back().snap.recs.size() == kMaxSnapIn);
+
+            // kKeepMax = 512 cap evicts oldest stream items cleanly.
+            d.inbox.clear_all();
+            d.dropped = 0;
+            for (uint32_t i = 0; i < kKeepMax + 10; i++)
+                d.feed_state(0, wdip::State{kNpc + i, 0, W_WAR, "E"});
+            CHECK(d.inbox.size() == kKeepMax && d.dropped == 10u);
+
+            // Epoch change drops stale stream items and stale partial chunks.
+            CHECK(!d.feed_snap(wdip::Snap{0, 0xFF, {{999u, kMet | 1u, {}}}}));
+            CHECK(d.inbox.partial_snap.size() == 1u);
+            d.epoch = 6u;
+            uint32_t before_drop = d.dropped;
+            d.drain();
+            CHECK(d.dropped == before_drop + kKeepMax && d.inbox.empty() && d.inbox.partial_snap.empty());
+        }
+    }
+    {
+        printf("Space paced terraforming and entity-rename replay send-time resolution (BUG-2199)\n");
+        struct SimTerra {
+            float v[3]{};
+        };
+        struct WireMsg {
+            bool is_rename = false;
+            uint8_t is_star = 0;
+            uint32_t id = 0;
+            SimTerra terra{};
+            std::string name;
+        };
+
+        auto run_live_vs_drain = [&](bool delayed) {
+            spacecoop::PacedWorldReplay r;
+            std::unordered_map<uint32_t, SimTerra> kept;
+            std::vector<WireMsg> tx;
+            uint32_t ep = 1u;
+
+            for (uint32_t i = 1; i <= 5; i++) {
+                r.put_terra(ep, i, SimTerra{{0.25f, 0.5f, 0.125f}}, kept);
+                r.put_rename(ep, 1u, i, "Old", kept);
+            }
+            r.enqueue_terra(ep, 1u, 0u, kept);
+            r.enqueue_renames(ep, 1u, kept);
+
+            // First paced tick sends 4 of each, leaving 1 queued (both first and last remaining).
+            auto drain_tick = [&]() {
+                r.drain_terra_peer(ep, 1u, kept, [&](uint32_t pid, const SimTerra& tv) {
+                    tx.push_back(WireMsg{false, 0u, pid, tv, {}});
+                });
+                r.drain_renames_peer(ep, 1u, kept, [&](uint8_t is_star, uint32_t id, const std::string& nm) {
+                    tx.push_back(WireMsg{true, is_star, id, {}, nm});
+                });
+            };
+            drain_tick();
+            CHECK(r.peers.at(1u).terra.size() == 1u && r.peers.at(1u).renames.size() == 1u);
+            const uint32_t rem_pid = r.peers.at(1u).terra.order.front();
+            const uint32_t rem_sid = spacecoop::PacedWorldReplay::rename_id(r.peers.at(1u).renames.order.front());
+
+            if (!delayed)
+                drain_tick();
+            // Live updates to remaining planet & star.
+            r.put_terra(ep, rem_pid, SimTerra{{0.75f, 0.5f, 0.125f}}, kept);
+            tx.push_back(WireMsg{false, 0u, rem_pid, SimTerra{{0.75f, 0.5f, 0.125f}}, {}});
+            r.put_rename(ep, 1u, rem_sid, "New", kept);
+            tx.push_back(WireMsg{true, 1u, rem_sid, {}, "New"});
+            if (delayed)
+                drain_tick();
+
+            // Apply wire stream in delivery order on off-planet guest.
+            std::map<uint32_t, float> guest_atmo;
+            std::map<std::pair<uint8_t, uint32_t>, std::string> guest_names;
+            for (const auto& m : tx) {
+                if (m.is_rename)
+                    guest_names[{m.is_star, m.id}] = m.name;
+                else
+                    guest_atmo[m.id] = m.terra.v[0];
+            }
+            CHECK(std::fabs(guest_atmo[rem_pid] - 0.75f) < 1e-6f);
+            CHECK((guest_names[{1u, rem_sid}] == "New"));
+        };
+        // 1. Adjacent control (drain before live) + regression (live before drain): neither rolls back.
+        run_live_vs_drain(false);
+        run_live_vs_drain(true);
+
+        // 2. Supersede BOTH the first AND the last queued entries across multiple paced batches.
+        {
+            spacecoop::PacedWorldReplay r;
+            std::unordered_map<uint32_t, SimTerra> kept;
+            std::vector<WireMsg> tx;
+            uint32_t ep = 1u;
+
+            for (uint32_t i = 1; i <= 10; i++) {
+                r.put_terra(ep, i, SimTerra{{0.1f, 0.2f, 0.3f}}, kept);
+                r.put_rename(ep, 1u, i, "Old_" + std::to_string(i), kept);
+            }
+            r.enqueue_terra(ep, 1u, 0u, kept);
+            r.enqueue_renames(ep, 1u, kept);
+            const uint32_t first_pid = r.peers.at(1u).terra.order.front();
+            const uint32_t last_pid = r.peers.at(1u).terra.order.back();
+            const uint32_t first_sid = spacecoop::PacedWorldReplay::rename_id(r.peers.at(1u).renames.order.front());
+            const uint32_t last_sid = spacecoop::PacedWorldReplay::rename_id(r.peers.at(1u).renames.order.back());
+            CHECK(first_pid != last_pid && first_sid != last_sid);
+
+            // Live update both first and last queued entries BEFORE draining.
+            r.put_terra(ep, first_pid, SimTerra{{0.81f, 0.2f, 0.3f}}, kept);
+            tx.push_back(WireMsg{false, 0u, first_pid, SimTerra{{0.81f, 0.2f, 0.3f}}, {}});
+            r.put_terra(ep, last_pid, SimTerra{{0.92f, 0.2f, 0.3f}}, kept);
+            tx.push_back(WireMsg{false, 0u, last_pid, SimTerra{{0.92f, 0.2f, 0.3f}}, {}});
+            r.put_rename(ep, 1u, first_sid, "FirstNew", kept);
+            tx.push_back(WireMsg{true, 1u, first_sid, {}, "FirstNew"});
+            r.put_rename(ep, 1u, last_sid, "LastNew", kept);
+            tx.push_back(WireMsg{true, 1u, last_sid, {}, "LastNew"});
+
+            while (!r.peers.at(1u).terra.empty() || !r.peers.at(1u).renames.empty()) {
+                r.drain_terra_peer(ep, 1u, kept, [&](uint32_t pid, const SimTerra& tv) {
+                    tx.push_back(WireMsg{false, 0u, pid, tv, {}});
+                });
+                r.drain_renames_peer(ep, 1u, kept, [&](uint8_t is_star, uint32_t id, const std::string& nm) {
+                    tx.push_back(WireMsg{true, is_star, id, {}, nm});
+                });
+            }
+            std::map<uint32_t, float> guest_atmo;
+            std::map<uint32_t, std::string> guest_star;
+            for (const auto& m : tx) {
+                if (m.is_rename)
+                    guest_star[m.id] = m.name;
+                else
+                    guest_atmo[m.id] = m.terra.v[0];
+            }
+            CHECK(std::fabs(guest_atmo[first_pid] - 0.81f) < 1e-6f);
+            CHECK(std::fabs(guest_atmo[last_pid] - 0.92f) < 1e-6f);
+            CHECK(guest_star[first_sid] == "FirstNew");
+            CHECK(guest_star[last_sid] == "LastNew");
+        }
+
+        // 3. Equal numeric star and planet IDs stay isolated by entity kind in rename keys.
+        {
+            spacecoop::PacedWorldReplay r;
+            std::unordered_map<uint32_t, SimTerra> kept;
+            uint32_t ep = 1u;
+            constexpr uint32_t kSharedNumericId = 0x00012345u;
+            r.put_rename(ep, 1u, kSharedNumericId, "StarOld", kept);
+            r.put_rename(ep, 0u, kSharedNumericId, "PlanetOld", kept);
+            r.enqueue_renames(ep, 1u, kept);
+            CHECK(r.peers.at(1u).renames.size() == 2u);
+
+            // Live-update only the star; planet with identical numeric ID must keep PlanetOld.
+            r.put_rename(ep, 1u, kSharedNumericId, "StarNew", kept);
+            std::map<std::pair<uint8_t, uint32_t>, std::string> got;
+            r.drain_renames_peer(ep, 1u, kept, [&](uint8_t is_star, uint32_t id, const std::string& nm) {
+                got[{is_star, id}] = nm;
+            });
+            CHECK(got.size() == 2u);
+            CHECK((got[{1u, kSharedNumericId}] == "StarNew"));
+            CHECK((got[{0u, kSharedNumericId}] == "PlanetOld"));
+        }
+
+        // 4. Over 256 rename entries + >64 terra entries: LRU eviction never revives obsolete values,
+        //    and live-updated entries cannot be rolled back even if subsequently evicted.
+        {
+            spacecoop::PacedWorldReplay r;
+            std::unordered_map<uint32_t, SimTerra> kept;
+            uint32_t ep = 1u;
+            for (uint32_t i = 1; i <= 256; i++)
+                r.put_rename(ep, 1u, i, "Old_" + std::to_string(i), kept);
+            for (uint32_t i = 1; i <= 64; i++)
+                r.put_terra(ep, i, SimTerra{{0.2f, 0.2f, 0.2f}}, kept);
+            CHECK(r.renames.size() == 256u && kept.size() == 64u);
+
+            r.enqueue_renames(ep, 1u, kept);
+            r.enqueue_terra(ep, 1u, 0u, kept);
+            CHECK(r.peers.at(1u).renames.size() == 256u && r.peers.at(1u).terra.size() == 64u);
+
+            // Live-update entry #1 to New_1 / 0.85, then push 260 more renames and 70 more terra records
+            // so even entry #1 is evicted after the live broadcast.
+            std::map<uint32_t, std::string> guest_star;
+            std::map<uint32_t, float> guest_atmo;
+            r.put_rename(ep, 1u, 1u, "New_1", kept);
+            guest_star[1u] = "New_1"; // live broadcast received by peer 1
+            r.put_terra(ep, 1u, SimTerra{{0.85f, 0.2f, 0.2f}}, kept);
+            guest_atmo[1u] = 0.85f;   // live broadcast received by peer 1
+
+            for (uint32_t i = 257; i <= 520; i++) {
+                uint64_t ev = r.put_rename(ep, 1u, i, "Fresh_" + std::to_string(i), kept);
+                CHECK(ev != 0u);
+                guest_star[i] = "Fresh_" + std::to_string(i);
+            }
+            for (uint32_t i = 65; i <= 140; i++) {
+                uint32_t ev = r.put_terra(ep, i, SimTerra{{0.6f, 0.6f, 0.6f}}, kept);
+                CHECK(ev != 0u);
+                guest_atmo[i] = 0.6f;
+            }
+            CHECK(r.renames.size() == 256u && kept.size() == 64u);
+
+            // Drain peer 1's remaining queues: evicted old entries must NOT be emitted or revive Old_1 / 0.2.
+            size_t emitted_ren = 0, emitted_ter = 0;
+            while (!r.peers.at(1u).renames.empty() || !r.peers.at(1u).terra.empty()) {
+                emitted_ren += r.drain_renames_peer(
+                    ep, 1u, kept, [&](uint8_t, uint32_t id, const std::string& nm) { guest_star[id] = nm; });
+                emitted_ter += r.drain_terra_peer(
+                    ep, 1u, kept, [&](uint32_t pid, const SimTerra& tv) { guest_atmo[pid] = tv.v[0]; });
+            }
+            CHECK(emitted_ren == 0u && emitted_ter == 0u);
+            CHECK(guest_star[1u] == "New_1");
+            CHECK(std::fabs(guest_atmo[1u] - 0.85f) < 1e-6f);
+
+            // A newly joining peer 2 receives the latest 256 renames (including 520) and 64 terra records (140).
+            r.enqueue_renames(ep, 2u, kept);
+            r.enqueue_terra(ep, 2u, 0u, kept);
+            CHECK(r.peers.at(2u).renames.size() == 256u && r.peers.at(2u).terra.size() == 64u);
+            std::map<uint32_t, std::string> p2_star;
+            std::map<uint32_t, float> p2_terra;
+            while (!r.peers.at(2u).renames.empty() || !r.peers.at(2u).terra.empty()) {
+                r.drain_renames_peer(ep, 2u, kept,
+                                     [&](uint8_t, uint32_t id, const std::string& nm) { p2_star[id] = nm; });
+                r.drain_terra_peer(ep, 2u, kept,
+                                   [&](uint32_t pid, const SimTerra& tv) { p2_terra[pid] = tv.v[0]; });
+            }
+            CHECK(p2_star.size() == 256u && p2_star[520u] == "Fresh_520" && !p2_star.count(1u));
+            CHECK(p2_terra.size() == 64u && std::fabs(p2_terra[140u] - 0.6f) < 1e-6f && !p2_terra.count(1u));
+        }
+
+        // 5. World reset (epoch change & clear_all) wipes retained caches and all queued peer replays.
+        {
+            spacecoop::PacedWorldReplay r;
+            std::unordered_map<uint32_t, SimTerra> kept;
+            r.put_terra(1u, 10u, SimTerra{{0.5f, 0.5f, 0.5f}}, kept);
+            r.put_rename(1u, 1u, 10u, "World1", kept);
+            r.enqueue_terra(1u, 1u, 0u, kept);
+            r.enqueue_renames(1u, 1u, kept);
+            CHECK(!kept.empty() && !r.renames.empty() && !r.peers.empty());
+
+            // Advancing epoch to 2 during drain drops everything without emitting a single stale packet.
+            size_t stale_sent = 0;
+            stale_sent += r.drain_terra_peer(2u, 1u, kept, [&](uint32_t, const SimTerra&) {});
+            stale_sent += r.drain_renames_peer(2u, 1u, kept, [&](uint8_t, uint32_t, const std::string&) {});
+            CHECK(stale_sent == 0u && kept.empty() && r.renames.empty() && r.peers.empty() && r.epoch == 2u);
+
+            // Explicit clear_all on world/session reset also resets epoch and state cleanly.
+            r.put_rename(2u, 0u, 20u, "World2", kept);
+            r.enqueue_renames(2u, 1u, kept);
+            r.clear_all(kept);
+            CHECK(kept.empty() && r.renames.empty() && r.peers.empty() && r.epoch == 0u);
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
