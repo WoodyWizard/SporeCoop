@@ -9792,6 +9792,227 @@ static void test_bug2230_wsync_row_ordering_and_rebind()
     }
 }
 
+// BUG-2231: paged Tribe marker snapshots across net::Connection:
+// 11, 12, 13, and multi-page (27) sets converge in forward/reverse table order and reverse packet order;
+// lost page never erases other markers; deletions (13->12, 27->25, 12->0) apply only after complete generation;
+// world change resets assembly and drops old-world pages; legacy 0.8.15 guest skips continuation pages safely.
+static void test_bug2231_wsync_marker_paging()
+{
+    printf("WSTATE Tribe marker paging and generation completeness (BUG-2231)\n");
+    constexpr uint32_t kTribe = 0x1654C02u;
+
+    auto make_spots = [](const std::vector<uint32_t>& keys, bool reverse_input) {
+        std::vector<wsync::SpotRecordInput> spots;
+        for (uint32_t k : keys) {
+            wsync::SpotRecordInput s;
+            s.key = k;
+            s.has_marker = true;
+            s.has_asked = true;
+            s.pos_bits[0] = k;
+            s.asked_bits[0] = k + 1000u;
+            spots.push_back(s);
+        }
+        if (reverse_input)
+            std::reverse(spots.begin(), spots.end());
+        return spots;
+    };
+    auto range_keys = [](uint32_t n) {
+        std::vector<uint32_t> ks;
+        for (uint32_t i = 1; i <= n; i++)
+            ks.push_back(i);
+        return ks;
+    };
+    auto encode_markers = [](Connection& tx, uint32_t now_ms, const wsync::Table& markers, wsync::HostSeq& seq) {
+        auto batches = wsync::build_batches(kTribe, {{wsync::kRowMarker, 6, 0, &markers}}, seq);
+        std::vector<std::vector<uint8_t>> pkts;
+        for (const auto& b : batches) {
+            Writer w;
+            b.pkt.write(w);
+            CHECK(w.size() <= wsync::kMaxWstateBytes);
+            tx.send_unreliable(MSG_WSTATE, w);
+            std::vector<uint8_t> dgram;
+            CHECK(tx.build_packet(now_ms, dgram));
+            pkts.push_back(std::move(dgram));
+        }
+        return pkts;
+    };
+    auto deliver_one = [](Connection& rx, const std::vector<uint8_t>& pkt, uint32_t now_ms, wsync::GuestRowState& g) {
+        CHECK(rx.on_packet(pkt.data(), pkt.size(), now_ms, [&](uint8_t type, Reader& r) {
+            CHECK(type == MSG_WSTATE);
+            wsync::Packet dec;
+            CHECK(dec.read(r));
+            for (auto& pr : dec.rows) {
+                if (pr.id == wsync::kRowMarker || pr.id == wsync::kRowMarkerPage) {
+                    wsync::accept_marker_row(g, dec.mode, now_ms / 1000.0, pr.id, std::move(pr.entries),
+                                             dec.has_rev, dec.world_gen, dec.rev,
+                                             dec.has_marker_page, dec.marker_page);
+                }
+            }
+        }));
+    };
+    auto want_keys = [](const wsync::GuestRowState& g) {
+        std::set<uint32_t> ks;
+        for (const auto& e : g.want)
+            ks.insert(e.key);
+        return ks;
+    };
+
+    // 1. Counts 11, 12, 13, and 27 (3 pages) converge in both forward and reversed table order,
+    //    and in both forward and reversed page delivery order.
+    for (uint32_t count : {11u, 12u, 13u, 27u}) {
+        for (bool rev_table : {false, true}) {
+            for (bool rev_pkts : {false, true}) {
+                Connection a, b;
+                wsync::HostSeq hseq;
+                wsync::GuestRowState g;
+                wsync::Table markers;
+                wsync::collect_eligible_markers(make_spots(range_keys(count), rev_table), markers);
+                CHECK(markers.size() == count);
+                auto pkts = encode_markers(a, 1000, markers, hseq);
+                const size_t expected_pages = (count + wsync::kMarkerRows - 1) / wsync::kMarkerRows;
+                CHECK(pkts.size() == expected_pages);
+                if (rev_pkts)
+                    std::reverse(pkts.begin(), pkts.end());
+                for (size_t i = 0; i < pkts.size(); i++)
+                    deliver_one(b, pkts[i], (uint32_t)(1100 + i * 10), g);
+                CHECK(g.marker.complete);
+                auto got = want_keys(g);
+                CHECK(got.size() == count);
+                CHECK(got.count(1u) == 1 && got.count(count) == 1);
+            }
+        }
+    }
+
+    // 2. Deletion at exact 12-entry boundary (13 -> 12) and down to 0 (12 -> 0).
+    {
+        Connection a, b;
+        wsync::HostSeq hseq;
+        wsync::GuestRowState g;
+        std::map<uint32_t, bool> placed;
+
+        wsync::Table m13;
+        wsync::collect_eligible_markers(make_spots(range_keys(13), false), m13);
+        auto p13 = encode_markers(a, 1000, m13, hseq);
+        for (auto& pkt : p13)
+            deliver_one(b, pkt, 1100, g);
+        CHECK(g.marker.complete && want_keys(g).size() == 13);
+        for (uint32_t k = 1; k <= 13; k++)
+            placed[k] = true;
+        CHECK(wsync::markers_to_release(g.want, g.marker.complete, placed).empty());
+
+        // Delete marker 13 -> exactly 12 markers remain (1 page, COMPLETE!).
+        wsync::Table m12;
+        wsync::collect_eligible_markers(make_spots(range_keys(12), false), m12);
+        auto p12 = encode_markers(a, 2000, m12, hseq);
+        CHECK(p12.size() == 1);
+        deliver_one(b, p12[0], 2100, g);
+        CHECK(g.marker.complete && want_keys(g).size() == 12);
+        auto rel13 = wsync::markers_to_release(g.want, g.marker.complete, placed);
+        CHECK(rel13.size() == 1 && rel13[0] == 13u);
+        placed.erase(13u);
+
+        // Late reordered page 1/2 from old generation 13 must NOT resurrect marker 13!
+        if (p13.size() >= 2) {
+            Connection b_late;
+            wsync::Packet old_dec;
+            // Deliver raw payload from p13[1] directly to g (bypassing Connection window).
+            CHECK(b_late.on_packet(p13[1].data(), p13[1].size(), 2200, [&](uint8_t, Reader& r) {
+                CHECK(old_dec.read(r));
+            }));
+            for (auto& pr : old_dec.rows) {
+                CHECK(!wsync::accept_marker_row(g, old_dec.mode, 2.2, pr.id, std::move(pr.entries),
+                                                old_dec.has_rev, old_dec.world_gen, old_dec.rev,
+                                                old_dec.has_marker_page, old_dec.marker_page));
+            }
+            CHECK(g.marker.complete && want_keys(g).size() == 12 && !want_keys(g).count(13u));
+        }
+
+        // Delete all markers -> 0 markers (1 empty complete page releases remaining 12).
+        wsync::Table m0;
+        auto p0 = encode_markers(a, 3000, m0, hseq);
+        CHECK(p0.size() == 1);
+        deliver_one(b, p0[0], 3100, g);
+        CHECK(g.marker.complete && g.want.empty());
+        CHECK(wsync::markers_to_release(g.want, g.marker.complete, placed).size() == 12);
+    }
+
+    // 3. Lose one page of a 3-page generation (27 markers -> delete 5 and 20 -> 25 markers, 3 pages):
+    //    partial set MUST NOT erase other markers; recovering the lost page on refresh completes and deletes only 5 & 20.
+    {
+        Connection a, b;
+        wsync::HostSeq hseq;
+        wsync::GuestRowState g;
+        std::map<uint32_t, bool> placed;
+
+        wsync::Table m27;
+        wsync::collect_eligible_markers(make_spots(range_keys(27), false), m27);
+        for (auto& pkt : encode_markers(a, 1000, m27, hseq))
+            deliver_one(b, pkt, 1100, g);
+        CHECK(g.marker.complete && want_keys(g).size() == 27);
+        for (uint32_t k = 1; k <= 27; k++)
+            placed[k] = true;
+
+        std::vector<uint32_t> k25;
+        for (uint32_t k = 1; k <= 27; k++)
+            if (k != 5 && k != 20)
+                k25.push_back(k);
+        wsync::Table m25;
+        wsync::collect_eligible_markers(make_spots(k25, false), m25);
+        auto p25_a = encode_markers(a, 2000, m25, hseq);
+        CHECK(p25_a.size() == 3);
+        if (p25_a.size() == 3) {
+            // Drop page 1 (middle page); deliver only pages 0 and 2.
+            deliver_one(b, p25_a[0], 2100, g);
+            deliver_one(b, p25_a[2], 2110, g);
+            CHECK(!g.marker.complete);
+            // Partial set cannot erase any markers!
+            CHECK(wsync::markers_to_release(g.want, g.marker.complete, placed).empty());
+            CHECK(want_keys(g).count(15u) == 1); // middle-page marker still retained in want
+
+            // Next refresh (unchanged set, same page_gen): deliver ONLY the missing page 1 (drop 0 and 2).
+            auto p25_b = encode_markers(a, 3000, m25, hseq);
+            CHECK(p25_b.size() == 3);
+            if (p25_b.size() == 3) {
+                deliver_one(b, p25_b[1], 3100, g);
+                CHECK(g.marker.complete && want_keys(g).size() == 25);
+                auto rel = wsync::markers_to_release(g.want, g.marker.complete, placed);
+                CHECK(rel.size() == 2 && rel[0] == 5u && rel[1] == 20u);
+            }
+        }
+    }
+
+    // 4. World change clears marker assembly and drops late pages from the previous world.
+    {
+        Connection a, b;
+        wsync::HostSeq hseq;
+        wsync::GuestRowState g;
+
+        wsync::Table old_m;
+        wsync::collect_eligible_markers(make_spots(range_keys(15), false), old_m);
+        auto p_old = encode_markers(a, 1000, old_m, hseq);
+        CHECK(p_old.size() == 2);
+        if (p_old.size() == 2) {
+            deliver_one(b, p_old[0], 1100, g); // partial old world
+            CHECK(!g.marker.complete);
+
+            hseq.on_world_reset();
+            wsync::Table new_m;
+            wsync::collect_eligible_markers(make_spots({101u, 102u}, false), new_m);
+            auto p_new = encode_markers(a, 2000, new_m, hseq);
+            CHECK(p_new.size() == 1);
+            deliver_one(b, p_new[0], 2100, g);
+            CHECK(g.marker.complete);
+            auto ks = want_keys(g);
+            CHECK(ks.size() == 2 && ks.count(101u) == 1 && ks.count(102u) == 1);
+
+            // Delayed page 1 from old world must be rejected.
+            deliver_one(b, p_old[1], 2200, g);
+            ks = want_keys(g);
+            CHECK(g.marker.complete && ks.size() == 2 && !ks.count(13u));
+        }
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -10012,6 +10233,7 @@ int main(int argc, char** argv)
         {"test_bug2151_delayed_pose_slot_reuse", test_bug2151_delayed_pose_slot_reuse},
         {"test_bug2161_world_drain_prefix_boundary", test_bug2161_world_drain_prefix_boundary},
         {"test_bug2230_wsync_row_ordering_and_rebind", test_bug2230_wsync_row_ordering_and_rebind},
+        {"test_bug2231_wsync_marker_paging", test_bug2231_wsync_marker_paging},
     };
     for (const auto& name : g_only) {
         if (std::none_of(std::begin(tests), std::end(tests), [&](auto& t) { return name == t.first; })) {

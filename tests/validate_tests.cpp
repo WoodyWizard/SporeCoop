@@ -2799,6 +2799,83 @@ static void test_bug2230_wsync_freshness_units()
     }
 }
 
+// BUG-2231: legacy 0.8.15 guest interop for multi-page markers (continuation row_id 20 skipped,
+// page 0 keeps all 12 markers without false release) and legacy host fallback (<12 complete, ==12 partial).
+static void test_bug2231_marker_paging_and_completeness()
+{
+    printf("WSTATE marker paging legacy interop and completeness (BUG-2231)\n");
+    constexpr uint32_t kTribe = 0x1654C02u;
+
+    std::vector<wsync::SpotRecordInput> spots;
+    for (uint32_t k = 1; k <= 13; k++) {
+        wsync::SpotRecordInput s;
+        s.key = k;
+        s.has_marker = true;
+        s.has_asked = true;
+        s.pos_bits[0] = k;
+        s.asked_bits[0] = k;
+        spots.push_back(s);
+    }
+    wsync::Table m13;
+    wsync::collect_eligible_markers(spots, m13);
+    CHECK(m13.size() == 13);
+
+    wsync::HostSeq hseq;
+    auto batches = wsync::build_batches(kTribe, {{wsync::kRowMarker, 6, 0, &m13}}, hseq);
+    CHECK(batches.size() == 2);
+    if (batches.size() >= 2) {
+        CHECK(batches[0].pkt.has_marker_page && batches[0].pkt.marker_page.page_index == 0 &&
+              batches[0].pkt.marker_page.page_count == 2 && batches[0].pkt.rows.size() == 1 &&
+              batches[0].pkt.rows[0].id == wsync::kRowMarker && batches[0].pkt.rows[0].entries.size() == 12);
+        CHECK(batches[1].pkt.has_marker_page && batches[1].pkt.marker_page.page_index == 1 &&
+              batches[1].pkt.marker_page.page_count == 2 && batches[1].pkt.rows.size() == 1 &&
+              batches[1].pkt.rows[0].id == wsync::kRowMarkerPage && batches[1].pkt.rows[0].entries.size() == 1);
+    }
+
+    // Simulated legacy 0.8.15 guest parser: recognizes only row_id 15, ignores row_id 20 and trailer.
+    // Must keep 12 entries from page 0 and never clobber them with page 1's 1 entry!
+    wsync::Table legacy_guest_want;
+    for (const auto& b : batches) {
+        net::Writer w;
+        b.pkt.write(w);
+        net::Reader r(w.data.data(), w.size());
+        CHECK(r.u8() == 0 && r.u32() == kTribe);
+        int nr = r.u8();
+        for (int k = 0; k < nr; k++) {
+            uint8_t id = r.u8();
+            int nv = r.u8();
+            int ne = r.u8();
+            CHECK(r.ok() && nv <= wsync::kMaxV && ne <= wsync::kMaxN);
+            wsync::Table t;
+            for (int e = 0; e < ne; e++) {
+                wsync::Entry x;
+                x.key = r.u32();
+                for (int j = 0; j < nv; j++)
+                    x.v[j] = r.u32();
+                t.push_back(x);
+            }
+            if (id == wsync::kRowMarker && nv == 6)
+                legacy_guest_want = std::move(t);
+        }
+        CHECK(r.ok());
+    }
+    CHECK(legacy_guest_want.size() == 12);
+
+    // Legacy 0.8.15 host sending 12 markers (no page trailer) -> treated as possibly partial (complete=false);
+    // sending 11 markers (no page trailer) -> treated as complete (complete=true).
+    {
+        wsync::GuestRowState g;
+        wsync::Table t12(m13.begin(), m13.begin() + std::min<size_t>(12, m13.size()));
+        CHECK(wsync::accept_marker_row(g, kTribe, 1.0, wsync::kRowMarker, std::move(t12),
+                                       false, 0, 0, false, {}));
+        CHECK(!g.marker.complete);
+        wsync::Table t11(m13.begin(), m13.begin() + std::min<size_t>(11, m13.size()));
+        CHECK(wsync::accept_marker_row(g, kTribe, 2.0, wsync::kRowMarker, std::move(t11),
+                                       false, 0, 0, false, {}));
+        CHECK(g.marker.complete);
+    }
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && std::string(argv[1]) == "--nofix";
@@ -2838,6 +2915,7 @@ int main(int argc, char** argv)
     test_bug2213_pose_acceptance_order();
     test_bug2151_downstream_generation_reset();
     test_bug2230_wsync_freshness_units();
+    test_bug2231_marker_paging_and_completeness();
     if (g_fail) {
         printf("%d FAILED\n", g_fail);
         return 1;

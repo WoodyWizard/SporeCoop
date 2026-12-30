@@ -1986,6 +1986,34 @@ static void test_wsync_wire()
     auto bad_magic = rb;
     bad_magic[lleg.size()] = 0x00;
     rejects<wsync::Packet>("wsync WSTATE bad trailer magic", bad_magic);
+
+    // Paged marker continuation packet with rev + marker page trailer (BUG-2231).
+    wsync::Entry me;
+    me.key = 13u;
+    me.v[0] = 1u; me.v[1] = 2u; me.v[2] = 3u;
+    me.v[3] = 4u; me.v[4] = 5u; me.v[5] = 6u;
+    wsync::Packet mp;
+    mp.kind = 0;
+    mp.mode = 0x1654C02u;
+    mp.rows.push_back({wsync::kRowMarkerPage, 6u, {me}});
+    mp.has_rev = true;
+    mp.world_gen = 1u;
+    mp.rev = 3u;
+    mp.has_marker_page = true;
+    mp.marker_page = {5u, 1u, 2u};
+    golden("wsync WSTATE marker page trailer", mp,
+           "00 024c6501 01 14 06 01 "
+           "0d000000 01000000 02000000 03000000 04000000 05000000 06000000 "
+           "5357 01 03 01000000 03000000 05000000 0100 0200", nullptr);
+    auto mpb = enc(mp);
+    rejects<wsync::Packet>("wsync WSTATE marker page trunc", cut(mpb, 2));
+    // Invalid page_index >= page_count must be rejected.
+    auto bad_pg = mpb;
+    bad_pg[bad_pg.size() - 4] = 2u; // page_index = 2, page_count = 2
+    rejects<wsync::Packet>("wsync WSTATE marker page oob", bad_pg);
+    auto zero_pg = mpb;
+    zero_pg[zero_pg.size() - 2] = 0u; // page_count = 0
+    rejects<wsync::Packet>("wsync WSTATE marker page count zero", zero_pg);
 }
 
 int main()

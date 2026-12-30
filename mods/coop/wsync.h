@@ -18,8 +18,9 @@
 //
 // Wire (MSG_WSTATE = 62, host -> guest): u8 kind 0, u32 host mode, u8 rows, rows x {u8 row id, u8 nv,
 // u8 n, n x {u32 key, nv x u32}}, followed by an optional backward-compatible trailer (u16 magic 0x5753,
-// u8 version 1, u8 flags; flag 1: u32 world_gen, u32 rev). Older SporeCoop ignores trailing bytes past the
-// n rows (and older builds without MSG_WSTATE ignore the message type).
+// u8 version 1, u8 flags; flag 1: u32 world_gen, u32 rev; flag 2: u32 page_gen, u16 page_index, u16 page_count).
+// Continuation pages of tribe_marker (page_index >= 1) use row id 20 (ignored by <= 0.8.15 guests so page 0 is
+// never overwritten). Older SporeCoop ignores trailing bytes past the n rows.
 #pragma once
 
 #include <algorithm>
@@ -43,17 +44,21 @@ constexpr int kMaxN = 48;
 constexpr size_t kMaxWstateBytes = 1150;
 constexpr size_t kMaxUnrelWstateBytes = 1165;
 constexpr size_t kMarkerRows = 12;
+constexpr size_t kMaxMarkerTotal = 256;
 constexpr size_t kMaxMergedRows = 512;
 
 constexpr uint8_t kRowHerdEvo = 14;
 constexpr uint8_t kRowMarker = 15;
+constexpr uint8_t kRowMarkerPage = 20; // continuation pages (page_index >= 1); ignored by <= 0.8.15 guests
 
-// Optional backward-compatible WSTATE trailer (BUG-2230): appended strictly after the legacy `n` rows so
-// <= 0.8.15 guests stop after the last row and ignore it, while >= 0.8.15+ guests enforce per-world, per-row freshness.
+// Optional backward-compatible WSTATE trailer (BUG-2230 / BUG-2231): appended strictly after the legacy `n` rows so
+// <= 0.8.15 guests stop after the last row and ignore it, while >= 0.8.15+ guests enforce per-world, per-row freshness
+// and complete multi-page marker assembly.
 constexpr uint16_t kTrailerMagic = 0x5753u; // 'WS'
 constexpr uint8_t kTrailerVersion = 1;
 constexpr uint8_t kTrailerHasRev = 1;
-constexpr size_t kMaxTrailerBytes = 20; // 4-byte header + 8-byte rev + 8-byte room for paged metadata
+constexpr uint8_t kTrailerHasMarkerPage = 2;
+constexpr size_t kMaxTrailerBytes = 20; // 4-byte header + 8-byte rev + 8-byte marker page metadata
 
 inline bool seq_newer(uint32_t incoming, uint32_t current)
 {
@@ -87,6 +92,12 @@ struct PacketRow {
     Table entries;
 };
 
+struct MarkerPageMeta {
+    uint32_t page_gen = 0;
+    uint16_t page_index = 0;
+    uint16_t page_count = 0;
+};
+
 struct Packet {
     uint8_t kind = 0;
     uint32_t mode = 0;
@@ -94,6 +105,8 @@ struct Packet {
     bool has_rev = false;
     uint32_t world_gen = 0;
     uint32_t rev = 0;
+    bool has_marker_page = false;
+    MarkerPageMeta marker_page{};
 
     void write(net::Writer& w) const
     {
@@ -110,12 +123,21 @@ struct Packet {
                     w.u32(e.v[j]);
             }
         }
-        if (has_rev) {
+        if (has_rev || has_marker_page) {
+            const uint8_t flags = (uint8_t)((has_rev ? kTrailerHasRev : 0u) |
+                                            (has_marker_page ? kTrailerHasMarkerPage : 0u));
             w.u16(kTrailerMagic);
             w.u8(kTrailerVersion);
-            w.u8(kTrailerHasRev);
-            w.u32(world_gen);
-            w.u32(rev);
+            w.u8(flags);
+            if (has_rev) {
+                w.u32(world_gen);
+                w.u32(rev);
+            }
+            if (has_marker_page) {
+                w.u32(marker_page.page_gen);
+                w.u16(marker_page.page_index);
+                w.u16(marker_page.page_count);
+            }
         }
     }
 
@@ -166,6 +188,16 @@ struct Packet {
                     rev = rd.u32();
                     has_rev = true;
                 }
+                if (flags & kTrailerHasMarkerPage) {
+                    if (rd.left() < 8)
+                        return false;
+                    marker_page.page_gen = rd.u32();
+                    marker_page.page_index = rd.u16();
+                    marker_page.page_count = rd.u16();
+                    if (!rd.ok() || marker_page.page_count == 0 || marker_page.page_index >= marker_page.page_count)
+                        return false;
+                    has_marker_page = true;
+                }
             }
         }
         return rd.ok();
@@ -187,11 +219,17 @@ struct BuiltBatch {
 struct HostSeq {
     uint32_t world_gen = 1;
     uint32_t rev = 0;
+    uint32_t marker_gen = 0;
+    bool marker_gen_valid = false;
+    Table marker_last;
 
     void on_world_reset()
     {
         ++world_gen;
         rev = 0;
+        marker_gen = 0;
+        marker_gen_valid = false;
+        marker_last.clear();
     }
 };
 
@@ -218,23 +256,65 @@ inline std::vector<BuiltBatch> build_batches(uint32_t mode, const std::vector<Ho
         cur.pkt.rev = snap_rev;
         bytes = 6;
     };
+    auto flush_cur = [&] {
+        if (!cur.row_indices.empty()) {
+            out.push_back(std::move(cur));
+            reset_cur();
+        }
+    };
     reset_cur();
     for (const auto& r : rows) {
         if (!r.table)
             continue;
-        const size_t row_bytes = 3 + r.table->size() * (4 + 4 * (size_t)r.nv);
-        if (!cur.row_indices.empty() && bytes + row_bytes + kMaxTrailerBytes > kMaxWstateBytes) {
-            out.push_back(std::move(cur));
-            reset_cur();
+        if (r.id == kRowMarker) {
+            if (!seq.marker_gen_valid || !same(*r.table, seq.marker_last, r.nv)) {
+                ++seq.marker_gen;
+                seq.marker_gen_valid = true;
+                seq.marker_last = *r.table;
+            }
+            const size_t total = std::min(r.table->size(), kMaxMarkerTotal);
+            const uint16_t page_count =
+                total == 0 ? 1u : (uint16_t)((total + kMarkerRows - 1) / kMarkerRows);
+            for (uint16_t p = 0; p < page_count; ++p) {
+                const size_t begin = (size_t)p * kMarkerRows;
+                const size_t end = std::min(total, begin + kMarkerRows);
+                Table slice;
+                if (begin < end)
+                    slice.assign(r.table->begin() + (ptrdiff_t)begin, r.table->begin() + (ptrdiff_t)end);
+                const uint8_t wire_id = p == 0 ? kRowMarker : kRowMarkerPage;
+                const size_t row_bytes = 3 + slice.size() * (4 + 4 * (size_t)r.nv);
+                if (!cur.row_indices.empty() &&
+                    (cur.pkt.has_marker_page || bytes + row_bytes + kMaxTrailerBytes > kMaxWstateBytes)) {
+                    flush_cur();
+                }
+                cur.pkt.rows.push_back({wire_id, r.nv, std::move(slice)});
+                cur.pkt.has_marker_page = true;
+                cur.pkt.marker_page = {seq.marker_gen, p, page_count};
+                cur.row_indices.push_back(r.row_index);
+                bytes += row_bytes;
+                if (page_count > 1)
+                    flush_cur();
+            }
+            continue;
         }
+        const size_t row_bytes = 3 + r.table->size() * (4 + 4 * (size_t)r.nv);
+        if (!cur.row_indices.empty() && bytes + row_bytes + kMaxTrailerBytes > kMaxWstateBytes)
+            flush_cur();
         cur.pkt.rows.push_back({r.id, r.nv, *r.table});
         cur.row_indices.push_back(r.row_index);
         bytes += row_bytes;
     }
-    if (!cur.row_indices.empty())
-        out.push_back(std::move(cur));
+    flush_cur();
     return out;
 }
+
+struct MarkerAssembly {
+    bool has_gen = false;
+    uint32_t page_gen = 0;
+    uint16_t page_count = 0;
+    bool complete = false;
+    std::map<uint16_t, Table> pages;
+};
 
 struct GuestRowState {
     Table want;
@@ -247,7 +327,62 @@ struct GuestRowState {
     bool has_rev = false;
     uint32_t world_gen = 0;
     uint32_t rev = 0;
+    MarkerAssembly marker;
 };
+
+struct SpotRecordInput {
+    uint32_t key = 0;
+    bool has_marker = false;
+    uint32_t pos_bits[3] = {};
+    uint32_t asked_bits[3] = {};
+    bool has_asked = false;
+};
+
+// BUG-2231: collect all eligible tracked Tribe markers sorted by stable cell key (deduplicated, bounded by kMaxMarkerTotal).
+inline void collect_eligible_markers(const std::vector<SpotRecordInput>& spots, Table& out)
+{
+    out.clear();
+    out.reserve(spots.size());
+    for (const auto& s : spots) {
+        if (!s.has_marker || !s.has_asked)
+            continue;
+        Entry e;
+        e.key = s.key;
+        e.v[0] = s.pos_bits[0];
+        e.v[1] = s.pos_bits[1];
+        e.v[2] = s.pos_bits[2];
+        e.v[3] = s.asked_bits[0];
+        e.v[4] = s.asked_bits[1];
+        e.v[5] = s.asked_bits[2];
+        out.push_back(e);
+    }
+    std::sort(out.begin(), out.end(), [](const Entry& a, const Entry& b) { return a.key < b.key; });
+    out.erase(std::unique(out.begin(), out.end(), [](const Entry& a, const Entry& b) { return a.key == b.key; }),
+              out.end());
+    if (out.size() > kMaxMarkerTotal)
+        out.resize(kMaxMarkerTotal);
+}
+
+inline std::vector<uint32_t> markers_to_release(const Table& want, bool complete,
+                                                const std::map<uint32_t, bool>& mine_placed)
+{
+    std::vector<uint32_t> out;
+    if (!complete)
+        return out;
+    for (const auto& [key, placed] : mine_placed) {
+        if (!placed)
+            continue;
+        bool wanted = false;
+        for (const auto& w : want)
+            if (w.key == key) {
+                wanted = true;
+                break;
+            }
+        if (!wanted)
+            out.push_back(key);
+    }
+    return out;
+}
 
 inline bool accept_replace_row(GuestRowState& g, uint32_t mode, double now, Table&& incoming,
                                bool has_rev, uint32_t world_gen, uint32_t rev)
@@ -375,6 +510,116 @@ inline bool accept_merged_herd_evo(GuestRowState& g, uint32_t mode, double now, 
         return true;
     }
     return false;
+}
+
+inline bool accept_marker_row(GuestRowState& g, uint32_t mode, double now, uint8_t wire_row_id, Table&& incoming,
+                              bool has_rev, uint32_t world_gen, uint32_t rev,
+                              bool has_page, const MarkerPageMeta& page)
+{
+    if (!has_page) {
+        // Legacy 0.8.15 host without marker paging: accept only row 15 and keep legacy partial-row rule.
+        if (wire_row_id != kRowMarker)
+            return false;
+        if (!accept_replace_row(g, mode, now, std::move(incoming), has_rev, world_gen, rev))
+            return false;
+        g.marker = MarkerAssembly{};
+        g.marker.complete = g.want.size() < kMarkerRows;
+        return true;
+    }
+
+    if (page.page_count == 0 || page.page_index >= page.page_count)
+        return false;
+    if (wire_row_id == kRowMarker && page.page_index != 0)
+        return false;
+    if (wire_row_id == kRowMarkerPage && page.page_index == 0)
+        return false;
+    if (wire_row_id != kRowMarker && wire_row_id != kRowMarkerPage)
+        return false;
+
+    bool world_switched = false;
+    if (has_rev && g.has_rev) {
+        if (world_gen != g.world_gen) {
+            if (!seq_newer(world_gen, g.world_gen))
+                return false;
+            world_switched = true;
+        } else if (g.mode != mode) {
+            if (!seq_newer(rev, g.rev))
+                return false;
+            world_switched = true;
+        }
+    }
+    if (world_switched) {
+        g.want.clear();
+        g.marker = MarkerAssembly{};
+        g.matched = false;
+    }
+
+    if (g.marker.has_gen) {
+        if (page.page_gen != g.marker.page_gen) {
+            if (!seq_newer(page.page_gen, g.marker.page_gen))
+                return false;
+            // Advance to newer generation without erasing existing g.want entries until complete.
+            g.marker.page_gen = page.page_gen;
+            g.marker.page_count = page.page_count;
+            g.marker.pages.clear();
+            g.marker.complete = false;
+        } else if (page.page_count != g.marker.page_count) {
+            return false;
+        }
+    } else {
+        g.marker.has_gen = true;
+        g.marker.page_gen = page.page_gen;
+        g.marker.page_count = page.page_count;
+        g.marker.pages.clear();
+        g.marker.complete = false;
+    }
+
+    const bool new_page = g.marker.pages.find(page.page_index) == g.marker.pages.end();
+    const bool newer_rev = has_rev && (!g.has_rev || world_switched || seq_newer(rev, g.rev));
+    if (new_page) {
+        g.marker.pages[page.page_index] = std::move(incoming);
+        if (g.marker.pages.size() == (size_t)g.marker.page_count) {
+            Table full;
+            for (const auto& [idx, pg] : g.marker.pages) {
+                (void)idx;
+                for (const auto& e : pg)
+                    full.push_back(e);
+            }
+            std::sort(full.begin(), full.end(), [](const Entry& a, const Entry& b) { return a.key < b.key; });
+            full.erase(
+                std::unique(full.begin(), full.end(), [](const Entry& a, const Entry& b) { return a.key == b.key; }),
+                full.end());
+            if (full.size() > kMaxMarkerTotal)
+                full.resize(kMaxMarkerTotal);
+            g.want = std::move(full);
+            g.marker.complete = true;
+        } else {
+            // Partial set: merge received keys additively without removing markers from unreceived pages.
+            const Table& pg = g.marker.pages[page.page_index];
+            for (const auto& e : pg) {
+                auto it = std::find_if(g.want.begin(), g.want.end(),
+                                       [&](const Entry& x) { return x.key == e.key; });
+                if (it != g.want.end())
+                    *it = e;
+                else if (g.want.size() < kMaxMarkerTotal)
+                    g.want.push_back(e);
+            }
+            std::sort(g.want.begin(), g.want.end(), [](const Entry& a, const Entry& b) { return a.key < b.key; });
+            g.marker.complete = false;
+        }
+    } else if (!newer_rev) {
+        return false;
+    }
+
+    g.mode = mode;
+    g.t = now;
+    g.received++;
+    if (has_rev && (!g.has_rev || world_switched || seq_newer(rev, g.rev))) {
+        g.has_rev = true;
+        g.world_gen = world_gen;
+        g.rev = rev;
+    }
+    return true;
 }
 
 #ifndef WSYNC_PORTABLE_ONLY

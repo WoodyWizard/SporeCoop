@@ -1787,6 +1787,25 @@ void test_wsync_golden()
     golden_opt("wsync::Packet(rev)", revp,
                "00 004c6501 01 06 02 01 01000000 14000000 64000000 5357 01 01 02000000 07000000",
                21);
+
+    wsync::Entry me;
+    me.key = 13u;
+    me.v[0] = 1u; me.v[1] = 2u; me.v[2] = 3u;
+    me.v[3] = 4u; me.v[4] = 5u; me.v[5] = 6u;
+    wsync::Packet mp;
+    mp.kind = 0;
+    mp.mode = 0x1654C02u;
+    mp.rows.push_back({wsync::kRowMarkerPage, 6u, {me}});
+    mp.has_rev = true;
+    mp.world_gen = 1u;
+    mp.rev = 3u;
+    mp.has_marker_page = true;
+    mp.marker_page = {5u, 1u, 2u};
+    golden_opt("wsync::Packet(marker_page)", mp,
+               "00 024c6501 01 14 06 01 "
+               "0d000000 01000000 02000000 03000000 04000000 05000000 06000000 "
+               "5357 01 03 01000000 03000000 05000000 0100 0200",
+               37);
 }
 
 } // namespace

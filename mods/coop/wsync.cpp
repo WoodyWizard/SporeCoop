@@ -1778,20 +1778,30 @@ static bool r_marker(Table& out)
 {
     if (!S("SporeCoop::SpotRecord_Table"))
         return false;
-    // only the records this game made since its load (a guest's load of the host's world carries the older ones: the
-    // share save has them, lab 20261108-063825), at most kMarkerRows: MSG_WSTATE is one unreliable packet for all rows
-    for (auto& s : spot_table()) {
+    // BUG-2231: collect all eligible tracked records sorted by stable cell key; build_batches pages them
+    // into bounded MSG_WSTATE datagrams (kMarkerRows per page) with explicit generation completeness.
+    std::vector<SpotRecordInput> spots;
+    auto table = spot_table();
+    spots.reserve(table.size());
+    for (auto& s : table) {
         auto it = g_spot_asked.find(s.id);
-        if (!spot_marker(s.rec) || it == g_spot_asked.end() || out.size() >= kMarkerRows)
-            continue;
-        Entry e;
-        e.key = s.id;
-        const float* rp = (const float*)s.rec;
-        Vec3f a = it->second;
-        e.v[0] = fbits(rp[0]), e.v[1] = fbits(rp[1]), e.v[2] = fbits(rp[2]);
-        e.v[3] = fbits(a.x), e.v[4] = fbits(a.y), e.v[5] = fbits(a.z);
-        out.push_back(e);
+        SpotRecordInput in;
+        in.key = s.id;
+        in.has_marker = spot_marker(s.rec) != nullptr;
+        in.has_asked = it != g_spot_asked.end();
+        if (in.has_marker && in.has_asked) {
+            const float* rp = (const float*)s.rec;
+            Vec3f a = it->second;
+            in.pos_bits[0] = fbits(rp[0]);
+            in.pos_bits[1] = fbits(rp[1]);
+            in.pos_bits[2] = fbits(rp[2]);
+            in.asked_bits[0] = fbits(a.x);
+            in.asked_bits[1] = fbits(a.y);
+            in.asked_bits[2] = fbits(a.z);
+        }
+        spots.push_back(in);
     }
+    collect_eligible_markers(spots, out);
     return true;
 }
 // guest: what the apply asked for, run outside the frame (TribeMarker_Place adds a minimap blip)
@@ -1828,6 +1838,7 @@ static void marker_task(void*)
                 H->log(M, SK_INFO, "wsync: the host's spot record of cell %08X is gone: its marker taken back (BUG-0740)", j.key);
             }
             g_marker_mine.erase(j.key);
+            g_marker_tries.erase(j.key);
             continue;
         }
         if (rec && spot_marker(rec))
@@ -1851,6 +1862,7 @@ static void marker_task(void*)
         }
     }
 }
+static bool marker_want_complete();
 static int s_marker(const Table& want, bool apply)
 {
     if (!S("SporeCoop::SpotRecord_Table"))
@@ -1886,16 +1898,13 @@ static int s_marker(const Table& want, bool apply)
             queued = true;
         }
     }
-    for (auto it = g_marker_mine.begin(); it != g_marker_mine.end() && want.size() < kMarkerRows; ++it) {
-        bool wanted = false;
-        for (auto& w : want)
-            wanted |= w.key == it->first;
-        uint8_t* rec = has(it->first);
-        if (wanted || !rec || !spot_marker(rec))
+    for (uint32_t drop_key : markers_to_release(want, marker_want_complete(), g_marker_mine)) {
+        uint8_t* rec = has(drop_key);
+        if (!rec || !spot_marker(rec))
             continue;
         n++;
         if (apply && g_marker_jobs.size() < 64) {
-            g_marker_jobs.push_back(MarkerJob{it->first, true, {}, {}});
+            g_marker_jobs.push_back(MarkerJob{drop_key, true, {}, {}});
             queued = true;
         }
     }
@@ -1999,6 +2008,14 @@ struct HostRow {
 static HostRow g_host[kNRows];
 static GuestRowState g_guest[kNRows];
 static HostSeq g_host_seq;
+
+static bool marker_want_complete()
+{
+    for (int i = 0; i < kNRows; i++)
+        if (kRows[i].id == kRowMarker)
+            return g_guest[i].marker.complete;
+    return false;
+}
 static double g_send_at = 0, g_check_at = 0, g_read_at = 0;
 static bool g_force = true;
 constexpr double kRefresh = 1.0, kRead = 0.25, kCheck = 0.5, kForget = 6.0;
@@ -2080,7 +2097,11 @@ static void host_tick(double now)
         if (p.id != 0)
             has_guests = true;
     net::Writer w;
+    int row_batches_total[kNRows] = {};
+    int row_batches_ok[kNRows] = {};
     for (const auto& b : batches) {
+        for (size_t idx : b.row_indices)
+            row_batches_total[idx]++;
         w.data.clear();
         b.pkt.write(w);
         bool delivered = !has_guests;
@@ -2091,9 +2112,12 @@ static void host_tick(double now)
         }
         if (delivered) {
             for (size_t idx : b.row_indices)
-                g_host[idx].sent = cur[idx];
+                row_batches_ok[idx]++;
         }
     }
+    for (int i = 0; i < kNRows; i++)
+        if (row_batches_total[i] > 0 && row_batches_ok[i] == row_batches_total[i])
+            g_host[i].sent = cur[i];
     g_send_at = now;
     g_force = false;
 }
@@ -2175,12 +2199,17 @@ void on_message(uint8_t type, uint8_t from, net::Reader& rd)
         return;
     const double now = H->time_seconds();
     for (auto& pr : pkt.rows) {
+        const uint8_t target_id = (pr.id == kRowMarkerPage) ? kRowMarker : pr.id;
         for (int i = 0; i < kNRows; i++) {
-            if (kRows[i].id == pr.id && kRows[i].nv == pr.nv) {
+            if (kRows[i].id == target_id && kRows[i].nv == pr.nv) {
                 bool accepted = false;
                 if (kRows[i].sync == s_herd_evo)
                     accepted = accept_merged_herd_evo(g_guest[i], pkt.mode, now, std::move(pr.entries),
                                                       pkt.has_rev, pkt.world_gen, pkt.rev);
+                else if (kRows[i].id == kRowMarker)
+                    accepted = accept_marker_row(g_guest[i], pkt.mode, now, pr.id, std::move(pr.entries),
+                                                 pkt.has_rev, pkt.world_gen, pkt.rev,
+                                                 pkt.has_marker_page, pkt.marker_page);
                 else
                     accepted = accept_replace_row(g_guest[i], pkt.mode, now, std::move(pr.entries),
                                                   pkt.has_rev, pkt.world_gen, pkt.rev);
