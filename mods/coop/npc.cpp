@@ -2608,6 +2608,30 @@ static bool has_stim_from(void* c, void* sender)
     return false;
 }
 
+static bool has_attack_stim_from(void* c, void* sender)
+{
+    if (!c || !sender || !skg::readable(c, 0xB4C + 4))
+        return false;
+    uint8_t* ai = skg::field<uint8_t*>(c, 0xB4C);
+    if (!ai || !skg::readable(ai + 8, 8 * 0x38))
+        return false;
+    void* combat = (uint8_t*)sender + game::kCombatOff;
+    for (int i = 0; i < 8; i++) {
+        uint8_t* s = ai + 8 + i * 0x38;
+        const uint32_t lo = *(uint32_t*)s;
+        if ((lo & (0x200u | 0x400u | 0x80000u)) != 0 &&
+            (*(void**)(s + 0x2C) == sender || *(void**)(s + 0x2C) == combat))
+            return true;
+    }
+    return false;
+}
+
+static uint8_t find_last_player_hit(void* npc, double now);
+
+static bool g_social_herd_aggro_guard_fix = true;
+COOP_FIX("social.herd_aggro_guard", "BUG-2250", g_social_herd_aggro_guard_fix,
+         "creature: skip mpAvatar swap to a non-attacking partner puppet for herdmates while Host is socializing with their non-hostile herd");
+
 // Per-frame Host snapshot of partner puppets (refreshed inside on_frame's ReadRegionScope + LiveScope)
 // so hot h_NPCTickAI -> ai_target() avoids 100-350 raw VirtualQuery syscalls/frame and for_each_object walks.
 struct AiPartnerSnap {
@@ -2887,6 +2911,11 @@ static void* ai_target(void* c)
         int cached_rel = -1;
         void* c_tgt = skg::readable(c, 0xE80) ? skg::field<void*>(c, 0xE7C) : nullptr;
         const uint8_t my_id = is_host() ? 0u : (C.sess ? C.sess->my_id() : 0xFFu);
+        bool host_social_herd = false;
+        if (g_social_herd_aggro_guard_fix && game::in_creature_stage() && is_host()) {
+            if (void* ch = game::herd_of(c))
+                host_social_herd = social::host_is_socializing_with_herd(ch, now);
+        }
         for (auto& p : C.sess->players()) {
             if (p.id == my_id || p.id >= 8)
                 continue;
@@ -2894,6 +2923,16 @@ static void* ai_target(void* c)
             void* cur = C.puppet_live ? C.puppet_live(p.id) : nullptr;
             if (!ps.live || !ps.pup || ps.pup != cur || ps.sneaking || ps.downed)
                 continue;
+            // BUG-2250: do not swap mpAvatar to a non-attacking partner puppet while Host is socializing
+            // with another member of c's non-hostile herd (prevents territorial herdmates charging Guest).
+            if (host_social_herd) {
+                if (cached_rel < 0)
+                    cached_rel = wild_relation(c);
+                const bool partner_attacking = has_attack_stim_from(c, ps.pup) || find_last_player_hit(c, now) == p.id;
+                if (social_logic::should_skip_partner_ai_swap_for_host_social_herd(
+                        g_social_herd_aggro_guard_fix, host_social_herd, cached_rel, partner_attacking))
+                    continue;
+            }
             // BUG-1845: do not auto-attach non-hostile neutral/friendly/allied wilds to a Guest AFK > 15 s
             // unless that wild has an active stimulus from or is already targeting the Guest's puppet.
             if (ps.afk && game::in_creature_stage()) {

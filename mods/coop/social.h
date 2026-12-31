@@ -52,6 +52,8 @@ bool is_guest_social_npc(void* c);
 bool is_guest_engaged_proxy(void* c);
 // host (BUG-1843): true when host avatar is currently socializing with c (keep mpAvatar on host)
 bool host_is_socializing_with(void* c, double now);
+// host (BUG-2250): true when host avatar is currently socializing with any live member of `herd`
+bool host_is_socializing_with_herd(void* herd, double now);
 // guest (BUG-1842 / BUG-1990): send early pre-engage hold to host when clicking a wild proxy in social stance,
 // or remember a > 24 m click so guest_tick fires send_pre_engage once the guest walks into 24 m.
 void send_pre_engage(uint16_t proxy_id);

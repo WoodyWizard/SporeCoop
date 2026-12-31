@@ -2759,6 +2759,40 @@ bool host_is_socializing_with(void* c, double now)
     return host_walking_up_social_with(c) && !is_guest_social_npc(c);
 }
 
+bool host_is_socializing_with_herd(void* herd, double now)
+{
+    if (!herd || !is_host() || !game::in_creature_stage())
+        return false;
+    if (void* cur = game::live(g_host_social_npc);
+        cur && host_is_socializing_with(cur, now) && game::herd_of(cur) == herd)
+        return true;
+    if (void* av = game::avatar(); av && creature_bt_node(av) == 0x941BD4BFu && skg::readable((uint8_t*)av + 0xE7C, 4)) {
+        void* comb = field<void*>(av, 0xE7C);
+        void* tc = nullptr;
+        if (comb && game::creature_listed(comb))
+            tc = comb;
+        else if (comb && game::creature_listed((uint8_t*)comb - game::kCombatOff))
+            tc = (uint8_t*)comb - game::kCombatOff;
+        if (tc && host_is_socializing_with(tc, now) && game::herd_of(tc) == herd)
+            return true;
+    }
+    if (!skg::readable(herd, 0x48))
+        return false;
+    void** mb = field<void**>(herd, 0x40);
+    void** me = field<void**>(herd, 0x44);
+    const int cnt = (mb && me > mb && (me - mb) <= 64 && skg::readable(mb, (size_t)(me - mb) * sizeof(void*)))
+                        ? (int)(me - mb)
+                        : 0;
+    for (int i = 0; i < cnt; ++i) {
+        void* m = mb[i];
+        if (!m || !game::creature_listed(m) || game::is_dead(m))
+            continue;
+        if (host_is_socializing_with(m, now))
+            return true;
+    }
+    return false;
+}
+
 static void deflect_host_walkup_on_guest_npc(void* c, uint8_t guest_id, double now)
 {
     if (!host_walking_up_social_with(c) || host_has_native_social(c, now))

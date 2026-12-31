@@ -1316,5 +1316,23 @@ int main()
         assert(evaluate_orphaned_egg(true, true, false, true, 6.1, false, 0, false, false, 0u, 1) ==
                OrphanEggAction::None);
     }
+    // BUG-2250: herd-level social protection against mpAvatar swap to non-attacking partner puppets
+    {
+        using social_logic::should_skip_partner_ai_swap_for_host_social_herd;
+        // Neutral/scared/friendly/allied herdmate during Host social -> skip swap to peaceful partner.
+        assert(should_skip_partner_ai_swap_for_host_social_herd(true, true, 0, false));
+        assert(should_skip_partner_ai_swap_for_host_social_herd(true, true, 1, false));
+        assert(should_skip_partner_ai_swap_for_host_social_herd(true, true, 3, false));
+        assert(should_skip_partner_ai_swap_for_host_social_herd(true, true, 4, false));
+        assert(should_skip_partner_ai_swap_for_host_social_herd(true, true, 6, false));
+        // Hostile (rel == 2 or rel == 5) herd is NOT suppressed.
+        assert(!should_skip_partner_ai_swap_for_host_social_herd(true, true, 2, false));
+        assert(!should_skip_partner_ai_swap_for_host_social_herd(true, true, 5, false));
+        // Attacking partner puppet is NOT protected (NPC can retaliate).
+        assert(!should_skip_partner_ai_swap_for_host_social_herd(true, true, 3, true));
+        // Not socializing with herd or fix switch off -> allow normal swap.
+        assert(!should_skip_partner_ai_swap_for_host_social_herd(true, false, 3, false));
+        assert(!should_skip_partner_ai_swap_for_host_social_herd(false, true, 3, false));
+    }
     std::puts("social_tests: OK");
 }

@@ -1330,6 +1330,16 @@ inline bool read_species_cap_body(uint16_t id, net::Reader& r, uint16_t& out_max
     return true;
 }
 
+// BUG-2250: skip mpAvatar swap to a non-attacking partner puppet while Host is actively socializing
+// with a member of a non-hostile herd (rel != 2 && rel != 5).
+inline bool should_skip_partner_ai_swap_for_host_social_herd(bool fix, bool host_socializing_with_herd, int rel,
+                                                             bool partner_attacking)
+{
+    if (!fix || !host_socializing_with_herd || partner_attacking)
+        return false;
+    return rel != 2 && rel != 5;
+}
+
 } // namespace social_logic
 
 // Guest social meter work scheduled by network handlers for execution outside Present.
