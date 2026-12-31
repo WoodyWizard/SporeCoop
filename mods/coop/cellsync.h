@@ -85,6 +85,7 @@ void on_warm_resume_host(uint8_t peer); // BUG-0869: immediately re-sync Cell st
 void on_warm_resume_guest();            // BUG-0869: reset round/food queues on guest after warm reconnect ack
 void draw_overlay();
 void dna_note(const char* when); // BUG-0351: food, spent DNA and the editor budget in the log
+int dna_delta_for_food(int before, int after); // BUG-2255: real DNA delta for a Cell food change (0..1000 -> -1 if unavailable)
 int editor_budget();
 bool spent_dna(int& v);           // W1: cCellSerializableData +0x2C, the DNA the editors spent (false: not in Cell)
 void set_spent_dna(int v);              // BUG-0560: DNAForFood(food) - spent, what the game's request gives the editor (-1: none)

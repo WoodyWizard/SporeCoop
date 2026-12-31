@@ -1970,6 +1970,14 @@ bool not_host_world()
 #endif
 static std::unordered_map<int, Owed> g_spend_owed;        // host: spends that came while it had no Cell game
 static std::unordered_map<int, uint32_t> g_spend_acked;   // host: the last spend of each guest in its count
+static cell_logic::EditorFoodBuf g_editor_food_buf;       // host (BUG-2255): guest meals buffered during Cell Editor entry
+static bool g_fix_editor_food_buf = true;
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
+COOP_FIX("cell.editor_food_buf", "BUG-2255", g_fix_editor_food_buf,
+         "cell: buffer incoming guest food during Host Cell Editor entry and apply on return to Cell");
+LIFECYCLE_STATE("cell.editor_food_buf", lifecycle::kSession | lifecycle::kWorld, &g_fix_session_reset,
+                [] { g_editor_food_buf.clear(); }, []() -> size_t { return g_editor_food_buf.size(); });
+#endif
 static double g_cell_entered_at = -100;
 static bool g_host_in_cell_session = false; // BUG-2011: true while host is in Cell stage or its Cell Editor
 static unsigned g_spends_sent, g_spends_got, g_spends_owed_paid, g_spends_acked; // tests (coop.pool spend)
@@ -2054,6 +2062,33 @@ static void spend_tick(bool cell, bool was_in_cell)
             g_host_in_cell_session = false;
         if (uint8_t* hs = cell ? S() : nullptr)
             g_host_spent_last = F<int32_t>(hs, 0x2C);
+        // BUG-2255: drop buffered editor food if Host left Cell+Editor or switched worlds; apply on return to Cell
+        if (!g_editor_food_buf.empty()) {
+            const uint32_t m = game::mode_id(), w = modes::current_world();
+            const bool cell_or_ed = (m == modes::kCell || m == modes::kEditor || m == modes::kEdit);
+            g_editor_food_buf.drop_stale(cell_or_ed, cell, w);
+            if (cell && avatar() && S() && !g_editor_food_buf.empty()) {
+                auto batch = g_editor_food_buf.take_all();
+                for (const auto& e : batch) {
+                    if (!own_progress::active() && !rivals_active()) {
+                        food_in_step([e] {
+                            if (!in_cell() || !avatar())
+                                return;
+                            uint8_t* s0 = S();
+                            int before = s0 ? F<int32_t>(s0, 0x1C) : 0;
+                            o_AddFood(e.amount, e.plant);
+                            sync_mating_call_unlock(s0);
+                            if (C.food_cause && s0 && e.amount != 0)
+                                C.food_cause(e.from, before, e.amount);
+                        });
+                    }
+                    if (e.has_meal)
+                        ack_meal(e.from, e.meal);
+                    trace::ev("eat", "editor buf applied", "from %u buffered food +%d %s meal=%u (BUG-2255)",
+                              e.from, e.amount, e.plant ? "plant" : "meat", e.meal);
+                }
+            }
+        }
         if (g_fix_elsewhere_spend && !g_spend_owed.empty()) { // BUG-1507: owed only to the Cell stage of its world
             const uint32_t m = game::mode_id(), w = modes::current_world();
             const bool left = m != modes::kCell && m != modes::kEditor;
@@ -2213,10 +2248,12 @@ static void spend_forget(int id)
 {
     g_spend_owed.erase(id);
     g_spend_acked.erase(id);
+    g_editor_food_buf.erase_player((uint8_t)id);
 }
 static void spend_world_reset()
 {
     g_spend_owed.clear();
+    g_editor_food_buf.clear();
     g_own_ed_due = g_spent_seen_ok = false;
     g_own_ed_before = 0;
     g_spend_pending = 0;
@@ -2520,27 +2557,38 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         } else if (type == net::MSG_CELL_STATE)
             g_n.leave_writes++;
     }
-    // BUG-0239: a guest's meal that reaches us in an editor (or without an avatar, around a rebuild)
-    // is acknowledged without its points, as a meal eaten first: the guest takes it back at our next
-    // total instead of keeping it "on the way" until a later meal drops it all at once
+    // BUG-0239 / BUG-2255: buffer incoming guest food while Host is in Cell Editor during an active Cell session
+    // (before Guest flips to solo pool), otherwise acknowledge away meals without adding points.
     if (!cell && is_host() && (type == net::MSG_CELL_EAT || type == net::MSG_CELL_FOOD)) {
         EatMsg e;
         FoodMsg f;
-        bool got = type == net::MSG_CELL_EAT ? read_eat(r, e) && e.has_meal : (f = read_food(r)).has_meal;
+        bool parsed = type == net::MSG_CELL_EAT ? read_eat(r, e) : (f = read_food(r)).valid;
+        bool got = parsed && (type == net::MSG_CELL_EAT ? e.has_meal : f.has_meal);
         uint32_t meal = type == net::MSG_CELL_EAT ? e.meal : f.meal;
         if (got && meal_is_duplicate(from, meal))
             return;
-        if (got) { // no game call here: outside Cell the pool can be gone, without an avatar AddFoodPoints is unsafe
-            if (meal != 0)
-                g_food_seen_meal[from] = meal;
-            ack_meal(from, meal); // (BUG-1431: after food still queued)
-        }
+        if (got && meal != 0)
+            g_food_seen_meal[from] = meal;
         const uint32_t m = game::mode_id();
-        const bool cell_session_active =
-            g_host_in_cell_session && (m == modes::kCell || m == modes::kEditor || m == modes::kEdit);
+        const bool in_editor = (m == modes::kEditor || m == modes::kEdit);
+        const bool cell_session_active = g_host_in_cell_session && (m == modes::kCell || in_editor);
         if (type == net::MSG_CELL_FOOD && f.has_spent && cell_session_active)
             spend_in(from, f.spent, f.meal, false); // BUG-1249 / BUG-2011: only during active Cell session/world
-
+        const int amt = parsed ? (type == net::MSG_CELL_EAT ? e.food : f.amount) : 0;
+        const bool plant = parsed && (type == net::MSG_CELL_EAT ? e.plant : f.plant);
+        const bool peer_elsewhere = g_fix_elsewhere_spend && own_world::peer_elsewhere(from);
+        if (cell_logic::should_buffer_editor_food(g_fix_editor_food_buf, g_host_in_cell_session, in_editor,
+                                                  g_test_away, own_progress::active(), rivals_active(),
+                                                  peer_elsewhere, amt) &&
+            g_editor_food_buf.push(from, amt, plant, got, meal, modes::current_world())) {
+            trace::ev("eat", "buffered editor",
+                      "from %u: food +%d %s meal=%u buffered while Host is in Cell Editor (BUG-2255)",
+                      from, amt, plant ? "plant" : "meat", meal);
+            return;
+        }
+        if (got) { // no game call here: outside Cell the pool can be gone, without an avatar AddFoodPoints is unsafe
+            ack_meal(from, meal); // (BUG-1431: after food still queued)
+        }
         trace::ev("eat", "refused away", "from %u: meal %u refused (this game is not in the Cell stage / has no cell)",
                   from, meal);
         return;
@@ -2728,11 +2776,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 trace::ev("eat", "from shrink", "from %u shrink c%u (%s) to level %d food=%d: %s", from, idx, what, (int)arg,
                           food, shrunk ? "applied" : !g_fix_plant_shrink ? "cell.plant_shrink off" : is_plant ? "refused" : "not a plant");
                 if (shrunk && food && !own_progress::active() && !rivals_active())
-                    food_in_step([food, plant = e.plant] {
+                    food_in_step([from, food, plant = e.plant] {
                         if (!in_cell() || !avatar())
                             return;
+                        uint8_t* s0 = S();
+                        int before = s0 ? F<int32_t>(s0, 0x1C) : 0;
                         o_AddFood(food, plant);
-                        sync_mating_call_unlock(S());
+                        sync_mating_call_unlock(s0);
+                        if (C.food_cause && s0 && food != 0)
+                            C.food_cause(from, before, food);
                     });
             }
             if (!shrunk && food) { // eaten/shrunk first or refused: no points for it (rollback)
@@ -2783,11 +2835,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 g_n.eats_in++;
                 modes::cell_destroy(idx, (arg & 1) != 0); // with the loot the game asked for on the guest
                 if (food && !own_progress::active() && !rivals_active()) // BUG-1469 / BUG-1546: guest's meal is its own food
-                    food_in_step([food, plant] {
+                    food_in_step([from, food, plant] {
                         if (!in_cell() || !avatar())
                             return;
+                        uint8_t* s0 = S();
+                        int before = s0 ? F<int32_t>(s0, 0x1C) : 0;
                         o_AddFood(food, plant);
-                        sync_mating_call_unlock(S());
+                        sync_mating_call_unlock(s0);
+                        if (C.food_cause && s0 && food != 0)
+                            C.food_cause(from, before, food);
                     });
             } else if (food) {
                 // somebody ate it first (or refused): no points for it. Roll back.
@@ -3340,6 +3396,16 @@ void dna_note(const char* when)
     int dna = a_DnaFor && food >= 0 && food <= 1000 ? ((DnaFor_t)a_DnaFor)(food) : -1;
     H->log(M, SK_INFO, "cell: DNA %s: food=%d plant=%d spent=%d dna_for_food=%d budget=%d", when, food,
            F<int32_t>(s, 0x20), spent, dna, dna >= 0 ? dna - spent : -1);
+}
+
+int dna_delta_for_food(int before, int after)
+{
+    if (!a_DnaFor)
+        return -1;
+    using DnaFor_t = int(__fastcall*)(int);
+    const int b = std::clamp(before, 0, 1000);
+    const int a = std::clamp(after, 0, 1000);
+    return std::max(0, ((DnaFor_t)a_DnaFor)(a) - ((DnaFor_t)a_DnaFor)(b));
 }
 
 bool spent_dna(int& v)

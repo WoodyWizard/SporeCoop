@@ -42,6 +42,7 @@ struct Part {
     Cause cause;
     uint8_t player; // who: 0 the host, a guest's id
     float amount;
+    int dna_delta = -1; // BUG-2255: Cell Meal real DNA gain (< 0: not supplied, 0: food only, > 0: +DNA)
 };
 
 // `cause=hunt:1+12,host:0+5` (`cause=unknown` without parts: an editor's spending, a total caught up)
@@ -164,16 +165,18 @@ constexpr double kGatherMeals = 15.0; // Cell: a partner eats every few seconds
 inline double gather_of(Cause c) { return c == Cause::Meal ? kGatherMeals : kGather; }
 class Notices {
 public:
-    void add(Cause c, uint8_t player, float amount, double now)
+    void add(Cause c, uint8_t player, float amount, double now, int dna_delta = -1)
     {
         if (!(amount > 0))
             return;
         for (auto& p : m_open)
             if (p.part.cause == c && p.part.player == player) {
                 p.part.amount += amount;
+                if (dna_delta >= 0)
+                    p.part.dna_delta = (p.part.dna_delta < 0 ? 0 : p.part.dna_delta) + dna_delta;
                 return;
             }
-        m_open.push_back({{c, player, amount}, now});
+        m_open.push_back({{c, player, amount, dna_delta}, now});
     }
     // the gathered gains whose time has come
     std::vector<Part> due(double now)
@@ -225,12 +228,28 @@ inline std::string notice_text(const Part& p, const std::string& who, bool mine)
     case Cause::Host:
         snprintf(b, sizeof b, i18n::tr("+%d DNA shared by %s's pack"), n, who.c_str());
         return b;
-    case Cause::Meal:
-        if (p.player == kPartners)
-            snprintf(b, sizeof b, i18n::tr("+%d food (DNA) from your partners' meals"), n);
-        else
-            snprintf(b, sizeof b, i18n::tr("+%d food (DNA) from %s's meals"), n, who.c_str());
+    case Cause::Meal: {
+        // BUG-2255: never mislabel raw Cell food points (0..1000) as "(DNA)".
+        // Pass format via pointer so i18n::tr resolves all 5 languages once i18n.cpp adds the keys.
+        if (p.dna_delta > 0) {
+            if (p.player == kPartners) {
+                const char* fmt = "+%d food (+%d DNA) from your partners' meals";
+                snprintf(b, sizeof b, i18n::tr(fmt), n, p.dna_delta);
+            } else {
+                const char* fmt = "+%d food (+%d DNA) from %s's meals";
+                snprintf(b, sizeof b, i18n::tr(fmt), n, p.dna_delta, who.c_str());
+            }
+        } else {
+            if (p.player == kPartners) {
+                const char* fmt = "+%d food from your partners' meals";
+                snprintf(b, sizeof b, i18n::tr(fmt), n);
+            } else {
+                const char* fmt = "+%d food from %s's meals";
+                snprintf(b, sizeof b, i18n::tr(fmt), n, who.c_str());
+            }
+        }
         return b;
+    }
     }
     snprintf(b, sizeof b, i18n::tr("+%d DNA"), n);
     return b;

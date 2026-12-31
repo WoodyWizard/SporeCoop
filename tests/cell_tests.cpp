@@ -2018,6 +2018,51 @@ int main(int argc, char** argv)
         CHECK(dist_to_bob >= kSpawnPeerMinDist - 1e-3f);
         CHECK(dist_to_threat >= 4.0f);
     }
+    // BUG-2255: Host Cell Editor food buffer queues guest bites in Editor and drops on stage/world exit
+    {
+        printf("cell editor food buffer & lifecycle drop (BUG-2255)\n");
+        CHECK(should_buffer_editor_food(true, true, true, false, false, false, false, 12));
+        CHECK(!should_buffer_editor_food(false, true, true, false, false, false, false, 12));  // fix off
+        CHECK(!should_buffer_editor_food(true, false, true, false, false, false, false, 12));  // not Cell session
+        CHECK(!should_buffer_editor_food(true, true, false, false, false, false, false, 12));  // not in Editor
+        CHECK(!should_buffer_editor_food(true, true, true, true, false, false, false, 12));    // test_away
+        CHECK(!should_buffer_editor_food(true, true, true, false, true, false, false, 12));    // own_progress
+        CHECK(!should_buffer_editor_food(true, true, true, false, false, true, false, 12));    // rivals
+        CHECK(!should_buffer_editor_food(true, true, true, false, false, false, true, 12));    // peer elsewhere
+        CHECK(!should_buffer_editor_food(true, true, true, false, false, false, false, 0));    // zero food
+        CHECK(!should_buffer_editor_food(true, true, true, false, false, false, false, 1000)); // oversized
+
+        EditorFoodBuf buf;
+        CHECK(buf.empty());
+        CHECK(buf.push(1, 12, true, true, 5u, 88u));
+        CHECK(buf.push(2, 20, false, true, 9u, 88u));
+        CHECK(!buf.push(1, 0, false, true, 6u, 88u));
+        CHECK(!buf.push(1, -5, false, true, 6u, 88u));
+        CHECK(!buf.push(1, 1000, false, true, 6u, 88u));
+        CHECK(buf.size() == 2u);
+
+        // Player departure drops only that player's entries
+        buf.erase_player(2);
+        CHECK(buf.size() == 1u && buf.entries.front().from == 1u);
+
+        // Same world return to Cell preserves buffered entries; different world drops them
+        buf.drop_stale(true, true, 88u);
+        CHECK(buf.size() == 1u);
+        buf.drop_stale(true, true, 99u);
+        CHECK(buf.empty());
+
+        // Leaving Cell+Editor altogether drops all buffered entries
+        CHECK(buf.push(1, 15, true, true, 7u, 88u));
+        buf.drop_stale(false, false, 88u);
+        CHECK(buf.empty());
+
+        // Bounded at kMaxEditorFoodBuf (64)
+        for (size_t i = 0; i < kMaxEditorFoodBuf; ++i)
+            CHECK(buf.push(1, 10, false, true, (uint32_t)(100 + i), 88u));
+        CHECK(!buf.push(1, 10, false, true, 999u, 88u));
+        auto taken = buf.take_all();
+        CHECK(taken.size() == kMaxEditorFoodBuf && buf.empty());
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;

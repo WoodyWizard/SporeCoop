@@ -443,8 +443,11 @@ static void test_dna_ledger()
     CHECK(d.size() == 2);
     CHECK(notice_text({Cause::Hunt, 2, 12}, "Bob", false) == "+12 DNA from Bob's hunt");
     CHECK(notice_text({Cause::Hunt, 1, 9}, "Bob", true).rfind("+9 DNA from your hunt", 0) == 0);
-    // Cell: a partner's meals, gathered longer
-    CHECK(notice_text({Cause::Meal, kPartners, 20}, "", false) == "+20 food (DNA) from your partners' meals");
+    // Cell: a partner's meals, gathered longer (BUG-2255: raw food units are never mislabelled as "(DNA)")
+    CHECK(notice_text({Cause::Meal, kPartners, 20}, "", false) == "+20 food from your partners' meals");
+    CHECK(notice_text({Cause::Meal, 1, 84, 5}, "Bob", false) == "+84 food (+5 DNA) from Bob's meals");
+    CHECK(notice_text({Cause::Meal, kPartners, 30, 2}, "", false) == "+30 food (+2 DNA) from your partners' meals");
+    CHECK(notice_text({Cause::Meal, 1, 10, 0}, "Bob", false) == "+10 food from Bob's meals");
     CHECK(worth_a_notice({Cause::Meal, 1, 8}, 0) && worth_a_notice({Cause::Meal, kPartners, 8}, 1));
     Notices m;
     m.add(Cause::Meal, 1, 4, 0.0);

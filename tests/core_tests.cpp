@@ -28,6 +28,7 @@
 #include "coop_ui.h"
 #undef COOP_UI_PURE_HELPERS_ONLY
 #include "diag_perf.h"
+#include "dna_ledger.h"
 #include "net/interp.h"
 #define GAME_PURE_HELPERS_ONLY
 #include "game.h"
@@ -4761,6 +4762,34 @@ int main()
                 CHECK(h.keys.n == 0u && h.partner_active.empty());
             }
         }
+    }
+    // BUG-2255: Cell meal toast formatting never mislabels raw food as "(DNA)" and accumulates real DNA deltas
+    {
+        printf("dna_ledger meal toast formatting & dna_delta gathering (BUG-2255)\n");
+        using namespace dna_ledger;
+        CHECK(notice_text({Cause::Meal, 1, 84, 5}, "Bob", false) == "+84 food (+5 DNA) from Bob's meals");
+        CHECK(notice_text({Cause::Meal, kPartners, 84, 5}, "", false) == "+84 food (+5 DNA) from your partners' meals");
+        CHECK(notice_text({Cause::Meal, 1, 12, 0}, "Bob", false) == "+12 food from Bob's meals");
+        CHECK(notice_text({Cause::Meal, kPartners, 12, 0}, "", false) == "+12 food from your partners' meals");
+        // Legacy callers omitting dna_delta (-1) still never label raw food as "(DNA)"
+        CHECK(notice_text({Cause::Meal, 1, 20}, "Bob", false) == "+20 food from Bob's meals");
+        CHECK(notice_text({Cause::Meal, kPartners, 20}, "", false) == "+20 food from your partners' meals");
+
+        // Gathering merges food and dna_delta across multiple small meals in the 15 s window
+        Notices n;
+        n.add(Cause::Meal, 1, 8.f, 0.0, 0);
+        n.add(Cause::Meal, 1, 8.f, 3.0, 1);
+        n.add(Cause::Meal, 1, 12.f, 6.0, 1);
+        auto due = n.due(kGatherMeals);
+        CHECK(due.size() == 1 && due[0].amount == 28.f && due[0].dna_delta == 2);
+        CHECK(notice_text(due[0], "Bob", false) == "+28 food (+2 DNA) from Bob's meals");
+
+        // Gathering only 0-DNA bites stays food-only
+        n.add(Cause::Meal, 2, 5.f, 20.0, 0);
+        n.add(Cause::Meal, 2, 4.f, 22.0, 0);
+        auto due2 = n.due(20.0 + kGatherMeals);
+        CHECK(due2.size() == 1 && due2[0].amount == 9.f && due2[0].dna_delta == 0);
+        CHECK(notice_text(due2[0], "Carol", false) == "+9 food from Carol's meals");
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

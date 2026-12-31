@@ -764,6 +764,64 @@ inline bool owed_drop(bool fix, bool cell_or_editor, bool in_cell, uint32_t owed
     return fix && (!cell_or_editor || (in_cell && owed_world && world && owed_world != world));
 }
 
+// BUG-2255: Bounded buffer for incoming guest meals arriving during the 1-2 s window after Host
+// enters Cell Editor before Guest flips to solo pool. Applied via AddFoodPoints on return to Cell.
+constexpr size_t kMaxEditorFoodBuf = 64;
+struct EditorFoodEntry {
+    uint8_t from = 0;
+    int amount = 0;
+    bool plant = false;
+    bool has_meal = false;
+    uint32_t meal = 0;
+    uint32_t world = 0;
+};
+
+inline bool should_buffer_editor_food(bool fix, bool host_in_cell_session, bool in_editor, bool test_away,
+                                      bool own_progress_on, bool rivals_on, bool peer_elsewhere, int amount)
+{
+    return fix && host_in_cell_session && in_editor && !test_away && !own_progress_on && !rivals_on &&
+           !peer_elsewhere && amount > 0 && amount < 1000;
+}
+
+struct EditorFoodBuf {
+    std::deque<EditorFoodEntry> entries;
+
+    bool push(uint8_t from, int amount, bool plant, bool has_meal, uint32_t meal, uint32_t world)
+    {
+        if (amount <= 0 || amount >= 1000 || entries.size() >= kMaxEditorFoodBuf)
+            return false;
+        entries.push_back({from, amount, plant, has_meal, meal, world});
+        return true;
+    }
+
+    void erase_player(uint8_t from)
+    {
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [from](const EditorFoodEntry& e) { return e.from == from; }),
+                      entries.end());
+    }
+
+    void drop_stale(bool cell_or_editor, bool in_cell, uint32_t cur_world)
+    {
+        if (!cell_or_editor) {
+            entries.clear();
+            return;
+        }
+        if (in_cell && cur_world != 0) {
+            entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                         [cur_world](const EditorFoodEntry& e) {
+                                             return e.world != 0 && e.world != cur_world;
+                                         }),
+                          entries.end());
+        }
+    }
+
+    std::deque<EditorFoodEntry> take_all() { return std::exchange(entries, {}); }
+    void clear() { entries.clear(); }
+    bool empty() const { return entries.empty(); }
+    size_t size() const { return entries.size(); }
+};
+
 // BUG-1510 (CELL-8): a list's entry of a tile holds its cells (a starved tile never; a shadow neither, with the fix)
 inline bool tile_entry_populated(bool starved, bool shadow, bool fix) { return !starved && !(fix && shadow); }
 
