@@ -4817,6 +4817,110 @@ int main()
         CHECK(due2.size() == 1 && due2[0].amount == 9.f && due2[0].dna_delta == 0);
         CHECK(notice_text(due2[0], "Carol", false) == "+9 food from Carol's meals");
     }
+    // BUG-2257: Parameterized Swarm text effect filter covers all 9 cEffectText IDs across all stages
+    // and never blocks ordinary creature/world effects or stops.
+    {
+        printf("effects: parameterized Swarm text effect filter (BUG-2257)\n");
+        const uint32_t kTextParamIds[9] = {
+            0xD7BE955Cu, // Creature DNA gain
+            0xDBF1AE1Fu, // Tribe food "+N" / Civ Sporebucks "+N"
+            0xD2BF5747u, // Tribe food "-N"
+            0xB2B0AE6Au, // Space planet floating text
+            0x92D2D44Fu, // Space system floating text
+            0x3E43E2D6u, // Space galaxy floating text
+            0x5D707C59u, // Cell DNA "+N"
+            0x1BA66B3Du, // Cell DNA "-N"
+            0xA0B518B8u, // Editor currency "+N"
+        };
+        for (uint32_t id : kTextParamIds) {
+            CHECK(effects::text_param_effect(id));
+            CHECK(!effects::text_param_effect(id ^ 1u));
+            CHECK(!effects::text_param_effect(id + 1u));
+        }
+        const uint32_t kAllowedIds[] = {
+            0u,
+            0x02C4C076u, // pool key of DnaGainEffect (not an effect id)
+            0xE1B24DDBu, // mating call
+            0x4EC6CD85u, // mating reply
+            0x8A71529Cu, // crg_seamonster_attack
+            0xE699F6E4u, // brain upgrade cinematic effect
+            0x59A93586u, // crg_cocoon_create
+            0x6F02369Du, // crg_cocoon_hold
+            0x7BA80147u, // SG_ufo_heal
+            0xDB6F2233u, // kTribeHutBuyFx
+        };
+        for (uint32_t id : kAllowedIds)
+            CHECK(!effects::text_param_effect(id));
+
+        // Simulate TX/RX filter gating with fix on vs off (stops must always pass even if id matches).
+        auto allow_tx_or_rx = [](bool fix_on, bool stop, uint32_t id) {
+            return stop || !fix_on || !effects::text_param_effect(id);
+        };
+        CHECK(!allow_tx_or_rx(true, false, 0xD7BE955Cu));
+        CHECK(allow_tx_or_rx(false, false, 0xD7BE955Cu));
+        CHECK(allow_tx_or_rx(true, true, 0xD7BE955Cu));
+        CHECK(allow_tx_or_rx(true, false, 0xE1B24DDBu));
+    }
+    // BUG-2259: Silent save (0x0689C9B9) confirmation & SaveReqTracker channel isolation
+    {
+        printf("world: silent save confirmation and SaveReqTracker channel isolation (BUG-2259)\n");
+        // 1. save_confirmed() helper across legacy box, silent completion, stale previous timestamps, and unconfirmed saves.
+        CHECK(world::save_confirmed(0, 0, 0));
+        CHECK(!world::save_confirmed(5000, 0, 0));
+        CHECK(!world::save_confirmed(5000, 4999, 4999));
+        CHECK(world::save_confirmed(5000, 5000, 0));
+        CHECK(world::save_confirmed(5000, 0, 5000));
+        CHECK(world::save_confirmed(5000, 4500, 5120));
+        CHECK(world::save_confirmed(5000, 5200, 4500));
+
+        // 2. SaveReqTracker: silent autosave acceptance + on_host_save confirmation.
+        world::SaveReqTracker tr;
+        uint64_t popped = 0;
+        tr.on_posted(11, 1000, true, true);
+        CHECK(tr.on_handler(1020, false, popped, true) && popped == 11 && tr.active_req == 11);
+        tr.on_host_save();
+        tr.on_silent_finished(true);
+        CHECK(tr.confirmed_req == 11 && tr.active_req == 0);
+
+        // 3. Failed silent save clears active_req so a subsequent manual save cannot falsely confirm req=12.
+        tr.on_posted(12, 2000, true, true);
+        CHECK(tr.on_handler(2010, false, popped, true) && popped == 12 && tr.active_req == 12);
+        tr.on_silent_finished(false);
+        CHECK(tr.active_req == 0);
+        CHECK(!tr.on_handler(2100, false, popped, false) && popped == 0 && tr.active_req == 0);
+        tr.on_host_save();
+        CHECK(tr.confirmed_req == 11);
+
+        // 4. Channel isolation: a manual 0x1CD20F0 save arriving while a silent autosave (req=13) is queued
+        //    must NOT pop or confirm req=13; req=13 still completes when the silent handler runs.
+        tr.on_posted(13, 3000, true, true);
+        CHECK(!tr.on_handler(3020, false, popped, false) && popped == 0 && tr.active_req == 0);
+        tr.on_host_save();
+        CHECK(tr.confirmed_req == 11);
+        CHECK(tr.on_handler(3040, false, popped, true) && popped == 13 && tr.active_req == 13);
+        tr.on_host_save();
+        tr.on_silent_finished(true);
+        CHECK(tr.confirmed_req == 13 && tr.active_req == 0);
+
+        // 5. External 0x0689C9B9 (data == nullptr, e.g. quit-to-menu / leave-planet) never steals a queued
+        //    silent autosave token (req=14) and clears any active_req on accepted external save.
+        tr.on_posted(14, 4000, true, true);
+        tr.on_external_handler(false);
+        tr.on_host_save();
+        CHECK(tr.confirmed_req == 13);
+        // Queued req=14 still intact for abort or execution.
+        CHECK(tr.on_handler(4050, true, popped, true) && popped == 14 && tr.active_req == 0);
+        tr.on_silent_finished(false);
+        CHECK(tr.confirmed_req == 13 && tr.queued.empty());
+
+        // 6. Unhooked fallback path (handler_hooked == false): failed silent save clears active_req cleanly.
+        tr.on_posted(15, 5000, false, true);
+        CHECK(tr.active_req == 15);
+        tr.on_silent_finished(false);
+        CHECK(tr.active_req == 0);
+        tr.on_host_save();
+        CHECK(tr.confirmed_req == 13);
+    }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);
         return 1;

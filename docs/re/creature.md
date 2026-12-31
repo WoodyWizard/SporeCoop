@@ -5643,3 +5643,20 @@ Verified against GOG 2024 `SporeApp.exe` (`dc04aee5`, objdump disassembly + Wine
 * ✔ **`CreatureUI` rebuild (`0x00D2CBD6..0x00D2CC1A`) and `cPosseSimulator::AddMember` (`0x00D5456F..0x00D5457D`).**
   On stage entry / UI rebuild, `0x00D2CBD6` walks `mPosseMembers` and checks only `herd+0x192` (`0x00D2CC04`), not `creature+0xE68`, calling `CreatureUI_AddPosseCard` (`0x00D2C2E0`) for any transient member not in a summoned herd. Also `AddMember` calls `cHerd::RemoveMember` (`0x00C6B5E0`) at `0x00D5457D`, so recruited pack members normally have `herd == nullptr`.
 * ✔ **`cGameNounManager` raw posse list helpers.** `cGameNounManager_RemovePosseMember` (`0x00B20330`) and `AddPosseMember` (`0x00B23430`) touch only `c+0xB58` bit `0x100` and `nm+0x5C` (with `AddRef`/`Release`), with no UI, audio, or AI side effects, making them safe for temporary save-hook stripping (`savestrip::add_save_hooks`).
+
+## Native silent save 0x0689C9B9 ABI and non-null data guard (2026-12-31, fix-0817-effects-world)
+<a id="creature-silent-save-abi"></a>
+
+Verified against retail GOG 2024 `SporeApp.exe` (`dc04aee5`, `objdump` disassembly, BUG-2259; extends `#creature-lineages-save-steps` and `#creature-save-dropped`):
+
+* ✔ **`IMessageManager::MessageSend` (`0x008854A0`, vtable `+0x14` = slot 5) vs `MessagePost` (`0x00885980`, vtable `+0x18` = slot 6).**
+  `MessageSend` is `__thiscall void(IMessageManager* this, uint32_t messageID, void* pMessageData, IMessageListener* pListener) ret 0xC` (3 stack arguments, verified at native callers `0x00B638BD..0x00B638D2` and `0x00B2A013..0x00B2A02D`). Unlike `MessagePost` (`0x00885999..0x008859a5`, which invokes `pMessageData->vt[0x04]()` = `AddRef` when `[mm+0xC4] != 0`), `MessageSend` NEVER dereferences `pMessageData` and never calls `AddRef`/`Release` on it (only on managed listener entries when `[mm+0xC4] != 0`).
+* ✔ **Only one listener and two code xrefs for `0x0689C9B9`.**
+  Full binary scan of `SporeApp.exe` finds exactly 3 occurrences of `0x0689C9B9`: `0x00B29E46` (`SaveGame_MessageHandler`), `0x00B638CE` (native quit-to-menu / leave-planet path, which calls `MessageSend(0x0689C9B9, nullptr, nullptr)` and therefore shows the `"is saved."` modal), and `.rdata` `0x0145F85C` (`cGamePersistenceManager` listener table).
+* ✔ **`SaveGame_MessageHandler` (`0x00B29960`) on `0x0689C9B9` (`0x00B29E45..0x00B2A200`).**
+  Runs Space planet-context guard (`0x00B29E50..0x00B29E8B`, `mode == 0x1654C05 && GetCurrentContext() == 0` -> hint + return), updates current game name and star record (`0x00B29E8E..0x00B2A13C`), calls `cGamePersistenceManager::SaveGame(name, 1)` (`0x00B29000` at `0x00B2A149`, so `savestrip::h_SaveGame` and `store::after_save` run identically), and runs post-save flush (`0x00B28890` at `0x00B2A165`, result in `bl`). Skips `SaveGame_Allowed` (`0x015689AC`), `SaveGame_Clock` (`0x0167DF70`), the 1000 ms delay, busy cursor, and `cGameTimeManager::Pause`.
+* ✔ **Exact non-null `data` behavior (`0x00B2A1B1..0x00B2A1DD`).**
+  After `sub esp, 0x30; push ebx; push esi; push edi` (`+0x3C`), `[esp+0x44]` is `void* data`. It is referenced ONLY once in the entire `0x00B29E45..0x00B2A200` path, at `0x00B2A1B5`:
+  `test bl, bl; je 0xb2a1c7; cmp DWORD PTR [esp+0x44], 0x0; mov BYTE PTR [edi+0x46], 0x0; jne 0xb2a1dd`.
+  When `bl != 0` (save + flush succeeded), `[self+0x46]` is cleared to `0` and any non-null `data` jumps directly to `0x00B2A1DD`, skipping `ShowMessageBox` (`0x00809E60`) completely. When `bl == 0` (failure), `[self+0x46]` is set to `1` and the error dialog is still shown. Passing a static token with a valid 4-slot MSVC `IRefCounted`/`Object` vtable (verified from `EditorBudgetMsg_vtable` `0x013EB844`: `[scalar_dtor(ret 4), AddRef(ret 0), Release(ret 0), Cast(ret 4)]`) via `MessageSend` inside `sk_post_outside_frame` (never inside `Present()`) is crash-proof even if a wildcard listener inspects `data`.
+

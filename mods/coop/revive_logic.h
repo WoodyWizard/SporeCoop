@@ -49,6 +49,9 @@ constexpr double kWipeAfterS = 2.0; // everybody down this long: the party wipe 
 constexpr double kNoHostS = 10.0;   // a guest whose host never answered ends its own window this long after its end
 constexpr double kRequestS = 1.0;   // a downed guest repeats its request this often (the host may have missed it)
 constexpr float kAnchorM = 0.4f;    // a held creature further than this from where it fell is put back
+constexpr uint32_t kDownPoseAnim = 0xF14FAA46u;  // collapse death animation (played once on KO)
+constexpr uint32_t kDownLyingAnim = 0x05807346u; // native lying-corpse pose (EP1 0x00C071BE / 0x00D85DA4)
+constexpr double kDownPoseRetryCdS = 0.5;        // minimum cooldown between lying-pose re-assertions
 // the price of a death after a knockout: this share of the downed player's own DNA (owner question 4, provisional:
 // "10 % of the downed player's own DNA"; the one constant)
 constexpr float kCostShare = 0.10f;
@@ -190,25 +193,97 @@ inline void bump_survival_cd_on_pack_rescue(double& revive_cd_until, double now,
         revive_cd_until = std::max(revive_cd_until, now + kCooldownS);
 }
 // GD-26 (BUG-1808): downed state requires a standing partner within kRescuePartnerMaxM (60 m).
+inline bool partner_in_range(float dist_m, float max_range_m)
+{
+    return std::isfinite(dist_m) && std::isfinite(max_range_m) && dist_m >= 0.f && dist_m <= max_range_m;
+}
 inline bool partner_in_rescue_range(float dist_m)
 {
-    return std::isfinite(dist_m) && dist_m >= 0.f && dist_m <= kRescuePartnerMaxM;
+    return partner_in_range(dist_m, kRescuePartnerMaxM);
 }
-// BUG-2026: Real rescue readiness for F9 HUD status (matches revive::down_now 60 m and editor checks).
-enum class RescueReadiness : uint8_t { Off = 0, Cooldown = 1, Ready = 2, PartnerInEditor = 3, PartnerTooFar = 4 };
+// BUG-2026 / BUG-2258 (W2-43, W2-08): Real rescue readiness for F9 HUD status.
+// max_range_m defaults to kRescuePartnerMaxM (60 m) for KO revive callers; teamplay::status() passes
+// teamplay::kRescueDist (15 m) so Pack Rescue readiness matches pack_rescue()'s actual 15 m range.
+enum class RescueReadiness : uint8_t {
+    Off = 0,
+    Cooldown = 1,
+    Ready = 2,
+    PartnerInEditor = 3,
+    PartnerTooFar = 4,
+    NoPartner = 5,
+};
 inline RescueReadiness rescue_readiness(bool rescue_on, int cooldown_s, bool has_partner, float nearest_dist_m,
-                                        bool partner_in_editor)
+                                        bool partner_in_editor, float max_range_m = kRescuePartnerMaxM)
 {
     if (!rescue_on)
         return RescueReadiness::Off;
     if (cooldown_s > 0)
         return RescueReadiness::Cooldown;
-    if (has_partner && partner_in_rescue_range(nearest_dist_m))
+    if (has_partner && partner_in_range(nearest_dist_m, max_range_m))
         return RescueReadiness::Ready;
     if (partner_in_editor)
         return RescueReadiness::PartnerInEditor;
+    if (!has_partner)
+        return RescueReadiness::NoPartner;
     return RescueReadiness::PartnerTooFar;
 }
+inline const char* rescue_readiness_label(RescueReadiness r)
+{
+    switch (r) {
+    case RescueReadiness::Off:
+        return "off";
+    case RescueReadiness::Ready:
+        return "ready";
+    case RescueReadiness::PartnerInEditor:
+        return "partner in editor";
+    case RescueReadiness::PartnerTooFar:
+        return "partner too far";
+    case RescueReadiness::NoPartner:
+        return "no partner";
+    case RescueReadiness::Cooldown:
+    default:
+        return "";
+    }
+}
+// BUG-2258 (W2-06): play collapse animation 0xF14FAA46 once on KO (-1, true); never replay on a 2.5 s loop.
+// If current animation is knocked out of {0xF14FAA46, 0x05807346}, re-assert lying-corpse pose 0x05807346 (-1, true).
+inline bool is_down_pose_anim(uint32_t anim)
+{
+    return anim == kDownPoseAnim || anim == kDownLyingAnim;
+}
+struct DownPoseAction {
+    uint32_t anim = 0; // 0 = no animation call this tick
+    int block = -1;
+    bool disable_blend = true;
+    bool start_hold = false;
+};
+inline DownPoseAction next_down_pose(bool fix_once, double& pose_at, double now, bool have_cur, uint32_t cur_anim)
+{
+    if (!std::isfinite(now))
+        return {};
+    if (pose_at < 0.0) {
+        pose_at = now;
+        if (fix_once)
+            return {kDownPoseAnim, -1, true, true};
+        return {kDownPoseAnim, 0, false, true};
+    }
+    if (!fix_once) {
+        if (now - pose_at >= 2.5) {
+            pose_at = now;
+            return {kDownPoseAnim, 0, false, false};
+        }
+        return {};
+    }
+    if (!have_cur || cur_anim == 0 || is_down_pose_anim(cur_anim))
+        return {};
+    if (now - pose_at < kDownPoseRetryCdS)
+        return {};
+    pose_at = now;
+    return {kDownLyingAnim, -1, true, false};
+}
+// BUG-2258 (W2-09): Host already increments g_revives in host_tick() when Step::Revived fires;
+// Guests increment g_revives in resolve() when K_RESULT(R_REVIVED) succeeds.
+inline bool should_count_resolve_revive(bool is_host_role) { return !is_host_role; }
 // GD-25 (BUG-1808): pack_heal requires >= delay_s out of combat since last real damage.
 inline bool regen_allowed_out_of_combat(double now, double last_hurt_at, double delay_s = 5.0)
 {

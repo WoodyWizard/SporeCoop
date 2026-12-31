@@ -535,7 +535,8 @@ int main()
         CHECK(!regen_allowed_out_of_combat(104.9, 100.0, 5.0));
         CHECK(regen_allowed_out_of_combat(105.0, 100.0, 5.0));
     }
-    // BUG-2026: revived survival buffer (4.5 s / 55% HP) and real F9 rescue readiness predicate
+    // BUG-2026 / BUG-2258: revived survival buffer (4.5 s / 55% HP), F9 rescue readiness (NoPartner, range),
+    // KO down-pose state machine (no 2.5 s collapse replay loop), and Guest/Host revive counting.
     {
         CHECK(std::abs(kUpHealth - 0.55f) < 1e-5f);
         CHECK(std::abs(kProtectS - 4.5) < 1e-6);
@@ -544,10 +545,57 @@ int main()
         CHECK(rescue_readiness(true, 0, true, 25.f, false) == RescueReadiness::Ready);
         CHECK(rescue_readiness(true, 0, true, 60.f, false) == RescueReadiness::Ready);
         CHECK(rescue_readiness(true, 0, true, 65.f, false) == RescueReadiness::PartnerTooFar);
-        CHECK(rescue_readiness(true, 0, false, 1e9f, false) == RescueReadiness::PartnerTooFar);
+        // W2-43: 0 partners present (!has_partner && !partner_in_editor) reports NoPartner, not PartnerTooFar.
+        CHECK(rescue_readiness(true, 0, false, 1e9f, false) == RescueReadiness::NoPartner);
         CHECK(rescue_readiness(true, 0, false, 1e9f, true) == RescueReadiness::PartnerInEditor);
         CHECK(rescue_readiness(true, 0, true, 120.f, true) == RescueReadiness::PartnerInEditor);
         CHECK(rescue_readiness(true, 0, true, 20.f, true) == RescueReadiness::Ready); // nearby non-editor partner wins
+
+        // W2-08: Pack Rescue passes its actual 15 m range (kRescueDist) so 16..60 m is PartnerTooFar.
+        CHECK(rescue_readiness(true, 0, true, 15.f, false, 15.f) == RescueReadiness::Ready);
+        CHECK(rescue_readiness(true, 0, true, 15.1f, false, 15.f) == RescueReadiness::PartnerTooFar);
+        CHECK(rescue_readiness(true, 0, false, 1e9f, false, 15.f) == RescueReadiness::NoPartner);
+        CHECK(rescue_readiness(true, 0, true, 30.f, true, 15.f) == RescueReadiness::PartnerInEditor);
+        CHECK(rescue_readiness(true, 0, true, 10.f, true, 15.f) == RescueReadiness::Ready);
+
+        CHECK(std::string(rescue_readiness_label(RescueReadiness::Off)) == "off");
+        CHECK(std::string(rescue_readiness_label(RescueReadiness::Ready)) == "ready");
+        CHECK(std::string(rescue_readiness_label(RescueReadiness::PartnerInEditor)) == "partner in editor");
+        CHECK(std::string(rescue_readiness_label(RescueReadiness::PartnerTooFar)) == "partner too far");
+        CHECK(std::string(rescue_readiness_label(RescueReadiness::NoPartner)) == "no partner");
+        CHECK(std::string(rescue_readiness_label(RescueReadiness::Cooldown)) == "");
+
+        // W2-06: down pose plays 0xF14FAA46 once with (-1, true), never loops every 2.5 s, and only re-asserts
+        // native lying-corpse pose 0x05807346 (-1, true) with cooldown if knocked into a non-down animation.
+        double pose_at = -1.0;
+        DownPoseAction a0 = next_down_pose(true, pose_at, 10.0, false, 0u);
+        CHECK(a0.start_hold && a0.anim == kDownPoseAnim && a0.block == -1 && a0.disable_blend);
+        CHECK(std::abs(pose_at - 10.0) < 1e-6);
+        // 3 s later while still playing 0xF14FAA46, 0x05807346, or finished (0): never replays!
+        CHECK(next_down_pose(true, pose_at, 13.0, true, kDownPoseAnim).anim == 0u);
+        CHECK(next_down_pose(true, pose_at, 16.0, true, kDownLyingAnim).anim == 0u);
+        CHECK(next_down_pose(true, pose_at, 19.0, true, 0u).anim == 0u);
+        CHECK(next_down_pose(true, pose_at, 22.0, false, 0x02481DE5u).anim == 0u);
+        // Knocked into standing idle right after KO (< 0.5 s cooldown): waits until cooldown elapses.
+        pose_at = 10.0;
+        CHECK(next_down_pose(true, pose_at, 10.2, true, 0x02481DE5u).anim == 0u);
+        // After cooldown (>= 0.5 s): re-asserts silent lying-corpse pose 0x05807346 (-1, true).
+        DownPoseAction a1 = next_down_pose(true, pose_at, 10.6, true, 0x02481DE5u);
+        CHECK(!a1.start_hold && a1.anim == kDownLyingAnim && a1.block == -1 && a1.disable_blend);
+        CHECK(std::abs(pose_at - 10.6) < 1e-6);
+        // Cooldown prevents spamming on consecutive frames.
+        CHECK(next_down_pose(true, pose_at, 10.8, true, 0x02481DE5u).anim == 0u);
+        // Twin off-mode reproduces the legacy 2.5 s unconditional replay of 0xF14FAA46 (0, false).
+        double old_at = -1.0;
+        DownPoseAction o0 = next_down_pose(false, old_at, 5.0, false, 0u);
+        CHECK(o0.start_hold && o0.anim == kDownPoseAnim && o0.block == 0 && !o0.disable_blend);
+        CHECK(next_down_pose(false, old_at, 7.0, true, kDownPoseAnim).anim == 0u);
+        DownPoseAction o1 = next_down_pose(false, old_at, 7.6, true, kDownPoseAnim);
+        CHECK(!o1.start_hold && o1.anim == kDownPoseAnim && o1.block == 0 && !o1.disable_blend);
+
+        // W2-09: Guest increments g_revives in resolve(); Host counts in host_tick() without double-counting.
+        CHECK(should_count_resolve_revive(false));
+        CHECK(!should_count_resolve_revive(true));
     }
     // pass2 #15, #16, P2 #5 + Pass 3 (CC-03, CC-35): sea monster hatchling respawn (no bare 0x800 camera-fade false positive!),
     // interrupted watch expiry/resume peer check, HP damage types, and non-downed cooldown clear

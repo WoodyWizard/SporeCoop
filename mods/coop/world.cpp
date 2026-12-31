@@ -317,9 +317,11 @@ static void update_rivals_editor_tracker()
 }
 
 static SaveReqTracker g_save_req_tracker;
+static uint64_t g_host_save_writes = 0; // monotonic count of confirmed campaign SaveGame writes (BUG-2259)
 void on_host_save()
 {
     g_save_gen++;
+    g_host_save_writes++;
     g_save_req_tracker.on_host_save();
 }
 uint64_t confirmed_autosave_req() { return g_save_req_tracker.confirmed_req; }
@@ -712,7 +714,7 @@ static void box_task(void*)
     uint64_t now = GetTickCount64();
     if (!g_box_seen_at)
         H->log(M, SK_INFO, "world: the game saved box is up %llu ms after the save: confirming it",
-               (unsigned long long)(now - g_saved_at));
+               (unsigned long long)(g_saved_at && now >= g_saved_at ? now - g_saved_at : 0));
     g_box_seen_at = now;
     if (g_saved_box_fix) // watched while it is up (a box that outlives the 30 s is still confirmed)
         g_box_watch_until = std::max(g_box_watch_until, now + 5000);
@@ -831,7 +833,37 @@ bool save_may_start()
 static bool g_resave_fix = true;
 COOP_FIX("world.save_retry", "BUG-1413", g_resave_fix,
          "world: a save the game drops (the player's own save right after one of the mod's, its last save still finishing) is posted again once the game takes one");
-constexpr uint32_t kSaveMsg = 0x1CD20F0;
+// BUG-2259 (W2-41): SaveGame_MessageHandler (EP1 0x00B29960) handles kSilentSaveMsg = 0x0689C9B9
+// (0x00B29E45..0x00B2A200) synchronously via IMessageManager::MessageSend (vt +0x14, 3 args), running the same
+// Space planet-context guard, star-record update, cGamePersistenceManager::SaveGame(name, 1) (savestrip runs
+// identically), and post-save flush (0x00B28890) while skipping the 1000 ms delay, skipping cGameTimeManager::Pause,
+// and at 0x00B2A1B5 skipping ShowMessageBox completely when data != nullptr. Always invoked outside Present().
+static bool g_silent_save_fix = true;
+COOP_FIX("world.silent_save", "BUG-2259", g_silent_save_fix,
+         "world: use native silent save (0x0689C9B9) outside Present for world shares and autosaves without pausing or showing a saved modal");
+constexpr uint32_t kSaveMsg = 0x1CD20F0u;
+constexpr uint32_t kSilentSaveMsg = 0x0689C9B9u;
+// Static non-null token passed as data to MessageSend(0x0689C9B9, &g_silent_save_token, nullptr).
+// Verified against SporeApp.exe: neither MessageSend (0x008854A0) nor SaveGame_MessageHandler (0x00B29E45..0x00B2A200)
+// dereferences data (only cmp [esp+0x44], 0 at 0x00B2A1B5). The 4-slot MSVC IRefCounted/Object vtable
+// [scalar_dtor(ret 4), AddRef(ret 0), Release(ret 0), Cast(ret 4)] makes it crash-proof even if any listener inspects it.
+struct SilentSaveToken {
+    const void* const* vtable;
+    int32_t refcount;
+};
+static void* SK_THISCALL silent_tok_dtor(void* self, uint32_t) { return self; }
+static int SK_THISCALL silent_tok_ref(void*) { return 1; }
+static void* SK_THISCALL silent_tok_cast(void*, uint32_t) { return nullptr; }
+static const void* const kSilentSaveTokenVt[4] = {
+    (const void*)&silent_tok_dtor,
+    (const void*)&silent_tok_ref,
+    (const void*)&silent_tok_ref,
+    (const void*)&silent_tok_cast,
+};
+static SilentSaveToken g_silent_save_token = {kSilentSaveTokenVt, 1};
+static bool g_silent_save_queued = false;
+static unsigned g_silent_saves_ok = 0, g_silent_saves_fail = 0;
+extern uint64_t g_silent_save_done_at;
 using SaveHandler_t = bool(SK_THISCALL*)(void*, uint32_t, void*);
 static SaveHandler_t o_SaveHandler;
 static uint64_t g_resave_since, g_resave_next; // a dropped save waits since (tick count; 0 none), the next try
@@ -847,7 +879,7 @@ static bool SK_THISCALL h_SaveHandler(void* self, uint32_t msg, void* data)
         uint64_t now_ms = GetTickCount64();
         bool drops = !save_may_start(); // (the game's own +0x45 condition is left to it)
         uint64_t popped_req = 0;
-        bool ours = g_save_req_tracker.on_handler(now_ms, drops, popped_req);
+        bool ours = g_save_req_tracker.on_handler(now_ms, drops, popped_req, false);
         if (drops) {
             g_saves_dropped++;
             if (g_resave_fix && !(ours && !g_save_allowed_fix_on()) && !g_resave_since && g_resave_tries < 5) {
@@ -862,6 +894,42 @@ static bool SK_THISCALL h_SaveHandler(void* self, uint32_t msg, void* data)
             g_resave_tries = 0;
             g_save_gen++; // BUG-0869: player or mod save accepted by the game
         }
+    } else if (msg == kSilentSaveMsg) {
+        uint64_t now_ms = GetTickCount64();
+        bool drops = false;
+        if (game::mode_id() == modes::kSpace) {
+            uintptr_t ctx = H->sym("Simulator::GetCurrentContext");
+            if (ctx && skg::cdecl_call<int>(ctx) == 0)
+                drops = true;
+        }
+        const bool ours = (data == (void*)&g_silent_save_token);
+        if (ours) {
+            uint64_t popped_req = 0;
+            g_save_req_tracker.on_handler(now_ms, drops, popped_req, true);
+        } else {
+            g_save_req_tracker.on_external_handler(drops);
+        }
+        if (!drops)
+            g_save_gen++;
+        const uint64_t writes_before = g_host_save_writes;
+        const bool ret = o_SaveHandler(self, msg, data);
+        if (ours) {
+            // EP1 0x00B2A1BA / 0x00B2A1C7: [self + 0x46] is 0 on SaveGame+flush success, 1 on failure.
+            const bool failed_flag = skg::readable((const uint8_t*)self + 0x46, 1) &&
+                                     *(const uint8_t*)((const uint8_t*)self + 0x46) != 0;
+            const bool wrote_ok = !drops && !failed_flag && g_host_save_writes > writes_before;
+            g_save_req_tracker.on_silent_finished(wrote_ok);
+            if (wrote_ok) {
+                g_silent_save_done_at = GetTickCount64();
+                g_silent_saves_ok++;
+            } else {
+                g_silent_saves_fail++;
+                H->log(M, SK_WARN,
+                       "world: silent save 0x0689C9B9 did not complete (drops=%d failed=%d wrote=%d, BUG-2259)",
+                       (int)drops, (int)failed_flag, (int)(g_host_save_writes > writes_before));
+            }
+        }
+        return ret;
     }
     return o_SaveHandler(self, msg, data);
 }
@@ -976,6 +1044,57 @@ bool post_player_save()
     return true;
 }
 
+static void run_silent_save_task(uint32_t expected_mode, uint32_t expected_world)
+{
+    g_silent_save_queued = false;
+    auto abort_req = [&] {
+        uint64_t popped = 0;
+        g_save_req_tracker.on_handler(GetTickCount64(), true, popped, true);
+        g_save_req_tracker.on_silent_finished(false);
+    };
+    if (game::mode_id() != expected_mode || game::leaving_stage()) {
+        abort_req();
+        H->log(M, SK_INFO, "world: skipped queued silent save (mode changed %08X -> %08X, BUG-2259)", expected_mode,
+               game::mode_id());
+        return;
+    }
+    if (expected_world && modes::current_world() && modes::current_world() != expected_world) {
+        abort_req();
+        return;
+    }
+    if ((g_save_blocker && g_save_blocker()) || share_pause_block_reason() ||
+        (g_adventure_fix && expected_mode == modes::kScenario) || (g_saved_box_fix && g_saved_box_visible)) {
+        abort_req();
+        return;
+    }
+    if (expected_mode == modes::kSpace) {
+        uintptr_t ctx = H->sym("Simulator::GetCurrentContext");
+        if (ctx && skg::cdecl_call<int>(ctx) == 0) {
+            abort_req();
+            return;
+        }
+    }
+    uintptr_t get = H->sym("App::IMessageManager::Get");
+    void* mm = get ? skg::cdecl_call<void*>(get) : nullptr;
+    if (!mm) {
+        abort_req();
+        return;
+    }
+    const uint64_t writes_before = g_host_save_writes;
+    // Synchronous MessageSend (IMessageManager vt +0x14, 3 args: msgId, data, listener) outside Present().
+    skg::vcall<void>(mm, 0x14 / 4, kSilentSaveMsg, (void*)&g_silent_save_token, (void*)nullptr);
+    if (!o_SaveHandler) {
+        const bool wrote_ok = g_host_save_writes > writes_before;
+        g_save_req_tracker.on_silent_finished(wrote_ok);
+        if (wrote_ok) {
+            g_silent_save_done_at = GetTickCount64();
+            g_silent_saves_ok++;
+        } else {
+            g_silent_saves_fail++;
+        }
+    }
+}
+
 bool save_game(std::string& err, uint64_t autosave_req)
 {
     using namespace skg;
@@ -1003,6 +1122,10 @@ bool save_game(std::string& err, uint64_t autosave_req)
         err = "waiting for the previous save's \"game saved\" box to close";
         return false;
     }
+    if (g_silent_save_queued) {
+        err = "a silent save is already queued";
+        return false;
+    }
     // BUG-1365: the game's Save handler (SporeCoop::SaveGame_MessageHandler 0xB29960) drops the message, with no box and
     // no trace, while its last save is not finished: the save's clock still runs (SaveGame_Clock +0/+4 not zero) or
     // SaveGame_Allowed is 0 (cleared by a save, set again 1500 ms after its box's OK). A save posted then was reported
@@ -1021,12 +1144,40 @@ bool save_game(std::string& err, uint64_t autosave_req)
     }
     // space: the game saves only outside planets (a save made on a planet loads into a broken
     // state - verified: the space UI faults every frame), so wait until the player leaves it
-    if (game::mode_id() == 0x1654C05) {
+    const uint32_t cur_mode = game::mode_id();
+    if (cur_mode == 0x1654C05) {
         uintptr_t ctx = H->sym("Simulator::GetCurrentContext");
         if (ctx && skg::cdecl_call<int>(ctx) == 0) {
             err = "leave the planet to save (space stage saves only in a solar system or the galaxy)";
             return false;
         }
+    }
+    // BUG-2259: prefer native silent save (0x0689C9B9 with non-null token via MessageSend outside Present)
+    // unless disabled (world.silent_save off) or explicitly holding the saved box for tests (coop.save hold).
+    if (g_silent_save_fix && !g_box_hold && sk_can_run_outside_frame(H)) {
+        uint64_t post_ms = GetTickCount64();
+        g_saves_posted++;
+        g_save_gen++; // BUG-0869: invalidate older Cell warm reconnect receipts immediately on save queue
+        g_save_req_tracker.on_posted(autosave_req, post_ms, o_SaveHandler != nullptr, true);
+        GetSystemTimeAsFileTime(&g_saved_ft);
+        std::string planet;
+        bool missing = false;
+        std::wstring slot = current_slot(planet, missing);
+        g_saved_base = slot.empty() ? 0 : newest_write(slot);
+        g_saved_at = post_ms;
+        g_silent_save_done_at = 0;
+        g_box_seen_at = 0;
+        g_silent_save_queued = true;
+        const uint32_t cur_world = modes::current_world();
+        if (!sk_post_outside_frame(H, [cur_mode, cur_world]() { run_silent_save_task(cur_mode, cur_world); })) {
+            g_silent_save_queued = false;
+            uint64_t popped = 0;
+            g_save_req_tracker.on_handler(post_ms, true, popped, true);
+            g_save_req_tracker.on_silent_finished(false);
+            err = "failed to schedule silent save outside frame";
+            return false;
+        }
+        return true;
     }
     // MessagePost like the pause menu button (4 arguments, as pushed at 0xE03149): the save then runs
     // in the game's own message processing. A synchronous MessageSend from our frame hook (inside
@@ -1035,13 +1186,14 @@ bool save_game(std::string& err, uint64_t autosave_req)
     g_saves_posted++;
     g_save_gen++; // BUG-0869: invalidate older Cell warm reconnect receipts immediately on save post
     uint64_t post_ms = GetTickCount64();
-    g_save_req_tracker.on_posted(autosave_req, post_ms, o_SaveHandler != nullptr);
+    g_save_req_tracker.on_posted(autosave_req, post_ms, o_SaveHandler != nullptr, false);
     GetSystemTimeAsFileTime(&g_saved_ft);
     std::string planet;
     bool missing = false;
     std::wstring slot = current_slot(planet, missing);
     g_saved_base = slot.empty() ? 0 : newest_write(slot);
     g_saved_at = post_ms;
+    g_silent_save_done_at = 0;
     g_box_seen_at = 0;
     g_box_watch_until = g_saved_at + 30000;
     return true;
@@ -1050,6 +1202,7 @@ bool save_game(std::string& err, uint64_t autosave_req)
 #endif // !WORLD_PENDING_TEST_ONLY && !WORLD_DRAIN_TEST_ONLY
 #if !defined(WORLD_DRAIN_TEST_ONLY)
 static bool g_planet_missing; // the last share_now failed because the played planet has no file yet
+uint64_t g_silent_save_done_at = 0; // BUG-2259: tick count when silent save 0x0689C9B9 completed a campaign write
 
 struct PendingShare {
     uint8_t peer;
@@ -1189,11 +1342,14 @@ bool share_with(uint8_t peer, std::string& err, bool save_first, uint32_t tag)
 
 bool save_busy()
 {
+    if (g_silent_save_queued)
+        return true;
     uint64_t now = GetTickCount64();
     for (auto& p : g_pending)
         if (!p.need_save && (!g_share_reset_fix || !p.latest || now < p.latest + 5000))
             return true; // saved for a share, not written completely yet (at most 15 s: BUG-0140)
-    return g_saved_at && now < g_saved_at + 10000 && g_box_seen_at < g_saved_at;
+    return g_saved_at && now < g_saved_at + 10000 &&
+           !save_confirmed(g_saved_at, g_box_seen_at, g_silent_save_done_at);
 }
 
 // BUG-0140: a host that left the session within the 10 s after a share save kept the entry for
@@ -1679,6 +1835,7 @@ struct ViaMenu {
     std::string host;
     bool dev_wait_told = false; // BUG-1537: logged once per queued load while device is inactive
     uint64_t dispatch = 0;      // BUG-1980: reserved for the callback outside Present
+    double cine_end_at = 0;     // BUG-2259 (W2-40): timestamp when stuck cinematic end was posted outside Present
 };
 static ViaMenu g_via_menu;
 static share_logic::LoadDispatch g_dispatched_load;
@@ -2223,6 +2380,22 @@ static void via_menu_tick()
         bool settled = g_playable_since ? now - g_playable_since >= kStageSettle : now - g_stage_since >= 20.0;
         if (!settled)
             return;
+        // BUG-2259 (W2-40): if a cinematic is stuck, end it outside Present before posting quit-to-menu.
+        if (cinematic_playing()) {
+            if (g_via_menu.cine_end_at == 0.0) {
+                g_via_menu.cine_end_at = now;
+                sk_post_outside_frame(H, []() { end_cinematic("before leaving the stage for a queued world load"); });
+                return;
+            }
+            if (now - g_via_menu.cine_end_at < 0.5)
+                return;
+        }
+        // BUG-2259 (W2-40): arm box_tick() before posting 0x04715068 so Guest's exit-to-menu native save
+        // dialog (0x00B638CD -> MessageSend 0x0689C9B9 with data == nullptr) is dismissed automatically.
+        const uint64_t now_ms = GetTickCount64();
+        if (g_box_watch_until <= now_ms)
+            g_box_seen_at = 0;
+        g_box_watch_until = std::max(g_box_watch_until, now_ms + 30000);
         std::string err;
         if (!post_quit_to_menu(err)) {
             g_via_menu = ViaMenu{};
@@ -3246,8 +3419,10 @@ static void pending_shares_tick()
             i++;
             continue;
         }
-        // the save is complete when its box shows up (box_tick confirms it)
-        if (now < p.at || (p.latest && now < p.latest && g_box_seen_at < g_saved_at)) {
+        // the save is complete when its box shows up (box_tick confirms it) or a silent save finished writing
+        const bool silent_done = g_saved_at != 0 && g_silent_save_done_at >= g_saved_at;
+        const bool confirmed = ::world::save_confirmed(g_saved_at, g_box_seen_at, g_silent_save_done_at);
+        if (!silent_done && (now < p.at || (p.latest && now < p.latest && !confirmed))) {
             i++;
             continue;
         }
@@ -3274,9 +3449,9 @@ static void pending_shares_tick()
         }
         std::string err;
         bool stale_failed = false;
-        if (p.latest && g_box_seen_at < g_saved_at && g_share_settle_fix) {
-            // BUG-0276 / BUG-2169: no box: require proof that the save actually updated the slot on
-            // every attempt, including the final retry. Separate freshness verification from retries.
+        if (p.latest && !confirmed && g_share_settle_fix) {
+            // BUG-0276 / BUG-2169: no box / no silent confirmation: require proof that the save actually updated the
+            // slot on every attempt, including the final retry. Separate freshness verification from retries.
             std::string planet;
             bool slot_missing = false;
             std::wstring slot = current_slot(planet, slot_missing);
@@ -3305,12 +3480,14 @@ static void pending_shares_tick()
             }
         }
         if (!stale_failed) {
-            if (p.latest && g_box_seen_at < g_saved_at)
+            if (p.latest && !confirmed)
                 H->log(M, SK_INFO, "world: no saved box %llu ms after the save: sharing anyway (fresh write confirmed)",
                        (unsigned long long)(now - g_saved_at));
-            else if (p.latest && g_saved_at) // support log: the save's length (its box came up)
+            else if (p.latest && g_saved_at) { // support log: the save's length (its box came up or silent save wrote)
+                const uint64_t done_at = silent_done ? g_silent_save_done_at : g_box_seen_at;
                 H->log(M, SK_INFO, "world: the save for player %u was written in %llu ms (try %d)", p.peer,
-                       (unsigned long long)(g_box_seen_at - g_saved_at), p.saves + 1);
+                       (unsigned long long)(done_at >= g_saved_at ? done_at - g_saved_at : 0), p.saves + 1);
+            }
             if (!share_now(p.peer, err) && g_planet_missing && ++p.saves < 3) {
                 // the save did not write the played planet's file (yet): save again rather than send
                 // another planet of the slot
@@ -3953,6 +4130,9 @@ std::string status()
     s += b;
     snprintf(b, sizeof b, "saved box: questions left alone %u, Enters for an OK outside the window %u\n", g_box_questions,
              g_box_enters); // tests (BUG-0846, BUG-0806)
+    s += b;
+    snprintf(b, sizeof b, "silent save: fix=%d ok=%u fail=%u\n", (int)g_silent_save_fix, g_silent_saves_ok,
+             g_silent_saves_fail); // BUG-2259
     s += b;
     snprintf(b, sizeof b, "shares refused (a save file unreadable) %u, staged moves tried again %u\n", g_collect_failures,
              slotfs::g_move_retries); // tests (BUG-0847, BUG-0848)

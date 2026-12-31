@@ -52,13 +52,15 @@ inline bool cheat_is_consequence_trait(const char* line)
     return cheat_first_word_lower(line) == "setconsequencetrait";
 }
 
-// BUG-2144: Correlates posted mod saves (non-zero autosave request token vs 0 for non-autosave posts)
-// across SaveGame_MessageHandler acceptance/drop and confirmed SaveGame writes (on_host_save), so
-// manual saves, world-share saves, dropped posts, and snapshots never confirm an autosave request.
+// BUG-2144 / BUG-2259: Correlates posted mod saves (non-zero autosave request token vs 0 for non-autosave posts,
+// separated by legacy 0x1CD20F0 vs silent 0x0689C9B9 channel) across SaveGame_MessageHandler acceptance/drop and
+// confirmed SaveGame writes (on_host_save), so manual saves, world-share saves, dropped/failed posts, external
+// quit saves, and snapshots never confirm an autosave request.
 struct SaveReqTracker {
     struct Queued {
         uint64_t req = 0;
         uint64_t posted_ms = 0;
+        bool silent = false;
     };
     static constexpr uint64_t kPostTtlMs = 2000;
     static constexpr size_t kMaxQueued = 16;
@@ -73,7 +75,7 @@ struct SaveReqTracker {
             queued.erase(queued.begin());
     }
 
-    void on_posted(uint64_t req, uint64_t now_ms, bool handler_hooked)
+    void on_posted(uint64_t req, uint64_t now_ms, bool handler_hooked, bool silent = false)
     {
         prune(now_ms);
         if (!handler_hooked) {
@@ -82,21 +84,36 @@ struct SaveReqTracker {
         }
         if (queued.size() >= kMaxQueued)
             queued.erase(queued.begin());
-        queued.push_back({req, now_ms});
+        queued.push_back({req, now_ms, silent});
     }
 
-    bool on_handler(uint64_t now_ms, bool drops, uint64_t& popped_req)
+    bool on_handler(uint64_t now_ms, bool drops, uint64_t& popped_req, bool silent = false)
     {
         prune(now_ms);
-        bool ours = !queued.empty();
         popped_req = 0;
+        auto it = queued.begin();
+        while (it != queued.end() && it->silent != silent)
+            ++it;
+        bool ours = (it != queued.end());
         if (ours) {
-            popped_req = queued.front().req;
-            queued.erase(queued.begin());
+            popped_req = it->req;
+            queued.erase(it);
         }
         if (!drops)
             active_req = popped_req;
         return ours;
+    }
+
+    void on_external_handler(bool drops)
+    {
+        if (!drops)
+            active_req = 0;
+    }
+
+    void on_silent_finished(bool wrote_ok)
+    {
+        if (!wrote_ok)
+            active_req = 0;
     }
 
     void on_host_save()
@@ -107,6 +124,16 @@ struct SaveReqTracker {
         }
     }
 };
+
+// BUG-2259: A save posted at saved_at is confirmed once either its legacy "game saved" box appeared
+// (box_seen_at >= saved_at) or a synchronous silent save (0x0689C9B9) finished a campaign write
+// (silent_done_at >= saved_at).
+inline bool save_confirmed(uint64_t saved_at, uint64_t box_seen_at, uint64_t silent_done_at)
+{
+    if (saved_at == 0)
+        return true;
+    return box_seen_at >= saved_at || silent_done_at >= saved_at;
+}
 
 #ifndef SPORECOOP_WORLD_PORTABLE_ONLY
 

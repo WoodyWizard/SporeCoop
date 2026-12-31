@@ -530,6 +530,15 @@ static bool space_loop_blocked(uint32_t id)
 }
 static uint32_t g_own_only_made, g_own_only_held_tx, g_own_only_held_rx; // tests: made in this game, not sent, not played
 
+// BUG-2257 (W3-05): parameterized Swarm text effects (DNA/food/currency floating numbers, e.g. Creature DNA gain
+// 0xD7BE955C) require runtime text via IVisualEffect::vt[0x4C](8, cEffectText*). Relayed without parameter 8, Swarm
+// renders its default template string "1234" over partner puppets. Drop all 9 text-param IDs on TX and RX (before
+// host relay so older peers' packets are dropped cleanly too).
+static bool g_no_text_param_fix = true;
+COOP_FIX("effects.no_text_param", "BUG-2257", g_no_text_param_fix,
+         "effects: filter parameterized Swarm text effects (DNA/food/currency popups) that render 1234 without parameter 8");
+static uint32_t g_text_param_tx, g_text_param_rx;
+
 // BUG-1266 (key-frame review: the host's electric zap drawn on the guest's screen as a trail of giant white rings
 // centred on the host's cell): the Cell graphics update (SporeCoop::CellGfx_Update) creates the effects a cell's
 // graphics object keeps and drives them every frame: the electric part's charge field (0x17AAB61F / 0x5CA636DC,
@@ -928,6 +937,10 @@ static void process_hit(uint32_t id, const net::Vec3& p)
     }
     if (foreign_id(id)) // never a skin painter's id (BUG-0451)
         return;
+    if (g_no_text_param_fix && text_param_effect(id)) {
+        g_text_param_tx++;
+        return;
+    }
     if (!take_token(now())) {
         g_dropped++;
         g_hit_rate++;
@@ -1005,6 +1018,10 @@ static void process_local(void* creature, const game::EffectEvent& ev)
         return;
     if (!ev.stop && !ev.id)
         return;
+    if (!ev.stop && g_no_text_param_fix && text_param_effect(ev.id)) {
+        g_text_param_tx++;
+        return;
+    }
     if (!ev.stop && stage_off())
         return;
     if (!ev.stop && nobody_here()) {
@@ -1160,6 +1177,10 @@ static void process_world(void* fx, uint32_t id, bool in_cinematic)
     }
     if (g_own_only_fix && own_only(id)) { // BUG-1243: the own cell's hatch is no picture for a partner
         g_own_only_held_tx++;
+        return;
+    }
+    if (g_no_text_param_fix && text_param_effect(id)) { // BUG-2257: parameterized Swarm text effects
+        g_text_param_tx++;
         return;
     }
     if (game::mode_id() == modes::kSpace && space_loop_blocked(id)) {
@@ -1761,6 +1782,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_own_only_held_rx++;
         return;
     }
+    if (!stop && g_no_text_param_fix && text_param_effect(id)) { // BUG-2257: older peer's parameterized text effect (any pool)
+        g_text_param_rx++;
+        return;
+    }
     if (!stop && pool == 5 && game::mode_id() == modes::kSpace && space_loop_blocked(id)) {
         g_space_blocked_rx++;
         return;
@@ -2001,6 +2026,7 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     g_tokens_at = 0;
     g_sent = g_rx = g_played = g_stopped = g_skipped = g_failed = g_dropped = g_puppet_gone = 0;
     g_far_rx = g_space_blocked_tx = g_space_blocked_rx = g_space_dedup = g_rivals_fow_rx = g_cell_scaled_rx = 0;
+    g_text_param_tx = g_text_param_rx = 0;
     g_w_no_pos = g_w_relayed = g_w_far = g_w_seen = g_w_rate = 0;
     g_elsewhere_tx = g_elsewhere_rx = 0;
     g_w_foreign = g_w_foreign_near = g_rx_foreign = 0;
@@ -2291,6 +2317,9 @@ std::string status()
              "effects filters: creature_far=%u space_blocked_tx=%u space_blocked_rx=%u space_dedup=%u rivals_fow=%u cell_scaled=%u cine_world_held=%u\n",
              g_far_rx, g_space_blocked_tx, g_space_blocked_rx, g_space_dedup, g_rivals_fow_rx, g_cell_scaled_rx,
              g_cine_world_held_tx);
+    s += b;
+    snprintf(b, sizeof b, "effects text param: fix=%d held_tx=%u held_rx=%u\n", (int)g_no_text_param_fix,
+             g_text_param_tx, g_text_param_rx); // BUG-2257
     s += b;
     snprintf(b, sizeof b,
              "effects foreign world: created=%u last=%08X queued=%u near=%u not played=%u known ids=%u\n",

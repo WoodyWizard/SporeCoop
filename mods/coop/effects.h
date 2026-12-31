@@ -55,6 +55,28 @@ struct Pending {
 
 inline uint8_t stop_pool_ns(uint8_t pool) { return pool == 3u ? 3u : 0u; }
 
+// BUG-2257 (W3-05): Parameterized Swarm text effects that receive runtime text via
+// IVisualEffect::vt[0x4C](8, cEffectText*). When relayed without parameter 8, Swarm
+// renders its default placeholder string ("1234") over partner puppets.
+// Full SporeApp.exe .text scan of cEffectText (0x0057A6D0 / vtable 0x013F5864).
+inline bool text_param_effect(uint32_t id)
+{
+    switch (id) {
+    case 0xD7BE955Cu: // Creature DNA gain ("+N")
+    case 0xDBF1AE1Fu: // Tribe food "+N" / Civ Sporebucks "+N"
+    case 0xD2BF5747u: // Tribe food "-N"
+    case 0xB2B0AE6Au: // Space planet floating text
+    case 0x92D2D44Fu: // Space system floating text
+    case 0x3E43E2D6u: // Space galaxy floating text
+    case 0x5D707C59u: // Cell DNA "+N"
+    case 0x1BA66B3Du: // Cell DNA "-N"
+    case 0xA0B518B8u: // Editor currency "+N"
+        return true;
+    default:
+        return false;
+    }
+}
+
 struct SentKey {
     uint32_t key = 0;
     uint8_t pool = 0; // 0 = pools 1/2, 3 = pool 3 attached effect (BUG-1846)

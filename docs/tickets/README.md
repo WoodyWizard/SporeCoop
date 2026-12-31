@@ -2228,3 +2228,6 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2254](BUG-2254-cell-spawn-invuln-and-safe-spawn-angles.md) | fixed | bug | Cell | 2026-12-31 | unreleased | Missing Cell spawn invulnerability on respawn/teleport and combat hooks ignoring kInvuln |
 | [BUG-2255](BUG-2255-cell-editor-food-buffer-and-meal-toast-dna-label.md) | fixed | bug | Cell, Editor | 2026-12-31 | unreleased | Cell Editor-entry food loss window and raw food units mislabelled as DNA in meal toasts |
 | [BUG-2256](BUG-2256-cell-puppet-motion-cues-and-screen-fade-helper.md) | fixed | bug | Cell | 2026-12-31 | unreleased | Cell puppets lack velocity/prev_pos motion cues for flagella/cilia and export screen_faded_or_transitioning |
+| [BUG-2257](BUG-2257-effects-filter-parameterized-swarm-text-effects.md) | fixed | bug | All | 2026-12-31 | unreleased | Filter all 9 parameterized Swarm text effects that render "1234" over partner puppets |
+| [BUG-2258](BUG-2258-revive-down-pose-loop-nopartner-and-counters.md) | fixed | bug | Creature | 2026-12-31 | unreleased | Creature revive: fix KO collapse loop, NoPartner F9 readiness, and revive/rescue range and counters |
+| [BUG-2259](BUG-2259-world-silent-save-and-via-menu-modal-safety.md) | fixed | bug | All | 2026-12-31 | unreleased | World: use native silent save 0x0689C9B9 outside Present and guard via-menu exit modal |

@@ -28,7 +28,7 @@ static const SkHost* H;
 static Ctx C;
 static bool g_on = true;
 static double g_last_rescue = -1000, g_last_regen = 0, g_last_hurt_at = -1000;
-static uint32_t g_joint_hits = 0, g_rescues = 0;
+static uint32_t g_joint_hits = 0, g_rescues = 0, g_revives = 0;
 static uint32_t g_hits_host = 0, g_hits_partners = 0; // diagnostics: hits counted by on_player_hit (play_creature)
 
 static HitTable g_hits(kHuntWindow); // target -> recent hits by players (BUG-0099)
@@ -84,12 +84,15 @@ void reset(bool clear_cooldown)
     g_hits_partners = 0;
     g_joint_hits = 0;
     g_rescues = 0;
+    g_revives = 0;
 }
 
 void on_revived(double now)
 {
     if (!std::isfinite(now))
         return;
+    // BUG-2258 (W2-09): count confirmed KO revives alongside pack rescues in F9 status.
+    g_revives++;
     // GD-07 (BUG-1808): revive recovery locks pack_rescue for a full cooldown and resets combat regen delay.
     if (now > g_last_rescue)
         g_last_rescue = now;
@@ -265,9 +268,10 @@ std::string status()
     const bool rescue_on = settings::on(settings::kPackRescue);
     std::string who_s = p.empty() ? std::string(i18n::tr("alone"))
                                   : (p + ((heal_on && d <= kRegenDist) ? i18n::tr(" close (regen)") : i18n::tr(" near")));
-    // BUG-2026: report actual rescue readiness (partner range <= 60 m and not in editor) instead of always saying "ready".
+    // BUG-2026 / BUG-2258: report actual Pack Rescue readiness (15 m kRescueDist range, NoPartner, Editor).
     std::string rsc_s;
-    switch (revive::rescue_readiness(rescue_on, cd, !any_p.empty(), any_d, partner_in_ed)) {
+    const auto rd = revive::rescue_readiness(rescue_on, cd, !any_p.empty(), any_d, partner_in_ed, kRescueDist);
+    switch (rd) {
     case revive::RescueReadiness::Off:
         rsc_s = i18n::tr("off");
         break;
@@ -283,10 +287,14 @@ std::string status()
     case revive::RescueReadiness::PartnerTooFar:
         rsc_s = i18n::tr("partner too far");
         break;
+    case revive::RescueReadiness::NoPartner:
+        // Translates "no partner" through i18n::tr() once kStrings[] includes it (BUG-2258 / W2-43).
+        rsc_s = i18n::tr(revive::rescue_readiness_label(rd));
+        break;
     }
     snprintf(b, sizeof b,
              i18n::tr("Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u"),
-             who_s.c_str(), rsc_s.c_str(), g_joint_hits, g_rescues, g_hits_host, g_hits_partners);
+             who_s.c_str(), rsc_s.c_str(), g_joint_hits, g_rescues + g_revives, g_hits_host, g_hits_partners);
     return b;
 }
 
