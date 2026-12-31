@@ -339,6 +339,49 @@ void set_label_color(Win w, uint32_t argb)
             vcall<void>(b, 0x4C / 4, i, argb);
 }
 
+void set_button_colors(Win w, uint32_t idle, uint32_t hover, uint32_t pressed, uint32_t disabled)
+{
+    void* b = as_button(w);
+    if (!b)
+        return;
+    const uint32_t cols[8] = {idle, disabled, hover, pressed, idle, disabled, hover, pressed};
+    for (uint32_t i = 0; i < 8; i++)
+        vcall<void>(b, 0x4C / 4, i, cols[i]);
+}
+
+void set_shade_color(Win w, uint32_t argb)
+{
+    if (w)
+        vcall<void>(w, 0x5C / 4, argb);
+}
+
+void set_fill_color(Win w, uint32_t argb)
+{
+    if (w)
+        vcall<void>(w, 0xAC / 4, argb);
+}
+
+Win panel(Win parent, const Rect& r, void* drw, bool ignore_mouse)
+{
+    Win w = new_button();
+    if (!w)
+        return nullptr;
+    if (void* b = as_button(w)) {
+        vcall<void>(b, 0x1C / 4, 1);
+        vcall<void>(b, 0x54 / 4, 0.f, 0.f, 0.f, 0.f);
+        vcall<void>(b, 0x5C / 4, 0.f, 0.f);
+    }
+    if (drw)
+        set_drawable(w, drw);
+    set_area(w, r);
+    set_flag(w, kFlagIgnoreMouse, ignore_mouse);
+    set_visible(w, true);
+    set_enabled(w, true);
+    if (parent)
+        add_child(parent, w);
+    return w;
+}
+
 Win label(Win parent, const Rect& r, const std::string& text, uint32_t font_id, uint32_t argb, int align)
 {
     Win w = new_button();
@@ -441,6 +484,17 @@ void* image(uint32_t instance, uint32_t type, uint32_t group)
     return ok ? img : nullptr;
 }
 
+void* creation_thumbnail(uint32_t instance, uint32_t group)
+{
+    if (!instance || !a_image_get)
+        return nullptr;
+    if (void* img = image(instance, 0x2F7D0004u, group))
+        return img;
+    if (group != 0)
+        return image(instance, 0x2F7D0004u, group + 1u);
+    return nullptr;
+}
+
 static void* utf_new(size_t n)
 {
     void* alloc = skg::cdecl_call<void*>(a_get_alloc);
@@ -529,19 +583,67 @@ void* std_drawable_with_icon(void* src, void* icon)
 // mScaleArea = {1/3, 1/3, 1/3, 1/3} at +0x34..+0x40.
 void* std_drawable_9slice(void* img)
 {
-    if (!a_stddrw_ctor || !a_obj_new || !a_get_alloc || !img)
+    return std_drawable_9slice_states(img, img, img, img, 1.f / 3.f, 1.f / 3.f);
+}
+
+void* std_drawable_9slice_states(void* idle, void* disabled, void* hover, void* pressed, float border_x, float border_y)
+{
+    if (!a_stddrw_ctor || !a_obj_new || !a_get_alloc || !idle)
         return nullptr;
     uint8_t* d = (uint8_t*)utf_new(0x7C);
     if (!d)
         return nullptr;
     thiscall<void*>(a_stddrw_ctor, d);
     *(int*)(d + 0x30) = 2; // BltEdgeStretch (9-slice)
+    *(float*)(d + 0x34) = border_x;
+    *(float*)(d + 0x38) = border_y;
+    *(float*)(d + 0x3C) = border_x;
+    *(float*)(d + 0x40) = border_y;
+    void* dis = disabled ? disabled : idle;
+    void* hov = hover ? hover : idle;
+    void* prs = pressed ? pressed : hov;
+    void* states[8] = {idle, dis, hov, prs, idle, dis, hov, prs};
     for (int i = 0; i < 8; i++) {
         void** slot = (void**)(d + 0x10 + i * 4);
-        *slot = img;
-        obj_addref(img);
+        *slot = states[i];
+        obj_addref(states[i]);
     }
     return d;
+}
+
+void* std_drawable_stretch(void* img)
+{
+    if (!a_stddrw_ctor || !a_obj_new || !a_get_alloc)
+        return nullptr;
+    uint8_t* d = (uint8_t*)utf_new(0x7C);
+    if (!d)
+        return nullptr;
+    thiscall<void*>(a_stddrw_ctor, d);
+    *(int*)(d + 0x30) = 1; // uniform Blt stretch
+    if (img) {
+        for (int i = 0; i < 8; i++) {
+            void** slot = (void**)(d + 0x10 + i * 4);
+            *slot = img;
+            obj_addref(img);
+        }
+    }
+    return d;
+}
+
+void std_drawable_set_all(void* drw, void* img)
+{
+    if (!drw)
+        return;
+    uint8_t* d = (uint8_t*)drw;
+    for (int i = 0; i < 8; i++) {
+        void** slot = (void**)(d + 0x10 + i * 4);
+        void* old = *slot;
+        if (old == img)
+            continue;
+        *slot = img;
+        obj_addref(img);
+        obj_release(old);
+    }
 }
 
 void set_state_provider(std::function<std::string()> fn) { g_state_provider = std::move(fn); }

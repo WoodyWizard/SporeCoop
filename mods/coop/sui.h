@@ -87,6 +87,11 @@ Win button_like(Win parent, Win like, const Rect& r, const std::string& caption)
 // a text label: a button without a drawable that ignores the mouse
 Win label(Win parent, const Rect& r, const std::string& text, uint32_t font_id, uint32_t argb, int align);
 void set_label_color(Win label, uint32_t argb);
+void set_button_colors(Win btn, uint32_t idle, uint32_t hover, uint32_t pressed, uint32_t disabled);
+void set_shade_color(Win w, uint32_t argb);
+void set_fill_color(Win w, uint32_t argb);
+// a plain graphic panel (optional drawable, ignores mouse by default)
+Win panel(Win parent, const Rect& r, void* drawable, bool ignore_mouse = true);
 // a one-line text field
 Win text_edit(Win parent, const Rect& r, const std::string& text, uint32_t font_id, int max_len);
 std::string edit_text(Win edit);
@@ -97,12 +102,21 @@ bool edit_password(Win edit);
 // ---- images and button looks ----
 // Image* from a package (png), nullptr if missing. The caller owns one reference.
 void* image(uint32_t instance, uint32_t type, uint32_t group);
+// Sporepedia creation thumbnail Image* (tries {inst, png, group} then {inst, png, group+1}). Caller owns ref.
+void* creation_thumbnail(uint32_t instance, uint32_t group);
 // a window showing a png from a package at its own size (IImageDrawable::AddImageWindow)
 Win image_window(Win parent, uint32_t instance, uint32_t group, float x, float y);
 // a new SporeStdDrawable copying `src` (a SporeStdDrawable) with another icon image
 void* std_drawable_with_icon(void* src, void* icon);
 // BUG-0874: a new UTFWin::StdDrawable (9-slice, 1/3 borders) with `img` in all state slots
 void* std_drawable_9slice(void* img);
+// 9-slice StdDrawable with per-state images (null states fall back to `idle`) and explicit border fractions
+void* std_drawable_9slice_states(void* idle, void* disabled, void* hover, void* pressed,
+                                 float border_x = 0.25f, float border_y = 0.25f);
+// Uniform-stretch StdDrawable (scaleType = 1) for scrims, dividers, and scaled creation thumbnails
+void* std_drawable_stretch(void* img);
+// Replace all 8 image slots of an existing StdDrawable in place (properly AddRef/Release).
+void std_drawable_set_all(void* drw, void* img);
 void set_drawable(Win w, void* drawable);
 void set_button_borders(Win w, float l, float t, float r, float b);
 
