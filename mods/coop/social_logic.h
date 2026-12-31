@@ -1340,6 +1340,36 @@ inline bool should_skip_partner_ai_swap_for_host_social_herd(bool fix, bool host
     return rel != 2 && rel != 5;
 }
 
+// BUG-2251: Creature species relation hostility check (2 = Hostile / red face, 5 = Predator / aggressive).
+inline bool is_hostile_species_rel(int rel)
+{
+    return rel == 2 || rel == 5;
+}
+
+inline bool social_blocked_by_hostility(bool fix, bool rivals_active, int rel, bool has_siren_song)
+{
+    if (has_siren_song)
+        return false;
+    if (rivals_active || fix)
+        return is_hostile_species_rel(rel);
+    return rel == 5;
+}
+
+// BUG-2251: verify Together ApplyEvent(3) actually progressed species relation (rec[2] increased or rec[0] == 6).
+inline bool impress_event_progressed(bool fix, bool have_rec_before, uint32_t imp_before, bool have_rec_after,
+                                     uint32_t rel_after, uint32_t imp_after)
+{
+    if (!fix)
+        return true;
+    if (!have_rec_after)
+        return false;
+    if (rel_after == 6u)
+        return true;
+    if (have_rec_before)
+        return imp_after > imp_before;
+    return imp_after > 0u;
+}
+
 } // namespace social_logic
 
 // Guest social meter work scheduled by network handlers for execution outside Present.

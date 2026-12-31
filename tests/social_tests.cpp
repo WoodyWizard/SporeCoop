@@ -1334,5 +1334,39 @@ int main()
         assert(!should_skip_partner_ai_swap_for_host_social_herd(true, false, 3, false));
         assert(!should_skip_partner_ai_swap_for_host_social_herd(false, true, 3, false));
     }
+    // BUG-2251: verify ApplyEvent(3) progression and guard kRelHostile (2) alongside kRelPredator (5)
+    {
+        using social_logic::impress_event_progressed;
+        using social_logic::is_hostile_species_rel;
+        using social_logic::social_blocked_by_hostility;
+
+        assert(is_hostile_species_rel(2) && is_hostile_species_rel(5));
+        assert(!is_hostile_species_rel(0) && !is_hostile_species_rel(1) && !is_hostile_species_rel(3) &&
+               !is_hostile_species_rel(4) && !is_hostile_species_rel(6));
+
+        // Together: rel 2 and rel 5 both blocked unless Siren Song active; off reverts to legacy rel==5 only.
+        assert(social_blocked_by_hostility(true, false, 2, false));
+        assert(social_blocked_by_hostility(true, false, 5, false));
+        assert(!social_blocked_by_hostility(true, false, 2, true));
+        assert(!social_blocked_by_hostility(true, false, 5, true));
+        assert(!social_blocked_by_hostility(true, false, 3, false));
+        assert(!social_blocked_by_hostility(false, false, 2, false));
+        assert(social_blocked_by_hostility(false, false, 5, false));
+        // Rivals: rel 2 and rel 5 always blocked without Siren Song.
+        assert(social_blocked_by_hostility(false, true, 2, false));
+        assert(social_blocked_by_hostility(true, true, 5, false));
+
+        // ApplyEvent(3) progression check:
+        assert(impress_event_progressed(true, true, 0u, true, 3u, 1u));   // rec[2] increased 0 -> 1
+        assert(impress_event_progressed(true, true, 2u, true, 6u, 3u));   // rec[2] increased + Allied
+        assert(impress_event_progressed(true, true, 3u, true, 6u, 3u));   // already Allied (rec[0] == 6)
+        assert(!impress_event_progressed(true, true, 0u, true, 2u, 0u));  // silent no-op on Hostile (rel=2)
+        assert(!impress_event_progressed(true, true, 0u, true, 5u, 0u));  // silent no-op on Predator (rel=5)
+        assert(!impress_event_progressed(true, true, 1u, true, 3u, 1u));  // no increment and not Allied
+        assert(!impress_event_progressed(true, true, 0u, false, 0u, 0u)); // missing record after call
+        assert(impress_event_progressed(true, false, 0u, true, 4u, 1u));  // newly created record with imp=1
+        assert(!impress_event_progressed(true, false, 0u, true, 2u, 0u)); // newly created record with no progress
+        assert(impress_event_progressed(false, true, 0u, true, 2u, 0u));  // fix switch off preserves old behavior
+    }
     std::puts("social_tests: OK");
 }

@@ -85,6 +85,9 @@ COOP_FIX("social.guest_befriend", "BUG-1561", g_guest_befriend_fix,
 static bool g_social_sync_fix = true;
 COOP_FIX("social.guest_sync_polish", "BUG-1624", g_social_sync_fix,
          "creature: halve guest social arc per-bar delta, isolate engaged proxy from host BT anims, play prompt ability VFX/sound, and tighten prompt pacing");
+static bool g_verify_impress_progress_fix = true;
+COOP_FIX("social.verify_impress_progress", "BUG-2251", g_verify_impress_progress_fix,
+         "creature: verify ApplyEvent(3) progressed species relation before crediting impress and guard rel == 2 (hostile) consistently");
 static uint32_t g_reengages = 0, g_npc_holds = 0, g_guest_pts_used = 0, g_host_sp_added = 0, g_expired_told = 0;
 static double g_engage_sent_at = -100;
 static bool (*g_tribe_bar_use)(int) = nullptr;
@@ -2508,10 +2511,10 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
     const bool crivals = creature_rivals::active();
     int rel = crivals ? rivals_relation_with_default(player, c)
                       : ((a_RelGet && av) ? thiscall<int>(a_RelGet, mgr, key, c, av) : 0); // BUG-1673: null av guard
-    // BUG-1843 / VA-P1-24: ApplyEvent(3) (0xBA4B44) silently no-ops when old_rel == 5 (hostile) without Siren Song;
-    // in Rivals, hostile wild species also require Siren Song. Refuse instead of claiming a false impress.
-    const bool hostile_uncalmed = crivals ? (creature_rivals_logic::is_hostile_rel(rel) && !has_siren_song(c))
-                                          : (rel == 5 && !has_siren_song(c));
+    // BUG-1843 / VA-P1-24 / BUG-2251: ApplyEvent(3) (0xBA4B44) silently no-ops on hostile species without Siren Song;
+    // guard both kRelHostile (2) and kRelPredator (5) consistently in Together and Rivals.
+    const bool hostile_uncalmed =
+        social_logic::social_blocked_by_hostility(g_verify_impress_progress_fix, crivals, rel, has_siren_song(c));
     if (hostile_uncalmed) {
         release_finishing_game(player, id, false);
         g_refused++;
@@ -2522,6 +2525,15 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
     uint32_t anim = reaction_anim(rel);
     bool rivals_handled = crivals && creature_rivals::on_guest_impress(player, (const uint32_t*)key, c, 0.f);
     if (!rivals_handled) {
+        bool have_rec_before = false;
+        uint32_t i0 = 0;
+        if (a_RelRecord) {
+            uint32_t* rec_before = thiscall<uint32_t*>(a_RelRecord, (uint8_t*)mgr + 0x20, key);
+            if (rec_before && skg::readable(rec_before, 16)) {
+                have_rec_before = true;
+                i0 = rec_before[2];
+            }
+        }
         // WP-H1 (BUG-1471): the impress event's species goal (its trait progress, the alliance) is this guest's act
         actor::Scope act(player);
         // P0-08 / VA-P1-22: guard game::herd_of(c) != nullptr before ApplyEvent(3); do not substitute a
@@ -2537,6 +2549,24 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
             ResourceKey rk{};
             memcpy(&rk, key, sizeof rk);
             apply_species_record_fallback(mgr, 3, rk, c);
+        }
+        // BUG-2251: verify ApplyEvent(3) actually progressed species relation before stamping impressed / paying DNA.
+        if (a_RelRecord) {
+            uint32_t* rec_after = thiscall<uint32_t*>(a_RelRecord, (uint8_t*)mgr + 0x20, key);
+            const bool have_rec_after = rec_after && skg::readable(rec_after, 16);
+            const uint32_t r_after = have_rec_after ? rec_after[0] : 0u;
+            const uint32_t i_after = have_rec_after ? rec_after[2] : 0u;
+            if (!social_logic::impress_event_progressed(g_verify_impress_progress_fix, have_rec_before, i0,
+                                                        have_rec_after, r_after, i_after)) {
+                release_finishing_game(player, id, false);
+                g_refused++;
+                send_result(id, player, false, kFailAnim, 0.f, seq);
+                if (H && M)
+                    H->log(M, SK_INFO,
+                           "social: ApplyEvent(3) did not progress species %08X for player %u (rel=%u imp %u->%u): refused (BUG-2251)",
+                           game::species_key(c).instance, (unsigned)player, r_after, i0, i_after);
+                return;
+            }
         }
     }
     // BUG-1843: clear residual combat/aggro stimuli and target after ApplyEvent(3) succeeds
@@ -2849,7 +2879,9 @@ static void host_pre_engage(uint8_t from, uint16_t id, int pack_limit = -1)
                           ? can_impress_in_rivals(from, c)
                           : (!is_host_family_blocked(c, from) && social_mode(c) != 0);
     int rel = host_npc_relation(c, from);
-    bool hostile_blocked = !creature_rivals::active() && rel == 5 && !has_siren_song(c);
+    bool hostile_blocked = !creature_rivals::active() &&
+                           social_logic::social_blocked_by_hostility(g_verify_impress_progress_fix, false, rel,
+                                                                     has_siren_song(c));
     if (!recruit && (npc_impressed_for(from, id, c) || !can_social || hostile_blocked))
         return;
     if (game::has_bt_node(c, 0x02D852E6u))
@@ -2933,7 +2965,9 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit, uint16_t seq 
     bool can_social = creature_rivals::active()
                           ? can_impress_in_rivals(from, c)
                           : (!is_host_family_blocked(c, from) && social_mode(c) != 0);
-    bool hostile_blocked = !creature_rivals::active() && host_npc_relation(c, from) == 5 && !has_siren_song(c);
+    bool hostile_blocked = !creature_rivals::active() &&
+                           social_logic::social_blocked_by_hostility(g_verify_impress_progress_fix, false,
+                                                                     host_npc_relation(c, from), has_siren_song(c));
     if (!recruit && (npc_impressed_for(from, id, c) || !can_social || hostile_blocked)) {
         send_result(id, from, false, 0, 0, seq);
         return;
@@ -3040,9 +3074,9 @@ static void host_prompt_tick(double now)
         if (pup && !game::creature_listed(pup))
             pup = nullptr;
         const int pre_rel = c ? host_npc_relation(c, from) : 0;
-        bool hostile = c &&
-                       (creature_rivals::active() ? creature_rivals_logic::is_hostile_rel(pre_rel) : (pre_rel == 5)) &&
-                       !has_siren_song(c);
+        bool hostile = c && social_logic::social_blocked_by_hostility(g_verify_impress_progress_fix,
+                                                                      creature_rivals::active(), pre_rel,
+                                                                      has_siren_song(c));
         if (c && host_walking_up_social_with(c) && !host_has_native_social(c, now))
             deflect_host_walkup_on_guest_npc(c, from, now);
         if (now >= ph.until || !c || c != game::live(ph.ref) || game::is_dead(c) ||
@@ -3109,9 +3143,9 @@ static void host_prompt_tick(double now)
         // BUG-1843: abort immediately if NPC took damage or turned hostile so AI resumes and fights back
         keep_siren_song_alive(c); // P1-14: keep Siren Song timer >= 1.0 s while Guest social is active
         int rel = host_npc_relation(c, from);
-        bool turned_hostile =
-            (creature_rivals::active() ? creature_rivals_logic::is_hostile_rel(rel) : (rel == 5)) &&
-            !has_siren_song(c);
+        bool turned_hostile = social_logic::social_blocked_by_hostility(g_verify_impress_progress_fix,
+                                                                        creature_rivals::active(), rel,
+                                                                        has_siren_song(c));
         if (game::health(c) < g.start_hp - 0.01f || turned_hostile) {
             send_result(id, from, false, kFailAnim, 0, g.seq);
             g_expired_told++;
