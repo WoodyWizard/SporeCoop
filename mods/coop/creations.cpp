@@ -5341,8 +5341,19 @@ static void own_world_tick()
         return;
     int m = game::mode_id();
     Kind k = m == modes::kCell ? kCell : m == modes::kCreature ? kCreature : kKinds;
-    if (k == kKinds || (k == kCreature && !game::avatar()) || (k == kCell && !modes::cell_game()))
+    void* av = k == kCreature ? game::avatar() : nullptr;
+    if (k == kKinds || (k == kCreature && !av) || (k == kCell && !modes::cell_game()))
         return;
+    // BUG-2252: do not record/announce Guest's own Creature species during intro/migration cinematics,
+    // while still inside an unhatched egg or waiting hatchling state, or while receiving/loading a world.
+    if (k == kCreature) {
+        uint32_t rx_got = 0, rx_total = 0;
+        const bool rx_active = world::progress(rx_got, rx_total);
+        if (!game::own_world_creature_ready(world::cinematic_playing(), game::avatar_in_egg(av),
+                                            game::hatchling_waiting(av), rx_active, world::load_queued(),
+                                            game::leaving_stage()))
+            return;
+    }
     Option o = mine(k);
     uint32_t world = modes::current_world();
     // Never persist a host/world species fallback into worlds.ini even if its ID collides with g_opts[k].

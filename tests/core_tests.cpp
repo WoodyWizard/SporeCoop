@@ -4762,6 +4762,32 @@ int main()
             }
         }
     }
+    // BUG-2252: own-species Creature toast gate, Host pre-reload puppet suppression, and cinematic puppet hide
+    {
+        // own_world_creature_ready: ready only when out of cinematic, egg, hatchling wait, transfer, load queue, teardown
+        CHECK(game::own_world_creature_ready(false, false, false, false, false, false));
+        CHECK(!game::own_world_creature_ready(true, false, false, false, false, false));  // cinematic playing
+        CHECK(!game::own_world_creature_ready(false, true, false, false, false, false));  // avatar in egg
+        CHECK(!game::own_world_creature_ready(false, false, true, false, false, false));  // hatchling waiting
+        CHECK(!game::own_world_creature_ready(false, false, false, true, false, false));  // world transfer receiving
+        CHECK(!game::own_world_creature_ready(false, false, false, false, true, false));  // world load queued
+        CHECK(!game::own_world_creature_ready(false, false, false, false, false, true));  // leaving stage
+
+        // puppet_visible_on_host_load: Host hides non-echo guests while load_wait or share_in_flight is active
+        CHECK(game::puppet_visible_on_host_load(true, false, false, false));
+        CHECK(!game::puppet_visible_on_host_load(true, false, true, false));
+        CHECK(!game::puppet_visible_on_host_load(true, false, false, true));
+        CHECK(!game::puppet_visible_on_host_load(true, false, true, true));
+        CHECK(game::puppet_visible_on_host_load(true, true, true, true));    // echo test remote unaffected
+        CHECK(game::puppet_visible_on_host_load(false, false, true, true));  // guest role unaffected
+
+        // should_hide_puppet_in_cinematic: Creature puppets hidden during Creature cinematics only when fix is enabled
+        CHECK(game::should_hide_puppet_in_cinematic(true, true, true, true));
+        CHECK(!game::should_hide_puppet_in_cinematic(false, true, true, true)); // switch off
+        CHECK(!game::should_hide_puppet_in_cinematic(true, false, true, true)); // non-Creature stage
+        CHECK(!game::should_hide_puppet_in_cinematic(true, true, false, true)); // no cinematic
+        CHECK(!game::should_hide_puppet_in_cinematic(true, true, true, false)); // no creature puppet
+    }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);
         return 1;

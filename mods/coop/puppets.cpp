@@ -81,6 +81,13 @@ static std::map<uint8_t, std::pair<creations::Key, uint8_t>> g_fallback_tries;
 static std::map<uint8_t, double> g_fail_feed_at;
 static constexpr uint8_t kMaxFallbackTries = 6;
 
+// BUG-2252: hide partner Creature puppets visually while a local Creature cinematic is playing
+// without destroying/despawning them (so coop.status / BUG-0066 cinematic puppet invariants stay intact).
+static bool g_hide_in_cinematic_fix = true;
+COOP_FIX("puppets.hide_in_cinematic", "BUG-2252", g_hide_in_cinematic_fix,
+         "creature: hide partner puppets visually during local Creature cinematics without despawning them");
+static std::map<uint8_t, game::LiveRef> g_cinematic_hidden;
+
 static modes::PuppetSpawns g_spawns;
 
 static void clear_puppet_models()
@@ -90,10 +97,12 @@ static void clear_puppet_models()
     g_puppet_reconcile_at.clear();
     g_fallback_tries.clear();
     g_fail_feed_at.clear();
+    g_cinematic_hidden.clear();
 }
 static size_t held_puppet_models()
 {
-    return g_spawns.size() + g_puppet_models.size() + g_puppet_reconcile_at.size() + g_fallback_tries.size() + g_fail_feed_at.size();
+    return g_spawns.size() + g_puppet_models.size() + g_puppet_reconcile_at.size() + g_fallback_tries.size() +
+           g_fail_feed_at.size() + g_cinematic_hidden.size();
 }
 LIFECYCLE_STATE("puppets.models", lifecycle::kSession | lifecycle::kWorld, nullptr, clear_puppet_models,
                 held_puppet_models);
@@ -104,10 +113,11 @@ PLAYER_STATE("puppets.models",
                  g_puppet_reconcile_at.erase(id);
                  g_fallback_tries.erase(id);
                  g_fail_feed_at.erase(id);
+                 g_cinematic_hidden.erase(id);
              },
              [](uint8_t id) -> size_t {
-                 return g_spawns.count(id) + g_puppet_models.count(id) + g_puppet_reconcile_at.count(id) + g_fallback_tries.count(id) +
-                        g_fail_feed_at.count(id);
+                 return g_spawns.count(id) + g_puppet_models.count(id) + g_puppet_reconcile_at.count(id) +
+                        g_fallback_tries.count(id) + g_fail_feed_at.count(id) + g_cinematic_hidden.count(id);
              });
 
 static bool desired_puppet_model(uint8_t id, uint32_t mode, creations::Key& out)
@@ -233,6 +243,7 @@ void despawn(Remote& r)
 {
     g_spawns.cancel(r.id);
     g_puppet_models.erase(r.id);
+    g_cinematic_hidden.erase(r.id);
     if (!r.relook) {
         g_fallback_tries.erase(r.id);
         g_puppet_reconcile_at.erase(r.id);
@@ -280,6 +291,7 @@ void note_puppet_destroyed(void* obj)
         }
         cocoon::puppet_gone(r.id, obj, true);
         g_puppet_models.erase(r.id);
+        g_cinematic_hidden.erase(r.id);
         r.puppet = nullptr;
         r.puppet_adapter = nullptr;
         r.puppet_serial = 0;
@@ -1081,6 +1093,29 @@ static void drive_pose(Remote& r, net::PlayerState s, double now)
         g_adapter->drive(r.puppet, s, r.drv, now);
 }
 
+static void sync_cinematic_puppet_visibility(Remote& r)
+{
+    const bool want_hide = game::should_hide_puppet_in_cinematic(
+        g_hide_in_cinematic_fix, g_mode == modes::kCreature, world::cinematic_playing(),
+        r.puppet != nullptr && creature_puppet(r.puppet_adapter));
+    if (want_hide) {
+        if (puppet_alive(r)) {
+            game::set_creature_visible(r.puppet, false);
+            auto it = g_cinematic_hidden.find(r.id);
+            if (it == g_cinematic_hidden.end() || it->second.p != r.puppet || it->second.serial != r.puppet_serial)
+                g_cinematic_hidden[r.id] = game::live_ref(r.puppet, 0x18EB45Eu);
+        }
+        return;
+    }
+    auto it = g_cinematic_hidden.find(r.id);
+    if (it == g_cinematic_hidden.end())
+        return;
+    void* p = game::live(it->second);
+    g_cinematic_hidden.erase(it);
+    if (p && p == r.puppet && puppet_alive(r))
+        game::set_creature_visible(p, true);
+}
+
 static void spawn_task(void*)
 {
     for (const auto& [id, req] : g_spawns.take()) {
@@ -1093,6 +1128,8 @@ static void spawn_task(void*)
             continue;
         double now = H->time_seconds();
         if (it->second.buf.age(now) >= 5.0 || now < g_puppet_hide_until ||
+            !game::puppet_visible_on_host_load(g_sess.role() == net::Role::Host, it->second.echo,
+                                               it->second.load_wait, world::share_in_flight(id)) ||
             (g_mode == modes::kCell && modes::cell_leaving()) ||
             (g_mode == modes::kSpace && !it->second.echo && own_world::space_other()))
             continue;
@@ -1104,7 +1141,10 @@ static void spawn_task(void*)
                        req.current(g_mode, g_world, game::stage_epoch(g_mode), it->second.join_serial) &&
                        it->second.puppet_world == g_world && puppet_alive(it->second);
             },
-            [&](const auto& pose) { drive_pose(it->second, pose, now); });
+            [&](const auto& pose) {
+                drive_pose(it->second, pose, now);
+                sync_cinematic_puppet_visibility(it->second);
+            });
     }
 }
 
@@ -1119,11 +1159,16 @@ void drive_puppet(Remote& r, double now)
     silent_tick(r, now);
     // WP-K (BUG-1303): a partner in an editor of its own (its state: the editor, in this world) stays where it stood, in
     // the game's cocoon; once in it, also while its game is not back in the world yet (no avatar after the editor)
-    if (cocoon_held(r, s, now))
+    if (cocoon_held(r, s, now)) {
+        sync_cinematic_puppet_visibility(r);
         return;
-    // dead players are hidden until they respawn; GA partner puppets wait until local beam-down/intro finishes (state 3)
+    }
+    // dead players are hidden until they respawn; GA partner puppets wait until local beam-down/intro finishes (state 3);
+    // BUG-2252: Host waits for a reconnecting/reloading Guest's world share & load_wait before spawning or announcing it.
     bool visible = g_adapter && g_local && (s.flags & net::PF_IN_WORLD) && !(s.flags & net::PF_DEAD) &&
                    r.buf.age(now) < 5.0 && (r.echo || same_place(s)) && now >= g_puppet_hide_until &&
+                   game::puppet_visible_on_host_load(g_sess.role() == net::Role::Host, r.echo, r.load_wait,
+                                                     world::share_in_flight(r.id)) &&
                    (g_mode != modes::kScenario || modes::scenario_play_ready()) &&
                    (r.echo || g_mode != modes::kSpace || !own_world::space_other());
     // BUG-0280: the host keeps its world simulated around every partner it shows in its own place
@@ -1147,6 +1192,7 @@ void drive_puppet(Remote& r, double now)
         clear_pass_puppet(r.puppet);
         cocoon::puppet_gone(r.id, r.puppet, visible);
         g_puppet_models.erase(r.id);
+        g_cinematic_hidden.erase(r.id);
         r.puppet = nullptr; // removed by the game itself: show it again
         r.puppet_adapter = nullptr;
         if (visible)
@@ -1180,6 +1226,7 @@ void drive_puppet(Remote& r, double now)
             return;
     }
     drive_pose(r, s, now);
+    sync_cinematic_puppet_visibility(r);
 }
 
 // ---- support trace (trace.h, docs/REPORTING.md#reporting-reading-logs) ----
@@ -1230,6 +1277,9 @@ const char* puppet_why(const Remote& r, double now)
         return "hidden: partner in another mode";
     if (s.world != g_world || !g_world)
         return "hidden: partner in another world";
+    if (!game::puppet_visible_on_host_load(g_sess.role() == net::Role::Host, r.echo, r.load_wait,
+                                           world::share_in_flight(r.id)))
+        return "hidden: guest loading world";
     if (!r.echo && (g_mode == modes::kCiv || g_mode == modes::kTribe) && rivals::active_in_mode(g_mode) &&
         !rivals::allied(g_sess.my_id(), r.id))
         return "hidden: rivals fog-of-war";

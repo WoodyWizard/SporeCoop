@@ -48,6 +48,29 @@ inline bool avatar_in_egg_state(bool dead, bool has_state5_egg, uint8_t visible_
     return !dead && (has_state5_egg || visible_byte == 0);
 }
 
+// BUG-2252: gate Guest's own-species Creature world record / toast until out of cinematics, egg,
+// hatchling wait, world transfer, queued world load, and stage teardown.
+inline bool own_world_creature_ready(bool cinematic_playing, bool avatar_in_egg, bool hatchling_waiting,
+                                     bool world_receiving, bool world_load_queued, bool leaving_stage)
+{
+    return !cinematic_playing && !avatar_in_egg && !hatchling_waiting && !world_receiving && !world_load_queued &&
+           !leaving_stage;
+}
+
+// BUG-2252: Host must not spawn a puppet or fire "appeared in the world" from a reconnecting Guest's
+// stale pre-reload frames while a world share is in flight or the Guest is still loading it.
+inline bool puppet_visible_on_host_load(bool is_host, bool is_echo, bool load_wait, bool share_in_flight)
+{
+    return !(is_host && !is_echo && (load_wait || share_in_flight));
+}
+
+// BUG-2252: hide partner Creature puppets visually during local Creature cinematics without despawning them.
+inline bool should_hide_puppet_in_cinematic(bool fix, bool in_creature_mode, bool cinematic_playing,
+                                            bool has_creature_puppet)
+{
+    return fix && in_creature_mode && cinematic_playing && has_creature_puppet;
+}
+
 // Same walk as for_each_object, skipping objects with mbIsDestroyed set (BUG-1995).
 void for_each_live_object(bool (*fn)(void* obj, uint32_t noun, void* user), void* user);
 
