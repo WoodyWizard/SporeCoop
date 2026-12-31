@@ -95,7 +95,7 @@ dna_ledger::Notices g_dna_notices;
 void dna_note(const dna_ledger::Part& p, uint8_t me)
 {
     if (dna_ledger::worth_a_notice(p, me))
-        g_dna_notices.add(p.cause, p.player, p.amount, H->time_seconds());
+        g_dna_notices.add(p.cause, p.player, p.amount, H->time_seconds(), p.dna_delta);
 }
 // host: a gain applied here now (before the game adds it)
 void dna_host_gain(const dna_ledger::Part& p, float before)

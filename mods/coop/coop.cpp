@@ -2173,7 +2173,7 @@ void on_overlay(void*, int, void*)
     if (!in_play_mode || loading_now || g_mode == modes::kMenu || in_editor ||
         (g_local_flags & net::PF_DEAD) ||
         (g_mode == modes::kCreature && !game::avatar()) ||
-        (g_mode == modes::kCell && !g_local)) {
+        (g_mode == modes::kCell && (!g_local || cellsync::screen_faded_or_transitioning()))) {
         labels = false;
     }
     notify::set_right_inset(g_mode == modes::kCiv ? 88.f : 0.f); // BUG-1693: clear Civ right-side vehicle rail
@@ -4101,7 +4101,8 @@ static void init_cell()
     cc.notice = [](const std::string& t) { notice(t, -1); };
     cc.food_cause = [](int from, int before, int amount) { // Cell (dna_ledger.h)
         LOG("dna: food %d -> %d cause=meal:%d%+d", before, before + amount, from, amount);
-        dna_note({dna_ledger::Cause::Meal, (uint8_t)from, (float)amount}, g_sess.connected() ? g_sess.my_id() : 0);
+        int dd = cellsync::dna_delta_for_food(before, before + amount);
+        dna_note({dna_ledger::Cause::Meal, (uint8_t)from, (float)amount, dd}, g_sess.connected() ? g_sess.my_id() : 0);
     };
     cc.my_name = [] { return g_name; };
     cc.pace_meal = dna_pace_meal; // BUG-0510
