@@ -168,19 +168,24 @@ inline const char* kind_of(const std::string& s)
         return "join";
     if (has("evolve") || has("ready") || has("vote"))
         return "vote";
-    if (g_fix && any({"superweapon", "wants to move on", "wants to edit", "proposed an alliance",
+    if (g_fix && any({"Vote", "superweapon", "wants to move on", "wants to edit", "wants to change the tribe's outfit",
+                      "waiting for other players", "Waiting for teammates", "proposed an alliance",
                       "proposed peace", "Draft started",
                       // RU
-                      "эволюц", "готов", "голос", "супероружие", "хочет перейти", "хочет открыть редактор",
+                      "эволюц", "готов", "голос", "Голос", "супероружие", "хочет перейти", "хочет открыть редактор",
+                      "хочет изменить снаряжение", "ждём остальных игроков", "Ждём, пока напарники",
                       "предлагает вам союз", "предлагает вам мир", "Драфт начался",
                       // HU
-                      "fejlőd", "kész", "Kész", "szavaz", "szuperfegyver", "tovább akar lépni",
+                      "fejlőd", "kész", "Kész", "szavaz", "Szavaz", "szuperfegyver", "tovább akar lépni",
+                      "meg akarja változtatni a törzs", "várakozás a többi játékosra", "Várakozás a csapattársakra",
                       "szövetséget ajánlott", "békét ajánlott", "Draft elindult",
                       // ES
-                      "evolucion", "listo", "votac", "superarma", "quiere pasar", "te propuso",
+                      "evolucion", "listo", "votac", "Votac", "superarma", "quiere pasar", "te propuso",
+                      "quiere cambiar el atuendo", "esperando a los demás jugadores", "Esperando a que los compañeros",
                       "Comenzó el draft",
                       // ZH
-                      "准备就绪", "投票", "超级武器", "想进入", "想进行进化", "提议结盟",
+                      "准备就绪", "投票", "超级武器", "想进入", "想进行进化", "想更换部落装扮",
+                      "等待其他玩家", "等待队友进入生物阶段", "提议结盟",
                       "提议和平", "选秀开始"}))
         return "vote";
     if (!g_fix && has(": ")) // system lines with a colon were styled as chat (BUG-0129)

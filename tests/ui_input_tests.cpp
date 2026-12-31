@@ -1,9 +1,16 @@
 // Portable host unit tests for F9 locked UI input fallback dispatch, typing isolation,
-// and dynamic row identity (BUG-2235, BUG-2236, BUG-2234).
+// dynamic row identity, vote/notify dismissal, player label dedup, and modal/History yield
+// (BUG-2235, BUG-2236, BUG-2234, BUG-2240, BUG-2260, BUG-2261, BUG-2262).
 #define COOP_UI_PURE_HELPERS_ONLY
 #include "coop_ui.h"
 #include "ui_layout.h"
 #undef COOP_UI_PURE_HELPERS_ONLY
+#define NOTIFY_PORTABLE_ONLY
+#include "notify.h"
+#undef NOTIFY_PORTABLE_ONLY
+#define VOTE_PURE_ONLY
+#include "vote.cpp"
+#undef VOTE_PURE_ONLY
 
 #include <cstdio>
 #include <deque>
@@ -1038,6 +1045,84 @@ static void test_cosmic_glass_layout_and_gallery()
     }
 }
 
+static void test_bug2260_vote_notices_and_dismiss_kind()
+{
+    printf("BUG-2260: quiet landfall arrival wait, initiator vote split, and notify::dismiss_kind\n");
+
+    // 1. Normal vote splits initiator ("waiting for other players...") vs peer ("press I'm ready (F9)") and opens F9.
+    {
+        i18n::set_lang(i18n::Lang::En);
+        auto n = coop_core::make_vote_start_notices("Alice wants to evolve (Creature)", false, true);
+        CHECK(n.open_ui);
+        CHECK(n.initiator_msg == "Alice wants to evolve (Creature) (waiting for other players...)");
+        CHECK(n.peer_msg == "Alice wants to evolve (Creature): press I'm ready (F9)");
+        CHECK(n.initiator_msg.find("press I'm ready") == std::string::npos);
+
+        // Russian localization
+        i18n::set_lang(i18n::Lang::Ru);
+        auto n_ru = coop_core::make_vote_start_notices(
+            std::string("Alice") + i18n::tr(" wants to evolve (") + i18n::tr("Creature") + ")", false, true);
+        CHECK(n_ru.open_ui);
+        CHECK(n_ru.initiator_msg.find("Существо") != std::string::npos);
+        CHECK(n_ru.initiator_msg.find("ждём остальных игроков") != std::string::npos);
+        CHECK(n_ru.peer_msg.find("нажмите «Я готов»") != std::string::npos);
+        CHECK(std::string(notify_text::kind_of(n_ru.initiator_msg)) == "vote");
+        CHECK(std::string(notify_text::kind_of(n_ru.peer_msg)) == "vote");
+        i18n::set_lang(i18n::Lang::En);
+    }
+
+    // 2. Post-Cell landfall arrival wait (vote.arrival_quiet ON vs OFF).
+    {
+        i18n::set_lang(i18n::Lang::En);
+        auto quiet = coop_core::make_vote_start_notices("Alice wants to evolve (Creature)", true, true);
+        CHECK(!quiet.open_ui);
+        CHECK(quiet.initiator_msg == "Waiting for teammates to arrive in Creature...");
+        CHECK(quiet.peer_msg == quiet.initiator_msg);
+        CHECK(quiet.peer_msg.find("press I'm ready") == std::string::npos);
+        CHECK(std::string(notify_text::kind_of(quiet.initiator_msg)) == "vote");
+
+        // Off switch restores legacy forced popup + second-vote prompt
+        auto legacy = coop_core::make_vote_start_notices("Alice wants to evolve (Creature)", true, false);
+        CHECK(legacy.open_ui);
+        CHECK(legacy.peer_msg.find("press I'm ready") != std::string::npos);
+
+        // All 5 locales classify arrival wait and "Vote for this stage is already running" as "vote"
+        const i18n::Lang langs[5] = {
+            i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh
+        };
+        for (i18n::Lang l : langs) {
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "Waiting for teammates to arrive in Creature..."))) == "vote");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "Vote for this stage is already running"))) == "vote");
+            CHECK(std::string(notify_text::kind_of(std::string("P1") + i18n::tr_lang(l, " (waiting for other players...)"))) == "vote");
+        }
+    }
+
+    // 3. notify::QueueState::dismiss_kind drops queued/recent vote notices and stamps sequence cutoff
+    //    without dismissing unrelated kinds or newer completion notices posted right after.
+    {
+        notify::QueueState qs;
+        CHECK(qs.enqueue("Alice wants to evolve (Creature): press I'm ready (F9)", nullptr, 10.0));
+        CHECK(qs.enqueue("Bob joined", "join", 10.1));
+        CHECK(qs.enqueue("Vote for this stage is already running", "vote", 10.2));
+        const uint64_t stale_vote_seq = qs.queue.front().seq;
+        const uint64_t join_seq = qs.queue[1].seq;
+
+        size_t dropped = qs.dismiss_kind("vote");
+        CHECK(dropped == 2);
+        CHECK(qs.queue.size() == 1);
+        CHECK(qs.queue.front().text == "Bob joined");
+        CHECK(qs.is_dismissed("vote", stale_vote_seq));
+        CHECK(!qs.is_dismissed("join", join_seq));
+
+        // Completion notice posted right after dismiss_kind("vote") has kind_of == "vote" (contains "ready"),
+        // yet MUST NOT be dismissed because its seq is strictly greater than the cutoff.
+        CHECK(qs.enqueue("Evolution starts (everybody is ready)", nullptr, 10.3));
+        CHECK(qs.queue.size() == 2);
+        const uint64_t done_seq = qs.queue.back().seq;
+        CHECK(!qs.is_dismissed("vote", done_seq));
+    }
+}
+
 } // namespace
 
 int main()
@@ -1047,6 +1132,7 @@ int main()
     test_bug2234_reassigned_dynamic_row_click();
     test_bug2240_ignoremouse_modal_occlusion();
     test_cosmic_glass_layout_and_gallery();
+    test_bug2260_vote_notices_and_dismiss_kind();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

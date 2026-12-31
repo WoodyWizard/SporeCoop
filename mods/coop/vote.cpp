@@ -133,6 +133,24 @@ inline std::string format_vote_banner(const std::string& host_name, uint8_t next
     }
     return b;
 }
+
+struct VoteStartNotices {
+    std::string initiator_msg;
+    std::string peer_msg;
+    bool open_ui = true;
+};
+
+// BUG-2260: split initiator vs peer vote start notices and keep post-Cell landfall arrival waits quiet.
+inline VoteStartNotices make_vote_start_notices(const std::string& text, bool arrival, bool arrival_quiet_fix)
+{
+    if (arrival && arrival_quiet_fix) {
+        std::string msg = i18n::tr("Waiting for teammates to arrive in Creature...");
+        return {msg, msg, false};
+    }
+    return {text + i18n::tr(" (waiting for other players...)"),
+            text + i18n::tr(": press I'm ready (F9)"),
+            true};
+}
 #endif // VOTE_WIRE_ONLY
 
 } // namespace coop_core
@@ -503,6 +521,13 @@ unsigned arrival_not_waited() { return g_arrival_not_waited; }
 static bool g_arrival_wait_fix = true;
 COOP_FIX("core.arrival_wait", "BUG-1336", g_arrival_wait_fix,
          "core: the host's first Creature editor waits for a guest that arrives quickly (the party evolves together); not for a slow link");
+// BUG-2260 (W1B1-15): the landfall Creature editor right after a passed Cell -> Creature switch vote is an arrival
+// wait (arriving guests are auto-marked ready by BUG-0315), not a second vote: do not force F9 open and post clear
+// arrival-wait text instead of "<host> wants to evolve (Creature): press I'm ready (F9)".
+static bool g_arrival_quiet_fix = true;
+COOP_FIX("vote.arrival_quiet", "BUG-2260", g_arrival_quiet_fix,
+         "vote: keep the post-Cell landfall Creature editor arrival wait quiet (no forced F9 popup or second-vote prompt)");
+constexpr uint8_t kVoteArrival = 16; // MSG_VOTE flags bit (older guests ignore unknown flag bits)
 static unsigned g_arrival_waited = 0; // tests (coop.vote): arrival votes that waited for a guest on its way
 static int g_arrival_waiting_last = 0;
 unsigned arrival_waited() { return g_arrival_waited; }
@@ -548,6 +573,26 @@ static bool same_requester(uint8_t id, uint32_t serial)
     return it != g_remotes.end() && it->second.join_serial == serial;
 }
 
+static void broadcast_vote_start_notice(const VoteStartNotices& n, uint8_t initiator)
+{
+    if (initiator == 0) {
+        feed_kind(n.initiator_msg, "vote");
+        chat_log("* " + n.initiator_msg);
+        net::Writer w;
+        w.str8(n.peer_msg);
+        g_sess.broadcast_reliable(net::MSG_NOTICE, w, -1);
+    } else {
+        feed_kind(n.peer_msg, "vote");
+        chat_log("* " + n.peer_msg);
+        net::Writer w_peer;
+        w_peer.str8(n.peer_msg);
+        g_sess.broadcast_reliable(net::MSG_NOTICE, w_peer, initiator);
+        net::Writer w_init;
+        w_init.str8(n.initiator_msg);
+        g_sess.send_reliable_to(initiator, net::MSG_NOTICE, w_init);
+    }
+}
+
 // a vote whose result runs `action` (outside the frame) when everybody is ready (or time is up for non-superweapon votes)
 static bool start_action_vote_impl(const std::string& text, const std::string& done, std::function<void()> action,
                                    uint8_t superweapon_requester, uint8_t next_stage)
@@ -584,7 +629,8 @@ static bool start_action_vote_impl(const std::string& text, const std::string& d
         g_lobby.set_ready(p.id, p.id == initiator);
     g_lobby.dirty = true;
     broadcast_vote();
-    notice(text + i18n::tr(": press I'm ready (F9)"), -1);
+    VoteStartNotices vn = make_vote_start_notices(text, false, g_arrival_quiet_fix);
+    broadcast_vote_start_notice(vn, initiator);
     g_vote_opened_ui = !coop_ui::is_open();
     coop_ui::open_for_vote();
     return true;
@@ -636,16 +682,23 @@ void start_vote(void* req, const std::string& text)
                      H->time_seconds() - g_switch_passed_at < 300.0;
     if (g_vote.arrival)
         g_switch_passed_at = -1000;
-    trace::line("vote", "start '%s' editor=%s %s players=%d%s", text.c_str(), trace::hex(g_vote.editor).c_str(),
+    const VoteStartNotices vn = make_vote_start_notices(text, g_vote.arrival, g_arrival_quiet_fix);
+    if (g_vote.arrival && g_arrival_quiet_fix)
+        g_vote.text = vn.initiator_msg;
+    trace::line("vote", "start '%s' editor=%s %s players=%d%s", g_vote.text.c_str(), trace::hex(g_vote.editor).c_str(),
                 modes::mode_name(g_vote.mode), (int)g_sess.players().size(),
                 g_vote.arrival ? " (after the switch vote: a guest that arrived is ready)" : "");
     for (auto& p : g_sess.players())
         g_lobby.set_ready(p.id, p.id == 0);
     g_lobby.dirty = true;
     broadcast_vote();
-    notice(text + i18n::tr(": press I'm ready (F9)"), -1);
-    g_vote_opened_ui = !coop_ui::is_open();
-    coop_ui::open_for_vote();
+    broadcast_vote_start_notice(vn, 0);
+    if (vn.open_ui) {
+        g_vote_opened_ui = !coop_ui::is_open();
+        coop_ui::open_for_vote();
+    } else {
+        g_vote_opened_ui = false;
+    }
 }
 
 static SelectUI_t o_SelectUI;
@@ -1526,7 +1579,7 @@ static bool SK_CDECL h_Submit(void* req)
                 else
                     start_vote(req, g_name +
                                         i18n::tr(design_stage(mode) ? " wants to edit a design (" : " wants to evolve (") +
-                                        modes::mode_name(mode) + ")");
+                                        i18n::tr(modes::mode_name(mode)) + ")");
             } else {
                 // Audit #316 #3: request refused while another vote is already active; clear flags/locks set by caller.
                 if (!(req_stage_end && g_vote_stage_end))
@@ -1704,6 +1757,13 @@ static bool switch_hold(bool at_end, void* from)
     LOG("the host's %s to the Creature stage (from %p, cinematic %d)", at_end ? "History's check" : "switch",
         from, (int)world::cinematic_playing());
     if (g_vote.active) {
+        if (g_vote_next_stage == (uint8_t)rivals::Stage::Creature) {
+            LOG("the Creature stage: switch vote is already running ('%s')", g_vote.text.c_str());
+            feed_kind(i18n::tr("Vote for this stage is already running"), "vote");
+            if (!coop_ui::is_open())
+                coop_ui::open_for_vote();
+            return true;
+        }
         LOG("the Creature stage waits: a vote runs ('%s')", g_vote.text.c_str());
         feed(i18n::tr("the Creature stage: wait until the vote is over, then click History's check again"));
         return true;
@@ -2022,6 +2082,7 @@ void finish_vote(const char* why)
     if (g_vote_opened_ui)
         coop_ui::open(false);
     g_vote_opened_ui = false;
+    notify::dismiss_kind("vote"); // BUG-2260: clear stale vote prompt before posting completion notice
     notice(g_vote_done + " (" + i18n::tr(why) + ")", -1);
     if (g_vote_action) {
         // BUG-0404: vote_action_tick runs it at the busy gate
@@ -2068,6 +2129,8 @@ void broadcast_vote(bool reset_ready)
         flags |= kVoteSuperweapon;
     if (g_vote.active && reset_ready)
         flags |= kVoteResetReady;
+    if (g_vote.active && g_vote.arrival && g_arrival_quiet_fix)
+        flags |= kVoteArrival;
     msg.has_flags = true;
     msg.flags = flags;
     msg.has_round = true;
@@ -2093,8 +2156,8 @@ void handle_vote_reject(uint8_t from)
         nm = "P" + std::to_string(from);
     if (g_vote_superweapon) {
         trace::line("vote", "player %u (%s) vetoed superweapon vote '%s'", (unsigned)from, nm.c_str(), g_vote.text.c_str());
-        notice(nm + i18n::tr(" vetoed the superweapon: cancelled"), -1);
         drop_vote("vetoed");
+        notice(nm + i18n::tr(" vetoed the superweapon: cancelled"), -1);
     } else {
         trace::line("vote", "player %u (%s) voted Not yet on '%s'", (unsigned)from, nm.c_str(), g_vote.text.c_str());
         notice(nm + i18n::tr(" voted Not yet"), -1);
@@ -2208,12 +2271,20 @@ void drop_vote(const char* why)
     }
     // on purpose with editor = 0 (g_vote was reset): the guests open no own editor for a cancelled
     // vote (BUG-0234); finish_vote broadcasts with the id. Do not keep the id here.
+    notify::dismiss_kind("vote"); // BUG-2260: clear stale vote prompt before any cancel notice
     broadcast_vote();
     if (g_vote_opened_ui)
         coop_ui::open(false);
     g_vote_opened_ui = false;
     if (req)
         skg::vcall<int>(req, 2); // the vote's reference
+}
+
+static void cancel_vote_with_notice(const std::string& msg, const char* why)
+{
+    drop_vote(why);
+    if (!msg.empty())
+        notice(msg, -1);
 }
 
 // BUG-0801: a guest that plays another world of the host's stage ignores the host's vote (BUG-0702) and never sends
@@ -2305,15 +2376,15 @@ void vote_tick(double now)
     if (!g_vote.active || g_sess.role() != net::Role::Host)
         return;
     if (g_vote.guest_requester && !same_requester(g_vote.guest_requester, g_vote.requester_join)) {
-        notice(g_vote.text + i18n::tr(": cancelled (the requester left)"), -1);
-        drop_vote("the superweapon requester left");
+        std::string msg = g_vote.text + i18n::tr(": cancelled (the requester left)");
+        cancel_vote_with_notice(msg, "the superweapon requester left");
         return;
     }
     if (g_vote_scope_fix) {
         uint32_t w = modes::current_world();
         if (game::mode_id() != g_vote.mode || (g_vote.world && w && w != g_vote.world)) {
-            notice(g_vote.text + i18n::tr(": cancelled (the stage was left)"), -1);
-            drop_vote("the stage was left");
+            std::string msg = g_vote.text + i18n::tr(": cancelled (the stage was left)");
+            cancel_vote_with_notice(msg, "the stage was left");
             return;
         }
     }
@@ -2400,15 +2471,15 @@ void vote_tick(double now)
     }
     if (g_vote_start_fix && g_vote_superweapon && in_world <= 1) {
         // BUG-1946: never auto-fire a superweapon solo if no other in-world player can vote.
-        notice(g_vote.text + i18n::tr(": cancelled (alone)"), -1);
-        drop_vote("alone");
+        std::string msg = g_vote.text + i18n::tr(": cancelled (alone)");
+        cancel_vote_with_notice(msg, "alone");
     } else if (all)
         finish_vote("everybody is ready");
     else if (g_vote.left <= 0) {
         // GD-15 (BUG-1817): Civ superweapon votes fail closed on timeout instead of auto-firing.
         if (g_vote_superweapon) {
-            notice(g_vote.text + i18n::tr(": cancelled (time is up)"), -1);
-            drop_vote("time is up");
+            std::string msg = g_vote.text + i18n::tr(": cancelled (time is up)");
+            cancel_vote_with_notice(msg, "time is up");
         } else {
             finish_vote("time is up");
         }
@@ -2736,10 +2807,15 @@ uint32_t handle_vote_message(net::Reader& r)
         g_lobby.set_ready(g_sess.my_id(), false);
         g_lobby.dirty = true;
     }
-    if (started) {
+    const bool quiet_arrival = g_arrival_quiet_fix && (flags & kVoteArrival) != 0;
+    if (started && !quiet_arrival) {
         g_vote_opened_ui = !coop_ui::is_open();
         coop_ui::open_for_vote();
+    } else if (started) {
+        g_vote_opened_ui = false;
     }
+    if (ended)
+        notify::dismiss_kind("vote"); // BUG-2260: drop stale vote toast on guest too
     if (ended || (on && (flags & kVoteResetReady)))
         coop_ui::vote_changed();
     if (ended && g_vote_opened_ui) {

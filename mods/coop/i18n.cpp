@@ -3099,6 +3099,22 @@ static const Entry kStrings[] = {
      "1 modell található - kattints a kártyára a választáshoz",
      "1 modelo encontrado - haz clic en la tarjeta para elegir",
      "找到 1 个模型 - 点击卡片即可选择"},
+    // BUG-2260: vote UX, initiator notices, quiet landfall arrival wait
+    {" (waiting for other players...)",
+     " (ждём остальных игроков...)",
+     " (várakozás a többi játékosra...)",
+     " (esperando a los demás jugadores...)",
+     " (等待其他玩家...)"},
+    {"Waiting for teammates to arrive in Creature...",
+     "Ждём, пока напарники перейдут на этап «Существо»...",
+     "Várakozás a csapattársakra a Lény szakaszba...",
+     "Esperando a que los compañeros lleguen a Criatura...",
+     "等待队友进入生物阶段..."},
+    {"Vote for this stage is already running",
+     "Голосование за переход на этот этап уже идёт",
+     "A szavazás erre a szakaszra már folyamatban van",
+     "La votación para esta fase ya está en curso",
+     "此阶段的投票已经在进行中"},
 };
 
 static const SettingTr kSettingsTr[] = {
