@@ -40,12 +40,12 @@ VARY = {
     'name': ['version', 'statusline'],
     'choose': ['version', 'statusline', 'meline'],
     'host_step': ['version', 'statusline', 'port', 'hosthint'],
-    'lobby_menu': ['version', 'session', 'hostaddr', 'world', 'creationline'] + [f'chatline{i}' for i in range(5)]
+    'lobby_menu': ['version', 'session', 'hostaddr', 'world', 'creationline'] + [f'chatline{i}' for i in range(7)]
                   + [f'ping{i}' for i in range(4)],
     'settings_menu': ['version', 'setline'],
     'join_step': ['version', 'statusline', 'lanhdr', 'lan0', 'lan1', 'lan2', 'lanmore', 'address',
                   'rechdr', 'rec0', 'rec1', 'rec2', 'recmore'],
-    'ingame_host': ['version', 'session', 'hostaddr', 'world', 'creationline'] + [f'chatline{i}' for i in range(5)]
+    'ingame_host': ['version', 'session', 'hostaddr', 'world', 'creationline'] + [f'chatline{i}' for i in range(7)]
                    + [f'ping{i}' for i in range(4)],
     'settings_host': ['version', 'setline'],
     'space_host': ['version'],
