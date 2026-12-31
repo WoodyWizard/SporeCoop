@@ -93,6 +93,20 @@ inline OrphanEggAction evaluate_orphaned_egg(bool fix, bool in_creature, bool ci
     return OrphanEggAction::None;
 }
 
+// BUG-2248: in Creature Together, do not spawn heart FX or walk Host family members toward a calling
+// Guest who plays a different species than Host's family nest herd.
+inline bool mate_call_species_compatible(bool fix, bool rivals_active, uint32_t sender_species_inst,
+                                         uint32_t guest_shared_species_inst, uint32_t target_herd_species_inst)
+{
+    if (!fix || rivals_active || target_herd_species_inst == 0)
+        return true;
+    if (sender_species_inst != 0 && sender_species_inst != target_herd_species_inst)
+        return false;
+    if (guest_shared_species_inst != 0 && guest_shared_species_inst != target_herd_species_inst)
+        return false;
+    return true;
+}
+
 } // namespace nest
 
 #ifndef NEST_PURE_HELPERS_ONLY

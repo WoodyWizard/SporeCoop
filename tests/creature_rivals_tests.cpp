@@ -1505,6 +1505,39 @@ int main()
         assert(tables.by_player[2][sp2[0]].impressed == 1u);
     }
     test_store_limits_and_markers_bug2233();
+    // BUG-2248: Rivals and Together own-species mate NestHerdFor routing.
+    {
+        // Rivals: mate callers route to RivalOwnNest when fix is on; non-mate callers stay Native.
+        assert(select_mate_nest_route(true, true, true, true, true, false, true, true, 10.f, 200.f) ==
+               MateNestRoute::RivalOwnNest);
+        assert(select_mate_nest_route(true, true, true, true, false, true, true, true, 10.f, 200.f) ==
+               MateNestRoute::Native);
+        assert(select_mate_nest_route(true, false, true, true, true, true, true, true, 10.f, 200.f) ==
+               MateNestRoute::Native);
+        // Host never reroutes.
+        assert(select_mate_nest_route(false, true, true, false, true, true, true, true, 10.f, 200.f) ==
+               MateNestRoute::Native);
+        // Together own-species Guest during pending migration: avatar_herd closer than migration target -> TogetherAvatarHerd.
+        assert(select_mate_nest_route(false, true, true, true, true, true, true, true, 12.f, 250.f) ==
+               MateNestRoute::TogetherAvatarHerd);
+        // Together own-species Guest when native returned no nest -> TogetherAvatarHerd.
+        assert(select_mate_nest_route(false, true, true, true, true, true, true, false, 12.f, 1e30f) ==
+               MateNestRoute::TogetherAvatarHerd);
+        // Together own-species Guest who already arrived near migration target -> Native.
+        assert(select_mate_nest_route(false, true, true, true, true, true, true, true, 240.f, 8.f) ==
+               MateNestRoute::Native);
+        // Together non-own-species Guest -> Native (shares Host's nest/species).
+        assert(select_mate_nest_route(false, true, true, true, true, false, true, true, 12.f, 250.f) ==
+               MateNestRoute::Native);
+        // Together own-species Guest for non-mate callers (minimap / NestTick / JoinNestHerd) -> Native.
+        assert(select_mate_nest_route(false, true, true, true, false, true, true, true, 12.f, 250.f) ==
+               MateNestRoute::Native);
+        // Together own-species Guest when avatar_herd has no nest or fix switch is off -> Native.
+        assert(select_mate_nest_route(false, true, true, true, true, true, false, true, 12.f, 250.f) ==
+               MateNestRoute::Native);
+        assert(select_mate_nest_route(false, true, false, true, true, true, true, true, 12.f, 250.f) ==
+               MateNestRoute::Native);
+    }
     std::printf("creature_rivals_tests: all passed\n");
     return 0;
 }

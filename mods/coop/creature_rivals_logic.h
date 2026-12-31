@@ -1651,4 +1651,27 @@ inline TimelineAdvanceMsg make_timeline_advance_msg(bool stage_end_advance = tru
     return TimelineAdvanceMsg{0u, 0u, stage_end_advance ? 1u : 0u, 0u, val};
 }
 
+// BUG-2248: Mate NestHerdFor routing for Guests across both Rivals and Together (own-species Guest
+// during pending migration). Returns Native for non-mate callers so migration/minimap stay native.
+enum class MateNestRoute : uint8_t { Native = 0, RivalOwnNest = 1, TogetherAvatarHerd = 2 };
+
+inline MateNestRoute select_mate_nest_route(bool rivals_active, bool rivals_mate_fix, bool together_own_mate_fix,
+                                            bool is_guest, bool is_mate_caller, bool plays_own_creature,
+                                            bool av_herd_has_nest, bool native_has_nest, float dist_to_av_nest,
+                                            float dist_to_native_nest)
+{
+    if (!is_guest)
+        return MateNestRoute::Native;
+    if (rivals_active)
+        return (rivals_mate_fix && is_mate_caller) ? MateNestRoute::RivalOwnNest : MateNestRoute::Native;
+    if (!together_own_mate_fix || !is_mate_caller || !plays_own_creature || !av_herd_has_nest)
+        return MateNestRoute::Native;
+    if (!native_has_nest)
+        return MateNestRoute::TogetherAvatarHerd;
+    if (std::isfinite(dist_to_av_nest) && std::isfinite(dist_to_native_nest) &&
+        dist_to_av_nest < dist_to_native_nest)
+        return MateNestRoute::TogetherAvatarHerd;
+    return MateNestRoute::Native;
+}
+
 } // namespace creature_rivals_logic

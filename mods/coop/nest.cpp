@@ -313,6 +313,7 @@ PLAYER_STATE(
 #ifndef NEST_PURE_HELPERS_ONLY
 #include "actor_scope.h"
 #include "call_guard.h"
+#include "creations.h"
 #include "creature_rivals.h"
 #include "drama.h"
 #include "npc.h"
@@ -2051,6 +2052,28 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         // carries mFlagsB58 bit 0x10 and SPCreatureMate walks it toward Host's avatar instead of the calling Guest.
         void* mate = drama::mate();
         void* target_herd = creature_rivals::active() ? creature_rivals::player_herd(from) : game::avatar_herd();
+        // BUG-2248: in Creature Together, skip spawning heart FX on Host's family members if the calling Guest
+        // plays a different species than Host's nest herd.
+        if (!creature_rivals::active()) {
+            static const fix::Info* s_mate_fix = nullptr;
+            if (!s_mate_fix)
+                s_mate_fix = fix::find("creature.together_own_mate_nest");
+            const bool fix_on = !s_mate_fix || !s_mate_fix->on || *s_mate_fix->on;
+            const uint32_t sender_sp = game::species_key(sender).instance;
+            const uint32_t guest_sp = creations::player_key(from, creations::kCreature).instance;
+            uint32_t target_sp = 0;
+            if (target_herd && skg::readable(target_herd, 0xA8)) {
+                void* hsp = game::herd_species(target_herd);
+                if (hsp && skg::readable((const uint8_t*)hsp + 0x504, 4))
+                    target_sp = field<uint32_t>(hsp, 0x504);
+            }
+            if (!target_sp) {
+                if (void* av = game::avatar())
+                    target_sp = game::species_key(av).instance;
+            }
+            if (!mate_call_species_compatible(fix_on, false, sender_sp, guest_sp, target_sp))
+                return;
+        }
         void* best = nullptr;
         bool best_is_drama_mate = false;
         float best_d = 45.f;

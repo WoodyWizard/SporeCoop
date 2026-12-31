@@ -82,6 +82,10 @@ static bool g_guest_mate_fix = true;
 COOP_FIX("rivals.creature_guest_mate", "BUG-1604", g_guest_mate_fix,
          "rivals: route CreatureGame_NestHerdFor to the guest's assigned rival nest so Mating Call picks/spawns a mate natively");
 
+static bool g_together_own_mate_nest_fix = true;
+COOP_FIX("creature.together_own_mate_nest", "BUG-2248", g_together_own_mate_nest_fix,
+         "creature: route mate NestHerdFor callers to avatar_herd for own-species Guests in Together during pending migration");
+
 // Resolved game symbols (all verified in data/symbols/overrides_dc04aee5.sym)
 static uintptr_t a_JoinNestHerd = 0;
 static uintptr_t a_NestHerdFor = 0;
@@ -3331,35 +3335,67 @@ static void* SK_CDECL h_NestHerdFor(bool other)
     // BT_MateTick (0x00D6D8E7) call CreatureGame_NestHerdFor to locate/spawn the player's Mate.
     // Split by return address so mate callers ALWAYS receive Guest's own rival nest even while a
     // migration goal (0x514A219) is pending, while migration callers still get vanilla's destination nest.
-    if (g_guest_mate_fix && active() && is_guest() && game::in_creature_stage() && game::on_main()) {
-        uintptr_t ret = (uintptr_t)__builtin_return_address(0);
-        bool is_mate_caller = (a_DramaUpdate && ret >= a_DramaUpdate && ret < a_DramaUpdate + 0x700) ||
-                              (a_MatingCallTick && ret >= a_MatingCallTick && ret < a_MatingCallTick + 0x500) ||
-                              (a_MateTick && ret >= a_MateTick - 0x180 && ret < a_MateTick + 0x700);
-        if (!is_mate_caller && guest_migration_active()) {
+    // BUG-2248: extend the same mate-caller routing to own-species Guests in Creature Together so
+    // DramaManager_Update / MatingCallTick / MateTick use avatar_herd() when it is closer than the migration target.
+    if (is_guest() && game::in_creature_stage() && game::on_main()) {
+        const uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+        const bool is_mate_caller = (a_DramaUpdate && ret >= a_DramaUpdate && ret < a_DramaUpdate + 0x700) ||
+                                    (a_MatingCallTick && ret >= a_MatingCallTick && ret < a_MatingCallTick + 0x500) ||
+                                    (a_MateTick && ret >= a_MateTick - 0x180 && ret < a_MateTick + 0x700);
+        if (g_guest_mate_fix && active()) {
+            if (!is_mate_caller && guest_migration_active()) {
+                uint8_t me = my_id();
+                void* own_h = (rivals::valid_player(me) && g_nests[me].assigned) ? game::live(g_nests[me].herd) : nullptr;
+                void* mig = o_NestHerdFor(other);
+                uint8_t mig_ow = mig ? herd_owner(mig) : 255;
+                bool need_pick = !mig || mig == own_h || (mig_ow != 255 && mig_ow != me);
+                if (need_pick) {
+                    if (void* picked = prepare_guest_migration_target())
+                        return picked;
+                }
+                if (mig)
+                    return mig;
+            }
             uint8_t me = my_id();
-            void* own_h = (rivals::valid_player(me) && g_nests[me].assigned) ? game::live(g_nests[me].herd) : nullptr;
-            void* mig = o_NestHerdFor(other);
-            uint8_t mig_ow = mig ? herd_owner(mig) : 255;
-            bool need_pick = !mig || mig == own_h || (mig_ow != 255 && mig_ow != me);
-            if (need_pick) {
-                if (void* picked = prepare_guest_migration_target())
-                    return picked;
+            if (rivals::valid_player(me) && g_nests[me].assigned) {
+                void* h = game::live(g_nests[me].herd);
+                if (!h && finite3(g_nests[me].nest_pos.x, g_nests[me].nest_pos.y, g_nests[me].nest_pos.z)) {
+                    h = find_herd_near(g_nests[me].nest_pos, 10.0f);
+                    if (h)
+                        g_nests[me].herd = game::live_ref(h, game::kHerdNoun);
+                }
+                if (h && game::herd_nest(h)) {
+                    g_nest_herd_overrides++;
+                    return h;
+                }
             }
-            if (mig)
-                return mig;
-        }
-        uint8_t me = my_id();
-        if (rivals::valid_player(me) && g_nests[me].assigned) {
-            void* h = game::live(g_nests[me].herd);
-            if (!h && finite3(g_nests[me].nest_pos.x, g_nests[me].nest_pos.y, g_nests[me].nest_pos.z)) {
-                h = find_herd_near(g_nests[me].nest_pos, 10.0f);
-                if (h)
-                    g_nests[me].herd = game::live_ref(h, game::kHerdNoun);
-            }
-            if (h && game::herd_nest(h)) {
-                g_nest_herd_overrides++;
-                return h;
+        } else if (g_together_own_mate_nest_fix && !active() && is_mate_caller &&
+                   creations::plays_own(creations::kCreature)) {
+            void* av = game::avatar();
+            void* av_h = game::avatar_herd();
+            void* av_nest = (av_h && readable(av_h, 0x168)) ? game::herd_nest(av_h) : nullptr;
+            net::Vec3 av_nest_pos{};
+            const bool av_has_nest = av_nest && game::object_position(av_nest, av_nest_pos);
+            if (av_has_nest) {
+                void* native_h = o_NestHerdFor(other);
+                if (native_h == av_h)
+                    return native_h;
+                void* native_nest = (native_h && readable(native_h, 0x168)) ? game::herd_nest(native_h) : nullptr;
+                net::Vec3 native_nest_pos{};
+                const bool native_has_nest = native_nest && game::object_position(native_nest, native_nest_pos);
+                const net::Vec3 av_pos = av ? game::position(av) : av_nest_pos;
+                const float d_av = dist3(av_pos.x, av_pos.y, av_pos.z, av_nest_pos.x, av_nest_pos.y, av_nest_pos.z);
+                const float d_nat = native_has_nest
+                                        ? dist3(av_pos.x, av_pos.y, av_pos.z, native_nest_pos.x, native_nest_pos.y,
+                                                native_nest_pos.z)
+                                        : 1e30f;
+                if (select_mate_nest_route(false, g_guest_mate_fix, g_together_own_mate_nest_fix, true, true, true,
+                                           av_has_nest, native_has_nest, d_av, d_nat) ==
+                    MateNestRoute::TogetherAvatarHerd) {
+                    g_nest_herd_overrides++;
+                    return av_h;
+                }
+                return native_h;
             }
         }
     }

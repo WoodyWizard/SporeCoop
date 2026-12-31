@@ -2610,6 +2610,17 @@ int main(int argc, char** argv)
         extra_live_npcs.clear();
         local_npc = {};
     }
+    // BUG-2248: Together Host mate-call species compatibility check
+    {
+        using nest::mate_call_species_compatible;
+        CHECK(mate_call_species_compatible(true, false, 0x1111u, 0x1111u, 0x1111u));
+        CHECK(mate_call_species_compatible(true, false, 0x1111u, 0u, 0x1111u));
+        CHECK(!mate_call_species_compatible(true, false, 0x2222u, 0x2222u, 0x1111u));
+        CHECK(!mate_call_species_compatible(true, false, 0x1111u, 0x2222u, 0x1111u)); // puppet not reconciled yet
+        CHECK(!mate_call_species_compatible(true, false, 0x2222u, 0u, 0x1111u));
+        CHECK(mate_call_species_compatible(true, true, 0x2222u, 0x2222u, 0x1111u));   // Rivals targets Guest's own herd
+        CHECK(mate_call_species_compatible(false, false, 0x2222u, 0x2222u, 0x1111u)); // fix off
+    }
     printf(g_fail ? "npc tests: %d FAILED\n" : "npc tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
