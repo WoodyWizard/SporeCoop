@@ -34,7 +34,7 @@ std::string status();                // overlay line, "" if nothing
 // the target's object was freed or is another creature now: its hits do not count any more
 void forget_target(void* target);
 void reset(bool clear_cooldown = true); // a world change clears cooldowns; same-world disconnect keeps rescue CD (GD-07)
-void on_revived(double now);            // GD-07: revive recovery cross-triggers pack_rescue cooldown & combat delay
+void on_revived(double now);            // GD-07 / BUG-2258: cross-trigger pack_rescue cooldown, combat delay, and revive counter
 void pause_rescue_cooldown(double dt, double now); // GD-07: freeze pack_rescue CD while downed
 double last_rescue_time();              // GD-07: timestamp of most recent pack_rescue or revive lockout
 size_t hit_targets();

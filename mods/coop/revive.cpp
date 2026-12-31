@@ -52,6 +52,11 @@ COOP_FIX("creature.revive_debt", "BUG-1472", g_own_price_fix,
 static bool g_cooldown_fix = true;
 COOP_FIX("creature.revive_cooldown", "BUG-1632", g_cooldown_fix,
          "creature, creature.revive: after being revived, a per-player cooldown prevents infinite chain-reviving");
+// BUG-2258 (W2-06): play collapse animation 0xF14FAA46 once on KO (-1, true) instead of replaying every 2.5 s;
+// only re-assert native lying-corpse pose 0x05807346 (-1, true) if knocked out of {0xF14FAA46, 0x05807346}.
+static bool g_down_pose_once_fix = true;
+COOP_FIX("revive.down_pose_once", "BUG-2258", g_down_pose_once_fix,
+         "creature, creature.revive: play collapse animation once on KO and hold lying pose instead of replaying every 2.5 s");
 
 static const SkHost* H;
 static SkMod* M;
@@ -65,8 +70,7 @@ static net::Vec3 g_anchor;      // where it fell
 static net::Quat g_facing;
 static double g_local_start, g_last_request, g_protect_until, g_revive_cd_until, g_cd_note_at, g_unavail_note_at,
     g_test_give_up, g_give_up_sent;
-// BUG-2026: collapsed/stunned downed pose (0xF14FAA46, docs/re/creature.md) held via game::hold_pose.
-constexpr uint32_t kDownPoseAnim = 0xF14FAA46u;
+// BUG-2026 / BUG-2258: timestamp of initial KO collapse or last lying-pose re-assertion (revive_logic.h).
 static double g_down_pose_at = -1.0;
 // GD-07 (BUG-1808): cooldown persistence across disconnect/rejoin, down-time CD pause, and deferred Editor death fees.
 static double g_prev_tick_at = -1.0;
@@ -194,14 +198,14 @@ static void set_down_pose(void* body, double now)
 {
     if (!knockout_target(g_body, body) || game::is_dead(body) || world::cinematic_playing())
         return;
-    if (g_down_pose_at < 0) {
+    uint32_t cur_anim = 0;
+    const bool have_cur =
+        g_down_pose_at >= 0.0 && g_down_pose_once_fix && game::drawn_state(body, nullptr, &cur_anim);
+    const DownPoseAction act = next_down_pose(g_down_pose_once_fix, g_down_pose_at, now, have_cur, cur_anim);
+    if (act.start_hold)
         game::hold_pose(body, true);
-        game::play_animation(body, kDownPoseAnim, 0, false);
-        g_down_pose_at = now;
-    } else if (now - g_down_pose_at >= 2.5) {
-        game::play_animation(body, kDownPoseAnim, 0, false);
-        g_down_pose_at = now;
-    }
+    if (act.anim != 0)
+        game::play_animation(body, act.anim, act.block, act.disable_blend);
 }
 
 static bool g_down_was_baby = false;
@@ -582,6 +586,9 @@ static void resolve(const Verdict& v)
             g_revive_cd_until = now + kCooldownS;
             g_revive_cd_world = modes::current_world();
         }
+        // BUG-2258 (W2-09): Guest increments g_revives on confirmed revive (Host already counted in host_tick).
+        if (should_count_resolve_revive(is_host()))
+            g_revives++;
         // GD-07 (BUG-1808): cross-trigger shared survival lockout so pack_rescue cannot chain right after revive.
         teamplay::on_revived(now);
         g_seen_rescue_at = teamplay::last_rescue_time();
