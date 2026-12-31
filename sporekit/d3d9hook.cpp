@@ -190,11 +190,36 @@ static void log_pp(const char* what, const D3DPRESENT_PARAMETERS* pp)
 // every Reset, GOG 2024): the picture tears whenever a frame is shown while the screen is drawn, the more the faster
 // the game runs (BUG-0779). [sporekit] vsync = 1 asks the driver for vsync instead (interval one), 0 for none, -1 (the
 // default) leaves the game's choice.
+static std::atomic<int> g_vsync_want{-2};
+
+int vsync_mode()
+{
+    int v = g_vsync_want.load(std::memory_order_acquire);
+    if (v == -2) {
+        int raw = ini_int(mods_dirw() + L"\\sporekit.ini", "sporekit", "vsync", -1);
+        v = raw < 0 ? -1 : (raw ? 1 : 0);
+        int exp = -2;
+        g_vsync_want.compare_exchange_strong(exp, v, std::memory_order_acq_rel);
+        v = g_vsync_want.load(std::memory_order_acquire);
+    }
+    return v;
+}
+
+int set_vsync_mode(int mode, bool persist)
+{
+    int v = mode < 0 ? -1 : (mode ? 1 : 0);
+    g_vsync_want.store(v, std::memory_order_release);
+    if (persist) {
+        char buf[16];
+        snprintf(buf, sizeof buf, "%d", v);
+        ini_set_str(mods_dirw() + L"\\sporekit.ini", "sporekit", "vsync", buf);
+    }
+    return v;
+}
+
 static void vsync_apply(D3DPRESENT_PARAMETERS* pp)
 {
-    static int want = -2;
-    if (want == -2)
-        want = ini_int(mods_dirw() + L"\\sporekit.ini", "sporekit", "vsync", -1);
+    int want = vsync_mode();
     if (!pp || want < 0)
         return;
     UINT iv = want ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE;

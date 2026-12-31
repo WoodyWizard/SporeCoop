@@ -582,6 +582,127 @@ static double g_own_told_at = -100;
 
 std::vector<Val> host_culture() { return g_host_culture; }
 
+creations::Key current_civ_design(uint32_t design_id)
+{
+    if (is_guest() && !civ_rivals_on() && species::own_mode()) {
+        creations::Key own = species::own_design(design_id);
+        if (own.instance)
+            return own;
+    }
+    const uint32_t* k = civ_design(design_id);
+    return (k && k[0]) ? creations::Key{k[0], k[1], k[2]} : creations::Key{};
+}
+
+bool pick_civ_design(uint32_t design_id, const creations::Key& key, std::string* err)
+{
+    if (game::mode_id() != modes::kCiv) {
+        if (err)
+            *err = i18n::tr("Switch to Civilization stage to apply vehicles and buildings");
+        return false;
+    }
+    void* civ = player_civ();
+    if (!civ) {
+        if (err)
+            *err = i18n::tr("No active civilization in this world");
+        return false;
+    }
+    if (is_guest() && !civ_rivals_on()) {
+        if (!species::own_mode()) {
+            if (err)
+                *err = i18n::tr("Civilization designs are shared from the host in host mode");
+            return false;
+        }
+        if (!species::set_design(design_id, key)) {
+            if (err)
+                *err = i18n::tr("Could not apply this design right now");
+            return false;
+        }
+        return true;
+    }
+    if (!key.instance) {
+        if (err)
+            *err = i18n::tr("Pick a model from the gallery");
+        return false;
+    }
+    uintptr_t set = sym("SporeCoop::Civ_SetDesign");
+    if (!set) {
+        if (err)
+            *err = i18n::tr("Design setter unavailable");
+        return false;
+    }
+    uint32_t rk[3] = {key.instance,
+                      key.type ? key.type : (vehicle_design(design_id) ? 0x24682294u : 0x2399BE55u),
+                      key.group ? key.group : (vehicle_design(design_id) ? 0x40646200u : 0x40636200u)};
+    thiscall<void>(set, civ, design_id, (const uint32_t*)rk);
+    return true;
+}
+
+creations::Key current_tribe_outfit()
+{
+    if (is_guest() && !tribe_rivals_on() && species::own_mode()) {
+        creations::Key own = species::own_key(species::Stage::Tribe);
+        if (own.instance)
+            return own;
+    }
+    uint8_t* p = tribe_profile(player_tribe());
+    if (!p || !F<uint32_t>(p, kProfKey))
+        return {};
+    return key_at(p + kProfKey);
+}
+
+bool pick_tribe_outfit(const creations::Key& key, std::string* err)
+{
+    if (game::mode_id() != modes::kTribe) {
+        if (err)
+            *err = i18n::tr("Switch to Tribal stage to apply a tribe outfit");
+        return false;
+    }
+    void* t = player_tribe();
+    uint8_t* prof = tribe_profile(t);
+    if (!t || !prof) {
+        if (err)
+            *err = i18n::tr("No active tribe in this world");
+        return false;
+    }
+    if (is_guest() && !tribe_rivals_on()) {
+        if (!species::own_mode()) {
+            if (err)
+                *err = i18n::tr("Tribe outfits are shared from the host in host mode");
+            return false;
+        }
+        if (!species::set_tribe_outfit(key)) {
+            if (err)
+                *err = i18n::tr("Could not apply this tribe outfit right now");
+            return false;
+        }
+        return true;
+    }
+    if (!key.instance) {
+        if (err)
+            *err = i18n::tr("Pick a creature outfit from the gallery");
+        return false;
+    }
+    uintptr_t load = sym("SporeCoop::SpeciesProfile_Load");
+    uintptr_t size = sym("SporeCoop::cTribe_SpeciesSize");
+    if (!load || !size) {
+        if (err)
+            *err = i18n::tr("Tribe outfit loader unavailable");
+        return false;
+    }
+    uint32_t rk[3] = {key.instance, key.type ? key.type : 0x2B978C46u, key.group ? key.group : 0x40626200u};
+    if (!thiscall<bool>(load, prof, (const uint32_t*)rk)) {
+        if (err)
+            *err = i18n::tr("Failed to load this creature into the tribe");
+        return false;
+    }
+    void* sp = (uint8_t*)t + 0x120;
+    const float* pos = vcall<const float*>(sp, 0x2C / 4);
+    if (R(pos, 12))
+        thiscall<void>(size, t, std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]));
+    rebuild_members(t, prof);
+    return true;
+}
+
 bool unremap_host_design(uint32_t local_inst, uint32_t out_raw[3])
 {
     if (!local_inst || !out_raw)

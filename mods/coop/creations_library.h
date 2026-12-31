@@ -24,5 +24,7 @@ void library_on_partner_records(const std::string& sender, const std::string& cr
                                 const std::vector<dbpf::Record>& recs, bool origin_own = true);
 std::string library_status();
 std::string library_debug(const std::vector<std::string>& args);
+bool library_foreign();
+void library_set_foreign(bool on);
 
 } // namespace creations

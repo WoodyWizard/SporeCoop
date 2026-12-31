@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "creations.h"
 #include "net/session.h"
 #include "sporekit.h"
 
@@ -78,6 +79,12 @@ const uint32_t* civ_design(uint32_t id);
 // reverse lookup from a local remapped 0x7D...... instance back to Host's raw ResourceKey[3].
 std::vector<Val> host_culture();
 bool unremap_host_design(uint32_t local_inst, uint32_t out_raw[3]);
+
+// F9 Creations Gallery direct model pickers (must be called outside Present).
+creations::Key current_civ_design(uint32_t design_id);
+bool pick_civ_design(uint32_t design_id, const creations::Key& key, std::string* err = nullptr);
+creations::Key current_tribe_outfit();
+bool pick_tribe_outfit(const creations::Key& key, std::string* err = nullptr);
 
 std::string status();
 std::string debug(const std::vector<std::string>& args);

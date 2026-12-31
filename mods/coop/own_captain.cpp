@@ -24,6 +24,7 @@
 #include "creations.h"
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "own_world.h"
@@ -433,6 +434,61 @@ static void on_session_end()
 }
 
 LIFECYCLE_HOOK("own_captain.session", lifecycle::kSessionEnd, -47, [](const lifecycle::Ctx&) { on_session_end(); }, true);
+
+creations::Key current_captain()
+{
+    if (game::mode_id() == modes::kSpace) {
+        if (uint8_t* e = empire()) {
+            K3 k = at(e);
+            if (k.i)
+                return {k.i, k.t, k.g};
+        }
+    }
+    return g_mine.i ? creations::Key{g_mine.i, g_mine.t, g_mine.g} : creations::Key{};
+}
+
+bool pick_captain(const creations::Key& key, std::string* err)
+{
+    if (game::mode_id() != modes::kSpace) {
+        if (err)
+            *err = i18n::tr("Switch to Space stage to change your captain");
+        return false;
+    }
+    uint8_t* e = empire();
+    if (!e) {
+        if (err)
+            *err = i18n::tr("No active empire in Space");
+        return false;
+    }
+    if (!key.instance) {
+        if (g_orig_read && g_orig.i) {
+            write(e, g_orig);
+            g_mine = {};
+            g_adopted = false;
+            return true;
+        }
+        if (err)
+            *err = i18n::tr("Pick a captain from the gallery");
+        return false;
+    }
+    const K3 cur = at(e);
+    if (!g_orig_read && cur.i && !is_remapped_host_key(cur)) {
+        g_orig = cur;
+        g_orig_read = true;
+    }
+    K3 want{key.instance, key.type ? key.type : 0x2B978C46u, key.group ? key.group : 0x40626200u};
+    write(e, want);
+    if (guest()) {
+        g_mine = want;
+        g_adopted = true;
+        if (g_world != 0 && !creations::is_ephemeral_instance(want.i)) {
+            creations::world_note_set("captain", g_world, want.i);
+            g_note_world = g_world;
+        }
+    }
+    H->log(M, SK_INFO, "own captain: picked captain %08X/%08X/%08X from F9 gallery", want.i, want.t, want.g);
+    return true;
+}
 
 std::string status()
 {

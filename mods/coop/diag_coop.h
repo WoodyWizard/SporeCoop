@@ -100,6 +100,7 @@ void mark(const std::string& text); // a bug mark in every player's log
 // Report screenshots (SporeKit 0.3.6+, docs/REPORTING.md#reporting-shots): [report] screenshot in
 // coop.ini (default 1) and a SporeKit that can
 bool shot_setting();      // [report] screenshot=1
+void sync_set_interval(double sec); // live update of [coop] sync_check interval (s; 0 = off)
 // a screenshot of this frame for the report archive: 1 requested, 0 not (busy, too soon, no
 // SporeKit support), -1 switched off; its name ("shots/...jpg") into name
 int report_shot(const char* tag, const std::string& caption, std::string* name = nullptr);

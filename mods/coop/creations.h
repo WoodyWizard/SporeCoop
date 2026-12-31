@@ -464,8 +464,11 @@ void reset_session_choice(Kind k); // BUG-1848: session-only reset to host/world
 bool restore_world_creature(uint32_t inst); // BUG-1848: restore host-stored creature instance for current world
 uint32_t world_record(int k, uint32_t world); // per-world recorded own creation instance (worlds.ini)
 void world_record_set(int k, uint32_t world, uint32_t inst);
-// UI: the next / previous own creation
+// UI: the next / previous own creation, direct 1-click gallery selection, and model browsing
 void cycle(Kind k, int dir);
+bool select_option(Kind k, const Key& key, std::string* err = nullptr);
+bool option_locked(Kind k, const Key& key);
+std::vector<Option> library_models(uint32_t group, uint32_t type, bool only_outfitted = false);
 // BUG-1289: the co-op window shows the creature row in Tribe, Civ and the galaxy menu (a guest without an own
 // creature in this world, or a click on the row in the last 30 s); plays_own: this game plays an own creation of k
 bool late_row(double now);

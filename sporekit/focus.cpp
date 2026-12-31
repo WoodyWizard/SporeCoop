@@ -690,6 +690,11 @@ void place_test_window()
 }
 
 bool background_mode() { return g_background; }
-void set_background_mode(bool on) { g_background = on; }
+void set_background_mode(bool on, bool persist)
+{
+    g_background = on;
+    if (persist)
+        ini_set_str(mods_dirw() + L"\\sporekit.ini", "sporekit", "background_mode", on ? "1" : "0");
+}
 
 } // namespace sk

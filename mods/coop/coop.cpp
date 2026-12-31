@@ -90,6 +90,7 @@ bool downed_partner_tag(uint8_t id, std::string& out);
 #include "creation_props.h"
 #include "lineage_cells.h"
 #include "creations.h"
+#include "creations_library.h"
 #include "species_line.h"
 #include "history.h"
 #include "rivals.h"
@@ -2232,7 +2233,8 @@ void on_overlay(void*, int, void*)
     // (the lobby shows the same), and the notification panels start below it; `coop.fix core.status_block off` = the old way
     // (g_menu_up is only refreshed in a game: in the main menu the window's own flag counts)
     // BUG-0155 / C8 / BUG-1693: keep HUD off F9 UI, pause/modal dialogs, Civ planner, loading screens, cutscenes, and editors
-    bool covered = coop_ui::is_open() || loading_now || civ::planner_open() || pause_guard::any_planner_open() ||
+    extern bool g_hud_overlay;
+    bool covered = !g_hud_overlay || coop_ui::is_open() || loading_now || civ::planner_open() || pause_guard::any_planner_open() ||
                    coop_ui::game_modal_up() || comm_now ||
                    (g_overlay_clip_screens_fix && g_mode == modes::kScenario && !ga_play_live) ||
                    (covered_by_ui_or_cine && g_local) || in_editor;
@@ -3124,6 +3126,180 @@ void init_ui()
     a.fov_step = [] { return fov::step(); };
     a.cycle_fov = [] { return fov::cycle_step(); };
     a.set_fov_step = [](int s) { return fov::set_step(s); };
+    a.vsync = [] {
+        if (sk_host_has(H, vsync_get))
+            return H->vsync_get();
+        return -1;
+    };
+    a.set_vsync = [](int mode) {
+        if (sk_host_has(H, vsync_set))
+            return H->vsync_set(mode);
+        return -1;
+    };
+    a.background_mode = [] {
+        if (sk_host_has(H, background_mode_get))
+            return H->background_mode_get() != 0;
+        return false;
+    };
+    a.set_background_mode = [](bool on) {
+        if (sk_host_has(H, background_mode_set))
+            return H->background_mode_set(on ? 1 : 0) != 0;
+        return false;
+    };
+    extern int g_ini_auto_load, g_ini_update, g_ini_sync;
+    extern bool g_hud_overlay;
+    a.toasts = [] { return notify::enabled(); };
+    a.set_toasts = [](bool on) {
+        notify::set_enabled(on);
+        if (sk_host_has(H, config_set_str))
+            H->config_set_str(M, "ui", "toasts", on ? "1" : "0");
+        return notify::enabled();
+    };
+    a.hud_overlay = [] { return g_hud_overlay; };
+    a.set_hud_overlay = [](bool on) {
+        g_hud_overlay = on;
+        if (sk_host_has(H, config_set_str))
+            H->config_set_str(M, "ui", "hud_overlay", on ? "1" : "0");
+        return g_hud_overlay;
+    };
+    a.library_foreign = [] { return creations::library_foreign(); };
+    a.set_library_foreign = [](bool on) {
+        creations::library_set_foreign(on);
+        return creations::library_foreign();
+    };
+    a.auto_load_world = [] { return g_ini_auto_load != 0; };
+    a.set_auto_load_world = [](bool on) {
+        g_ini_auto_load = on ? 1 : 0;
+        world::set_auto_load(on);
+        if (sk_host_has(H, config_set_str))
+            H->config_set_str(M, "coop", "auto_load_world", on ? "1" : "0");
+        return on;
+    };
+    a.update_check = [] { return g_ini_update != 0; };
+    a.set_update_check = [](bool on) {
+        g_ini_update = on ? 1 : 0;
+        if (sk_host_has(H, config_set_str))
+            H->config_set_str(M, "update", "check", on ? "1" : "0");
+        return on;
+    };
+    a.sync_check = [] { return g_ini_sync; };
+    a.set_sync_check = [](int sec) {
+        g_ini_sync = std::max(0, sec);
+        support::sync_set_interval((double)g_ini_sync);
+        if (sk_host_has(H, config_set_str)) {
+            char b[16];
+            snprintf(b, sizeof b, "%d", g_ini_sync);
+            H->config_set_str(M, "coop", "sync_check", b);
+        }
+        return g_ini_sync;
+    };
+    a.report_shot_enabled = [] { return support::shot_setting(); };
+    a.set_report_shot_enabled = [](bool on) {
+        if (sk_host_has(H, config_set_str))
+            H->config_set_str(M, "report", "screenshot", on ? "1" : "0");
+        if (!on)
+            support::report_shots_forget();
+        return support::shot_setting();
+    };
+    a.creation_thumb = [](int kind, uint32_t& inst, uint32_t& group) {
+        inst = 0;
+        group = 0;
+        creations::Kind k = kind == 1 ? creations::kCell : kind == 2 ? creations::kUfo : creations::kCreature;
+        creations::Option o = creations::mine(k);
+        inst = o.key.instance;
+        group = o.key.group;
+    };
+    static constexpr uint32_t kCivSlots[13] = {
+        0x7D433FADu, 0x9AD7D4AAu, 0xF670AA43u,
+        0x8F963DCBu, 0x1F2A25B6u, 0x2A5147A9u,
+        0x441CD3E6u, 0x449C040Fu, 0x1A4E0708u,
+        0x99E92F05u, 0x4E3F7777u, 0x47C10953u, 0x72C49181u,
+    };
+    a.model_gallery = [](int cat, int sub_slot) {
+        std::vector<coop_ui::ModelEntry> out;
+        auto add_kind = [&](creations::Kind k, bool allow_world_default) {
+            creations::Option cur = creations::mine(k);
+            auto opts = creations::options(k);
+            if (allow_world_default) {
+                coop_ui::ModelEntry w;
+                w.world_default = true;
+                w.name = g_sess.role() == net::Role::Client ? i18n::tr("Host's species") : i18n::tr("World's species");
+                w.selected = cur.from_host || cur.key.instance == 0;
+                out.push_back(std::move(w));
+            }
+            for (const auto& o : opts) {
+                coop_ui::ModelEntry e;
+                e.instance = o.key.instance;
+                e.type = o.key.type;
+                e.group = o.key.group;
+                e.name = k == creations::kUfo ? o.name : creations::picker_name(o, opts);
+                e.selected = !cur.from_host && cur.key.instance != 0 && cur.key == o.key;
+                e.locked = creations::option_locked(k, o.key);
+                out.push_back(std::move(e));
+            }
+        };
+        if (cat == 0) {
+            add_kind(creations::kCell, true);
+        } else if (cat == 1) {
+            add_kind(creations::kCreature, true);
+        } else if (cat == 2) {
+            add_kind(creations::kUfo, false);
+        } else if (cat == 3) {
+            int s = std::clamp(sub_slot, 0, 12);
+            uint32_t did = kCivSlots[s];
+            bool bld = s >= 9;
+            creations::Key cur = designs::current_civ_design(did);
+            auto opts = creations::library_models(bld ? 0x40636200u : 0x40646200u,
+                                                  bld ? 0x2399BE55u : 0x24682294u, false);
+            for (const auto& o : opts) {
+                coop_ui::ModelEntry e;
+                e.instance = o.key.instance;
+                e.type = o.key.type;
+                e.group = o.key.group;
+                e.name = o.name;
+                e.selected = cur.instance != 0 && cur.instance == o.key.instance;
+                out.push_back(std::move(e));
+            }
+        } else if (cat == 4) {
+            bool captain = sub_slot == 1;
+            creations::Key cur = captain ? own_captain::current_captain() : designs::current_tribe_outfit();
+            auto opts = creations::library_models(0x40626200u, 0x2B978C46u, true);
+            if (opts.empty())
+                opts = creations::library_models(0x40626200u, 0x2B978C46u, false);
+            for (const auto& o : opts) {
+                coop_ui::ModelEntry e;
+                e.instance = o.key.instance;
+                e.type = o.key.type;
+                e.group = o.key.group;
+                e.name = o.name;
+                e.selected = cur.instance != 0 && cur.instance == o.key.instance;
+                out.push_back(std::move(e));
+            }
+        }
+        return out;
+    };
+    a.model_pick = [](int cat, int sub_slot, uint32_t inst, uint32_t type, uint32_t group, std::string& err) {
+        creations::Key k{inst, type, group};
+        if (cat == 0 || cat == 1) {
+            if (std::string why = creation_pick_locked_reason(); !why.empty()) {
+                err = why;
+                return false;
+            }
+            return creations::select_option(cat == 0 ? creations::kCell : creations::kCreature, k, &err);
+        }
+        if (cat == 2)
+            return creations::select_option(creations::kUfo, k, &err);
+        if (cat == 3) {
+            int s = std::clamp(sub_slot, 0, 12);
+            return designs::pick_civ_design(kCivSlots[s], k, &err);
+        }
+        if (cat == 4) {
+            if (sub_slot == 1)
+                return own_captain::pick_captain(k, &err);
+            return designs::pick_tribe_outfit(k, &err);
+        }
+        return false;
+    };
     a.join_adventure_offer = [](std::string& title) {
         bool can = false;
         return adventure::host_invite(title, can) && can;
@@ -3166,6 +3342,7 @@ void on_unload()
 constexpr double kCursorStill = 1.0;
 
 int g_ini_auto_load = 1, g_ini_share_npcs = 1, g_ini_update = 1, g_ini_sync = 30;
+bool g_hud_overlay = true;
 
 void support_init()
 {
@@ -3173,6 +3350,8 @@ void support_init()
     g_ini_share_npcs = H->config_int(M, "coop", "share_npcs", 1);
     g_ini_update = H->config_int(M, "update", "check", 1);
     g_ini_sync = H->config_int(M, "coop", "sync_check", 30);
+    g_hud_overlay = H->config_int(M, "ui", "hud_overlay", 1) != 0;
+    notify::set_enabled(H->config_int(M, "ui", "toasts", 1) != 0);
     support::Probe p;
     p.sess = &g_sess;
     p.feed = feed;

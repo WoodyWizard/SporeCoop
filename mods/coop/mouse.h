@@ -51,6 +51,7 @@ void forget_move();
 // Return true to swallow the message (converted to WM_NULL).
 using WheelFn = bool (*)(int delta, uint16_t keys);
 void set_wheel_handler(WheelFn fn);
+void set_ui_wheel_handler(WheelFn fn); // Checked before g_wheel_fn so open F9 menus scroll without zooming the game camera.
 
 // BUG-1591: key handler for WM_KEYDOWN / WM_SYSKEYDOWN on the game window (vk = virtual key, down = true).
 // Return true to swallow the keypress (and its matching WM_KEYUP / Escape WM_CHAR, converted to WM_NULL).

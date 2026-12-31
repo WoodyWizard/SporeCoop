@@ -179,6 +179,14 @@ static void h_run_outside_frame_owned(SkTaskFn fn, SkTaskDestroyFn destroy, void
 {
     run_outside_frame_owned_from(fn, destroy, u);
 }
+static int h_background_mode_get() { return background_mode() ? 1 : 0; }
+static int h_background_mode_set(int on)
+{
+    set_background_mode(on != 0, true);
+    return background_mode() ? 1 : 0;
+}
+static int h_vsync_get() { return vsync_mode(); }
+static int h_vsync_set(int mode) { return set_vsync_mode(mode, true); }
 
 SkHost g_host = {
     SK_ABI_VERSION, sizeof(SkHost),
@@ -217,6 +225,10 @@ SkHost g_host = {
     h_borderless_set,
     h_inside_frame,
     h_run_outside_frame_owned,
+    h_background_mode_get,
+    h_background_mode_set,
+    h_vsync_get,
+    h_vsync_set,
 };
 
 } // namespace sk

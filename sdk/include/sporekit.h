@@ -212,6 +212,11 @@ typedef struct SkHost {
      * destroy(user) is always called exactly once outside the queue lock (after fn returns or
      * when the task is dropped before module unmapping). Either fn or destroy may be NULL. */
     void (*run_outside_frame_owned)(SkTaskFn fn, SkTaskDestroyFn destroy, void* user);
+    /* Optional ABI 1 tail: background mode (keep running/rendering while unfocused) and VSync (-1 auto, 0 off, 1 on). */
+    int (*background_mode_get)(void);
+    int (*background_mode_set)(int on);
+    int (*vsync_get)(void);
+    int (*vsync_set)(int mode);
 } SkHost;
 
 /* ABI 1 hosts can end at any earlier prefix. Check the member before reading it. */

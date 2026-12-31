@@ -1607,4 +1607,17 @@ std::string library_debug(const std::vector<std::string>& args)
     return library_status();
 }
 
+bool library_foreign()
+{
+    ensure_lib_dir();
+    return g_allow_foreign;
+}
+
+void library_set_foreign(bool on)
+{
+    g_allow_foreign = on;
+    if (ensure_lib_dir())
+        WritePrivateProfileStringW(L"library", L"foreign", on ? L"1" : L"0", (g_dir + L"\\choices.ini").c_str());
+}
+
 } // namespace creations

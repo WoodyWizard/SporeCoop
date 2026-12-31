@@ -275,7 +275,9 @@ void focus_install_hooks();
 void focus_attach_window(void* hwnd);
 void wheel_seen(uint32_t& wparam, uint32_t& count); // tests (BUG-0859): the last WM_MOUSEWHEEL the game's window got
 bool background_mode();
-void set_background_mode(bool on);
+void set_background_mode(bool on, bool persist = false);
+int vsync_mode();
+int set_vsync_mode(int mode, bool persist = true);
 void vcursor_set(int x, int y); // client coords, activates the virtual cursor
 void vcursor_tick();            // auto-release after inactivity
 void vcursor_hold(bool on);     // a held button keeps the virtual cursor active

@@ -108,6 +108,8 @@ inline constexpr bool note_overrides_mode_gates(uint32_t note) { return note != 
 void init(const SkHost* host, SkMod* mod, net::Session* sess);
 void tick(double now); // every frame, main thread (it acts twice a second)
 creations::Key real_own_captain_for_shadow(const creations::Key& k);
+creations::Key current_captain();
+bool pick_captain(const creations::Key& key, std::string* err = nullptr);
 std::string status();
 #endif
 

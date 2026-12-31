@@ -24,6 +24,7 @@ static volatile uint32_t g_key_presses[256];
 static volatile int g_move_x, g_move_y;
 static volatile bool g_moved;
 static WheelFn g_wheel_fn;
+static WheelFn g_ui_wheel_fn;
 static KeyFn g_key_fn;
 static bool g_swallow_keyup[256];
 
@@ -90,10 +91,10 @@ static LRESULT CALLBACK proc(int code, WPARAM wp, LPARAM lp)
             if (g_chars.size() < 256)
                 g_chars.push_back((char16_t)m->wParam);
         }
-        if (m->message == WM_MOUSEWHEEL && ours(m->hwnd) && g_wheel_fn) {
+        if (m->message == WM_MOUSEWHEEL && ours(m->hwnd) && (g_ui_wheel_fn || g_wheel_fn)) {
             int delta = (short)HIWORD(m->wParam);
             uint16_t keys = (uint16_t)LOWORD(m->wParam);
-            if (g_wheel_fn(delta, keys))
+            if ((g_ui_wheel_fn && g_ui_wheel_fn(delta, keys)) || (g_wheel_fn && g_wheel_fn(delta, keys)))
                 ((MSG*)lp)->message = WM_NULL;
         }
     }
@@ -113,6 +114,7 @@ void install(const void* game_window)
 void shutdown()
 {
     g_wheel_fn = nullptr;
+    g_ui_wheel_fn = nullptr;
     g_key_fn = nullptr;
     memset(g_swallow_keyup, 0, sizeof g_swallow_keyup);
     if (g_hook)
@@ -121,6 +123,7 @@ void shutdown()
 }
 
 void set_wheel_handler(WheelFn fn) { g_wheel_fn = fn; }
+void set_ui_wheel_handler(WheelFn fn) { g_ui_wheel_fn = fn; }
 void set_key_handler(KeyFn fn) { g_key_fn = fn; }
 
 uint32_t clicks() { return g_clicks; }

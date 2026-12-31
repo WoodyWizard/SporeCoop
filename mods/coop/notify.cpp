@@ -25,6 +25,7 @@ static std::atomic<double> g_last_frame{0};
 // BUG-1023: set by shutdown (the mod's unload): a build / animate task queued before it does nothing
 static std::atomic<bool> g_closed{false};
 static std::atomic<bool> g_can_answer{false};
+static std::atomic<bool> g_enabled{true};
 static unsigned g_shown, g_failed;
 
 constexpr float kW = 560, kH = 58, kGap = 8, kMargin = 24;
@@ -314,10 +315,20 @@ void init(const SkHost* host, SkMod*, std::function<uint32_t()> font)
     g_covered_frames = 0;
 }
 
+bool enabled() { return g_enabled.load(std::memory_order_acquire); }
+
+void set_enabled(bool on)
+{
+    g_enabled.store(on, std::memory_order_release);
+}
+
 void show(const std::string& text, const char* kind)
 {
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_closed || !H)
+        return;
+    const bool keep_critical = kind && (std::string_view(kind) == "vote" || std::string_view(kind) == "social_prompt");
+    if (!g_enabled.load(std::memory_order_acquire) && !keep_critical)
         return;
     if (!g_pending.enqueue(text, kind, H->time_seconds()))
         return;

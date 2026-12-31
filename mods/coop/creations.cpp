@@ -6321,6 +6321,68 @@ void cycle(Kind k, int dir)
         C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)"));
 }
 
+bool option_locked(Kind k, const Key& key)
+{
+    if (!key.instance || !g_live_swap_guard_fix || !C.sess || !C.sess->connected())
+        return false;
+    const uint32_t m = game::mode_id();
+    const bool check_tier = (k == kCell && m == modes::kCell) || (k == kCreature && m == modes::kCreature);
+    return check_tier && creation_exceeds_live_tier(k, key);
+}
+
+bool select_option(Kind k, const Key& key, std::string* err)
+{
+    if (k != kUfo && one_creature() && C.sess && C.sess->role() == net::Role::Client) {
+        std::string why = i18n::tr("everybody plays the host's creature (session setting)");
+        if (err)
+            *err = why;
+        else if (C.feed)
+            C.feed(why);
+        return false;
+    }
+    if (key.instance && option_locked(k, key)) {
+        std::string why = i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)");
+        if (err)
+            *err = why;
+        else if (C.feed)
+            C.feed(why);
+        return false;
+    }
+    g_late_cycled = H->time_seconds();
+    choose(k, key);
+    return true;
+}
+
+std::vector<Option> library_models(uint32_t group, uint32_t type, bool only_outfitted)
+{
+    refresh_options(H->time_seconds());
+    std::vector<Option> out;
+    if (!g_es_ok)
+        return out;
+    for (const auto& e : g_es.entries()) {
+        if (e.key.type != kBem || e.key.group != group)
+            continue;
+        Option o;
+        o.key = {e.key.instance, type, group};
+        if (only_outfitted && group == kInfo[kCreature].group) {
+            PartSummary ps = creation_part_summary(kCreature, o.key);
+            if (!ps.ok || !ps.has_outfit)
+                continue;
+        }
+        std::vector<uint8_t> m;
+        std::string author;
+        if (const dbpf::Entry* me = g_es.find({e.key.instance, kMeta, group}))
+            if (g_es.read(*me, m))
+                dbpf::metadata_names(m, author, o.name);
+        if (o.name.empty())
+            o.name = hex(o.key.instance);
+        out.push_back(std::move(o));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const Option& a, const Option& b) { return a.key.instance > b.key.instance; });
+    return out;
+}
+
 std::string status()
 {
     std::string s;

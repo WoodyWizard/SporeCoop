@@ -219,6 +219,8 @@ void set_right_inset(float px);
 // BUG-1885 (Pandize BUG-9322 / BUG-9365): shift active toasts off the right edge and pause their
 // lifetime timers while a full-screen game overlay (Spore Guide, History timeline) covers the screen.
 void set_covered(bool covered);
+bool enabled();
+void set_enabled(bool on);
 std::string status();
 
 } // namespace notify
