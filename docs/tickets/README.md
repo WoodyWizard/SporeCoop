@@ -2218,3 +2218,6 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2244](BUG-2244-cell-refused-tiles-world-open-lifecycle-reset-wipes.md) | fixed | bug | Cell | 2026-12-30 | 0.8.16 | Cell refused_tiles world-open lifecycle reset wipes RebuildLevel tiles before solo_refill_start |
 | [BUG-2245](BUG-2245-space-ship-mirror-creation-livelocks-on-kdesignnotow.md) | fixed | bug | Civ, Space | 2026-12-30 | 0.8.16 | Space ship mirror creation livelocks for 50+ seconds on kDesignNotOwn retry cooldown |
 | [BUG-2246](BUG-2246-game-test-hang-apply-evicts-tribe-citizens.md) | fixed | bug | Tribe | 2026-12-30 | 0.8.16 | game::test_hang_apply immediately evicts Tribe citizens by checking only kCreatureNoun |
+| [BUG-2257](BUG-2257-effects-filter-parameterized-swarm-text-effects.md) | fixed | bug | All | 2026-12-31 | unreleased | Filter all 9 parameterized Swarm text effects that render "1234" over partner puppets |
+| [BUG-2258](BUG-2258-revive-down-pose-loop-nopartner-and-counters.md) | fixed | bug | Creature | 2026-12-31 | unreleased | Creature revive: fix KO collapse loop, NoPartner F9 readiness, and revive/rescue range and counters |
+| [BUG-2259](BUG-2259-world-silent-save-and-via-menu-modal-safety.md) | fixed | bug | All | 2026-12-31 | unreleased | World: use native silent save 0x0689C9B9 outside Present and guard via-menu exit modal |
