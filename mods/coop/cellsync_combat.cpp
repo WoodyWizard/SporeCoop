@@ -22,6 +22,7 @@ extern int g_local_loot_depth;
 bool is_recent_goldie(uint8_t* c, uint32_t idx);
 void note_guest_local_break(uint8_t* c);
 bool cell_singletons_ready();
+bool avatar_mating_locked(uint8_t* a);
 }
 
 // BUG-0899 & VA-P1-09: Cell_IsDamageable (0xE52940, custom ESI = cell*, bool in AL) rejects puppets because they
@@ -760,6 +761,8 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
         return false; // BUG-0899: the partner's machine is authoritative for its attacks on our cell
     if (mate_copy_refuse(victim)) // BUG-1432: a partner's mate is its owner's game's
         return false;
+    if (victim && victim == avatar() && avatar_mating_locked(victim))
+        return false; // BUG-2253: protect avatar during mating / egg-laying cutscene locks
     cell_logic::PoisonCloudHit poison_hit;
     if (victim && victim == avatar() && attacker && attacker != victim) {
         // BUG-0958: a partner's poison cloud (a mirror of the host's that is a player's product, or on the host a
@@ -903,6 +906,10 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
         return;
     }
     if (mate_copy_refuse(v)) { // BUG-1432: no chunk off a partner's mate (it fed the eater)
+        detach_pair_attachments(e, v);
+        return;
+    }
+    if (v == avatar() && avatar_mating_locked(v)) { // BUG-2253: protect avatar during mating cutscene
         detach_pair_attachments(e, v);
         return;
     }
@@ -1058,6 +1065,8 @@ void SK_CDECL h_Break(uint8_t* victim, uint8_t* attacker, float f)
     }
     if (mate_copy_refuse(victim)) // BUG-1432: the lethal bite's BreakOrSwallow (Bite asks no +0x111 there)
         return;
+    if (in_cell() && victim && victim == avatar() && avatar_mating_locked(victim))
+        return; // BUG-2253: protect avatar from lethal break during mating cutscene
     if (in_cell() && victim && C.puppet_owner) {
         int vo = C.puppet_owner(victim);
         if (vo >= 0) {
@@ -1481,6 +1490,10 @@ void SK_CDECL h_Swallow(uint8_t* eater, uint8_t* food, int type)
     if (mate_copy_refuse(food)) { // BUG-1432: nobody swallows a partner's mate whole
         detach_pair_attachments(eater, food);
         return;
+    }
+    if (in_cell() && food && food == avatar() && avatar_mating_locked(food)) {
+        detach_pair_attachments(eater, food);
+        return; // BUG-2253: protect avatar during mating cutscene
     }
     if (in_cell() && food && C.puppet_owner) {
         int vo = C.puppet_owner(food);

@@ -637,6 +637,9 @@ void note_ff_attacker(uint8_t attacker_id)
 static bool g_fix_ko_revive_filter = true;
 COOP_FIX("cell.ko_revive_filter", "BUG-1685", g_fix_ko_revive_filter,
          "cell: exclude recent friendly-fire attackers and War enemies from proximity auto-revive and block mating/editor/evolve while Knocked Out");
+static bool g_fix_war_rivals_only = true;
+COOP_FIX("cell.war_rivals_only", "BUG-2253", g_fix_war_rivals_only,
+         "cell: ignore stale Rivals War diplomacy outside Cell Rivals for Symbiosis KO/spawn anchors and protect mating/cinematic locks from PvP");
 
 // the nearest partner; `helper`: one who can help: rescue (a lethal hit becomes a knockout), revive,
 // the spot to respawn at. A knocked-out partner (held at hp 1, never flagged dead) cannot (BUG-0131: two cells
@@ -655,7 +658,8 @@ std::string nearest_partner(float max_dist, net::Vec3* where, float* dist, bool 
                 continue;
             auto ko_it = g_ko.find(pl.id);
             bool is_ko = ko_it != g_ko.end() && ko_it->second.state == KO_OUT;
-            bool war = rivals::at_war(me_id, pl.id);
+            bool war = cell_logic::effective_cell_war(rivals_active(), rivals::at_war(me_id, pl.id),
+                                                      g_fix_war_rivals_only);
             auto ff_it = g_recent_ff_attacker.find(pl.id);
             double ff_at = ff_it != g_recent_ff_attacker.end() ? ff_it->second : -1.0;
             if (!cell_logic::can_partner_revive(true, is_ko, war, now, ff_at, g_fix_ko_revive_filter))
@@ -708,9 +712,10 @@ static bool spawn_spot_named(net::Vec3* at, float* dist, bool helper, float old_
         double now = H ? H->time_seconds() : 0.0;
         auto ff_it = g_recent_ff_attacker.find(0);
         double ff_at = ff_it != g_recent_ff_attacker.end() ? ff_it->second : -1.0;
-        host_helper_ok = cell_logic::can_partner_revive(true, guest_knocked_out(0),
-                                                        rivals::at_war(C.sess->my_id(), 0), now, ff_at,
-                                                        g_fix_ko_revive_filter);
+        host_helper_ok = cell_logic::can_partner_revive(
+            true, guest_knocked_out(0),
+            cell_logic::effective_cell_war(rivals_active(), rivals::at_war(C.sess->my_id(), 0), g_fix_war_rivals_only),
+            now, ff_at, g_fix_ko_revive_filter);
     }
     if (a && hc && host_helper_ok) {
         net::Vec3 h = pos_of(hc);
@@ -1588,10 +1593,21 @@ static void symbiosis_tick(double now)
     }
 }
 
+bool avatar_mating_locked(uint8_t* a)
+{
+    if (!g_fix_war_rivals_only || !a || !skg::readable(a, 0x1B4))
+        return false;
+    return cell_logic::is_mating_or_cine_locked(F<uint8_t>(a, 0x17C) != 0, F<uint8_t>(a, 0x188) != 0,
+                                                F<uint32_t>(a, 0x1B0));
+}
+
 bool avatar_can_take_hit(uint8_t* a)
 {
-    return a && cell_logic::can_take_player_hit(F<int>(a, kHp), F<uint8_t>(a, kInvuln), F<uint8_t>(a, kDying),
-                                                F<uint8_t>(a, kDead), F<int>(a, 0x18C));
+    if (!a || !skg::readable(a, 0x248))
+        return false;
+    return cell_logic::can_take_player_hit(F<int>(a, kHp), F<uint8_t>(a, kInvuln) != 0, F<uint8_t>(a, kDying) != 0,
+                                           F<uint8_t>(a, kDead) != 0, F<int>(a, 0x18C), F<uint8_t>(a, 0x17C) != 0,
+                                           F<uint8_t>(a, 0x188) != 0, F<uint32_t>(a, 0x1B0), g_fix_war_rivals_only);
 }
 
 // Apply a forwarded bite or a Together hit to our own cell.

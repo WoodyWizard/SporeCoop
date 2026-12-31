@@ -984,7 +984,7 @@ static void test_core02_core03_early04_rts11()
               "RTS-11: Civ Rivals with hook allows Buy Influence");
     }
 
-    // 5. BUG-1623: Relations blocked in All together and in active Together stages; localized error strings present
+    // 5. BUG-1623 / BUG-2253: Relations blocked in All together, Galaxy Menu (Stage::None), and active Together stages
     {
         CHECK(!rivals::can_change_relations(false, rivals::Stage::None, false),
               "BUG-1623: All together in Galaxy menu blocks relations");
@@ -992,8 +992,12 @@ static void test_core02_core03_early04_rts11()
               "BUG-1623: All together in Creature stage blocks relations");
         CHECK(!rivals::can_change_relations(true, rivals::Stage::Creature, false),
               "BUG-1623: Custom preset in active Together stage blocks relations");
-        CHECK(rivals::can_change_relations(true, rivals::Stage::None, false),
-              "BUG-1623: Rivals preset in Galaxy menu allows relations");
+        CHECK(!rivals::can_change_relations(true, rivals::Stage::None, false),
+              "BUG-2253: Galaxy menu (Stage::None) blocks relations even when any_rivals is true");
+        CHECK(!rivals::can_change_relations(true, rivals::Stage::None, true),
+              "BUG-2253: Stage::None blocks relations regardless of cur_stage_is_rivals");
+        CHECK(rivals::can_change_relations(true, rivals::Stage::Cell, true),
+              "BUG-2253: Active Cell Rivals stage allows relations");
         CHECK(rivals::can_change_relations(true, rivals::Stage::Creature, true),
               "BUG-1623: Active Rivals stage allows relations");
 

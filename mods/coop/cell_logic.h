@@ -679,10 +679,35 @@ inline bool tile_entry_populated(bool starved, bool shadow, bool fix) { return !
 // BUG-1511 (CELL-9): the game's break / swallow states (+0x18C, BreakOrSwallow): such a cell is dying
 inline bool breaking_state(int st) { return st == 7 || st == 8 || st == 9; }
 
-// BUG-1956: zero HP and the break animation can precede the game's dying flag.
-inline bool can_take_player_hit(int hp, bool invulnerable, bool dying, bool dead, int state)
+// BUG-2253: Cell Together Symbiosis KO helpers and spawn anchors must ignore stale Rivals War
+// diplomacy unless Cell stage itself is running in Rivals mode.
+inline bool effective_cell_war(bool rivals_active, bool at_war, bool fix = true)
 {
-    return hp > 0 && !invulnerable && !dying && !dead && !breaking_state(state);
+    return fix ? (rivals_active && at_war) : at_war;
+}
+
+// BUG-2253: Mating / egg-laying animation IDs (+0x1B0) during which the avatar is in a protected cutscene.
+inline bool is_mating_anim(uint32_t anim)
+{
+    return anim == 0x41u || anim == 0x42u || anim == 0x29u;
+}
+
+inline bool is_mating_or_cine_locked(bool lock_17c, bool lock_188, uint32_t anim)
+{
+    return lock_17c || lock_188 || is_mating_anim(anim);
+}
+
+// BUG-1956 / BUG-2253: zero HP, break state, invulnerability, and mating/cinematic locks (+0x17C, +0x188,
+// mating/egg animations 0x41/0x42/0x29) reject incoming hits.
+inline bool can_take_player_hit(int hp, bool invulnerable, bool dying, bool dead, int state,
+                                bool lock_17c = false, bool lock_188 = false, uint32_t anim = 0,
+                                bool fix_mating_lock = true)
+{
+    if (!(hp > 0 && !invulnerable && !dying && !dead && !breaking_state(state)))
+        return false;
+    if (fix_mating_lock && is_mating_or_cine_locked(lock_17c, lock_188, anim))
+        return false;
+    return true;
 }
 
 // BUG-1512 (CELL-11): the factor that brings a partner's pose (its world scale) into ours; 1 when either is not sane

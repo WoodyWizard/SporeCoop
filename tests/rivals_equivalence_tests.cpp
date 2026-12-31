@@ -134,7 +134,9 @@ static void test_shared_config_presets_and_gates()
 
     // Relation & Influence buy gates and scaling across all 5 stages
     CHECK(!can_change_relations(false, Stage::Civ, true), "no relations when any_rivals false");
-    CHECK(can_change_relations(true, Stage::None, false), "lobby relations allowed when any_rivals true");
+    // BUG-2253: Galaxy Menu (Stage::None) must block relation changes so Menu War cannot leak into Together stages.
+    CHECK(!can_change_relations(true, Stage::None, false), "lobby/menu relations blocked in Stage::None (BUG-2253)");
+    CHECK(!can_change_relations(true, Stage::None, true), "Stage::None blocked even with cur_stage_is_rivals");
     CHECK(!can_change_relations(true, Stage::Tribe, false), "Together stage blocks relation changes");
     CHECK(can_change_relations(true, Stage::Tribe, true), "Rivals stage allows relation changes");
 

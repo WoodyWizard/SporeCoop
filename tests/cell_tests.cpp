@@ -1952,6 +1952,31 @@ int main(int argc, char** argv)
             CHECK(hp == 2 && rivals_killer == -1);
         }
     }
+    // BUG-2253: Cell Together ignores stale Rivals War diplomacy for KO/spawn helpers & PvP respects mating locks
+    {
+        printf("cell war_rivals_only & mating cutscene hit protection (BUG-2253)\n");
+        // Menu/stale War does not disqualify Symbiosis helpers when Cell Rivals is inactive
+        CHECK(!effective_cell_war(false, true, true));
+        CHECK(effective_cell_war(true, true, true));
+        CHECK(!effective_cell_war(true, false, true));
+        // OFF path (pre-fix): War leaked into Cell Together
+        CHECK(effective_cell_war(false, true, false));
+        CHECK(can_partner_revive(true, false, effective_cell_war(false, true, true), 100.0, -1.0, true));
+        CHECK(!can_partner_revive(true, false, effective_cell_war(false, true, false), 100.0, -1.0, true));
+        CHECK(!can_partner_revive(true, false, effective_cell_war(true, true, true), 100.0, -1.0, true));
+
+        // Mating / cinematic locks (+0x17C, +0x188, mating/egg animations 0x41/0x42/0x29) reject PvP hits
+        CHECK(is_mating_anim(0x41u) && is_mating_anim(0x42u) && is_mating_anim(0x29u));
+        CHECK(!is_mating_anim(0x0u) && !is_mating_anim(0x10u) && !is_mating_anim(0x43u));
+        CHECK(can_take_player_hit(6, false, false, false, 0, false, false, 0u, true));
+        CHECK(!can_take_player_hit(6, false, false, false, 0, true, false, 0u, true));  // +0x17C lock
+        CHECK(!can_take_player_hit(6, false, false, false, 0, false, true, 0u, true));  // +0x188 lock
+        CHECK(!can_take_player_hit(6, false, false, false, 0, false, false, 0x41u, true));
+        CHECK(!can_take_player_hit(6, false, false, false, 0, false, false, 0x42u, true));
+        CHECK(!can_take_player_hit(6, false, false, false, 0, false, false, 0x29u, true));
+        // OFF path (pre-fix): mating locks were bypassed
+        CHECK(can_take_player_hit(6, false, false, false, 0, true, true, 0x42u, false));
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;
