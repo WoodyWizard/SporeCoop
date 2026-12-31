@@ -1179,6 +1179,96 @@ static void test_bug2261_no_double_player_label()
     }
 }
 
+static void test_bug2262_modal_history_yield_and_editor_labels()
+{
+    printf("BUG-2262: auto-F9 modal yield, History edge close, stage-specific editor labels, and RU i18n contracts\n");
+
+    // 1. Interactive native modal detection (W1B1-16): visible + !IgnoreMouse + non-empty rect only.
+    CHECK(coop_ui::modal_window_is_interactive(0x43u, 530.f, 532.f, 909.f, 548.f));  // "game saved" box
+    CHECK(!coop_ui::modal_window_is_interactive(0x53u, 0.f, 0.f, 1440.f, 1080.f));   // CRG_ClaimNest IgnoreMouse
+    CHECK(!coop_ui::modal_window_is_interactive(0x42u, 530.f, 532.f, 909.f, 548.f)); // hidden (!kFlagVisible)
+    CHECK(!coop_ui::modal_window_is_interactive(0x43u, 530.f, 532.f, 530.f, 548.f)); // zero-width rect
+
+    // 2. Smart Option B modal yield: yields auto-opened F9 (vote_auto), keeps manual F9 usable for
+    //    chat_modal / chat_pause / ui_modal_tribe, and respects ui.modal_yield switch.
+    CHECK(coop_ui::should_yield_to_native_modal(true, true, true, true));
+    CHECK(!coop_ui::should_yield_to_native_modal(true, false, true, true));  // manual F9 stays visible
+    CHECK(!coop_ui::should_yield_to_native_modal(true, true, false, true));  // no interactive modal (or CRG_ClaimNest)
+    CHECK(!coop_ui::should_yield_to_native_modal(false, true, true, true));  // dialog closed
+    CHECK(!coop_ui::should_yield_to_native_modal(true, true, true, false));  // fix off (twin)
+
+    // 3. History yield (W1B1-14): closes F9 on false -> true edge only; explicit F9 while History stays up works.
+    {
+        coop_ui::HistoryYieldState hs;
+        CHECK(!hs.should_close_dialog(false, true, true));  // History closed
+        CHECK(hs.should_close_dialog(true, true, true));    // false -> true while F9 open: close F9!
+        CHECK(!hs.should_close_dialog(true, true, true));   // user manually toggled F9 back open while History stays up
+        CHECK(!hs.should_close_dialog(false, true, true));  // History closes
+        CHECK(hs.should_close_dialog(true, true, true));    // next History open closes F9 again
+        CHECK(!hs.should_close_dialog(true, false, true));  // already closed -> no-op
+        hs.reset();
+        CHECK(!hs.should_close_dialog(true, true, false));  // fix off -> does not close
+    }
+
+    // 4. Stage-specific Editor labels (W1B1-13)
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x1654C00u)) == "Cell Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x1654C06u, 0x1654C01u)) == "Creature Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x1654C02u)) == "Tribe Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x1654C04u)) == "Civ Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x1654C05u)) == "Space Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x1654C10u)) == "Adventure Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0u)) == "Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x2CCD1D2u)) == "Editor");
+
+    // 5. RU fixes & Subagent 2/3 i18n contracts across all 5 languages
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "%s is down! Stand next to them within %d s to revive them.")) ==
+          "%s в нокауте! Успейте постоять рядом за %d с, чтобы оживить.");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, " (autosave on)")) == " (автосохр. вкл.)");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Revive CD: ")) == "Перезарядка оживления: ");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Revive CD: %d s")) == "Перезарядка оживления: %d с");
+    CHECK(std::string(i18n::tr_lang(
+              i18n::Lang::Ru,
+              "Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u")) ==
+          "Стая: %s  |  защита %s  |  совм. удары %u, спасения %u  |  удары хост %u, союзн. %u");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Stage Modes")) == "Режимы этапов");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "no partner")) == "нет напарника");
+
+    const char* const kNewKeys[] = {
+        "no partner",
+        "+%d food (+%d DNA) from %s's meals",
+        "+%d food (+%d DNA) from your partners' meals",
+        "+%d food from %s's meals",
+        "+%d food from your partners' meals",
+        "Stage Modes",
+        "Cell Editor",
+        "Creature Editor",
+        "Tribe Editor",
+        "Civ Editor",
+        "Space Editor",
+        "Adventure Editor",
+        "Transition Editor",
+        " (waiting for other players...)",
+        "Waiting for teammates to arrive in Creature...",
+        "Vote for this stage is already running",
+        "Queued DNA credited: +",
+        " (added to your DNA)",
+        " (shared pool)",
+        "Revive CD: %d s",
+    };
+    const i18n::Lang langs[5] = {
+        i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh
+    };
+    for (const char* key : kNewKeys) {
+        CHECK(i18n::string_map().count(key) == 1);
+        for (i18n::Lang l : langs) {
+            const char* tr = i18n::tr_lang(l, key);
+            CHECK(tr && *tr);
+            if (l != i18n::Lang::En)
+                CHECK(std::string(tr) != key);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1190,6 +1280,7 @@ int main()
     test_cosmic_glass_layout_and_gallery();
     test_bug2260_vote_notices_and_dismiss_kind();
     test_bug2261_no_double_player_label();
+    test_bug2262_modal_history_yield_and_editor_labels();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

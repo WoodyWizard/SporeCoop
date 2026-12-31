@@ -97,6 +97,11 @@ static bool g_wallet_pick_fix = true;
 COOP_FIX("civ.wallet_picker", "BUG-1970", g_wallet_pick_fix, "civ: keep the recipient picker usable on a walletless guest");
 static bool g_cargo_amount_fix = true;
 COOP_FIX("core.ui_cargo_amount", "BUG-1947", g_cargo_amount_fix, "ui: show the actual amount of spice on the Give button");
+// BUG-2262 (W1B1-16, W1B1-14): yield auto-opened F9 behind interactive native modals and close F9 when History opens.
+static bool g_modal_yield_fix = true;
+COOP_FIX("ui.modal_yield", "BUG-2262", g_modal_yield_fix,
+         "ui: yield auto-opened F9 behind interactive native modals and close F9 when Spore History opens");
+static HistoryYieldState g_history_yield;
 static bool g_f9_down;
 static bool g_esc_close_fix = true;
 COOP_FIX("core.ui_esc_close", "BUG-1591", g_esc_close_fix,
@@ -1260,6 +1265,37 @@ static bool modal_occludes_point(Win modal, int cx, int cy)
 {
     int budget = 128;
     return modal_occludes_tree(modal, cx, cy, 0, budget);
+}
+
+static bool modal_tree_is_interactive(Win w, int depth, int& budget)
+{
+    if (!w || w == D.root || depth >= 16 || budget <= 0 || !gamefixes::modal_alive(w))
+        return false;
+    budget--;
+    const uint32_t fl = sui::flags(w);
+    if ((fl & sui::kFlagVisible) == 0)
+        return false;
+    if ((fl & sui::kFlagIgnoreMouse) == 0) {
+        Rect mr = sui::screen_rect(w);
+        if (modal_window_is_interactive(fl, mr.x1, mr.y1, mr.x2, mr.y2))
+            return true;
+    }
+    for (Win c : sui::children(w)) {
+        if (budget <= 0)
+            break;
+        if (modal_tree_is_interactive(c, depth + 1, budget))
+            return true;
+    }
+    return false;
+}
+
+static bool interactive_native_modal_up()
+{
+    Win modal = (Win)game_modal();
+    if (!modal)
+        return false;
+    int budget = 128;
+    return modal_tree_is_interactive(modal, 0, budget);
 }
 
 // Verified EP1 cWindowManager vtable 0x01440868 slot 0x48 (0x00957D10): IWindow* GetFocus(int context) ret 4.
@@ -5177,7 +5213,7 @@ static void refresh_rivals()
         g_rivals_first = (pages - 1) * kRivalsRows;
     bool in_stage = rivals::valid_stage(rivals::current_stage());
     text(D.rivals_title, in_stage ? T("Race, Relations & Chronicle")
-                                  : T("Rivals Stage Modes"));
+                                  : T("Stage Modes"));
     std::vector<RowIdentityInput> rivals_ids_in;
     rivals_ids_in.reserve(rows.size());
     for (const auto& r : rows)
@@ -5939,7 +5975,9 @@ static void refresh()
         if (g_f9_stage_reraise_fix && g_dialog.open)
             g_dialog.raise = true;
     }
-    if (g_dialog.open && g_dialog.raise) {
+    const bool modal_yield =
+        should_yield_to_native_modal(g_dialog.open, g_dialog.vote_auto, interactive_native_modal_up(), g_modal_yield_fix);
+    if (g_dialog.open && g_dialog.raise && !modal_yield) {
         g_dialog.raise = false;
         Win main = sui::main_window();
         if (Win p = sui::parent(D.root))
@@ -5956,7 +5994,14 @@ static void refresh()
         if (prev_w != g_placed_w || prev_h != g_placed_h)
             refresh_static_labels();
     }
-    show(D.root, g_dialog.open && H->time_seconds() >= g_aside_until && !g_shot_hide);
+    show(D.root, g_dialog.open && H->time_seconds() >= g_aside_until && !g_shot_hide && !modal_yield);
+    if (modal_yield) {
+        close_dropdown();
+        if (D.tip_bg)
+            sui::set_visible(D.tip_bg, false);
+        if (D.tip_win)
+            sui::set_visible(D.tip_win, false);
+    }
     if (g_shot_hide && D.root && !sui::visible(D.root))
         g_shot_hidden_applied = true;
     if (g_dd_want_close) {
@@ -6231,6 +6276,12 @@ void open_for_vote()
     g_dirty = true;
 }
 
+void on_history_visible(bool up)
+{
+    if (g_history_yield.should_close_dialog(up, g_dialog.open, g_modal_yield_fix))
+        open(false);
+}
+
 bool hide_ip() { return g_hide_ip; }
 bool mask_ip_now() { return g_hide_ip_fix && (g_hide_ip || g_dialog.vote_auto); }
 
@@ -6257,6 +6308,7 @@ void test_reset()
 {
     g_locked_click.cancel_dialog();
     g_locked_edit_ctl.cancel_dialog();
+    g_history_yield.reset();
     g_hold_lobby_until = 0;
     g_settings_page = false;
     g_space_page = false;
@@ -6436,6 +6488,7 @@ void shutdown()
 {
     g_locked_click.cancel_dialog();
     g_locked_edit_ctl.cancel_dialog();
+    g_history_yield.reset();
     mouse::set_key_handler(nullptr);
     mouse::set_ui_wheel_handler(nullptr);
     g_wheel_accum = 0;

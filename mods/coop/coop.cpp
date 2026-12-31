@@ -653,7 +653,8 @@ void host_away_tick(double now)
                     dna_defer_host_add_raw(g_dna_owed);
                 }
                 feed(std::string(i18n::tr("DNA your partners earned meanwhile: +")) +
-                     std::to_string((int)g_dna_owed));
+                     std::to_string((int)g_dna_owed) +
+                     (own_dna_on() ? i18n::tr(" (added to your DNA)") : i18n::tr(" (shared pool)")));
                 g_dna_owed = 0;
                 g_dna_stats.owed_paid++;
             } else if (o == dna_route::Owed::Clear) { // BUG-0233: another stage or world
@@ -1272,6 +1273,49 @@ std::string creation_pick_locked_reason()
     return i18n::tr("Species swap locked during play (choose in galaxy menu or evolve at your nest)");
 }
 
+static uint32_t g_last_stage_mode = 0;
+static std::map<uint8_t, uint32_t> g_remote_last_stage_mode;
+PLAYER_STATE("core.remote_last_stage",
+             [](uint8_t id) { g_remote_last_stage_mode.erase(id); },
+             [](uint8_t id) -> size_t { return g_remote_last_stage_mode.count(id); });
+SESSION_STATE("core.hud_last_stage", nullptr,
+              [] {
+                  g_last_stage_mode = 0;
+                  g_remote_last_stage_mode.clear();
+              },
+              []() -> size_t { return (g_last_stage_mode ? 1u : 0u) + g_remote_last_stage_mode.size(); });
+
+static void sync_last_stage_modes()
+{
+    if (coop_ui::is_editor_stage_mode(g_mode))
+        g_last_stage_mode = g_mode;
+    else if (g_mode == modes::kMenu)
+        g_last_stage_mode = 0;
+    for (const auto& [id, r] : g_remotes) {
+        if (r.echo || r.buf.empty())
+            continue;
+        uint32_t rm = r.buf.latest().mode;
+        if (coop_ui::is_editor_stage_mode(rm))
+            g_remote_last_stage_mode[id] = rm;
+        else if (rm == modes::kMenu)
+            g_remote_last_stage_mode.erase(id);
+    }
+}
+
+static uint32_t remote_last_stage_mode(uint8_t id)
+{
+    auto it = g_remote_last_stage_mode.find(id);
+    return it != g_remote_last_stage_mode.end() ? it->second : 0u;
+}
+
+static const char* hud_mode_name_for(uint32_t mode, uint32_t last_stage)
+{
+    const char* k = coop_ui::hud_mode_label_key(mode, last_stage);
+    return (k[0] == '-' && k[1] == '\0') ? "-" : i18n::tr(k);
+}
+
+static void on_editor_exit_uncover();
+
 // on_frame, phase: this frame's g_mode (on_mode_change), g_adapter, g_world, g_local; settings, HUD helpers, the second avatar check
 static void frame_local_update(double now)
 {
@@ -1284,7 +1328,12 @@ static void frame_local_update(double now)
     if (g_mode != prev_mode) {
         on_mode_change(prev_mode, g_mode);
         skg::invalidate_readable_cache(); // BUG-0791: stage teardown/load may release memory regions
+        const bool left_editor = (prev_mode == modes::kEdit || prev_mode == modes::kEditor) &&
+                                 (stage_mode(g_mode) || g_mode == modes::kScenario);
+        if (left_editor)
+            on_editor_exit_uncover();
     }
+    sync_last_stage_modes();
     g_adapter = modes::for_mode(g_mode);
     if (!g_sess.connected() || g_sess.role() != net::Role::Client)
         g_guest_seen_space = false;
@@ -1581,24 +1630,6 @@ static std::string tag_hp(const std::string& name, const net::PlayerState& s)
     char b[48];
     snprintf(b, sizeof b, "  %d/%d", hp, max_hp);
     return name + b;
-}
-
-static const char* hud_mode_name(uint32_t mode)
-{
-    switch (mode) {
-    case modes::kCell: return i18n::tr("Cell");
-    case modes::kCreature: return i18n::tr("Creature");
-    case modes::kTribe: return i18n::tr("Tribe");
-    case modes::kCiv: return i18n::tr("Civilization");
-    case modes::kSpace: return i18n::tr("Space");
-    case modes::kEdit:
-    case modes::kEditor: return i18n::tr("Editor");
-    case modes::kLoad: return i18n::tr("Loading");
-    case modes::kScenario: return i18n::tr("Adventure");
-    case modes::kMenu: return i18n::tr("Galaxy menu");
-    case 0: return "-";
-    default: return i18n::tr("other");
-    }
 }
 
 // BUG-1693: screen-space unit tag clustering (110 px radius -> "Name x6", max 3 clusters per owner) so dense
@@ -1909,6 +1940,7 @@ void menu_check_task(void*)
     }
     g_guide_up = guide;
     g_history_up = history;
+    coop_ui::on_history_visible(history); // BUG-2262 (W1B1-14): close F9 when Spore History opens
     g_comm_active = comm_active;
     if (g_overlay_clip_screens_fix)
         notify::set_covered(guide || history || coop_ui::is_open() || pm || comm_active || civ::planner_open() ||
@@ -1924,6 +1956,20 @@ void menu_tick(double now)
     g_menu_checked = now;
     g_menu_check_queued = true;
     H->run_outside_frame(menu_check_task, nullptr);
+}
+
+static void on_editor_exit_uncover()
+{
+    // BUG-2262 (W1B2-07): clear editor cover immediately on gameplay return and trigger an immediate
+    // menu check so editor-return DNA toasts appear right away instead of lagging ~1 s behind HUD.
+    if (!g_guide_up && !g_history_up && !coop_ui::is_open() && !g_menu_up && !g_comm_active &&
+        !civ::planner_open() && !pause_guard::any_planner_open())
+        notify::set_covered(false);
+    g_menu_checked = 0;
+    if (!g_menu_check_queued) {
+        g_menu_check_queued = true;
+        H->run_outside_frame(menu_check_task, nullptr);
+    }
 }
 
 static bool g_status_block_fix = true;   // BUG-0155
@@ -2325,16 +2371,17 @@ void on_overlay(void*, int, void*)
             y += 20;
         }
     }
+    sync_last_stage_modes();
     for (auto& p : g_sess.players()) {
         std::string line = (p.id == g_sess.my_id() ? "> " : "  ") + p.name;
         auto it = g_remotes.find(p.id);
         if (p.id == g_sess.my_id()) {
-            // BUG-1693: show [stage] tag on the local player too for consistent HUD scanning
+            // BUG-1693 / BUG-2262 (W1B1-13): show stage-specific [stage/editor] tag on the local player
             if (g_mode != 0)
-                line += std::string("  [") + hud_mode_name(g_mode) + "]";
+                line += std::string("  [") + hud_mode_name_for(g_mode, g_last_stage_mode) + "]";
         } else if (it != g_remotes.end() && !it->second.buf.empty()) {
             const auto& ls = it->second.buf.latest();
-            line += std::string("  [") + hud_mode_name(ls.mode) +
+            line += std::string("  [") + hud_mode_name_for(ls.mode, remote_last_stage_mode(p.id)) +
                     (other_world_label(p.id, ls) ? i18n::tr(", other world") : "") + "]";
         }
         hud_lines.push_back({y, 0xFFFFFFFF, line});
@@ -2483,6 +2530,7 @@ std::vector<coop_ui::PlayerRow> ui_players()
 {
     std::vector<coop_ui::PlayerRow> v;
     bool host = g_sess.role() == net::Role::Host;
+    sync_last_stage_modes();
     for (auto& p : g_sess.players()) {
         coop_ui::PlayerRow r;
         r.id = p.id;
@@ -2492,12 +2540,12 @@ std::vector<coop_ui::PlayerRow> ui_players()
         r.ready = g_lobby.is_ready(p.id);
         r.color = pfind::color_index(p.id) >= 0 ? pfind::color_of(p.id) : 0; // F2
         if (r.me)
-            r.stage = hud_mode_name(g_mode);
+            r.stage = hud_mode_name_for(g_mode, g_last_stage_mode);
         else {
             auto it = g_remotes.find(p.id);
             if (it != g_remotes.end() && !it->second.buf.empty()) {
                 const auto& ls = it->second.buf.latest();
-                r.stage = hud_mode_name(ls.mode);
+                r.stage = hud_mode_name_for(ls.mode, remote_last_stage_mode(p.id));
                 if (other_world_label(p.id, ls))
                     r.stage += i18n::tr(", other world");
             } else

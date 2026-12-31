@@ -955,6 +955,8 @@ void own_dna_tick()
             g_dna_refund_owed_world = 0;
             dna_defer_host_set_delta(pay, dna_own::kMaxValue);
             LOG("dna: paying +%.0f spendable-only owed DNA (queued outside Present, CC-09/CC-10)", pay);
+            feed(std::string(i18n::tr("Queued DNA credited: +")) + std::to_string((int)std::lround(pay)) +
+                 i18n::tr(" DNA"));
         } else if (o == dna_route::Owed::Clear) {
             LOG("dna: spendable owed DNA %.1f dropped: owed in world %08X, now mode %08X world %08X",
                 g_dna_refund_owed, g_dna_refund_owed_world, g_mode, g_world);
