@@ -103,6 +103,7 @@ struct PendingMigrate {
     double next_try = 0.0;
     double sender_until = 0.0;
     MigrateSlotToken owner{};
+    double last_step = 0.0; // BUG-2247: tracks last step_pending timestamp so TTL pauses cleanly during Editor/cinematic/egg
 
     bool sender_expired(double now) const { return sender_until > 0 && now >= sender_until; }
 
@@ -211,12 +212,23 @@ struct MigrateDispatchState {
     }
 
     PendingTickAction step_pending(PendingMigrate& pending, double now, bool has_session, bool rivals_active,
-                                   bool can_retry_in_game, uint8_t* expired_from = nullptr) const
+                                   bool can_retry_in_game, uint8_t* expired_from = nullptr,
+                                   bool pause_ttl = false) const
     {
         if (!pending.active)
             return PendingTickAction::None;
-        if (!has_session || rivals_active || !slots.matches(pending.from, pending.owner) ||
-            (!pending.sender_until && now - pending.at > 60.0)) {
+        if (!has_session || rivals_active || !slots.matches(pending.from, pending.owner)) {
+            pending = {};
+            return PendingTickAction::Dropped;
+        }
+        // BUG-2247: hold the 60 s streaming TTL while local player is in Editor, cinematic, or egg.
+        if (pause_ttl && !pending.sender_until) {
+            const double prev = pending.last_step > 0.0 ? pending.last_step : pending.at;
+            if (now > prev)
+                pending.at += (now - prev);
+        }
+        pending.last_step = now;
+        if (!pause_ttl && !pending.sender_until && now - pending.at > 60.0) {
             pending = {};
             return PendingTickAction::Dropped;
         }
@@ -328,6 +340,7 @@ PLAYER_STATE(
 #include "own_world.h"
 #include "savestrip.h"
 #include "sporekit_game.hpp"
+#include "world.h"
 
 namespace creature_rivals {
 bool host_nest_occupied_by_rival(const net::Vec3& pos);
@@ -392,6 +405,10 @@ COOP_FIX("nest.hatch_now", "BUG-0896", g_hatch_now_fix, "creature: an NPC egg th
 // its own family herd. Off: the family's eggs are each game's own (0.7.10).
 static bool g_family_fix = true;
 COOP_FIX("nest.eggs_family", "BUG-0660", g_family_fix, "creature: the eggs in the players' own nest are the host's in every game");
+static bool g_migrate_hatch_gate_fix = true;
+COOP_FIX("nest.migrate_hatch_gate", "BUG-2247", g_migrate_hatch_gate_fix,
+         "creature: defer Together nest migration during cinematics and avatar egg hatching and pause migration TTL while in editor");
+bool migrate_hatch_gate_enabled() { return g_migrate_hatch_gate_fix; }
 constexpr uint8_t kFamilyBit = 0x80;
 constexpr float kOwnBind = 4.f, kOwnDrift = 0.5f;
 static uint32_t g_family_tx, g_own_bound, g_family_made, g_own_placed;
@@ -1694,13 +1711,16 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
         return true;
     if (!is_host() && own_world::elsewhere())
         return true;
-    if (!game::in_creature_stage() || !game::avatar() || game::leaving_stage()) {
+    void* av = game::avatar();
+    const bool hatch_blocked =
+        should_defer_nest_migrate(g_migrate_hatch_gate_fix, world::cinematic_playing(), game::avatar_in_egg(av));
+    if (!game::in_creature_stage() || !av || game::leaving_stage() || hatch_blocked) {
         if (!from_pending) {
             g_pending_migrate = {true, from, pos, std::clamp(dna_awarded, 0.f, kMaxMigrateDna), now, now + 0.5, 0.0, owner};
             if (H && M)
                 H->log(M, SK_INFO,
-                       "nest: stashed Together nest migration at (%.1f %.1f %.1f) until Creature Stage resumes (BUG-2023)",
-                       pos.x, pos.y, pos.z);
+                       "nest: stashed Together nest migration at (%.1f %.1f %.1f) until %s (BUG-2023/BUG-2247)",
+                       pos.x, pos.y, pos.z, hatch_blocked ? "cinematic/egg hatch finishes" : "Creature Stage resumes");
         }
         return false;
     }
@@ -1927,9 +1947,17 @@ void tick(double now)
         return;
     {
         uint8_t expired_from = 0;
+        const uint32_t cur_mode = game::mode_id();
+        void* cur_av = game::avatar();
+        const bool in_editor = (cur_mode == modes::kEditor || cur_mode == modes::kEdit);
+        const bool cine_now = world::cinematic_playing();
+        const bool in_egg = game::avatar_in_egg(cur_av);
+        const bool pause_ttl = should_pause_migrate_ttl(g_migrate_hatch_gate_fix, in_editor, cine_now, in_egg);
+        const bool can_retry =
+            game::in_creature_stage() && cur_av != nullptr && !game::leaving_stage() &&
+            !should_defer_nest_migrate(g_migrate_hatch_gate_fix, cine_now, in_egg);
         const auto act = g_migrate.step_pending(
-            g_pending_migrate, now, C.sess != nullptr, creature_rivals::active(),
-            game::in_creature_stage() && game::avatar() != nullptr, &expired_from);
+            g_pending_migrate, now, C.sess != nullptr, creature_rivals::active(), can_retry, &expired_from, pause_ttl);
         if (act == PendingTickAction::SenderExpired) {
             if (H && M)
                 H->log(M, SK_WARN, "nest: rejected remote Together nest migration from player %u: sender not near within 2 s",

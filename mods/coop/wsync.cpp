@@ -30,6 +30,7 @@
 #include "tribe_rivals_logic.h"
 #include "net/protocol.h"
 #include "sporekit_game.hpp"
+#include "world.h"
 
 namespace wsync {
 
@@ -1114,6 +1115,13 @@ static void deferred_nest_join_task(void*)
     void* nestObj = game::live(req.nest_ref);
     if (!av || av != game::avatar() || !nestObj || !R(nestObj, 0x12C))
         return;
+    if (nest::should_defer_nest_migrate(nest::migrate_hatch_gate_enabled(), world::cinematic_playing(),
+                                        game::avatar_in_egg(av))) {
+        if (H)
+            H->log(M, SK_INFO,
+                   "wsync: postponed deferred host home nest join while cinematic or avatar egg hatch is active (BUG-2247)");
+        return;
+    }
     void* nh = F<void*>(nestObj, 0x128);
     if (!nh || nh == game::avatar_herd() || !game::herd_of(av) || is_active_wild_npc_herd(nh))
         return;
@@ -1144,6 +1152,11 @@ static int s_nest(const Table& want, bool apply)
     net::Vec3 mine, target;
     if (want.empty() || !p || !av || !home_nest(mine))
         return 0;
+    if (nest::should_defer_nest_migrate(nest::migrate_hatch_gate_enabled(), world::cinematic_playing(),
+                                        game::avatar_in_egg(av))) {
+        g_nest_pending_since = -1;
+        return 0;
+    }
     int st = migration_state(p);
     net::Vec3 host{bitsf(want[0].v[1]), bitsf(want[0].v[2]), bitsf(want[0].v[3])};
     if (!std::isfinite(host.x) || !std::isfinite(host.y) || !std::isfinite(host.z))

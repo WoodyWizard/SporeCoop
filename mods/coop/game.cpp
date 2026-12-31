@@ -3590,8 +3590,14 @@ void add_destroy_observer(DestroyObserver fn)
         obs.push_back(fn);
 }
 
+static uint64_t g_egg_cache_frame = 0;
+static uint32_t g_egg_cache_epoch = 0;
+static void* g_egg_cache_av = nullptr;
+static bool g_egg_cache_found = false;
+
 void note_destroyed(void* obj)
 {
+    g_egg_cache_av = nullptr;
     if (g_live.erase(obj))
         g_live_destroys++;
     if (!g_puppets.empty())
@@ -3611,7 +3617,11 @@ void note_destroyed(void* obj)
     for (DestroyObserver fn : destroy_observers())
         fn(obj);
 }
-void note_created() { g_live_dirty = true; }
+void note_created()
+{
+    g_egg_cache_av = nullptr;
+    g_live_dirty = true;
+}
 LiveScope::LiveScope()
 {
     if (H)
@@ -3654,6 +3664,96 @@ bool creature_listed(void* c)
         },
         &f);
     return f.found;
+}
+
+bool avatar_in_egg(void* av)
+{
+    if (!av || !creature_listed(av) || is_dead(av))
+        return false;
+    const uint8_t vis = skg::readable((const uint8_t*)av + 0x135, 1) ? field<uint8_t>(av, 0x135) : 1u;
+    if (avatar_in_egg_state(false, false, vis))
+        return true;
+    const uint64_t f = H ? H->frame_index() : 0;
+    const uint32_t ep = world_epoch();
+    if (g_live_scope > 0 && !g_live_dirty && f == g_egg_cache_frame && ep == g_egg_cache_epoch &&
+        av == g_egg_cache_av)
+        return g_egg_cache_found;
+    bool found = false;
+    if (g_listed_frame_fix && g_live_scope > 0 && !g_live_dirty) {
+        for (const auto& [obj, noun] : g_live) {
+            if (noun != 0x02A034CDu || !skg::readable(obj, 0x220))
+                continue;
+            if (field<uint8_t>((void*)obj, 0x21))
+                continue;
+            if (field<int32_t>((void*)obj, 0x1E8) == 5 && field<void*>((void*)obj, 0x218) == av) {
+                found = true;
+                break;
+            }
+        }
+    } else {
+        struct Q {
+            void* av;
+            bool found;
+        } q{av, false};
+        for_each_live_object(
+            [](void* o, uint32_t noun, void* u) {
+                auto* q = (Q*)u;
+                if (noun != 0x02A034CDu || !skg::readable(o, 0x220))
+                    return true;
+                if (field<int32_t>(o, 0x1E8) == 5 && field<void*>(o, 0x218) == q->av) {
+                    q->found = true;
+                    return false;
+                }
+                return true;
+            },
+            &q);
+        found = q.found;
+    }
+    if (g_live_scope > 0 && !g_live_dirty) {
+        g_egg_cache_frame = f;
+        g_egg_cache_epoch = ep;
+        g_egg_cache_av = av;
+        g_egg_cache_found = found;
+    }
+    return avatar_in_egg_state(false, found, vis);
+}
+
+void set_creature_visible(void* c, bool visible)
+{
+    if (!c || !creature_listed(c) || !skg::readable(c, 0xB5C))
+        return;
+    if (!IsBadWritePtr((uint8_t*)c + 0x135, 1))
+        *(uint8_t*)((uint8_t*)c + 0x135) = visible ? 1u : 0u;
+    if (!IsBadWritePtr((uint8_t*)c + kFlagsOff, 4)) {
+        uint32_t& fl = *(uint32_t*)((uint8_t*)c + kFlagsOff);
+        fl = visible ? (fl & ~0x800u) : (fl | 0x800u);
+    }
+    uint8_t* ac = field<uint8_t*>(c, 0xB54);
+    if (ac && skg::readable(ac, 0x184)) {
+        if (!IsBadWritePtr(ac + 0x80, 4)) {
+            if (visible) {
+                float a = sneaking(c) ? sneak_alpha(c) : 1.0f;
+                if (!std::isfinite(a) || a < 0.05f || a > 1.0f)
+                    a = 1.0f;
+                *(float*)(ac + 0x80) = a;
+            } else {
+                *(float*)(ac + 0x80) = 0.0f;
+            }
+        }
+        uint8_t* mdl = *(uint8_t**)(ac + 0x180);
+        if (mdl && skg::readable(mdl, 8) && !IsBadWritePtr(mdl + 4, 4)) {
+            uint32_t& mf = *(uint32_t*)(mdl + 4);
+            if (visible) {
+                bool drawn_ok = true;
+                if (skg::readable((const uint8_t*)c + 0xF90, 1))
+                    drawn_ok = field<uint8_t>(c, 0xF90) != 0;
+                if (drawn_ok)
+                    mf |= 1u;
+            } else {
+                mf &= ~1u;
+            }
+        }
+    }
 }
 
 std::string herds_dump()

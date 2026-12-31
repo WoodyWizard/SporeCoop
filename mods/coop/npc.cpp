@@ -211,6 +211,9 @@ static void apply_guest_pack_adds(
 #include "driver.h"
 #include "net/compat.h"
 #include "net/validate.h"
+#define NEST_PURE_HELPERS_ONLY
+#include "nest.h"
+#undef NEST_PURE_HELPERS_ONLY
 #include "npc_ids.h"
 #include "npc_logic.h"
 #include "npc_removals.h"
@@ -5592,6 +5595,83 @@ static void hatch_tick(double now, bool simulating)
     }
 }
 
+// BUG-2247: defense-in-depth watchdog if local avatar stays stuck in an orphaned/frozen egg outside cinematics.
+static double g_egg_stuck_wait = 0.0, g_egg_stuck_last = 0.0;
+static uint32_t g_egg_unfroze = 0;
+
+static void orphaned_egg_tick(double now)
+{
+    const double dt = now - g_egg_stuck_last;
+    g_egg_stuck_last = now;
+    static const fix::Info* s_mig_gate = nullptr;
+    if (!s_mig_gate)
+        s_mig_gate = fix::find("nest.migrate_hatch_gate");
+    const bool fix_on = !s_mig_gate || !s_mig_gate->on || *s_mig_gate->on;
+    void* av = game::avatar();
+    const bool in_cr = game::in_creature_stage();
+    const bool cine = world::cinematic_playing();
+    const bool in_egg = av && !game::is_dead(av) && game::avatar_in_egg(av);
+    if (!fix_on || !in_cr || !av || game::is_dead(av) || cine || !in_egg) {
+        g_egg_stuck_wait = 0.0;
+        return;
+    }
+    if (world::time_paused() || dt <= 0.0 || dt > 1.0)
+        return;
+    g_egg_stuck_wait += dt;
+    if (g_egg_stuck_wait <= 5.0)
+        return;
+    struct EggProbe {
+        void* av = nullptr;
+        void* egg = nullptr;
+        int32_t hatch_ms = 0;
+        void* herd = nullptr;
+    } probe{av, nullptr, 0, nullptr};
+    game::for_each_live_object(
+        [](void* o, uint32_t noun, void* u) {
+            auto* p = (EggProbe*)u;
+            if (noun != 0x02A034CDu || !skg::readable(o, 0x220))
+                return true;
+            if (skg::field<int32_t>(o, 0x1E8) == 5 && skg::field<void*>(o, 0x218) == p->av) {
+                p->egg = o;
+                p->hatch_ms = skg::field<int32_t>(o, 0x1F0);
+                p->herd = skg::field<void*>(o, 0x1F4);
+                return false;
+            }
+            return true;
+        },
+        &probe);
+    const bool herd_disabled = probe.herd && skg::readable(probe.herd, 0x219) &&
+                               *(const uint8_t*)((const uint8_t*)probe.herd + 0x218) == 0;
+    const bool herd_differs = probe.egg != nullptr && probe.herd != game::avatar_herd();
+    const uint32_t av_flags = skg::readable((const uint8_t*)av + game::kFlagsOff, 4)
+                                  ? skg::field<uint32_t>(av, game::kFlagsOff)
+                                  : 0u;
+    const uint8_t av_vis = skg::readable((const uint8_t*)av + 0x135, 1) ? skg::field<uint8_t>(av, 0x135) : 1u;
+    const auto act = nest::evaluate_orphaned_egg(fix_on, in_cr, cine, in_egg, g_egg_stuck_wait, probe.egg != nullptr,
+                                                 probe.hatch_ms, herd_disabled, herd_differs, av_flags, av_vis);
+    if (act == nest::OrphanEggAction::UnfreezeEgg && probe.egg) {
+        if (!IsBadWritePtr((uint8_t*)probe.egg + 0x1F0, 4))
+            *(int32_t*)((uint8_t*)probe.egg + 0x1F0) = 1;
+        if (probe.herd && skg::readable(probe.herd, 0x219) && !IsBadWritePtr((uint8_t*)probe.herd + 0x218, 1))
+            *(uint8_t*)((uint8_t*)probe.herd + 0x218) = 1;
+        g_egg_unfroze++;
+        if (H && M)
+            H->log(M, SK_WARN,
+                   "npc: unfroze orphaned avatar egg %p (time=%d herd=%p av_herd=%p disabled=%d count=%u) after %.1f s (BUG-2247)",
+                   probe.egg, probe.hatch_ms, probe.herd, game::avatar_herd(), (int)herd_disabled, g_egg_unfroze,
+                   g_egg_stuck_wait);
+        g_egg_stuck_wait = 0.0;
+    } else if (act == nest::OrphanEggAction::ForceUnhideAvatar) {
+        game::set_creature_visible(av, true);
+        g_egg_unfroze++;
+        if (H && M)
+            H->log(M, SK_WARN,
+                   "npc: forced unhide on stuck avatar %p (no state-5 egg, flags=0x%X vis=%u count=%u) after %.1f s (BUG-2247)",
+                   av, av_flags, (unsigned)av_vis, g_egg_unfroze, g_egg_stuck_wait);
+        g_egg_stuck_wait = 0.0;
+    }
+}
+
 // BUG-0180: when the host leaves to the main menu the guest drops the host's frozen proxies and its
 // own game runs the planet again, but the nests had lost their members to the update filter and
 // brought them back one at a time (0-1 own NPCs near the guest 30 s later, coop_exit_menu.py). Every
@@ -5878,6 +5958,7 @@ static void tick_frame(double now)
             posse_reconcile(); // BUG-1560: reconcile cPosseSimulator temp count (also heals corrupted saves offline)
     }
     hatch_tick(now, !creatures.empty());
+    orphaned_egg_tick(now);
     if (g_leave_locals_due && !is_guest()) { // BUG-0412: the guest left; its game plays the planet on alone
         g_leave_locals_due = false;
         if (game::in_creature_stage() && game::avatar() && game::world_epoch() == g_away_snap_epoch &&
@@ -6211,6 +6292,7 @@ void on_world_change()
     g_last_npc_hit.clear();
     g_guest_custom_species = false;
     g_host_was_in_editor = false;
+    g_egg_stuck_wait = 0.0;
     g_pack_pull_at.clear();
     memset(g_ai_partner_has_pos, 0, sizeof g_ai_partner_has_pos);
     memset(g_ai_partner_last_live, 0, sizeof g_ai_partner_last_live);
@@ -6265,6 +6347,7 @@ void on_session_end()
     g_guest_away_save_suspended.clear();
     g_pack_dirty = false;
     g_guest_pack_owners.clear();
+    g_egg_stuck_wait = 0.0;
     g_pack_tether_at.clear();
     g_pack_pull_at.clear();
     g_away_dead_pack_ids.clear();

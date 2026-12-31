@@ -5,6 +5,7 @@
 #include <limits>
 #include <set>
 #include <tuple>
+#include "game.h"
 #include "lifecycle.h"
 #include "player_life.h"
 #include "social_logic.h"
@@ -1240,5 +1241,80 @@ int main()
     test_bug2188_owed_goal_reporter_exemption();
     test_bug2196_delayed_solo_handoff();
     test_bug2202_species_snapshot_limit();
+    // BUG-2247: migrate hatch gate, TTL pause while in Editor/cinematic/egg, and orphaned egg watchdog.
+    {
+        using namespace nest;
+        // 1) Defer migration during cinematic or avatar egg hatch; allow once both end or with fix off.
+        assert(should_defer_nest_migrate(true, true, false));
+        assert(should_defer_nest_migrate(true, false, true));
+        assert(should_defer_nest_migrate(true, true, true));
+        assert(!should_defer_nest_migrate(true, false, false));
+        assert(!should_defer_nest_migrate(false, true, true));
+
+        // 2) Pause TTL during Editor, cinematic, or egg.
+        assert(should_pause_migrate_ttl(true, true, false, false));
+        assert(should_pause_migrate_ttl(true, false, true, false));
+        assert(should_pause_migrate_ttl(true, false, false, true));
+        assert(!should_pause_migrate_ttl(true, false, false, false));
+        assert(!should_pause_migrate_ttl(false, true, true, true));
+
+        // 3) PendingMigrate 60 s TTL stays paused for 120 s in Editor + cinematic + egg, then retries once hatched
+        //    and still expires cleanly 60 s after resuming normal gameplay if the nest never streams.
+        const net::Vec3 target{200.f, 10.f, 10.f};
+        g_migrate.reset_session(g_pending_migrate);
+        const MigrateSlotToken tok_host = g_migrate.slots.bind_or_current(0);
+        g_pending_migrate = {true, 0, target, 25.f, 10.0, 10.5, 0.0, tok_host};
+        // 90 s in Creature Editor (pause_ttl=true, can_retry=false): must NOT drop!
+        assert(g_migrate.step_pending(g_pending_migrate, 50.0, true, false, false, nullptr, true) ==
+               PendingTickAction::None);
+        assert(g_migrate.step_pending(g_pending_migrate, 100.0, true, false, false, nullptr, true) ==
+               PendingTickAction::None);
+        assert(g_pending_migrate.active);
+        // Back in Creature stage inside CRG_SpeciesMigrate cinematic & egg for another 30 s: still paused!
+        assert(g_migrate.step_pending(g_pending_migrate, 130.0, true, false, false, nullptr, true) ==
+               PendingTickAction::None);
+        assert(g_pending_migrate.active);
+        // Cinematic ends and avatar hatches at t = 131.0: immediately eligible to retry!
+        assert(g_migrate.step_pending(g_pending_migrate, 131.0, true, false, true, nullptr, false) ==
+               PendingTickAction::Retry);
+        assert(g_pending_migrate.active);
+        // If nest still never streams for 60 s of unpaused play (t = 190.5 -> 191.5), TTL expires cleanly.
+        assert(g_migrate.step_pending(g_pending_migrate, 190.0, true, false, true, nullptr, false) ==
+               PendingTickAction::Retry);
+        assert(g_migrate.step_pending(g_pending_migrate, 190.5, true, false, true, nullptr, false) ==
+               PendingTickAction::Dropped);
+        assert(!g_pending_migrate.active);
+        g_migrate.reset_session(g_pending_migrate);
+
+        // 4) avatar_in_egg_state: bare +0xB58 camera fade is not in-egg; state-5 egg or +0x135==0 is.
+        assert(game::avatar_in_egg_state(false, true, 1));
+        assert(game::avatar_in_egg_state(false, false, 0));
+        assert(!game::avatar_in_egg_state(false, false, 1));
+        assert(!game::avatar_in_egg_state(true, true, 0));
+
+        // 5) Orphaned-egg watchdog decisions.
+        assert(evaluate_orphaned_egg(true, true, false, true, 4.9, true, 0x7FFFFFFF, false, false, 0x800u, 0) ==
+               OrphanEggAction::None);
+        assert(evaluate_orphaned_egg(true, true, true, true, 10.0, true, 0x7FFFFFFF, false, false, 0x800u, 0) ==
+               OrphanEggAction::None); // never fire during cinematic
+        assert(evaluate_orphaned_egg(false, true, false, true, 10.0, true, 0x7FFFFFFF, true, true, 0x800u, 0) ==
+               OrphanEggAction::None); // fix switch off
+        assert(evaluate_orphaned_egg(true, true, false, true, 5.1, true, 0x7FFFFFFF, false, false, 0x800u, 0) ==
+               OrphanEggAction::UnfreezeEgg);
+        assert(evaluate_orphaned_egg(true, true, false, true, 5.1, true, 5000, true, false, 0x800u, 0) ==
+               OrphanEggAction::UnfreezeEgg);
+        assert(evaluate_orphaned_egg(true, true, false, true, 5.1, true, 5000, false, true, 0x800u, 0) ==
+               OrphanEggAction::UnfreezeEgg);
+        assert(evaluate_orphaned_egg(true, true, false, true, 5.1, true, 5000, false, false, 0x800u, 0) ==
+               OrphanEggAction::None); // normal un-orphaned egg still counting down
+        assert(evaluate_orphaned_egg(true, true, false, true, 5.5, false, 0, false, false, 0x800u, 0) ==
+               OrphanEggAction::None); // missing egg waits > 6 s
+        assert(evaluate_orphaned_egg(true, true, false, true, 6.1, false, 0, false, false, 0x800u, 0) ==
+               OrphanEggAction::ForceUnhideAvatar);
+        assert(evaluate_orphaned_egg(true, true, false, true, 6.1, false, 0, false, false, 0u, 0) ==
+               OrphanEggAction::ForceUnhideAvatar);
+        assert(evaluate_orphaned_egg(true, true, false, true, 6.1, false, 0, false, false, 0u, 1) ==
+               OrphanEggAction::None);
+    }
     std::puts("social_tests: OK");
 }

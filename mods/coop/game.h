@@ -40,6 +40,14 @@ inline float creature_dna_popup_direct(bool fix, float raw_gain, float bar_step)
 inline bool combat_music_should_block_dec(int32_t cur_cnt) { return cur_cnt <= 0; }
 inline uint32_t combat_music_clamp_nonneg(int32_t cur_cnt) { return cur_cnt <= 0 ? 0u : (uint32_t)cur_cnt; }
 
+// BUG-2247: avatar is in an unhatched editor/respawn egg when alive and either a live state-5 cEgg
+// targets it (mpToHatch == av) or its active/visibility byte (+0x135) is 0. Bare +0xB58 & 0x800
+// is intentionally excluded because cCreatureCamera::Update (0x00D2600D) sets it on proximity fade.
+inline bool avatar_in_egg_state(bool dead, bool has_state5_egg, uint8_t visible_byte)
+{
+    return !dead && (has_state5_egg || visible_byte == 0);
+}
+
 // Same walk as for_each_object, skipping objects with mbIsDestroyed set (BUG-1995).
 void for_each_live_object(bool (*fn)(void* obj, uint32_t noun, void* user), void* user);
 
@@ -529,6 +537,10 @@ inline uint32_t ability_anim_in_use(void* c) { return *(uint32_t*)((uint8_t*)c +
 // (tree 0x9413EDEB): after a respawn or a hatch the greeting NPC makes it grow up (docs/re/creature.md 13).
 constexpr uint32_t kHatchlingTree = 0x9413EDEBu;
 bool hatchling_waiting(void* c);
+// BUG-2247: true while avatar is hidden/incubating in an unhatched state-5 cEgg (0x02A034CD)
+bool avatar_in_egg(void* av);
+// BUG-2247 / BUG-2252: toggle creature visibility (+0x135, +0xB58 bit 0x800, AnimatedCreature alpha +0x80, model flag)
+void set_creature_visible(void* c, bool visible);
 // what the greeting does at its end: the creature grows up (0xC04F30(1)), the pack too (0xD52DF0(1))
 bool grow_up(void* c);
 // impressed by a social game (+0xB58 bit 0x80, set by the social success 0xD9BC40; docs/re/creature.md 8)

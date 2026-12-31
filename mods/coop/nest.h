@@ -60,6 +60,39 @@ inline bool relayed_migrate_should_drop_dna(bool is_guest, float wire_dna)
     return is_guest || wire_dna > 0.f;
 }
 
+// BUG-2247: defer Together nest migration while a local cinematic or avatar egg hatch is active,
+// so JoinNestHerd does not orphan a frozen state-5 avatar egg in the old nest.
+inline bool should_defer_nest_migrate(bool fix, bool cinematic_playing, bool avatar_in_egg)
+{
+    return fix && (cinematic_playing || avatar_in_egg);
+}
+
+// BUG-2247: pause the 60 s pending-migration TTL while local player is in Editor, cinematic, or egg.
+inline bool should_pause_migrate_ttl(bool fix, bool in_editor, bool cinematic_playing, bool avatar_in_egg)
+{
+    return fix && (in_editor || cinematic_playing || avatar_in_egg);
+}
+
+enum class OrphanEggAction : uint8_t { None = 0, UnfreezeEgg = 1, ForceUnhideAvatar = 2 };
+
+// BUG-2247: defense-in-depth watchdog decision when local avatar stays hidden/in-egg outside cinematics.
+inline OrphanEggAction evaluate_orphaned_egg(bool fix, bool in_creature, bool cinematic_playing, bool avatar_in_egg,
+                                             double stuck_s, bool found_egg, int32_t egg_time_to_hatch,
+                                             bool egg_herd_disabled, bool egg_herd_differs, uint32_t av_flags_b58,
+                                             uint8_t av_vis_135)
+{
+    if (!fix || !in_creature || cinematic_playing || !avatar_in_egg)
+        return OrphanEggAction::None;
+    if (found_egg) {
+        if (stuck_s > 5.0 && (egg_time_to_hatch == 0x7FFFFFFF || egg_herd_disabled || egg_herd_differs))
+            return OrphanEggAction::UnfreezeEgg;
+        return OrphanEggAction::None;
+    }
+    if (stuck_s > 6.0 && (((av_flags_b58 & 0x800u) != 0) || av_vis_135 == 0))
+        return OrphanEggAction::ForceUnhideAvatar;
+    return OrphanEggAction::None;
+}
+
 } // namespace nest
 
 #ifndef NEST_PURE_HELPERS_ONLY
@@ -90,6 +123,7 @@ bool in_relayed_migrate();          // BUG-1772 (EARLY-06): true while applying 
 bool relayed_migrate_drops_dna();   // Pass 3 (CC-14): true when relayed migration already had DNA forwarded on wire
 bool in_local_migrate();   // BUG-1847: true while running local JoinNestHerd (skip 1/N dna_pace cut on +25/+50 milestone)
 bool consume_migrate_dna(float delta); // BUG-1847: matches deferred cGoal::GrantDna (+25/+50) arriving after CRG_ClaimNest
+bool migrate_hatch_gate_enabled();     // BUG-2247: true when nest.migrate_hatch_gate fix switch is enabled
 std::string status();
 
 } // namespace nest
