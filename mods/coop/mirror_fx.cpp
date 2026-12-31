@@ -31,6 +31,9 @@ inline bool can_receive_scenario_relay(uint8_t space, bool connected_ok, bool sc
 #ifndef MIRROR_FX_RULES_ONLY
 #include "mirror_fx.h"
 #include "call_guard.h"
+#define EFFECTS_PORTABLE_ONLY
+#include "effects.h"
+#undef EFFECTS_PORTABLE_ONLY
 
 #include <windows.h>
 
@@ -138,6 +141,14 @@ static bool take_token()
 }
 
 static uint32_t g_sent[3], g_rx[3], g_played[3], g_nomirror, g_dropped, g_bad;
+static uint32_t g_text_param_tx, g_text_param_rx;
+static bool no_text_param_fix_on()
+{
+    static const fix::Info* info = nullptr;
+    if (!info)
+        info = fix::find("effects.no_text_param");
+    return !info || !info->on || *info->on;
+}
 static std::map<uint64_t, uint32_t> g_rx_stops; // guest (tests, BUG-1049): stops received per (space, id, key)
 
 // BUG-1516 (UIFX-4): the limit dropped every kind, stops too, and the key of a stop is taken from the table before the
@@ -411,6 +422,10 @@ void on_creature_effect(void* c, const game::EffectEvent& ev)
     }
     if (!ev.id || (ev.pool != 1 && ev.pool != 2 && ev.pool != 3))
         return;
+    if (no_text_param_fix_on() && effects::text_param_effect(ev.id)) { // BUG-2257: skip parameterized text effects
+        g_text_param_tx++;
+        return;
+    }
     // BUG-1761: check rate limit BEFORE mutating g_keys / evicting an active key for a start that will be dropped
     if (!take_token()) {
         g_dropped++;
@@ -494,6 +509,10 @@ static void apply_payload(uint8_t k, uint8_t s, uint16_t id, net::Reader& r)
         uint32_t extra = (r.ok() && !stop && pool == 3 && r.left() >= 4) ? r.u32() : 0u;
         if (!r.ok() || (!stop && (!eid || pool < 1 || pool > 3)) || (stop && (!key || (pool != 0 && pool != 3)))) {
             g_bad++;
+            return;
+        }
+        if (!stop && no_text_param_fix_on() && effects::text_param_effect(eid)) { // BUG-2257: drop older peer text effects
+            g_text_param_rx++;
             return;
         }
         if (stop && g_rx_stops.size() < 512)
@@ -583,10 +602,10 @@ std::string status()
     char b[400];
     snprintf(b, sizeof b,
              "mirror_fx: fix=%d hooks voice=%d sprint=%d sent effect=%u voice=%u sprint=%u rx %u/%u/%u played %u/%u/%u "
-             "no_mirror=%u dropped=%u ends_unlimited=%u bad=%u keys=%zu evicted=%u lost=%u\n",
+             "no_mirror=%u dropped=%u ends_unlimited=%u bad=%u keys=%zu evicted=%u lost=%u text_param=%u/%u\n",
              (int)g_fix, o_Voice ? 1 : 0, o_Sprint ? 1 : 0, g_sent[0], g_sent[1], g_sent[2], g_rx[0], g_rx[1], g_rx[2],
              g_played[0], g_played[1], g_played[2], g_nomirror, g_dropped, g_ends_unlimited, g_bad, g_keys_n, g_keys_evicted,
-             g_keys_lost);
+             g_keys_lost, g_text_param_tx, g_text_param_rx);
     return b;
 }
 

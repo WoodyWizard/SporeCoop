@@ -4762,6 +4762,50 @@ int main()
             }
         }
     }
+    // BUG-2257: Parameterized Swarm text effect filter covers all 9 cEffectText IDs across all stages
+    // and never blocks ordinary creature/world effects or stops.
+    {
+        printf("effects: parameterized Swarm text effect filter (BUG-2257)\n");
+        const uint32_t kTextParamIds[9] = {
+            0xD7BE955Cu, // Creature DNA gain
+            0xDBF1AE1Fu, // Tribe food "+N" / Civ Sporebucks "+N"
+            0xD2BF5747u, // Tribe food "-N"
+            0xB2B0AE6Au, // Space planet floating text
+            0x92D2D44Fu, // Space system floating text
+            0x3E43E2D6u, // Space galaxy floating text
+            0x5D707C59u, // Cell DNA "+N"
+            0x1BA66B3Du, // Cell DNA "-N"
+            0xA0B518B8u, // Editor currency "+N"
+        };
+        for (uint32_t id : kTextParamIds) {
+            CHECK(effects::text_param_effect(id));
+            CHECK(!effects::text_param_effect(id ^ 1u));
+            CHECK(!effects::text_param_effect(id + 1u));
+        }
+        const uint32_t kAllowedIds[] = {
+            0u,
+            0x02C4C076u, // pool key of DnaGainEffect (not an effect id)
+            0xE1B24DDBu, // mating call
+            0x4EC6CD85u, // mating reply
+            0x8A71529Cu, // crg_seamonster_attack
+            0xE699F6E4u, // brain upgrade cinematic effect
+            0x59A93586u, // crg_cocoon_create
+            0x6F02369Du, // crg_cocoon_hold
+            0x7BA80147u, // SG_ufo_heal
+            0xDB6F2233u, // kTribeHutBuyFx
+        };
+        for (uint32_t id : kAllowedIds)
+            CHECK(!effects::text_param_effect(id));
+
+        // Simulate TX/RX filter gating with fix on vs off (stops must always pass even if id matches).
+        auto allow_tx_or_rx = [](bool fix_on, bool stop, uint32_t id) {
+            return stop || !fix_on || !effects::text_param_effect(id);
+        };
+        CHECK(!allow_tx_or_rx(true, false, 0xD7BE955Cu));
+        CHECK(allow_tx_or_rx(false, false, 0xD7BE955Cu));
+        CHECK(allow_tx_or_rx(true, true, 0xD7BE955Cu));
+        CHECK(allow_tx_or_rx(true, false, 0xE1B24DDBu));
+    }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);
         return 1;
