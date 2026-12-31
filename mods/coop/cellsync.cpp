@@ -694,9 +694,66 @@ std::string nearest_partner(float max_dist, net::Vec3* where, float* dist, bool 
 // for a respawn) keeps the old rule. Off: 0.7.12.
 bool g_fix_spawn_slots = true;
 COOP_FIX("cell.spawn_slots", "BUG-0792", g_fix_spawn_slots, "cell: with 3-4 players each guest is placed at its own spot around the host after a load or a knockout respawn (they landed on one spot)");
+bool g_fix_spawn_invuln = true;
+COOP_FIX("cell.spawn_invuln", "BUG-2254", g_fix_spawn_invuln,
+         "cell: grant 3 s spawn invulnerability on fresh avatar respawn/teleport, enforce kInvuln across all damage hooks, and pick predator-safe spawn angles");
 static int g_spawn_slot = -1; // tests: the slot of our last placement (-1: the old rule)
 bool guest_knocked_out(uint32_t from);
 uint8_t* puppet_cell(int id);
+
+// BUG-2254: Pick the safest of 8 angles around `anchor` at the spawn radius, maximizing distance
+// to nearby hostile/carnivore/poison cells while keeping 3-4p peer slot separation.
+static net::Vec3 safe_spawn_point(const net::Vec3& anchor, float base_dx, float base_dy, uint8_t* anchor_cell)
+{
+    if (!g_fix_spawn_invuln)
+        return {anchor.x + base_dx, anchor.y + base_dy, 0.f};
+    uint8_t* av = avatar();
+    std::vector<cell_logic::SpawnPoint2D> threats;
+    std::vector<cell_logic::SpawnPoint2D> peers;
+    const float scan2 = cell_logic::kSpawnThreatScanRadius * cell_logic::kSpawnThreatScanRadius;
+    for_each_cell([&](uint8_t* c, uint32_t idx) {
+        if (!c || c == av || c == anchor_cell || F<uint8_t>(c, kDead) || F<uint8_t>(c, kDying))
+            return;
+        if (idx != 0 && idx == mate_idx())
+            return;
+        net::Vec3 p = pos_of(c);
+        if (!views::finite_pos(p))
+            return;
+        float dx = p.x - anchor.x, dy = p.y - anchor.y;
+        if (dx * dx + dy * dy > scan2)
+            return;
+        if (modes::cell_is_puppet(c)) {
+            peers.push_back({p.x, p.y});
+            return;
+        }
+        if (mate_copy_cell(c))
+            return;
+        int ct = -1, ai = -1;
+        if (!res_types(c, &ct, &ai))
+            return;
+        if (ct == 5) { // poison cloud
+            threats.push_back({p.x, p.y});
+            return;
+        }
+        if (ct != 2 || ai == 0)
+            return;
+        if (av && o_NoAttack && o_NoAttack(c, av))
+            return;
+        bool hostile = false;
+        auto* k = (uint32_t*)(c + kModelKey);
+        uint8_t* md = (a_ModelData && k[0]) ? skg::cdecl_call<uint8_t*>(a_ModelData, k[0], k[1], k[2]) : nullptr;
+        if (md && skg::readable(md, 0x1252))
+            hostile = (md[0x1250] != 0); // carnivore
+        if (!hostile && av && a_ScaleDiff)
+            hostile = skg::cdecl_call<int>(a_ScaleDiff, av, c) >= (md ? 3 : 2);
+        if (hostile)
+            threats.push_back({p.x, p.y});
+    });
+    auto off = cell_logic::pick_safe_spawn_offset(anchor.x, anchor.y, base_dx, base_dy, threats.data(), threats.size(),
+                                                  peers.data(), peers.size(), g_fix_spawn_invuln);
+    return {anchor.x + off.x, anchor.y + off.y, 0.f};
+}
+
 // where our cell goes next to the others: *at (and the anchor's distance in *dist); false: nobody to go to.
 // helper: the anchor must be able to help (a respawn: not knocked out). old_dx / old_dy: the old offset.
 // anchor_name (optional, BUG-1883): receives the display name of the anchor actually chosen (host or nearest partner).
@@ -721,7 +778,7 @@ static bool spawn_spot_named(net::Vec3* at, float* dist, bool helper, float old_
         net::Vec3 h = pos_of(hc);
         float dx, dy;
         cell_logic::player_spawn_offset(C.sess->my_id(), 4.f, &dx, &dy);
-        *at = {h.x + dx, h.y + dy, 0.f};
+        *at = safe_spawn_point(h, dx, dy, hc);
         if (dist)
             *dist = net::dist(pos_of(a), h);
         g_spawn_slot = C.sess->my_id();
@@ -737,7 +794,7 @@ static bool spawn_spot_named(net::Vec3* at, float* dist, bool helper, float old_
     std::string who = nearest_partner(1e9f, &p, dist, helper);
     if (who.empty())
         return false;
-    *at = {p.x + old_dx, p.y + old_dy, 0.f};
+    *at = safe_spawn_point(p, old_dx, old_dy, nullptr);
     g_spawn_slot = -1;
     if (anchor_name)
         *anchor_name = std::move(who);
@@ -1535,6 +1592,26 @@ LIFECYCLE_STATE("cell.join", lifecycle::kSession | lifecycle::kWorld, &g_fix_ses
     g_join_tries = 0;
 }, []() -> size_t { return g_join_avatar || g_join_since >= 0 || g_join_check >= 0 ? 1 : 0; });
 
+static uint32_t g_spawn_invuln_avatar = 0; // BUG-2254: track fresh live avatar_idx() for spawn invulnerability
+LIFECYCLE_STATE("cell.spawn_invuln_avatar", lifecycle::kSession | lifecycle::kWorld, &g_fix_session_reset,
+                [] { g_spawn_invuln_avatar = 0; }, []() -> size_t { return g_spawn_invuln_avatar ? 1 : 0; });
+
+void grant_spawn_invuln(uint8_t* a, double now, double secs)
+{
+    if (!g_fix_spawn_invuln || !a || !skg::readable(a, kInvuln + 1) || !(secs > 0.0) || !std::isfinite(now))
+        return;
+    F<uint8_t>(a, kInvuln) = 1;
+    g_invuln_until = std::max(g_invuln_until, now + secs);
+}
+
+bool avatar_invulnerable(uint8_t* a)
+{
+    if (!a || !skg::readable(a, kInvuln + 1))
+        return false;
+    const double now = H ? H->time_seconds() : 0.0;
+    return cell_logic::spawn_invuln_active(F<uint8_t>(a, kInvuln) != 0, now, g_invuln_until, g_fix_spawn_invuln);
+}
+
 // ---------------- both ----------------
 // BUG-0762 (F3 of 0.7.12): the regeneration near a partner is the host's live session setting cell.regen. Off
 // (`coop.fix settings.cell_regen off`): the setting is not read, the regeneration always runs (0.7.11).
@@ -1547,6 +1624,13 @@ static void symbiosis_tick(double now)
     g_last_tick = now;
     if (!a)
         return;
+    // BUG-2254: grant 3.0 s spawn invulnerability whenever avatar_idx() changes to a fresh live cell (RebuildLevel / respawn)
+    const uint32_t cur_av = avatar_idx();
+    if (cur_av != 0 && cur_av != g_spawn_invuln_avatar && !F<uint8_t>(a, kDead) && !F<uint8_t>(a, kDying) &&
+        F<int>(a, kHp) > 0) {
+        g_spawn_invuln_avatar = cur_av;
+        grant_spawn_invuln(a, now, cell_logic::kSpawnInvulnSec);
+    }
     if (g_body < 1.f && std::fabs(F<float>(a, kTargetSize) - g_body_size) > g_body_size * 0.01f)
         g_body = 1.f; // the game resized the avatar (level change): full size again
     if (C.puppets) // a partner's cell replaced by a new one (the partner blinked out and in)
@@ -1605,7 +1689,7 @@ bool avatar_can_take_hit(uint8_t* a)
 {
     if (!a || !skg::readable(a, 0x248))
         return false;
-    return cell_logic::can_take_player_hit(F<int>(a, kHp), F<uint8_t>(a, kInvuln) != 0, F<uint8_t>(a, kDying) != 0,
+    return cell_logic::can_take_player_hit(F<int>(a, kHp), avatar_invulnerable(a), F<uint8_t>(a, kDying) != 0,
                                            F<uint8_t>(a, kDead) != 0, F<int>(a, 0x18C), F<uint8_t>(a, 0x17C) != 0,
                                            F<uint8_t>(a, 0x188) != 0, F<uint32_t>(a, 0x1B0), g_fix_war_rivals_only);
 }
@@ -2166,8 +2250,10 @@ void tick(double now)
     else
         food_drain(true); // BUG-0633: no cell step for 0.5 s (paused, away): applied here, as before
     if (!cell && (was_in_cell || !g_mirrors.empty()) && g_fix_forget) {
-        if (was_in_cell)
+        if (was_in_cell) {
             reset_knockout(); // no avatar any more: only our state is reset
+            g_spawn_invuln_avatar = 0;
+        }
         forget_mirrors();
         partner_tiles_reset(false); // the tile pool went with the stage
         g_loot_recent.clear();
@@ -3292,8 +3378,10 @@ void join_partner()
 {
     uint8_t* a = in_cell() ? avatar() : nullptr;
     net::Vec3 at;
-    if (a && spawn_spot(&at, nullptr, false, 2.5f, 1.f)) // BUG-0792
+    if (a && spawn_spot(&at, nullptr, false, 2.5f, 1.f)) { // BUG-0792
         stop_at(a, at);
+        grant_spawn_invuln(a, H ? H->time_seconds() : 0.0, cell_logic::kSpawnInvulnSec); // BUG-2254
+    }
 }
 
 } // namespace cellsync

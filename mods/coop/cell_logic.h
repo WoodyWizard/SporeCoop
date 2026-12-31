@@ -467,6 +467,97 @@ inline void player_spawn_offset(int id, float radius, float* dx, float* dy)
     *dy = r * kS[slot];
 }
 
+// BUG-2254: Spawn invulnerability duration (3 s) granted on fresh live avatar (RebuildLevel / respawn)
+// and on join_after_load() / join_partner() teleports, enforced across DamageCell, EatChunk, Break, Swallow, and Zap.
+constexpr double kSpawnInvulnSec = 3.0;
+
+inline bool spawn_invuln_active(bool k_invuln_flag, double now, double invuln_until, bool fix = true)
+{
+    if (!fix)
+        return k_invuln_flag;
+    if (k_invuln_flag)
+        return true;
+    return std::isfinite(now) && std::isfinite(invuln_until) && invuln_until > 0.0 && now < invuln_until;
+}
+
+struct SpawnPoint2D {
+    float x = 0.f;
+    float y = 0.f;
+};
+
+constexpr float kSpawnThreatScanRadius = 12.f;
+constexpr float kSpawnPeerMinDist = 4.5f;
+
+// BUG-2254: Sample 8 angles around an anchor at the spawn radius and pick the point maximizing
+// distance to the nearest hostile/carnivore/poison cell while preserving 3-4p peer slot spacing.
+inline SpawnPoint2D pick_safe_spawn_offset(float anchor_x, float anchor_y, float base_dx, float base_dy,
+                                           const SpawnPoint2D* threats, size_t n_threats,
+                                           const SpawnPoint2D* peers = nullptr, size_t n_peers = 0,
+                                           bool fix = true)
+{
+    if (!std::isfinite(base_dx) || !std::isfinite(base_dy))
+        base_dx = 4.f, base_dy = 0.f;
+    if (!fix || !threats || n_threats == 0 || !std::isfinite(anchor_x) || !std::isfinite(anchor_y))
+        return {base_dx, base_dy};
+    float r = std::hypot(base_dx, base_dy);
+    if (!std::isfinite(r) || r < 1.f)
+        r = 4.f;
+    const float base_ang = std::atan2(base_dy, base_dx);
+    constexpr float kStep = 6.28318530717958647692f / 8.f;
+
+    auto eval = [&](float ox, float oy, bool& crowded_peer) -> float {
+        const float px = anchor_x + ox;
+        const float py = anchor_y + oy;
+        float min_d2 = 1e30f;
+        for (size_t i = 0; i < n_threats; ++i) {
+            if (!std::isfinite(threats[i].x) || !std::isfinite(threats[i].y))
+                continue;
+            float dx = px - threats[i].x, dy = py - threats[i].y;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < min_d2)
+                min_d2 = d2;
+        }
+        crowded_peer = false;
+        if (peers && n_peers > 0) {
+            const float pmin2 = kSpawnPeerMinDist * kSpawnPeerMinDist;
+            for (size_t i = 0; i < n_peers; ++i) {
+                if (!std::isfinite(peers[i].x) || !std::isfinite(peers[i].y))
+                    continue;
+                float dx = px - peers[i].x, dy = py - peers[i].y;
+                if (dx * dx + dy * dy < pmin2) {
+                    crowded_peer = true;
+                    break;
+                }
+            }
+        }
+        return min_d2;
+    };
+
+    SpawnPoint2D best_any{base_dx, base_dy};
+    float best_any_d2 = -1.f;
+    SpawnPoint2D best_free{base_dx, base_dy};
+    float best_free_d2 = -1.f;
+    bool have_free = false;
+    for (int k = 0; k < 8; ++k) {
+        float ox = (k == 0) ? base_dx : (r * std::cos(base_ang + (float)k * kStep));
+        float oy = (k == 0) ? base_dy : (r * std::sin(base_ang + (float)k * kStep));
+        bool crowded_peer = false;
+        float d2 = eval(ox, oy, crowded_peer);
+        if (d2 > best_any_d2 + 1e-4f) {
+            best_any_d2 = d2;
+            best_any = {ox, oy};
+        }
+        if (!crowded_peer && (!have_free || d2 > best_free_d2 + 1e-4f)) {
+            have_free = true;
+            best_free_d2 = d2;
+            best_free = {ox, oy};
+        }
+    }
+    if (have_free && (best_free_d2 >= 9.f || best_any_d2 < 9.f))
+        return best_free;
+    return best_any;
+}
+
 // BUG-0959: the word of the host's trace line for a guest's kill (MSG_CELL_EAT). A kill of a knocked-out guest is
 // refused (BUG-0714 / BUG-0509) and says so; before, it said "applied" and then the next line refused it.
 inline const char* kill_word(bool again, bool alive, bool knocked_out)

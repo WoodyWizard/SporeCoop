@@ -38,6 +38,7 @@ struct LocalBreakNote {
 static LocalBreakNote g_local_break{};
 static void solo_start();
 extern void solo_refill_start_ex(uint32_t released, uint32_t released_food, bool elsewhere);
+void grant_spawn_invuln(uint8_t* a, double now, double secs);
 
 bool scale_solo_active() { return g_scale_solo; }
 float last_host_scale() { return g_last_host_scale; }
@@ -641,6 +642,8 @@ static void join_after_load(double now)
         g_join_since = now;
         g_join_check = -1;
         g_join_tries = 0;
+        if (uint8_t* a0 = avatar(); a0 && !F<uint8_t>(a0, kDead) && !F<uint8_t>(a0, kDying) && F<int>(a0, kHp) > 0)
+            grant_spawn_invuln(a0, now, cell_logic::kSpawnInvulnSec); // BUG-2254: fresh avatar after RebuildLevel / load
     }
     uint8_t* a = avatar();
     if (!a)
@@ -669,6 +672,7 @@ static void join_after_load(double now)
         return;
     g_join_to = at;
     stop_at(a, g_join_to);
+    grant_spawn_invuln(a, now, cell_logic::kSpawnInvulnSec); // BUG-2254: 3 s spawn invuln after teleport to Host
     g_join_tries++;
     g_join_check = now + 3.0;
     g_n.joins_load++;

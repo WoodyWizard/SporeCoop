@@ -1977,6 +1977,47 @@ int main(int argc, char** argv)
         // OFF path (pre-fix): mating locks were bypassed
         CHECK(can_take_player_hit(6, false, false, false, 0, true, true, 0x42u, false));
     }
+    // BUG-2254: Cell spawn invulnerability window + 8-angle predator-safe spawn spot selection
+    {
+        printf("cell spawn invulnerability & predator-safe spawn angles (BUG-2254)\n");
+        CHECK(kSpawnInvulnSec == 3.0);
+        // Active while kInvuln flag is set or before invuln_until deadline
+        CHECK(spawn_invuln_active(true, 100.0, 0.0, true));
+        CHECK(spawn_invuln_active(false, 100.0, 103.0, true));
+        CHECK(!spawn_invuln_active(false, 103.0, 103.0, true));
+        CHECK(!spawn_invuln_active(false, 105.0, 103.0, true));
+        CHECK(!spawn_invuln_active(false, 100.0, 0.0, true));
+        CHECK(!spawn_invuln_active(false, NAN, 103.0, true));
+        // OFF path (pre-fix): timer ignored when kInvuln byte is 0
+        CHECK(!spawn_invuln_active(false, 100.0, 103.0, false));
+        CHECK(spawn_invuln_active(true, 100.0, 0.0, false));
+
+        // 8-angle safe spawn selection: no threats preserves exact default slot offset
+        auto p0 = pick_safe_spawn_offset(10.f, 20.f, 4.f, 0.f, nullptr, 0);
+        CHECK(std::fabs(p0.x - 4.f) < 1e-4f && std::fabs(p0.y) < 1e-4f);
+
+        // Single predator sitting directly on default slot (14, 20) -> picks opposite angle (-4, 0)
+        SpawnPoint2D threat_east[1] = {{14.f, 20.f}};
+        auto p1 = pick_safe_spawn_offset(10.f, 20.f, 4.f, 0.f, threat_east, 1);
+        CHECK(std::fabs(p1.x - (-4.f)) < 1e-3f && std::fabs(p1.y) < 1e-3f);
+        // OFF path keeps default offset right on top of the predator
+        auto p1_off = pick_safe_spawn_offset(10.f, 20.f, 4.f, 0.f, threat_east, 1, nullptr, 0, false);
+        CHECK(std::fabs(p1_off.x - 4.f) < 1e-4f && std::fabs(p1_off.y) < 1e-4f);
+
+        // Two predators at East (15, 20) and North (10, 25) -> picks Southwest (-2.828, -2.828)
+        SpawnPoint2D threats_ne[2] = {{15.f, 20.f}, {10.f, 25.f}};
+        auto p2 = pick_safe_spawn_offset(10.f, 20.f, 4.f, 0.f, threats_ne, 2);
+        CHECK(p2.x < -2.5f && p2.y < -2.5f);
+        CHECK(std::fabs(std::hypot(p2.x, p2.y) - 4.f) < 1e-3f);
+
+        // 3p peer spacing: Bob already occupies (-4, 0) -> Carol avoids crowding Bob while staying safe from East threat
+        SpawnPoint2D bob_peer[1] = {{6.f, 20.f}}; // anchor (10, 20) + (-4, 0)
+        auto p3 = pick_safe_spawn_offset(10.f, 20.f, -2.f, 3.4641f, threat_east, 1, bob_peer, 1);
+        float dist_to_bob = std::hypot((10.f + p3.x) - bob_peer[0].x, (20.f + p3.y) - bob_peer[0].y);
+        float dist_to_threat = std::hypot((10.f + p3.x) - threat_east[0].x, (20.f + p3.y) - threat_east[0].y);
+        CHECK(dist_to_bob >= kSpawnPeerMinDist - 1e-3f);
+        CHECK(dist_to_threat >= 4.0f);
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;
