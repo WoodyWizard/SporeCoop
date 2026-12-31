@@ -1365,12 +1365,37 @@ static std::unordered_map<void*, uint32_t> g_cell_ids; // puppet -> its pool ind
 // applied again right after the step (SimUpdate), so what is drawn is the remote pose.
 struct CellPose {
     net::Vec3 pos;
+    net::Vec3 vel;   // BUG-2256: interpolated velocity for +0x90 / +0x84 motion cues
+    net::Vec3 accel; // BUG-2256: smoothed thrust/acceleration cue for +0x1C4
+    bool moving = false;
+    double last_now = 0.0;
     float rot[9];
 };
 static std::unordered_map<void*, CellPose> g_cell_pose;
+static bool g_fix_puppet_motion_anim = true;
+COOP_FIX("cell.puppet_motion_anim", "BUG-2256", g_fix_puppet_motion_anim,
+         "cell: preserve velocity, previous position, and smoothed thrust cues on partner puppets so flagella/cilia animate while swimming");
 typedef void(__cdecl* SimUpdate_t)(float);
 static SimUpdate_t o_SimUpdate;
 static uint8_t* cell_at_checked(void* cp);
+
+static void write_cell_motion_cues(uint8_t* c, const cell_logic::PuppetMotionCues& cues)
+{
+    if (!g_fix_puppet_motion_anim || !c)
+        return;
+    auto* prev = (float*)(c + 0x84);
+    prev[0] = cues.prev_pos[0];
+    prev[1] = cues.prev_pos[1];
+    prev[2] = cues.prev_pos[2];
+    auto* vel = (float*)(c + 0x90);
+    vel[0] = cues.vel[0];
+    vel[1] = cues.vel[1];
+    vel[2] = cues.vel[2];
+    auto* acc = (float*)(c + 0x1C4);
+    acc[0] = cues.accel[0];
+    acc[1] = cues.accel[1];
+    acc[2] = cues.accel[2];
+}
 
 // BUG-0308: a rejoined guest found a corrupt heap when the Cell pool was freed for the world reload
 // (lab 20261030-104149 campaign_short#3). Between the posted quit and the mode change (~0.8 s) the
@@ -1411,7 +1436,14 @@ static void __cdecl h_SimUpdate(float dt)
             it = g_cell_pose.erase(it);
             continue;
         }
-        cell_move(c, it->second.pos);
+        cell_move(c, it->second.pos, g_fix_puppet_motion_anim);
+        if (g_fix_puppet_motion_anim) {
+            const float pos3[3] = {it->second.pos.x, it->second.pos.y, it->second.pos.z};
+            const float vel3[3] = {it->second.vel.x, it->second.vel.y, it->second.vel.z};
+            const float acc3[3] = {it->second.accel.x, it->second.accel.y, it->second.accel.z};
+            auto cues = cell_logic::compute_puppet_motion_cues(pos3, vel3, it->second.moving, dt, vel3, acc3, true);
+            write_cell_motion_cues(c, cues);
+        }
         memcpy(c + 0x5C, it->second.rot, sizeof it->second.rot);
         *(uint16_t*)(c + 0x48) |= 2; // rotation dirty
         ++it;
@@ -1806,6 +1838,10 @@ static void* cell_spawn(const net::PlayerState& s, void* local)
     }
     CellPose& pose = g_cell_pose[c];
     pose.pos = {p.x, p.y, p.z};
+    pose.vel = {};
+    pose.accel = {};
+    pose.moving = false;
+    pose.last_now = 0.0;
     memcpy(pose.rot, c + 0x5C, sizeof pose.rot);
     return c;
 }
@@ -1813,7 +1849,7 @@ static void* cell_spawn(const net::PlayerState& s, void* local)
 static bool g_fix_puppet_level = true;
 COOP_FIX("cell.puppet_level", "BUG-0910", g_fix_puppet_level, "cell: a partner's cell in this game follows the players' level, so the host's creatures hunt a guest as they hunt the host");
 COOP_FIX("cell.puppet_scale", "BUG-0519", net::SnapshotBuffer::scale_lerp, "cell: the partner's cell is drawn in this game's world scale while a level change rescales either world");
-static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, double)
+static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, double now)
 {
     uint8_t* c = (uint8_t*)cp;
     // BUG-0519: the partner's pose is in its own world scale; a level change rescales each world over
@@ -1838,8 +1874,25 @@ static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, do
     const net::PlayerState& s = k != 1.f ? sc : s_in;
     // exactly where the remote cell is (interpolated), every frame; the target ahead along its
     // velocity keeps the swimming animation going between our writes
-    cell_move(c, s.pos);
     bool moving = (s.flags & net::PF_MOVING) != 0;
+    CellPose& pose = g_cell_pose[cp];
+    float frame_dt = (pose.last_now > 0.0 && now > pose.last_now) ? (float)(now - pose.last_now) : (1.f / 60.f);
+    cell_move(c, s.pos, g_fix_puppet_motion_anim);
+    if (g_fix_puppet_motion_anim) {
+        const float pos3[3] = {s.pos.x, s.pos.y, s.pos.z};
+        const float vel3[3] = {s.vel.x, s.vel.y, s.vel.z};
+        const float pvel3[3] = {pose.vel.x, pose.vel.y, pose.vel.z};
+        const float pacc3[3] = {pose.accel.x, pose.accel.y, pose.accel.z};
+        auto cues = cell_logic::compute_puppet_motion_cues(pos3, vel3, moving, frame_dt, pvel3, pacc3, true);
+        write_cell_motion_cues(c, cues);
+        pose.vel = {cues.vel[0], cues.vel[1], cues.vel[2]};
+        pose.accel = {cues.accel[0], cues.accel[1], cues.accel[2]};
+    } else {
+        pose.vel = {};
+        pose.accel = {};
+    }
+    pose.moving = moving;
+    pose.last_now = now;
     auto* tgt = (float*)(c + 0x08);
     tgt[0] = s.pos.x + (moving ? s.vel.x * 0.3f : 0.f);
     tgt[1] = s.pos.y + (moving ? s.vel.y * 0.3f : 0.f);
@@ -1849,7 +1902,6 @@ static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, do
     // after the next cell step (h_SimUpdate), before the frame is drawn
     quat_to_mat(s.rot, (float*)(c + 0x5C));
     *(uint16_t*)(c + 0x48) |= 2; // rotation dirty
-    CellPose& pose = g_cell_pose[cp];
     pose.pos = s.pos;
     memcpy(pose.rot, c + 0x5C, sizeof pose.rot);
     skg::field<skg::Quaternion>(c, 0x14) = {s.rot.x, s.rot.y, s.rot.z, s.rot.w}; // mTargetOrientation

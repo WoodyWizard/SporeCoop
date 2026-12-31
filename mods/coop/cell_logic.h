@@ -1494,4 +1494,120 @@ inline int cell_party_extra_damage(int lost, bool is_player_damage, bool downed,
     return std::max(0, scaled - lost);
 }
 
+// BUG-2256: Preserve finite motion cues (+0x90 velocity, +0x84 prev_pos, +0x1C4 smoothed thrust/accel)
+// on Cell puppets so procedural flagella/cilia/body-bend animations drive smoothly without teleport spikes.
+constexpr float kPuppetCueMaxSpeed = 40.f;
+constexpr float kPuppetCueMaxStep = 1.5f;
+constexpr float kPuppetCueMaxAccel = 12.f;
+
+struct PuppetMotionCues {
+    float vel[3] = {0.f, 0.f, 0.f};
+    float prev_pos[3] = {0.f, 0.f, 0.f};
+    float accel[3] = {0.f, 0.f, 0.f};
+};
+
+inline float clamp_puppet_cue_dt(float dt)
+{
+    if (!std::isfinite(dt) || dt <= 0.f)
+        return 1.f / 60.f;
+    return std::clamp(dt, 1.f / 120.f, 1.f / 20.f);
+}
+
+inline PuppetMotionCues compute_puppet_motion_cues(const float pos[3], const float raw_vel[3], bool moving,
+                                                   float dt, const float prev_vel[3], const float prev_accel[3],
+                                                   bool fix = true)
+{
+    PuppetMotionCues out;
+    const float px = (pos && std::isfinite(pos[0])) ? pos[0] : 0.f;
+    const float py = (pos && std::isfinite(pos[1])) ? pos[1] : 0.f;
+    const float pz = (pos && std::isfinite(pos[2])) ? pos[2] : 0.f;
+    out.prev_pos[0] = px;
+    out.prev_pos[1] = py;
+    out.prev_pos[2] = pz;
+    if (!fix)
+        return out;
+
+    float vx = (raw_vel && std::isfinite(raw_vel[0])) ? raw_vel[0] : 0.f;
+    float vy = (raw_vel && std::isfinite(raw_vel[1])) ? raw_vel[1] : 0.f;
+    float vz = (raw_vel && std::isfinite(raw_vel[2])) ? raw_vel[2] : 0.f;
+    float spd = std::sqrt(vx * vx + vy * vy + vz * vz);
+    if (!std::isfinite(spd) || (!moving && spd < 0.05f)) {
+        vx = vy = vz = 0.f;
+        spd = 0.f;
+    } else if (spd > kPuppetCueMaxSpeed) {
+        const float s = kPuppetCueMaxSpeed / spd;
+        vx *= s;
+        vy *= s;
+        vz *= s;
+        spd = kPuppetCueMaxSpeed;
+    }
+    out.vel[0] = vx;
+    out.vel[1] = vy;
+    out.vel[2] = vz;
+
+    const float cdt = clamp_puppet_cue_dt(dt);
+    float step_x = vx * cdt, step_y = vy * cdt, step_z = vz * cdt;
+    float step_len = std::sqrt(step_x * step_x + step_y * step_y + step_z * step_z);
+    if (std::isfinite(step_len) && step_len > kPuppetCueMaxStep) {
+        const float s = kPuppetCueMaxStep / step_len;
+        step_x *= s;
+        step_y *= s;
+        step_z *= s;
+    }
+    out.prev_pos[0] = px - step_x;
+    out.prev_pos[1] = py - step_y;
+    out.prev_pos[2] = pz - step_z;
+
+    const float pvx = (prev_vel && std::isfinite(prev_vel[0])) ? prev_vel[0] : 0.f;
+    const float pvy = (prev_vel && std::isfinite(prev_vel[1])) ? prev_vel[1] : 0.f;
+    const float pax = (prev_accel && std::isfinite(prev_accel[0])) ? prev_accel[0] : 0.f;
+    const float pay = (prev_accel && std::isfinite(prev_accel[1])) ? prev_accel[1] : 0.f;
+    float target_ax = 0.f, target_ay = 0.f;
+    if (moving || spd >= 0.05f) {
+        target_ax = vx * 2.0f + (vx - pvx) / cdt;
+        target_ay = vy * 2.0f + (vy - pvy) / cdt;
+        float tlen = std::hypot(target_ax, target_ay);
+        if (std::isfinite(tlen) && tlen > kPuppetCueMaxAccel) {
+            const float s = kPuppetCueMaxAccel / tlen;
+            target_ax *= s;
+            target_ay *= s;
+        } else if (!std::isfinite(tlen)) {
+            target_ax = target_ay = 0.f;
+        }
+    }
+    const float alpha = 1.f - std::exp(-10.f * cdt);
+    float ax = pax + (target_ax - pax) * alpha;
+    float ay = pay + (target_ay - pay) * alpha;
+    if (!std::isfinite(ax) || !std::isfinite(ay) || (!moving && spd < 0.05f && std::hypot(ax, ay) < 0.05f))
+        ax = ay = 0.f;
+    out.accel[0] = ax;
+    out.accel[1] = ay;
+    out.accel[2] = 0.f;
+    return out;
+}
+
+// BUG-2256: Suppress Cell world-space HUD overlays during screen fades, death/mating/egg/evolve
+// cutscenes, and post-respawn hatch fades.
+constexpr double kHatchFadeSec = 2.0;
+
+inline bool is_transition_anim(uint32_t anim)
+{
+    return anim == 0x29u || anim == 0x2Eu || anim == 0x41u || anim == 0x42u;
+}
+
+inline bool cell_screen_faded_or_transitioning(bool in_cell, bool ui_fade_936, bool has_avatar,
+                                               bool dying, bool dead, bool lock_17c, uint32_t anim,
+                                               double now, double hatch_fade_until)
+{
+    if (!in_cell)
+        return false;
+    if (ui_fade_936)
+        return true;
+    if (std::isfinite(now) && std::isfinite(hatch_fade_until) && hatch_fade_until > 0.0 && now < hatch_fade_until)
+        return true;
+    if (!has_avatar)
+        return false;
+    return dying || dead || lock_17c || is_transition_anim(anim);
+}
+
 } // namespace cell_logic

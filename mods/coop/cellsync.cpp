@@ -396,6 +396,7 @@ std::unordered_map<int, FoodTx> g_food_tx; // host: what each guest got last
 // (it rebuilds the whole level).
 constexpr double kDownTime = 10.0, kReviveHold = 1.5;
 double g_last_regen, g_invuln_until, g_last_tick;
+static double g_hatch_fade_until = 0.0; // BUG-2256: post-respawn / hatch screen fade window
 static double g_last_hurt_at = -100.0; // BUG-1807 (GD-25): timestamp of last combat damage taken by avatar
 void note_avatar_hurt()
 {
@@ -1048,6 +1049,7 @@ static void downed_tick(uint8_t* a, double now, double dt)
     set_body(a, kSmall);
     F<float>(a, kOpacity) = 1.f;
     g_n.respawns++;
+    g_hatch_fade_until = std::max(g_hatch_fade_until, now + cell_logic::kHatchFadeSec); // BUG-2256: hatch fade overlay suppression
     effect(a, "cell_egg_L0_autohatch");
     send_ko(KO_RESPAWNED, 0, 0);
     if (C.notice)
@@ -1595,6 +1597,29 @@ LIFECYCLE_STATE("cell.join", lifecycle::kSession | lifecycle::kWorld, &g_fix_ses
 static uint32_t g_spawn_invuln_avatar = 0; // BUG-2254: track fresh live avatar_idx() for spawn invulnerability
 LIFECYCLE_STATE("cell.spawn_invuln_avatar", lifecycle::kSession | lifecycle::kWorld, &g_fix_session_reset,
                 [] { g_spawn_invuln_avatar = 0; }, []() -> size_t { return g_spawn_invuln_avatar ? 1 : 0; });
+LIFECYCLE_STATE("cell.hatch_fade", lifecycle::kSession | lifecycle::kWorld, &g_fix_session_reset,
+                [] { g_hatch_fade_until = 0.0; }, []() -> size_t { return g_hatch_fade_until > 0.0 ? 1 : 0; });
+
+bool screen_faded_or_transitioning()
+{
+    if (!in_cell())
+        return false;
+    bool ui_fade = false;
+    if (a_CellUI && skg::readable((void*)a_CellUI, 4)) {
+        uint8_t* ui = *(uint8_t**)a_CellUI;
+        if (ui && skg::readable(ui + 0x936, 1))
+            ui_fade = (F<uint8_t>(ui, 0x936) != 0);
+    }
+    uint8_t* av = avatar();
+    bool has_av = av && skg::readable(av, 0x1B4);
+    bool dying = has_av && F<uint8_t>(av, kDying) != 0;
+    bool dead = has_av && F<uint8_t>(av, kDead) != 0;
+    bool lock_17c = has_av && F<uint8_t>(av, 0x17C) != 0;
+    uint32_t anim = has_av ? F<uint32_t>(av, 0x1B0) : 0u;
+    double now = H ? H->time_seconds() : 0.0;
+    return cell_logic::cell_screen_faded_or_transitioning(true, ui_fade, has_av, dying, dead, lock_17c, anim, now,
+                                                          g_hatch_fade_until);
+}
 
 void grant_spawn_invuln(uint8_t* a, double now, double secs)
 {
@@ -1628,8 +1653,11 @@ static void symbiosis_tick(double now)
     const uint32_t cur_av = avatar_idx();
     if (cur_av != 0 && cur_av != g_spawn_invuln_avatar && !F<uint8_t>(a, kDead) && !F<uint8_t>(a, kDying) &&
         F<int>(a, kHp) > 0) {
+        const bool respawned_in_cell = (g_spawn_invuln_avatar != 0);
         g_spawn_invuln_avatar = cur_av;
         grant_spawn_invuln(a, now, cell_logic::kSpawnInvulnSec);
+        if (respawned_in_cell)
+            g_hatch_fade_until = std::max(g_hatch_fade_until, now + cell_logic::kHatchFadeSec); // BUG-2256
     }
     if (g_body < 1.f && std::fabs(F<float>(a, kTargetSize) - g_body_size) > g_body_size * 0.01f)
         g_body = 1.f; // the game resized the avatar (level change): full size again
@@ -1784,6 +1812,7 @@ void reset_knockout()
     g_hold = 0;
     g_down_since = 0;
     g_invuln_until = 0;
+    g_hatch_fade_until = 0.0;
     g_ko_cd_until = 0;
     g_ko.clear();
 }
@@ -2290,6 +2319,7 @@ void tick(double now)
         if (was_in_cell) {
             reset_knockout(); // no avatar any more: only our state is reset
             g_spawn_invuln_avatar = 0;
+            g_hatch_fade_until = 0.0;
         }
         forget_mirrors();
         partner_tiles_reset(false); // the tile pool went with the stage

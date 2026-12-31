@@ -123,6 +123,7 @@ extern unsigned g_partner_scaled; // tests (BUG-1512, coop.cpp partners()): part
 bool rivals_active(); // WP-R2 (BUG-1546): Cell stage Rivals mode is active on this connected session
 bool downed();        // BUG-1685: local player is currently Knocked Out in Cell stage
 int ko_cooldown_seconds(); // GD-69: remaining seconds on local Cell KO rescue cooldown (0 if ready)
+bool screen_faded_or_transitioning(); // BUG-2256: true during Cell screen fade, death/mating/egg/evolve cutscene, or hatch fade
 // BUG-2035: non-lethal hurt feedback (anim/VFX/audio) and partner KO label for pfind arrow
 void play_hurt_feedback(uint8_t* victim, uint32_t attacker_idx, uint32_t attacker_res, bool is_player_att,
                         int dmg_type);

@@ -2063,6 +2063,52 @@ int main(int argc, char** argv)
         auto taken = buf.take_all();
         CHECK(taken.size() == kMaxEditorFoodBuf && buf.empty());
     }
+    // BUG-2256: Cell puppet motion cues (+0x90 vel, +0x84 prev_pos, +0x1C4 accel) & screen_faded_or_transitioning
+    {
+        printf("cell puppet motion cues & screen fade suppression helper (BUG-2256)\n");
+        const float pos[3] = {10.f, 20.f, 0.f};
+        const float vel[3] = {6.f, 0.f, 0.f};
+        const float zero3[3] = {0.f, 0.f, 0.f};
+
+        // Swimming puppet preserves velocity, sets prev_pos = pos - vel * dt, and builds smooth thrust accel
+        auto c1 = compute_puppet_motion_cues(pos, vel, true, 1.f / 60.f, vel, zero3, true);
+        CHECK(std::fabs(c1.vel[0] - 6.f) < 1e-4f && std::fabs(c1.vel[1]) < 1e-4f);
+        CHECK(std::fabs(c1.prev_pos[0] - (10.f - 0.1f)) < 1e-4f && std::fabs(c1.prev_pos[1] - 20.f) < 1e-4f);
+        CHECK(c1.accel[0] > 0.1f && c1.accel[0] <= kPuppetCueMaxAccel && std::fabs(c1.accel[2]) < 1e-6f);
+
+        // Teleport spike (huge velocity / huge dt) is clamped so prev_pos never jumps more than kPuppetCueMaxStep
+        const float huge_vel[3] = {5000.f, 0.f, 0.f};
+        auto c_huge = compute_puppet_motion_cues(pos, huge_vel, true, 2.0f, zero3, zero3, true);
+        CHECK(std::fabs(c_huge.vel[0] - kPuppetCueMaxSpeed) < 1e-3f);
+        CHECK(std::fabs(pos[0] - c_huge.prev_pos[0]) <= kPuppetCueMaxStep + 1e-4f);
+        CHECK(std::hypot(c_huge.accel[0], c_huge.accel[1]) <= kPuppetCueMaxAccel + 1e-3f);
+
+        // Non-finite velocity / NaN dt produces finite zero cues
+        const float nan_vel[3] = {NAN, INFINITY, 0.f};
+        auto c_nan = compute_puppet_motion_cues(pos, nan_vel, true, NAN, zero3, zero3, true);
+        CHECK(std::isfinite(c_nan.vel[0]) && std::isfinite(c_nan.prev_pos[0]) && std::isfinite(c_nan.accel[0]));
+        CHECK(c_nan.vel[0] == 0.f && c_nan.prev_pos[0] == pos[0]);
+
+        // Stopped puppet zeroes velocity & prev_pos == pos
+        auto c_stop = compute_puppet_motion_cues(pos, zero3, false, 1.f / 60.f, zero3, zero3, true);
+        CHECK(c_stop.vel[0] == 0.f && c_stop.prev_pos[0] == pos[0] && c_stop.accel[0] == 0.f);
+
+        // OFF path (pre-fix): prev_pos == pos, vel == 0, accel == 0 even while swimming
+        auto c_off = compute_puppet_motion_cues(pos, vel, true, 1.f / 60.f, vel, zero3, false);
+        CHECK(c_off.vel[0] == 0.f && c_off.prev_pos[0] == pos[0] && c_off.accel[0] == 0.f);
+
+        // screen_faded_or_transitioning predicate
+        CHECK(!cell_screen_faded_or_transitioning(false, true, true, true, true, true, 0x42u, 10.0, 20.0));
+        CHECK(!cell_screen_faded_or_transitioning(true, false, true, false, false, false, 0x10u, 10.0, 0.0));
+        CHECK(cell_screen_faded_or_transitioning(true, true, true, false, false, false, 0u, 10.0, 0.0));   // cCellUI+0x936
+        CHECK(cell_screen_faded_or_transitioning(true, false, true, true, false, false, 0u, 10.0, 0.0));   // kDying
+        CHECK(cell_screen_faded_or_transitioning(true, false, true, false, true, false, 0u, 10.0, 0.0));   // kDead
+        CHECK(cell_screen_faded_or_transitioning(true, false, true, false, false, true, 0u, 10.0, 0.0));   // +0x17C
+        for (uint32_t anim : {0x29u, 0x2Eu, 0x41u, 0x42u})
+            CHECK(cell_screen_faded_or_transitioning(true, false, true, false, false, false, anim, 10.0, 0.0));
+        CHECK(cell_screen_faded_or_transitioning(true, false, true, false, false, false, 0u, 10.0, 12.0)); // hatch fade active
+        CHECK(!cell_screen_faded_or_transitioning(true, false, true, false, false, false, 0u, 12.0, 12.0)); // hatch fade ended
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;
