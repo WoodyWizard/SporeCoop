@@ -410,6 +410,9 @@ static bool g_migrate_hatch_gate_fix = true;
 COOP_FIX("nest.migrate_hatch_gate", "BUG-2247", g_migrate_hatch_gate_fix,
          "creature: defer Together nest migration during cinematics and avatar egg hatching and pause migration TTL while in editor");
 bool migrate_hatch_gate_enabled() { return g_migrate_hatch_gate_fix; }
+static bool g_eat_outside_frame_fix = true;
+COOP_FIX("nest.eat_outside_frame", "BUG-2249", g_eat_outside_frame_fix,
+         "creature: defer nest::on_eat egg state and diplomacy mutations out of D3D9::Present");
 constexpr uint8_t kFamilyBit = 0x80;
 constexpr float kOwnBind = 4.f, kOwnDrift = 0.5f;
 static uint32_t g_family_tx, g_own_bound, g_family_made, g_own_placed;
@@ -1556,6 +1559,82 @@ static void on_snapshot(net::Reader& r, double now)
             ++it;
 }
 
+struct DeferredEggEat {
+    game::LiveRef egg_ref{};
+    uint32_t egg_id = 0;
+    uint8_t from = 0;
+    MigrateSlotToken owner{};
+    int target_state = 4;
+    bool family = false;
+    uint32_t world_epoch = 0;
+    uint32_t gen = 0;
+};
+
+static void apply_eat_deferred(const DeferredEggEat& task)
+{
+    const bool connected = is_host() && C.sess && C.sess->connected();
+    const bool stage_ok = g_eggs_fix && egg_stage() && !game::leaving_stage() &&
+                          (!game::in_creature_stage() || game::avatar() != nullptr);
+    const bool epoch_ok = (task.world_epoch == 0 || game::world_epoch() == task.world_epoch);
+    const bool slot_ok = g_migrate.slots.matches(task.from, task.owner);
+    void* o = game::live(task.egg_ref);
+    const bool egg_live = (o != nullptr && skg::readable(o, kEggHerd + 4));
+    const int cur_state = egg_live ? field<int>(o, kEggState) : -1;
+    if (!deferred_egg_eat_valid(task.gen == g_nest_defer_gen, connected, stage_ok, epoch_ok, slot_ok, egg_live,
+                                cur_state, task.target_state)) {
+        if (connected && g_hatch_now_fix)
+            g_last_snap_tx = 0;
+        return;
+    }
+    void* herd = field<void*>(o, kEggHerd);
+    if (creature_rivals::active()) {
+        uint8_t owner = herd ? creature_rivals::herd_owner(herd) : 255;
+        if (owner == 255 && task.family)
+            owner = 0;
+        if (owner != 255 && (owner == task.from || !creature_rivals::allow_pvp_damage(task.from, owner, true))) {
+            if (g_hatch_now_fix)
+                g_last_snap_tx = 0;
+            return;
+        }
+    } else if (task.family) {
+        if (g_hatch_now_fix)
+            g_last_snap_tx = 0;
+        return;
+    }
+    if (task.target_state != 4) {
+        call_set_state(o, task.target_state);
+        if (g_hatch_now_fix)
+            g_last_snap_tx = 0;
+        return;
+    }
+    call_set_state(o, 4); // what the game's eat node does to the egg
+    g_eats_applied++;
+    // BUG-1772 (EARLY-16): eating a wild species' egg applies diplomatic penalty (event 7) for the eating Guest.
+    if (herd && skg::readable(herd, 0xA8)) {
+        void* sp = game::herd_species(herd);
+        if (sp && skg::readable((const uint8_t*)sp + 0x504, 12)) {
+            uint32_t sp_key[3] = {field<uint32_t>(sp, 0x504), field<uint32_t>(sp, 0x508), field<uint32_t>(sp, 0x50C)};
+            if (sp_key[0] != 0) {
+                if (creature_rivals::active()) {
+                    if (creature_rivals::herd_owner(herd) == 255)
+                        creature_rivals::handle_host_rel_event(7, sp_key, nullptr, task.from);
+                } else if (!task.family && a_RelMgrGet && a_RelEvent) {
+                    void* av = game::avatar();
+                    uint32_t own_inst = av ? game::species_key(av).instance : 0;
+                    if (sp_key[0] != own_inst) {
+                        if (void* mgr = cdecl_call<void*>(a_RelMgrGet)) {
+                            actor::Scope act(task.from);
+                            thiscall<void>(a_RelEvent, mgr, 7, sp_key, (void*)nullptr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (H && M)
+        H->log(M, SK_INFO, "nest: player %u ate egg %u", task.from, task.egg_id);
+}
+
 static void on_eat(uint8_t from, net::Reader& r, int target_state = 4)
 {
     uint32_t id = r.u32();
@@ -1602,36 +1681,21 @@ static void on_eat(uint8_t from, net::Reader& r, int target_state = 4)
                 // Pass 3 (CC-34): monotonic crack progression (whole -> 1 -> 2) without firing eat diplomacy yet.
                 if (e.state == 2 || (target_state == 1 && e.state == 1))
                     return;
-                call_set_state(o, target_state);
-                if (g_hatch_now_fix)
-                    g_last_snap_tx = 0;
+            }
+            game::LiveRef egg_ref = game::live_ref(o, kEggNoun);
+            if (!egg_ref)
                 return;
-            }
-            call_set_state(o, 4); // what the game's eat node does to the egg
-            g_eats_applied++;
-            // BUG-1772 (EARLY-16): eating a wild species' egg applies diplomatic penalty (event 7) for the eating Guest.
-            if (herd && skg::readable(herd, 0xA8)) {
-                void* sp = game::herd_species(herd);
-                if (sp && skg::readable((const uint8_t*)sp + 0x504, 12)) {
-                    uint32_t sp_key[3] = {field<uint32_t>(sp, 0x504), field<uint32_t>(sp, 0x508), field<uint32_t>(sp, 0x50C)};
-                    if (sp_key[0] != 0) {
-                        if (creature_rivals::active()) {
-                            if (creature_rivals::herd_owner(herd) == 255)
-                                creature_rivals::handle_host_rel_event(7, sp_key, nullptr, from);
-                        } else if (!e.family && a_RelMgrGet && a_RelEvent) {
-                            void* av = game::avatar();
-                            uint32_t own_inst = av ? game::species_key(av).instance : 0;
-                            if (sp_key[0] != own_inst) {
-                                if (void* mgr = cdecl_call<void*>(a_RelMgrGet)) {
-                                    actor::Scope act(from);
-                                    thiscall<void>(a_RelEvent, mgr, 7, sp_key, (void*)nullptr);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            H->log(M, SK_INFO, "nest: player %u ate egg %u", from, id);
+            const DeferredEggEat task{egg_ref,
+                                      id,
+                                      from,
+                                      g_migrate.slots.bind_or_current(from),
+                                      target_state,
+                                      e.family,
+                                      game::world_epoch(),
+                                      g_nest_defer_gen};
+            // BUG-2249: defer cEgg::SetState and ApplyEvent(7) outside D3D9::Present() with LiveRef + epoch check.
+            if (!g_eat_outside_frame_fix || !sk_post_outside_frame(H, [task]() { apply_eat_deferred(task); }))
+                apply_eat_deferred(task);
             return;
         }
     // not whole here (hatched, eaten, gone): the guest gets the egg's real state now, not in up to a second (BUG-0896)

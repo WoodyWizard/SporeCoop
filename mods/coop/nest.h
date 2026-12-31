@@ -107,6 +107,21 @@ inline bool mate_call_species_compatible(bool fix, bool rivals_active, uint32_t 
     return true;
 }
 
+// BUG-2249: validate a deferred outside-frame egg crack/eat mutation before executing it.
+inline bool deferred_egg_eat_valid(bool gen_ok, bool connected, bool stage_ok, bool epoch_ok, bool slot_ok,
+                                   bool egg_live, int cur_state, int target_state)
+{
+    if (!gen_ok || !connected || !stage_ok || !epoch_ok || !slot_ok || !egg_live)
+        return false;
+    if (!is_live_eatable_egg_state(cur_state))
+        return false;
+    if (target_state == 4)
+        return true;
+    if (target_state == 1 || target_state == 2)
+        return cur_state != 2 && !(target_state == 1 && cur_state == 1);
+    return false;
+}
+
 } // namespace nest
 
 #ifndef NEST_PURE_HELPERS_ONLY

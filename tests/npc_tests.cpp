@@ -2621,6 +2621,26 @@ int main(int argc, char** argv)
         CHECK(mate_call_species_compatible(true, true, 0x2222u, 0x2222u, 0x1111u));   // Rivals targets Guest's own herd
         CHECK(mate_call_species_compatible(false, false, 0x2222u, 0x2222u, 0x1111u)); // fix off
     }
+    // BUG-2249: deferred outside-frame nest::on_eat validation
+    {
+        using nest::deferred_egg_eat_valid;
+        CHECK(deferred_egg_eat_valid(true, true, true, true, true, true, 6, 4));
+        CHECK(deferred_egg_eat_valid(true, true, true, true, true, true, 0, 1));
+        CHECK(deferred_egg_eat_valid(true, true, true, true, true, true, 1, 2));
+        CHECK(!deferred_egg_eat_valid(true, true, true, true, true, true, 1, 1)); // non-monotonic crack
+        CHECK(!deferred_egg_eat_valid(true, true, true, true, true, true, 2, 1)); // regressive crack
+        CHECK(!deferred_egg_eat_valid(true, true, true, true, true, true, 2, 2)); // duplicate crack
+        CHECK(!deferred_egg_eat_valid(true, true, true, true, true, true, 3, 4)); // already hatched
+        CHECK(!deferred_egg_eat_valid(true, true, true, true, true, true, 4, 4)); // already eaten
+        CHECK(!deferred_egg_eat_valid(true, true, true, true, true, true, 5, 4)); // avatar hatching egg
+        CHECK(!deferred_egg_eat_valid(false, true, true, true, true, true, 6, 4)); // stale gen
+        CHECK(!deferred_egg_eat_valid(true, false, true, true, true, true, 6, 4)); // disconnected
+        CHECK(!deferred_egg_eat_valid(true, true, false, true, true, true, 6, 4)); // wrong stage
+        CHECK(!deferred_egg_eat_valid(true, true, true, false, true, true, 6, 4)); // stale world_epoch
+        CHECK(!deferred_egg_eat_valid(true, true, true, true, false, true, 6, 4)); // departed/reused slot
+        CHECK(!deferred_egg_eat_valid(true, true, true, true, true, false, 6, 4)); // dead/freed LiveRef
+        CHECK(!deferred_egg_eat_valid(true, true, true, true, true, true, 6, 3));  // invalid target state
+    }
     printf(g_fail ? "npc tests: %d FAILED\n" : "npc tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
