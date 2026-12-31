@@ -11,6 +11,9 @@
 #define VOTE_PURE_ONLY
 #include "vote.cpp"
 #undef VOTE_PURE_ONLY
+#define PFIND_PORTABLE_ONLY
+#include "find.h"
+#undef PFIND_PORTABLE_ONLY
 
 #include <cstdio>
 #include <deque>
@@ -1123,6 +1126,59 @@ static void test_bug2260_vote_notices_and_dismiss_kind()
     }
 }
 
+static void test_bug2261_no_double_player_label()
+{
+    printf("BUG-2261: strict 1:1 mutual exclusion between off-screen player arrows and world nametags\n");
+
+    const int sw = 1440, sh = 1080;
+
+    // 1. Off-screen left and bottom edge players get ONLY an arrow (never both arrow + clamped nametag).
+    {
+        pfind::PlayerLabelDeduper d;
+        d.begin_frame();
+        // Player 1 off-screen left (sx = -35, sy = 500): arrow queued
+        d.note_arrow(1);
+        CHECK(d.has_arrow(1));
+        CHECK(!d.allow_world_tag("player", 1, -35.f, 500.f, sw, sh, true));
+        // Even if head projection (p.y + h) lands slightly on-screen while body p got an arrow: still suppressed!
+        CHECK(!d.allow_world_tag("player", 1, 8.f, 500.f, sw, sh, true));
+
+        // Player 2 off-screen bottom (sx = 640, sy = 1095): arrow queued, head projects at sy = 1070
+        d.note_arrow(2);
+        CHECK(!d.allow_world_tag("player", 2, 640.f, 1095.f, sw, sh, true));
+        CHECK(!d.allow_world_tag("player", 2, 640.f, 1070.f, sw, sh, true));
+
+        // Player 3 off-screen left with arrows disabled (no note_arrow): off-screen tag STILL rejected!
+        CHECK(!d.allow_world_tag("player", 3, -12.f, 400.f, sw, sh, true));
+        CHECK(!d.allow_world_tag("player", 3, 1440.f, 400.f, sw, sh, true));
+        CHECK(!d.allow_world_tag("player", 3, 500.f, -1.f, sw, sh, true));
+        CHECK(!d.allow_world_tag("player", 3, 500.f, 1080.f, sw, sh, true));
+
+        // With fix disabled, legacy behavior allows the off-screen tag (twin verification)
+        CHECK(d.allow_world_tag("player", 1, -35.f, 500.f, sw, sh, false));
+    }
+
+    // 2. On-screen player (including near-edge inside [0, sw) x [0, sh)) gets ONLY a nametag.
+    {
+        pfind::PlayerLabelDeduper d;
+        d.begin_frame();
+        CHECK(!d.has_arrow(4));
+        CHECK(d.allow_world_tag("player", 4, 720.f, 540.f, sw, sh, true));
+        CHECK(d.allow_world_tag("player", 4, 0.f, 0.f, sw, sh, true));
+        CHECK(d.allow_world_tag("player", 4, 1439.f, 1079.f, sw, sh, true));
+        // Non-"player" labels (e.g. Tribe "chief" / Civ "city") remain unaffected by player arrow dedup.
+        d.note_arrow(4);
+        CHECK(!d.allow_world_tag("player", 4, 720.f, 540.f, sw, sh, true));
+        CHECK(d.allow_world_tag("chief", 4, 720.f, 540.f, sw, sh, true));
+        CHECK(d.allow_world_tag("city", 4, 720.f, 540.f, sw, sh, true));
+
+        // Next frame resets per-frame arrow state cleanly
+        d.begin_frame();
+        CHECK(!d.has_arrow(4));
+        CHECK(d.allow_world_tag("player", 4, 720.f, 540.f, sw, sh, true));
+    }
+}
+
 } // namespace
 
 int main()
@@ -1133,6 +1189,7 @@ int main()
     test_bug2240_ignoremouse_modal_occlusion();
     test_cosmic_glass_layout_and_gallery();
     test_bug2260_vote_notices_and_dismiss_kind();
+    test_bug2261_no_double_player_label();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

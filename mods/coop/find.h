@@ -12,7 +12,47 @@
 //   * minimap: Creature and Tribe (all.partner_map).
 #pragma once
 
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+
+namespace pfind {
+
+// BUG-2261 (W1A-16): screen-bounds check and per-frame 1:1 mutual exclusion between off-screen
+// player edge arrows and world-space "player" nametags.
+inline bool screen_point_in_bounds(float sx, float sy, int sw, int sh)
+{
+    if (sw <= 0 || sh <= 0)
+        return false;
+    return std::isfinite(sx) && std::isfinite(sy) && sx >= 0.f && sy >= 0.f && sx < (float)sw && sy < (float)sh;
+}
+
+struct PlayerLabelDeduper {
+    std::array<bool, 256> arrow_ids{};
+
+    void begin_frame() { arrow_ids.fill(false); }
+    void note_arrow(uint8_t id) { arrow_ids[id] = true; }
+    bool has_arrow(uint8_t id) const { return arrow_ids[id]; }
+
+    bool allow_world_tag(const char* kind, uint8_t id, float sx, float sy, int sw, int sh, bool fix_on = true) const
+    {
+        if (!fix_on)
+            return true;
+        if (kind && std::strcmp(kind, "player") == 0) {
+            if (arrow_ids[id])
+                return false;
+            if (!screen_point_in_bounds(sx, sy, sw, sh))
+                return false;
+        }
+        return true;
+    }
+};
+
+} // namespace pfind
+
+#ifndef PFIND_PORTABLE_ONLY
+
 #include <functional>
 #include <string>
 #include <vector>
@@ -75,6 +115,7 @@ void note_label(const char* kind, uint8_t id, const std::string& text, const flo
 // colour of player id; draw_arrows queues its arrows; labels_flush() places and draws them (the end of the overlay's
 // label part). Off: each label is drawn where it falls (0.7.12). prio: lower first (keeps its place best).
 void tag(const char* kind, uint8_t id, const std::string& text, float sx, float sy, const float world[3], int prio);
+bool has_arrow_this_frame(uint8_t id);
 void labels_flush();
 void set_status_rect(int x0, int y0, int x1, int y1); // the co-op status block of the last pass (a HUD box too)
 void hud_tick(double now);                           // every frame: the UI windows' boxes are read outside the frame
@@ -90,7 +131,9 @@ std::string status();           // a line for coop.status
 extern bool g_test_rivals;      // tests: this game reads as in the Rivals mode
 extern bool g_arrows_fix;       // find.arrows (BUG-0764): off = no arrows (0.7.11)
 extern bool g_map_fix;          // find.map (BUG-0764): off = no partners on the minimap (0.7.11)
-extern bool g_colors_fix;       // find.colors (BUG-0764): off = each game picks colours by itself (0.7.11 had none)
-extern bool g_placed_fix;       // find.placed (BUG-0939): off = a partner without a place in this world is a target too
+extern bool g_colors_fix;          // find.colors (BUG-0764): off = each game picks colours by itself (0.7.11 had none)
+extern bool g_placed_fix;          // find.placed (BUG-0939): off = a partner without a place in this world is a target too
+extern bool g_no_double_label_fix; // hud.no_double_player_label (BUG-2261): off = legacy double arrow + clamped nametag
 
 } // namespace pfind
+#endif // !PFIND_PORTABLE_ONLY

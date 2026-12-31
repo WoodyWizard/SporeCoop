@@ -2204,13 +2204,20 @@ void on_overlay(void*, int, void*)
             w[2] = p.z + h;
         }
         if (H->world_to_screen(w, sc)) {
-            std::string tag = r.name;
-            if ((ad->mode == modes::kCreature || ad->mode == modes::kScenario) && !r.buf.empty() &&
-                rivals_partner_visible(id)) // BUG-1526, BUG-1692, BUG-1796 (VIS-08): show Creature/GA HP; hide enemy HP in Rivals
-                tag = tag_hp(tag, r.buf.latest());
-            float at[3] = {p.x, p.y, p.z};
-            pfind::tag("player", id, tag, sc[0], sc[1], at, 0); // F2 colour, BUG-0949
-            g_diag_ui.tags_drawn++;
+            // BUG-2261 (W1A-16): skip world nametag when projected point is outside viewport or when
+            // draw_arrows() already queued an off-screen arrow for this player this frame.
+            const bool allow_tag = !pfind::g_no_double_label_fix ||
+                                   (pfind::screen_point_in_bounds(sc[0], sc[1], sw, sh) &&
+                                    !pfind::has_arrow_this_frame(id));
+            if (allow_tag) {
+                std::string tag = r.name;
+                if ((ad->mode == modes::kCreature || ad->mode == modes::kScenario) && !r.buf.empty() &&
+                    rivals_partner_visible(id)) // BUG-1526, BUG-1692, BUG-1796 (VIS-08): show Creature/GA HP; hide enemy HP in Rivals
+                    tag = tag_hp(tag, r.buf.latest());
+                float at[3] = {p.x, p.y, p.z};
+                pfind::tag("player", id, tag, sc[0], sc[1], at, 0); // F2 colour, BUG-0949
+                g_diag_ui.tags_drawn++;
+            }
         }
     }
     if (av) // tests (BUG-0949): the made-up partners' tags, at their points
