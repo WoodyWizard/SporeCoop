@@ -596,6 +596,16 @@ struct SavedWorld {
     bool own = false;
 };
 
+struct ModelEntry {
+    uint32_t instance = 0;
+    uint32_t type = 0;
+    uint32_t group = 0;
+    std::string name;
+    bool selected = false;
+    bool world_default = false;
+    bool locked = false;
+};
+
 // what the UI needs from the mod (filled in coop.cpp)
 struct Api {
     std::function<std::string()> name;
@@ -706,6 +716,29 @@ struct Api {
     std::function<int()> fov_step;
     std::function<int()> cycle_fov;
     std::function<int(int)> set_fov_step;
+    // extended local graphics, UI, network, and Shared Library settings
+    std::function<int()> vsync;
+    std::function<int(int)> set_vsync;
+    std::function<bool()> background_mode;
+    std::function<bool(bool)> set_background_mode;
+    std::function<bool()> toasts;
+    std::function<bool(bool)> set_toasts;
+    std::function<bool()> hud_overlay;
+    std::function<bool(bool)> set_hud_overlay;
+    std::function<bool()> library_foreign;
+    std::function<bool(bool)> set_library_foreign;
+    std::function<bool()> auto_load_world;
+    std::function<bool(bool)> set_auto_load_world;
+    std::function<bool()> update_check;
+    std::function<bool(bool)> set_update_check;
+    std::function<int()> sync_check;
+    std::function<int(int)> set_sync_check;
+    std::function<bool()> report_shot_enabled;
+    std::function<bool(bool)> set_report_shot_enabled;
+    // Visual Creations & Models Gallery (Cells, Creatures, UFOs, Civ Vehicles/Buildings, Outfits & Captains)
+    std::function<void(int kind, uint32_t& inst, uint32_t& group)> creation_thumb;
+    std::function<std::vector<ModelEntry>(int cat, int sub_slot)> model_gallery;
+    std::function<bool(int cat, int sub_slot, uint32_t inst, uint32_t type, uint32_t group, std::string& err)> model_pick;
     uint16_t default_port = 0;
 };
 

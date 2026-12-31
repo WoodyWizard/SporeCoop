@@ -2,6 +2,7 @@
 // and dynamic row identity (BUG-2235, BUG-2236, BUG-2234).
 #define COOP_UI_PURE_HELPERS_ONLY
 #include "coop_ui.h"
+#include "ui_layout.h"
 #undef COOP_UI_PURE_HELPERS_ONLY
 
 #include <cstdio>
@@ -912,6 +913,131 @@ static void test_bug2240_ignoremouse_modal_occlusion()
     }
 }
 
+static void test_cosmic_glass_layout_and_gallery()
+{
+    printf("Cosmic Glass: responsive shell geometry, fade anim, gallery filter/paging, presets\n");
+
+    // 1. Responsive shell across all standard resolutions (800x600 through 4K): strictly inside viewport, zero overlap
+    const std::pair<int, int> kRes[] = {
+        {800, 600}, {1024, 768}, {1280, 720}, {1440, 1080}, {1920, 1080}, {2560, 1440}, {3840, 2160},
+    };
+    for (const auto& res : kRes) {
+        int sw = res.first, sh = res.second;
+        auto m = ui_layout::compute_shell(sw, sh);
+        CHECK(m.shell.x1 >= 0.f && m.shell.y1 >= 0.f);
+        CHECK(m.shell.x2 <= (float)sw && m.shell.y2 <= (float)sh);
+        CHECK(m.shell.w() >= 760.f && m.shell.w() <= 1320.f);
+        CHECK(m.shell.h() >= 576.f && m.shell.h() <= 860.f);
+        CHECK(m.header.y2 < m.body.y1 && m.body.y2 < m.footer.y1);
+        CHECK(m.header.x1 >= m.shell.x1 && m.header.x2 <= m.shell.x2);
+        CHECK(m.footer.x1 >= m.shell.x1 && m.footer.x2 <= m.shell.x2);
+        if (m.two_col) {
+            CHECK(m.lobby_left.x2 < m.lobby_right.x1);
+            CHECK(m.lobby_left.w() > 400.f && m.lobby_right.w() > 300.f);
+        }
+        CHECK(m.gal_per_page == m.gal_cols * m.gal_rows);
+        CHECK(m.gal_per_page >= 4 && m.gal_per_page <= 12);
+    }
+    CHECK(!ui_layout::compute_shell(800, 600).two_col);
+    CHECK(ui_layout::compute_shell(800, 600).compact);
+    CHECK(ui_layout::compute_shell(1440, 1080).two_col);
+    CHECK(!ui_layout::compute_shell(1440, 1080).compact);
+    CHECK(ui_layout::compute_shell(1440, 1080).gal_per_page == 12);
+
+    // 2. Gallery card grid: strictly inside grid box with non-overlapping cells
+    {
+        ui_layout::Box grid{100.f, 200.f, 1300.f, 760.f};
+        std::vector<ui_layout::Box> rects;
+        for (int i = 0; i < 12; i++) {
+            auto r = ui_layout::gallery_card_rect(grid, 4, 3, i, 12.f);
+            CHECK(r.x1 >= grid.x1 && r.x2 <= grid.x2 + 1.f);
+            CHECK(r.y1 >= grid.y1 && r.y2 <= grid.y2 + 1.f);
+            CHECK(r.w() > 150.f && r.h() > 120.f);
+            for (const auto& prev : rects) {
+                bool ov = r.x1 < prev.x2 && prev.x1 < r.x2 && r.y1 < prev.y2 && prev.y1 < r.y2;
+                CHECK(!ov);
+            }
+            rects.push_back(r);
+        }
+    }
+
+    // 3. Glass opacity shades increase monotonically from Light -> Medium -> Deep and fade cleanly
+    {
+        uint32_t s0 = ui_layout::scrim_shade(0, 1.f) >> 24;
+        uint32_t s1 = ui_layout::scrim_shade(1, 1.f) >> 24;
+        uint32_t s2 = ui_layout::scrim_shade(2, 1.f) >> 24;
+        CHECK(s0 < s1 && s1 < s2);
+        CHECK((ui_layout::scrim_shade(1, 0.f) >> 24) == 0u);
+        uint32_t h0 = ui_layout::shell_shade(0, 1.f) >> 24;
+        uint32_t h1 = ui_layout::shell_shade(1, 1.f) >> 24;
+        uint32_t h2 = ui_layout::shell_shade(2, 1.f) >> 24;
+        CHECK(h0 < h1 && h1 < h2);
+    }
+
+    // 4. Cubic ease-out FadeAnim: instant when disabled or snapped, monotonic [0..1] when enabled
+    {
+        ui_layout::FadeAnim f;
+        f.start(10.0, false);
+        CHECK(!f.active && f.progress(10.0) == 1.f);
+        f.start(10.0, true);
+        CHECK(f.active);
+        float p0 = f.progress(10.0);
+        float pmid = f.progress(10.08);
+        float pend = f.progress(10.20);
+        CHECK(p0 >= 0.f && p0 < 0.05f);
+        CHECK(pmid > 0.7f && pmid < 0.99f);
+        CHECK(pend == 1.f && !f.active);
+        f.start(20.0, true);
+        f.snap();
+        CHECK(!f.active && f.progress(20.0) == 1.f);
+    }
+
+    // 5. Default gallery category auto-selection per Spore stage
+    {
+        int sub = -1;
+        CHECK(ui_layout::default_gallery_cat(0x1654C00u, sub) == 0 && sub == 0);
+        CHECK(ui_layout::default_gallery_cat(0x1654C01u, sub) == 1 && sub == 0);
+        CHECK(ui_layout::default_gallery_cat(0x1654C02u, sub) == 4 && sub == 0);
+        CHECK(ui_layout::default_gallery_cat(0x1654C04u, sub) == 3 && sub == 0);
+        CHECK(ui_layout::default_gallery_cat(0x1654C05u, sub) == 2 && sub == 0);
+        CHECK(ui_layout::default_gallery_cat(0x1654C06u, sub) == 4 && sub == 1);
+    }
+
+    // 6. Case-insensitive model filtering and safe page clamping
+    {
+        struct Dummy {
+            std::string name;
+        };
+        std::vector<Dummy> items = {{"Kirgle"}, {"StarCruiser"}, {"Iron Tank"}, {"stardust"}};
+        auto all = ui_layout::filter_model_indices(items, "");
+        CHECK(all.size() == 4);
+        auto star = ui_layout::filter_model_indices(items, "STAR");
+        CHECK(star.size() == 2 && star[0] == 1 && star[1] == 3);
+        CHECK(ui_layout::clamp_page_first(-5, 25, 12) == 0);
+        CHECK(ui_layout::clamp_page_first(12, 25, 12) == 12);
+        CHECK(ui_layout::clamp_page_first(36, 25, 12) == 24);
+        CHECK(ui_layout::clamp_page_first(12, 0, 12) == 0);
+    }
+
+    // 7. All 13 Civ slot labels non-empty and all 4 Rule Presets strictly within settings::kDefs bounds
+    {
+        for (int s = 0; s < 13; s++)
+            CHECK(ui_layout::civ_slot_label(s)[0] != '\0');
+        for (int p = 0; p < ui_layout::kPresetCount; p++) {
+            auto chg = ui_layout::preset_changes((ui_layout::RulePresetId)p);
+            CHECK((int)chg.size() == settings::kCount);
+            for (const auto& c : chg) {
+                const auto& d = settings::kDefs[(int)c.id];
+                CHECK(c.value >= d.min && c.value <= d.max);
+            }
+        }
+        auto hc = ui_layout::preset_changes(ui_layout::kPresetHardcore);
+        auto cas = ui_layout::preset_changes(ui_layout::kPresetCasual);
+        CHECK(hc[settings::kFriendlyFire].value == 1 && hc[settings::kRevive].value == 0);
+        CHECK(cas[settings::kFriendlyFire].value == 0 && cas[settings::kRevive].value == 1);
+    }
+}
+
 } // namespace
 
 int main()
@@ -920,6 +1046,7 @@ int main()
     test_bug2236_queued_typing_isolation();
     test_bug2234_reassigned_dynamic_row_click();
     test_bug2240_ignoremouse_modal_occlusion();
+    test_cosmic_glass_layout_and_gallery();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

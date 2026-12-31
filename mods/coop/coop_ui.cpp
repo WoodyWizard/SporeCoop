@@ -41,6 +41,8 @@
 #include "sui.h"
 #include "tooltip_wrap.h"
 #include "typed_text.h"
+#include "ui_layout.h"
+#include "ui_theme.h"
 #include "world.h"
 #include "fixes.h"
 #include "../../sporekit/display_logic.h"
@@ -95,7 +97,6 @@ static bool g_wallet_pick_fix = true;
 COOP_FIX("civ.wallet_picker", "BUG-1970", g_wallet_pick_fix, "civ: keep the recipient picker usable on a walletless guest");
 static bool g_cargo_amount_fix = true;
 COOP_FIX("core.ui_cargo_amount", "BUG-1947", g_cargo_amount_fix, "ui: show the actual amount of spice on the Give button");
-constexpr float kGiveMinX1 = 400.f, kJumpMinX1 = 240.f;
 static bool g_f9_down;
 static bool g_esc_close_fix = true;
 COOP_FIX("core.ui_esc_close", "BUG-1591", g_esc_close_fix,
@@ -114,12 +115,26 @@ constexpr uint32_t kIdMenuButton = 0xC00F0001, kIdDialog = 0xC00F0100;
 constexpr uint32_t kIdMainMenu = 0x0615A5FF, kIdShare = 0x0615B616;
 constexpr uint32_t kDialogLayout = 0x34A6339E; // the game's account dialog (frame, logo, close)
 constexpr uint32_t kGold = 0xFFFFCC4D, kWhite = 0xFFFFFFFF, kDim = 0xFF9DB8CC, kGreen = 0xFF8CF08C,
-                   kRed = 0xFFFF7A6A, kYellow = 0xFFFFD866, kOrange = 0xFFFF9A3C;
-constexpr float kW = 760, kH = 660; // the lobby rows, the host's "Ask the players" row, the footer (version, "Report a problem")
+                   kCyan = 0xFF7AD4FF, kRed = 0xFFFF7A6A, kYellow = 0xFFFFD866, kOrange = 0xFFFF9A3C;
 constexpr int kSpaceRows = 12;
 constexpr int kRivalsRows = 12;
-static bool g_space_page;  // the lobby shows the Space page instead
-static bool g_rivals_page; // the lobby shows the Rivals / Race page instead
+constexpr int kMaxChatLines = 7;
+constexpr int kGalMaxCards = 12;
+static bool g_space_page;     // the lobby shows the Space page instead
+static bool g_rivals_page;    // the lobby shows the Rivals / Race page instead
+static bool g_creations_page; // the lobby shows the visual Creations & Models Gallery instead
+static int g_gal_cat = 1;     // 0=Cells, 1=Creatures, 2=Spaceships, 3=Civ Models, 4=Outfits & Captains
+static int g_gal_sub = 0;     // Civ design slot (0..12) or Outfit/Captain (0..1)
+static int g_gal_first = 0;   // first card index on current Gallery page
+static int g_gal_total = 0;   // filtered model count for safe paging
+static std::string g_gal_status;
+static uint32_t g_gal_status_color = kDim;
+static int g_set_tab = ui_layout::kSetTabAll; // Settings category filter (default All)
+static int g_glass_opacity = 1;               // 0=Light, 1=Medium, 2=Deep
+static bool g_ui_anim = true;                 // smooth open fade animation
+static ui_layout::FadeAnim g_fade;
+static volatile int g_wheel_accum = 0;
+static ui_layout::ShellMetrics g_shell = ui_layout::compute_shell(1440, 1080);
 static uint8_t g_civ_reclaim_role = 0;  // BUG-2164: host-verified prior role reclaimable from None
 static uint8_t g_civ_rejected_mask = 0; // BUG-2164: legacy-host rejected-role bitmask from None
 static int g_lan_first;    // the first game on the network listed (pages of three, BUG-0183)
@@ -295,8 +310,8 @@ COOP_FIX("core.window_recenter", "BUG-0113", g_recenter_fix, "ui: the co-op wind
 // BUG-1759: prefer UTFWin's real_area(main_window()) and compact the footer when viewport height < kH (e.g. 800x600).
 static int g_placed_w = -1, g_placed_h = -1;
 static bool g_compact_footer = false;
-static float g_dlg_h = kH; // BUG-1799 (DESIGN-13): actual dialog height (<= kH; e.g. 600 at 800x600)
-static void apply_footer_layout();
+static void apply_shell_layout();
+static void apply_fade_shade(double now);
 static void place_window(Win root)
 {
     float sw_f = 0.f, sh_f = 0.f;
@@ -320,16 +335,12 @@ static void place_window(Win root)
         return;
     g_placed_w = sw;
     g_placed_h = sh;
-    bool compact = sh < (int)kH;
-    float dlg_h = std::min(kH, (float)sh);
-    g_dlg_h = dlg_h;
-    float x = std::max(0.f, (sw - kW) / 2.f), y = std::max(0.f, (sh - dlg_h) / 2.f);
-    sui::set_area(root, Rect{x, y, x + kW, y + dlg_h});
-    if (compact != g_compact_footer) {
-        g_compact_footer = compact;
-        apply_footer_layout();
-        g_dirty = true;
-    }
+    g_shell = ui_layout::compute_shell(sw, sh);
+    g_compact_footer = g_shell.compact;
+    // Fullscreen overlay root: scrim covers entire viewport, Cosmic Glass shell floats centered inside it.
+    sui::set_area(root, Rect{0.f, 0.f, (float)sw, (float)sh});
+    apply_shell_layout();
+    g_dirty = true;
 }
 static bool in_menu() { return A.mode && A.mode() == modes::kMenu; }
 static void* g_menu_drawable;
@@ -435,11 +446,25 @@ constexpr int kSetRows = 13;
 struct Dialog {
     Win root = nullptr, layer = nullptr;
     uint32_t font_body = 0, font_button = 0;
-    Win like_button = nullptr; // gold "Login" button of the layout
+    Win like_button = nullptr; // borrowed only for text borders / button template
+    // Cosmic Glass chrome panels (NOT in g_cache so widgets_state() checks real controls only)
+    Win bg_scrim = nullptr, bg_shell = nullptr, bg_hdr_div = nullptr, bg_foot_div = nullptr;
+    Win bg_connect_card = nullptr, bg_players_card = nullptr, bg_chat_card = nullptr;
+    Win bg_creation_card = nullptr, bg_spot_frame = nullptr, bg_actions_card = nullptr;
+    Win bg_gal_card = nullptr, bg_set_card = nullptr, bg_space_card = nullptr, bg_rivals_card = nullptr;
+    Win bg_name_input = nullptr, bg_port_input = nullptr, bg_hostpw_input = nullptr;
+    Win bg_addr_input = nullptr, bg_joinpw_input = nullptr, bg_chat_input = nullptr, bg_gal_search = nullptr;
+    Win close_btn = nullptr;
+    Win tab_lobby = nullptr, creations_btn = nullptr; // top navigation bar tabs (paired with settings/rivals/space)
     Win subtitle = nullptr;
     Win version = nullptr, report_btn = nullptr; // every page: the version line, "Report a problem"
     // connect steps: every widget belongs to one step (status / update / back are shared, shown by refresh)
     std::vector<Win> page_name, page_choose, page_host, page_join;
+    Win name_hdr = nullptr, name_desc1 = nullptr, name_desc2 = nullptr, name_lbl = nullptr;
+    Win choose_hdr = nullptr, rename_btn = nullptr, gohost_btn = nullptr, gojoin_btn = nullptr;
+    Win choose_host_sub = nullptr, choose_join_sub = nullptr, choose_req = nullptr;
+    Win host_title = nullptr, port_lbl = nullptr, port_hint = nullptr, host_net1 = nullptr, host_net2 = nullptr;
+    Win join_title = nullptr, join_or_lbl = nullptr, addr_lbl = nullptr, join_ip_hint = nullptr;
     Win name_edit = nullptr, name_ok = nullptr, me_line = nullptr, back_btn = nullptr, saves_btn = nullptr;
     Win addr_edit = nullptr, port_edit = nullptr, join_btn = nullptr, host_btn = nullptr;
     Win host_pw_lbl = nullptr, host_pw_edit = nullptr, host_pw_eye = nullptr; // BUG-0867
@@ -459,15 +484,20 @@ struct Dialog {
     // lobby page
     std::vector<Win> page_lobby;
     Win session = nullptr, address = nullptr, world = nullptr, chat_edit = nullptr, send_btn = nullptr;
+    Win col_player_hdr = nullptr, col_color_hdr = nullptr, col_ping_hdr = nullptr, col_ready_hdr = nullptr;
+    Win chat_hdr = nullptr, spot_hdr = nullptr;
+    Win spot_thumb = nullptr;
+    void* spot_thumb_drw = nullptr;
+    Win browse_models_btn = nullptr;
     Win ready_btn = nullptr, vote_reject_btn = nullptr, share_btn = nullptr, share_more = nullptr, leave_btn = nullptr,
         ask_btn = nullptr, settings_btn = nullptr;
     Win civ_send_btn = nullptr, civ_send_next = nullptr; // GD-39: Civ Together own-money $500 transfer
     Win rask = nullptr, rsend = nullptr, rnosend = nullptr; // a guest asked for its report (F4, BUG-0767)
     Win rline = nullptr;                                     // the host: the answers while a round runs
-    Win row_name[4] = {}, row_color[4] = {}, row_stage[4] = {}, row_ping[4] = {}, row_ready[4] = {};
+    Win row_name[4] = {}, row_color[4] = {}, row_swatch[4] = {}, row_stage[4] = {}, row_ping[4] = {}, row_ready[4] = {};
     Win color_btn = nullptr; // F2: ">" next to the own colour: the next colour
     Win stage_hdr = nullptr;  // the Stage column's header (moved with the column, BUG-0908)
-    Win chat_lines[5] = {};
+    Win chat_lines[kMaxChatLines] = {};
     Win chat_up = nullptr, chat_down = nullptr;
     Win creation = nullptr, creation_prev = nullptr, creation_next = nullptr, give_btn = nullptr, give_next = nullptr, jump_btn = nullptr;
     Win creation_up = nullptr, cup_prev = nullptr, cup_next = nullptr; // BUG-1403: the creature row above the role row
@@ -475,10 +505,27 @@ struct Dialog {
     Win rivals_btn = nullptr;  // lobby -> the Rivals / Race page (WP-R1, BUG-0794)
     Win vote_mode_btn = nullptr; // stage transition vote: next stage Together/Rivals toggle (host)
     Win lineage_btn = nullptr; // BUG-1477: a guest's consent box "my old cells as wild species" (Cell, setting on)
+    // Visual Creations & Models Gallery page
+    std::vector<Win> page_creations;
+    Win gal_cat_btn[5] = {};
+    Win gal_search_lbl = nullptr, gal_search = nullptr;
+    Win gal_sub_prev = nullptr, gal_sub_lbl = nullptr, gal_sub_next = nullptr, gal_status = nullptr, gal_empty = nullptr;
+    Win gal_card[kGalMaxCards] = {};
+    Win gal_thumb[kGalMaxCards] = {};
+    void* gal_thumb_drw[kGalMaxCards] = {};
+    Win gal_name[kGalMaxCards] = {};
+    Win gal_badge[kGalMaxCards] = {};
+    ModelEntry gal_slot_item[kGalMaxCards];
+    bool gal_slot_valid[kGalMaxCards] = {};
+    Win gal_back = nullptr, gal_prev = nullptr, gal_pageno = nullptr, gal_next = nullptr;
     // settings page: group headers and the rows of settings_core.h kDefs, a value button and a scope tag each
     std::vector<Win> page_settings;
     Win set_title = nullptr, set_note = nullptr, set_line = nullptr, set_back = nullptr, set_prev = nullptr,
         set_next = nullptr, set_pageno = nullptr;
+    Win set_tab_btn[ui_layout::kSetTabCount] = {};
+    Win preset_lbl = nullptr;
+    Win preset_btn[ui_layout::kPresetCount] = {};
+    Win preset_reset_btn = nullptr;
     Win set_label[kSetRows] = {}, set_btn[kSetRows] = {}, set_tag[kSetRows] = {};
     int set_id[kSetRows] = {}; // the setting of each row now (-1: a group header or nothing)
     // Settings / Co-op Saved Worlds dropdown overlay (GitHub #227 & saved slot picker)
@@ -502,6 +549,22 @@ struct Dialog {
     history::StartingPathPicker path_picker;
     std::function<void()> rivals_action[kRivalsRows];
     std::string rivals_tip[kRivalsRows]; // BUG-1694: whole-row tooltips for both Host and Guest
+    // Cached dynamic layout coordinates computed from g_shell in apply_shell_layout()
+    Rect bg_connect_rects[4] = {};
+    Rect back_btn_rects[4] = {};
+    float lob_players_w = 680.f;
+    float lob_color_x1 = 280.f, lob_color_btn_x1 = 318.f, lob_stage_x1 = 362.f;
+    float lob_row_y0 = 166.f, lob_row_pitch = 28.f;
+    float lob_chat_wrap_w = 630.f;
+    float lob_chat_x1 = 40.f, lob_chat_x2 = 680.f, lob_chat_ey1 = 466.f, lob_chat_ey2 = 498.f,
+          lob_send_by1 = 462.f, lob_send_by2 = 502.f;
+    int lob_chat_max_lines = 4;
+    float lob_spot_x1 = 40.f, lob_spot_x2 = 720.f, lob_spot_by = 430.f, lob_spot_bh = 30.f;
+    float lob_act_x1 = 40.f, lob_act_x2 = 720.f;
+    float lob_act_row1_y = 510.f, lob_act_row2_y = 510.f, lob_act_ctx1_y = 558.f, lob_act_ctx2_y = 558.f,
+          lob_act_leave_y = 510.f, lob_act_bh = 36.f;
+    float set_hdr_x1 = 40.f, set_label_x1 = 56.f, set_btn_x2 = 584.f, set_top_y = 104.f, set_note_y = 136.f;
+    float sr_x1 = 40.f, sr_x2 = 720.f;
     // BUG-1760: static labels & Lobby column headers refreshed on live language switch
     struct StaticLabel {
         Win w = nullptr;
@@ -517,54 +580,525 @@ static DialogState g_dialog{[] {
 enum class ShareBtnMode { SendWorld, JoinAdventure, StartNow, ContinueWorld };
 static ShareBtnMode g_share_mode = ShareBtnMode::SendWorld;
 
-static void set_box_y(Win w, float y1, float y2)
+static void set_rect(Win w, const Rect& r)
 {
     if (!w)
         return;
-    Rect r = sui::area(w);
-    if (std::abs(r.y1 - y1) > 0.5f || std::abs(r.y2 - y2) > 0.5f) {
-        r.y1 = y1;
-        r.y2 = y2;
+    Rect cur = sui::area(w);
+    if (std::abs(cur.x1 - r.x1) > 0.5f || std::abs(cur.y1 - r.y1) > 0.5f ||
+        std::abs(cur.x2 - r.x2) > 0.5f || std::abs(cur.y2 - r.y2) > 0.5f)
         sui::set_area(w, r);
-    }
     auto it = g_cache.find(w);
     if (it != g_cache.end()) {
-        it->second.box.y1 = y1;
-        it->second.box.y2 = y2;
+        it->second.box = r;
         if (it->second.left)
             fit(w, it->second);
     }
 }
 
-static void apply_footer_layout()
+static void set_panel_rect(Win w, const Rect& r)
+{
+    if (!w)
+        return;
+    Rect cur = sui::area(w);
+    if (std::abs(cur.x1 - r.x1) > 0.5f || std::abs(cur.y1 - r.y1) > 0.5f ||
+        std::abs(cur.x2 - r.x2) > 0.5f || std::abs(cur.y2 - r.y2) > 0.5f)
+        sui::set_area(w, r);
+}
+
+static void show_panel(Win w, bool on)
+{
+    if (w && sui::visible(w) != on)
+        sui::set_visible(w, on);
+}
+
+static void apply_fade_shade(double now)
 {
     if (!D.root)
         return;
-    const bool c = g_compact_footer;
-    set_box_y(D.version, c ? 572.f : 608.f, c ? 594.f : 630.f);
-    set_box_y(D.report_btn, c ? 568.f : 602.f, c ? 596.f : 634.f);
-    set_box_y(D.status, c ? 535.f : 548.f, c ? 563.f : 576.f);
-    set_box_y(D.update_btn, c ? 533.f : 544.f, c ? 565.f : 580.f);
-    set_box_y(D.ready_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
-    set_box_y(D.vote_reject_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
-    set_box_y(D.share_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
-    set_box_y(D.share_more, c ? 504.f : 510.f, c ? 534.f : 550.f);
-    set_box_y(D.leave_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
-    set_box_y(D.ask_btn, c ? 537.f : 558.f, c ? 565.f : 592.f);
-    set_box_y(D.civ_send_btn, c ? 537.f : 558.f, c ? 565.f : 592.f);
-    set_box_y(D.civ_send_next, c ? 537.f : 558.f, c ? 565.f : 592.f);
-    set_box_y(D.rask, c ? 539.f : 562.f, c ? 563.f : 590.f);
-    set_box_y(D.rline, c ? 539.f : 562.f, c ? 563.f : 590.f);
-    set_box_y(D.rsend, c ? 537.f : 558.f, c ? 565.f : 592.f);
-    set_box_y(D.rnosend, c ? 537.f : 558.f, c ? 565.f : 592.f);
-    set_box_y(D.lineage_btn, c ? 537.f : 558.f, c ? 565.f : 590.f);
-    set_box_y(D.vote_mode_btn, c ? 537.f : 558.f, c ? 565.f : 592.f);
-    set_box_y(D.set_line, c ? 510.f : 514.f, c ? 532.f : 538.f);
-    for (Win w : {D.set_back, D.set_prev, D.set_next, D.space_back, D.space_prev, D.space_next,
-                  D.rivals_back, D.rivals_prev, D.rivals_next})
-        set_box_y(w, c ? 535.f : 548.f, c ? 565.f : 588.f);
-    for (Win w : {D.set_pageno, D.space_pageno, D.rivals_pageno})
-        set_box_y(w, c ? 539.f : 554.f, c ? 563.f : 582.f);
+    const float p = g_fade.progress(now);
+    if (D.bg_scrim)
+        sui::set_shade_color(D.bg_scrim, ui_layout::scrim_shade(g_glass_opacity, p));
+    if (D.bg_shell)
+        sui::set_shade_color(D.bg_shell, ui_layout::shell_shade(g_glass_opacity, p));
+}
+
+static void layout_chat_send_row()
+{
+    if (!D.send_btn || !D.chat_edit)
+        return;
+    const float send_w = std::min(196.f, std::max(122.f, std::round(caption_width(T("Send")) + 62.f)));
+    const float sx1 = D.lob_chat_x2 - send_w;
+    const float pad = g_shell.two_col ? 4.f : 2.f;
+    const float gap = g_shell.two_col ? 12.f : 8.f;
+    Rect cer{D.lob_chat_x1 + pad, D.lob_chat_ey1, sx1 - gap, D.lob_chat_ey2};
+    set_panel_rect(D.bg_chat_input, {cer.x1 - (g_shell.two_col ? 4.f : 3.f), cer.y1 - (g_shell.two_col ? 3.f : 2.f),
+                                     cer.x2 + (g_shell.two_col ? 4.f : 3.f), cer.y2 + (g_shell.two_col ? 3.f : 2.f)});
+    set_rect(D.chat_edit, cer);
+    set_rect(D.send_btn, {sx1, D.lob_send_by1, D.lob_chat_x2, D.lob_send_by2});
+}
+
+static void apply_shell_layout()
+{
+    if (!D.root)
+        return;
+    const auto& sh = g_shell;
+    const bool c = sh.compact;
+    const float bx1 = sh.body.x1, by1 = sh.body.y1, bx2 = sh.body.x2, by2 = sh.body.y2;
+
+    // Chrome panels
+    set_panel_rect(D.bg_scrim, {0.f, 0.f, sh.sw, sh.sh});
+    set_panel_rect(D.bg_shell, {sh.shell.x1, sh.shell.y1, sh.shell.x2, sh.shell.y2});
+    set_panel_rect(D.bg_hdr_div, {sh.header.x1, sh.header.y2 + 2.f, sh.header.x2, sh.header.y2 + 5.f});
+    set_panel_rect(D.bg_foot_div, {sh.footer.x1, sh.footer.y1 - 5.f, sh.footer.x2, sh.footer.y1 - 2.f});
+
+    // Header
+    const float close_sz = c ? 30.f : 34.f;
+    const float hy_mid = sh.header.y1 + sh.header.h() * 0.5f;
+    set_rect(D.close_btn, {sh.header.x2 - close_sz, std::floor(hy_mid - close_sz * 0.5f),
+                           sh.header.x2, std::floor(hy_mid + close_sz * 0.5f)});
+    set_rect(D.subtitle, {sh.header.x1, std::floor(hy_mid - 14.f), sh.header.x2 - close_sz - 10.f,
+                          std::floor(hy_mid + 14.f)});
+
+    // Footer (report_btn width is refreshed in refresh_static_labels to preserve EN 210px / RU widened contract)
+    const float fy_mid = sh.footer.y1 + sh.footer.h() * 0.5f;
+    const float rep_h = c ? 30.f : 34.f;
+    float rep_w = 210.f;
+    if (D.report_btn) {
+        Rect cur = sui::area(D.report_btn);
+        if (cur.w() >= 200.f)
+            rep_w = cur.w();
+    }
+    set_rect(D.report_btn, {sh.footer.x2 - rep_w, std::floor(fy_mid - rep_h * 0.5f),
+                            sh.footer.x2, std::floor(fy_mid + rep_h * 0.5f)});
+    set_rect(D.version, {sh.footer.x1, std::floor(fy_mid - 11.f), sh.footer.x2 - rep_w - 12.f,
+                         std::floor(fy_mid + 11.f)});
+
+    // ---- Connect Steps (snug vertically-centered Cosmic Glass cards per step) ----
+    const float cw = std::min(sh.body.w(), 820.f);
+    const float cx1 = std::floor(bx1 + (sh.body.w() - cw) * 0.5f);
+    const float cx2 = cx1 + cw;
+    const float cy1 = by1;
+    const float cy2 = by2 - (c ? 36.f : 42.f);
+    const float avail_ch = cy2 - cy1;
+    const float cpad = c ? 18.f : 28.f;
+    const float ix1 = cx1 + cpad, ix2 = cx2 - cpad, iw = ix2 - ix1;
+    auto centered_card = [&](float want_h) -> Rect {
+        float h = std::min(avail_ch, want_h);
+        float y1 = std::floor(cy1 + (avail_ch - h) * 0.46f);
+        return {cx1, y1, cx2, y1 + h};
+    };
+    D.bg_connect_rects[0] = centered_card(c ? 204.f : 238.f); // kStepName
+    D.bg_connect_rects[1] = centered_card(c ? 330.f : 352.f); // kStepChoose
+    D.bg_connect_rects[2] = centered_card(c ? 316.f : 348.f); // kStepHost
+    D.bg_connect_rects[3] = {cx1, cy1, cx2, cy2};             // kStepJoin (full height for LAN + recent lists)
+    set_panel_rect(D.bg_connect_card, D.bg_connect_rects[g_step]);
+    set_rect(D.status, {cx1 + 4.f, cy2 + 6.f, cx2 - 170.f, by2});
+    set_rect(D.update_btn, {cx2 - 160.f, cy2 + 4.f, cx2, by2});
+    for (int s = 0; s < 4; s++)
+        D.back_btn_rects[s] = {ix1, D.bg_connect_rects[s].y1 + 14.f, ix1 + 144.f, D.bg_connect_rects[s].y1 + 46.f};
+    set_rect(D.back_btn, D.back_btn_rects[g_step]);
+
+    // Step 1: Name
+    {
+        const float y0 = D.bg_connect_rects[0].y1 + (c ? 22.f : 36.f);
+        set_rect(D.name_hdr, {ix1, y0, ix2, y0 + 28.f});
+        set_rect(D.name_desc1, {ix1, y0 + 38.f, ix2, y0 + 64.f});
+        set_rect(D.name_desc2, {ix1, y0 + 66.f, ix2, y0 + 92.f});
+        set_rect(D.name_lbl, {ix1, y0 + 118.f, ix1 + 185.f, y0 + 146.f});
+        Rect er{ix1 + 190.f, y0 + 114.f, ix2 - 196.f, y0 + 146.f};
+        set_panel_rect(D.bg_name_input, {er.x1 - 4.f, er.y1 - 3.f, er.x2 + 4.f, er.y2 + 3.f});
+        set_rect(D.name_edit, er);
+        set_rect(D.name_ok, {ix2 - 180.f, y0 + 110.f, ix2, y0 + 150.f});
+    }
+    // Step 2: Choose
+    {
+        const float y0 = D.bg_connect_rects[1].y1 + (c ? 18.f : 28.f);
+        set_rect(D.me_line, {ix1, y0 + 4.f, ix2 - 202.f, y0 + 32.f});
+        set_rect(D.rename_btn, {ix2 - 192.f, y0, ix2, y0 + 36.f});
+        set_rect(D.choose_hdr, {ix1, y0 + 64.f, ix2, y0 + 92.f});
+        const float half = std::floor((iw - 24.f) * 0.5f);
+        set_rect(D.gohost_btn, {ix1, y0 + 104.f, ix1 + half, y0 + 158.f});
+        set_rect(D.gojoin_btn, {ix2 - half, y0 + 104.f, ix2, y0 + 158.f});
+        set_rect(D.choose_host_sub, {ix1, y0 + 168.f, ix1 + half, y0 + 194.f});
+        set_rect(D.choose_join_sub, {ix2 - half, y0 + 168.f, ix2, y0 + 194.f});
+        set_rect(D.choose_req, {ix1, y0 + 220.f, ix2, y0 + 246.f});
+        set_rect(D.saves_btn, {ix1, y0 + 260.f, std::min(ix2, ix1 + 440.f), y0 + 298.f});
+    }
+    // Step 3a: Host (primary Host CTA aligned on Row 1 matching Join, Show below beside Password)
+    {
+        const float hy1 = D.bg_connect_rects[2].y1;
+        set_rect(D.host_title, {ix1 + 160.f, hy1 + 18.f, ix2, hy1 + 44.f});
+        const float y0 = hy1 + (c ? 58.f : 68.f);
+        set_rect(D.port_lbl, {ix1, y0 + 4.f, ix1 + 185.f, y0 + 32.f});
+        Rect pr{ix1 + 190.f, y0, ix1 + 300.f, y0 + 32.f};
+        set_panel_rect(D.bg_port_input, {pr.x1 - 4.f, pr.y1 - 3.f, pr.x2 + 4.f, pr.y2 + 3.f});
+        set_rect(D.port_edit, pr);
+        set_rect(D.port_hint, {ix1 + 314.f, y0 + 4.f, ix2 - 190.f, y0 + 32.f});
+        set_rect(D.host_btn, {ix2 - 180.f, y0 - 2.f, ix2, y0 + 36.f});
+        set_rect(D.host_pw_lbl, {ix1, y0 + 50.f, ix1 + 185.f, y0 + 78.f});
+        Rect pwr{ix1 + 190.f, y0 + 46.f, ix2 - 196.f, y0 + 78.f};
+        set_panel_rect(D.bg_hostpw_input, {pwr.x1 - 4.f, pwr.y1 - 3.f, pwr.x2 + 4.f, pwr.y2 + 3.f});
+        set_rect(D.host_pw_edit, pwr);
+        set_rect(D.host_pw_eye, {ix2 - 180.f, y0 + 44.f, ix2, y0 + 80.f});
+        set_rect(D.host_lan_note, {ix1, y0 + 106.f, ix2, y0 + 132.f});
+        set_rect(D.host_net1, {ix1, y0 + 136.f, ix2, y0 + 162.f});
+        set_rect(D.host_net2, {ix1, y0 + 164.f, ix2, y0 + 190.f});
+        set_rect(D.host_hint, {ix1, y0 + 204.f, ix2, y0 + 230.f});
+    }
+    // Step 3b: Join (generous vertical rhythm between Address/Password, IP hint, and Recent servers)
+    {
+        const float jy1 = D.bg_connect_rects[3].y1;
+        set_rect(D.join_title, {ix1 + 160.f, jy1 + 18.f, ix2, jy1 + 44.f});
+        const float y0 = jy1 + (c ? 54.f : 64.f);
+        const float lan_step = c ? 32.f : 38.f;
+        const float lan_h = c ? 28.f : 33.f;
+        set_rect(D.lan_hdr, {ix1, y0 + 2.f, ix2 - 134.f, y0 + 26.f});
+        set_rect(D.lan_more, {ix2 - 124.f, y0 - 2.f, ix2, y0 + 28.f});
+        for (int i = 0; i < 3; i++)
+            set_rect(D.lan_rows[i], {ix1, y0 + 34.f + i * lan_step, ix2, y0 + 34.f + i * lan_step + lan_h});
+        const float y_or = y0 + 34.f + 3.f * lan_step + (c ? 8.f : 18.f);
+        set_rect(D.join_or_lbl, {ix1, y_or, ix2, y_or + 24.f});
+        set_rect(D.addr_lbl, {ix1, y_or + 32.f, ix1 + 185.f, y_or + 60.f});
+        Rect ar{ix1 + 190.f, y_or + 28.f, ix2 - 196.f, y_or + 60.f};
+        set_panel_rect(D.bg_addr_input, {ar.x1 - 4.f, ar.y1 - 3.f, ar.x2 + 4.f, ar.y2 + 3.f});
+        set_rect(D.addr_edit, ar);
+        set_rect(D.join_btn, {ix2 - 180.f, y_or + 26.f, ix2, y_or + 62.f});
+        set_rect(D.join_pw_lbl, {ix1, y_or + 76.f, ix1 + 185.f, y_or + 104.f});
+        Rect jpr{ix1 + 190.f, y_or + 72.f, ix2 - 196.f, y_or + 104.f};
+        set_panel_rect(D.bg_joinpw_input, {jpr.x1 - 4.f, jpr.y1 - 3.f, jpr.x2 + 4.f, jpr.y2 + 3.f});
+        set_rect(D.join_pw_edit, jpr);
+        set_rect(D.join_pw_eye, {ix2 - 180.f, y_or + 70.f, ix2, y_or + 106.f});
+        set_rect(D.join_ip_hint, {ix1, y_or + 118.f, ix2, y_or + 142.f});
+        const float y_rec = y_or + (c ? 142.f : 158.f);
+        const float rec_step = c ? 26.f : 35.f;
+        const float rec_h = c ? 24.f : 30.f;
+        set_rect(D.rec_hdr, {ix1, y_rec + 2.f, ix2 - 134.f, y_rec + 26.f});
+        set_rect(D.rec_more, {ix2 - 124.f, y_rec - 2.f, ix2, y_rec + 28.f});
+        for (int i = 0; i < 3; i++)
+            set_rect(D.rec_rows[i], {ix1, y_rec + 34.f + i * rec_step, ix2, y_rec + 34.f + i * rec_step + rec_h});
+    }
+
+    // ---- Lobby Page (2-column dashboard at >=960x640, compact single-column at 800x600) ----
+    if (sh.two_col) {
+        const auto& L = sh.lobby_left;
+        const auto& R = sh.lobby_right;
+        // Exact shared top-row card height (286 px) so left and right column seams align cleanly!
+        const float pcard_h = 286.f;
+        set_panel_rect(D.bg_players_card, {L.x1, L.y1, L.x2, L.y1 + pcard_h});
+        const float px1 = L.x1 + 16.f, px2 = L.x2 - 16.f, pw = px2 - px1;
+        D.lob_players_w = pw;
+        set_rect(D.session, {px1, L.y1 + 14.f, px2, L.y1 + 38.f});
+        set_rect(D.address, {px1, L.y1 + 40.f, px2, L.y1 + 62.f});
+        const float col_name_w = std::floor(pw * 0.34f);
+        const float c_col = px1 + col_name_w;
+        const float c_cbtn = c_col + 36.f;
+        const float c_stage = c_col + (g_layout_fix ? 76.f : 64.f);
+        const float c_ping = px2 - 168.f;
+        const float c_ready = px2 - 92.f;
+        D.lob_color_x1 = c_col;
+        D.lob_color_btn_x1 = c_cbtn;
+        D.lob_stage_x1 = c_stage;
+        D.lob_row_y0 = L.y1 + 98.f;
+        D.lob_row_pitch = 34.f;
+        set_rect(D.col_player_hdr, {px1, L.y1 + 70.f, c_col - 6.f, L.y1 + 92.f});
+        set_rect(D.col_color_hdr, {c_col, L.y1 + 70.f, c_stage - 6.f, L.y1 + 92.f});
+        set_rect(D.stage_hdr, {c_stage, L.y1 + 70.f, c_ping - 6.f, L.y1 + 92.f});
+        set_rect(D.col_ping_hdr, {c_ping, L.y1 + 70.f, c_ready - 6.f, L.y1 + 92.f});
+        set_rect(D.col_ready_hdr, {c_ready, L.y1 + 70.f, px2, L.y1 + 92.f});
+        for (int i = 0; i < 4; i++) {
+            const float ry = D.lob_row_y0 + (float)i * D.lob_row_pitch;
+            set_rect(D.row_name[i], {px1, ry, c_col - 6.f, ry + 26.f});
+            set_rect(D.row_color[i], {c_col, ry, c_cbtn - 2.f, ry + 26.f});
+            set_panel_rect(D.row_swatch[i], {c_col + 2.f, ry + 5.f, c_col + 32.f, ry + 21.f});
+            set_rect(D.row_stage[i], {c_stage, ry, c_ping - 6.f, ry + 26.f});
+            set_rect(D.row_ping[i], {c_ping, ry, c_ready - 6.f, ry + 26.f});
+            set_rect(D.row_ready[i], {c_ready, ry, px2, ry + 26.f});
+        }
+        set_rect(D.color_btn, {c_cbtn, D.lob_row_y0 + 1.f, c_cbtn + 28.f, D.lob_row_y0 + 25.f});
+        set_rect(D.world, {px1, L.y1 + 246.f, px2, L.y1 + 274.f});
+
+        // Chat Card
+        const float ch_y1 = L.y1 + pcard_h + 14.f;
+        set_panel_rect(D.bg_chat_card, {L.x1, ch_y1, L.x2, L.y2});
+        const float chx1 = L.x1 + 16.f, chx2 = L.x2 - 16.f;
+        set_rect(D.chat_hdr, {chx1, ch_y1 + 10.f, chx2 - 60.f, ch_y1 + 32.f});
+        D.lob_chat_x1 = chx1;
+        D.lob_chat_x2 = chx2;
+        D.lob_chat_ey1 = L.y2 - 46.f;
+        D.lob_chat_ey2 = L.y2 - 14.f;
+        D.lob_send_by1 = L.y2 - 48.f;
+        D.lob_send_by2 = L.y2 - 12.f;
+        layout_chat_send_row();
+        const float cl_top = ch_y1 + 38.f;
+        const float cl_bot = L.y2 - 58.f;
+        const float line_pitch = 24.f;
+        D.lob_chat_max_lines = std::clamp((int)std::floor((cl_bot - cl_top) / line_pitch), 3, kMaxChatLines);
+        D.lob_chat_wrap_w = std::max(280.f, (chx2 - 42.f) - chx1 - 24.f);
+        for (int i = 0; i < kMaxChatLines; i++) {
+            const float ly = cl_top + (float)i * line_pitch;
+            set_rect(D.chat_lines[i], {chx1, ly, chx2 - 38.f, ly + 22.f});
+        }
+        set_rect(D.chat_up, {chx2 - 32.f, cl_top, chx2, cl_top + 28.f});
+        set_rect(D.chat_down, {chx2 - 32.f, cl_bot - 28.f, chx2, cl_bot});
+
+        // Right Column Top: Creation & Stage Spotlight Card (exact same height 286 px as Players card!)
+        const float split_y = R.y1 + pcard_h;
+        set_panel_rect(D.bg_creation_card, {R.x1, R.y1, R.x2, split_y});
+        const float rx1 = R.x1 + 16.f, rx2 = R.x2 - 16.f;
+        D.lob_spot_x1 = rx1;
+        D.lob_spot_x2 = rx2;
+        set_rect(D.spot_hdr, {rx1, R.y1 + 10.f, rx2, R.y1 + 32.f});
+        const float frame_sz = 100.f;
+        const float fx1 = std::floor(rx1 + (rx2 - rx1 - frame_sz) * 0.5f);
+        const float fy1 = R.y1 + 36.f;
+        set_panel_rect(D.bg_spot_frame, {fx1, fy1, fx1 + frame_sz, fy1 + frame_sz});
+        set_panel_rect(D.spot_thumb, {fx1 + 7.f, fy1 + 7.f, fx1 + frame_sz - 7.f, fy1 + frame_sz - 7.f});
+        const float ty = fy1 + frame_sz + 8.f;
+        set_rect(D.creation_up, {rx1, ty, rx2 - 96.f, ty + 22.f});
+        set_rect(D.cup_prev, {rx2 - 88.f, ty - 1.f, rx2 - 48.f, ty + 23.f});
+        set_rect(D.cup_next, {rx2 - 42.f, ty - 1.f, rx2, ty + 23.f});
+        // 46 px tall 2-line wrapping label so long creation/explain hints never clip ("make one in an editor")!
+        set_rect(D.creation, {rx1, ty + 24.f, rx2, ty + 70.f});
+        const float spot_by = split_y - 48.f;
+        const float spot_bh = 34.f;
+        D.lob_spot_by = spot_by;
+        D.lob_spot_bh = spot_bh;
+        set_rect(D.creation_prev, {rx1, spot_by, rx1 + 46.f, spot_by + spot_bh});
+        set_rect(D.creation_next, {rx1 + 52.f, spot_by, rx1 + 98.f, spot_by + spot_bh});
+        set_rect(D.browse_models_btn, {rx1 + 106.f, spot_by, rx2, spot_by + spot_bh});
+        set_rect(D.give_btn, {rx2 - 170.f, spot_by, rx2, spot_by + spot_bh});
+        set_rect(D.give_next, {rx2 - 216.f, spot_by, rx2 - 176.f, spot_by + spot_bh});
+        set_rect(D.jump_btn, {rx1, spot_by, rx1 + 160.f, spot_by + spot_bh});
+
+        // Right Column Bottom: Session Actions Card
+        const float ay1 = split_y + 14.f;
+        set_panel_rect(D.bg_actions_card, {R.x1, ay1, R.x2, R.y2});
+        const float ax1 = R.x1 + 16.f, ax2 = R.x2 - 16.f;
+        const float inner_top = ay1 + 16.f, inner_bot = R.y2 - 16.f, ah = inner_bot - inner_top;
+        const float abh = ah >= 260.f ? 38.f : 32.f;
+        const float agap = ah >= 260.f ? 12.f : 7.f;
+        D.lob_act_x1 = ax1;
+        D.lob_act_x2 = ax2;
+        D.lob_act_bh = abh;
+        D.lob_act_row1_y = inner_top;
+        D.lob_act_row2_y = inner_top + abh + agap;
+        D.lob_act_ctx1_y = inner_top + 2.f * (abh + agap);
+        D.lob_act_ctx2_y = inner_top + 3.f * (abh + agap);
+        D.lob_act_leave_y = inner_bot - abh;
+        set_rect(D.ready_btn, {ax1, D.lob_act_row1_y, ax2, D.lob_act_row1_y + abh});
+        set_rect(D.vote_reject_btn, {ax1, D.lob_act_row1_y, ax2, D.lob_act_row1_y + abh});
+        set_rect(D.share_btn, {ax1, D.lob_act_row2_y, ax2, D.lob_act_row2_y + abh});
+        set_rect(D.share_more, {ax2 - 38.f, D.lob_act_row2_y, ax2, D.lob_act_row2_y + abh});
+        set_rect(D.ask_btn, {ax1, D.lob_act_ctx1_y, ax2, D.lob_act_ctx1_y + abh});
+        set_rect(D.lineage_btn, {ax1, D.lob_act_ctx1_y, ax2, D.lob_act_ctx1_y + abh});
+        set_rect(D.rask, {ax1, D.lob_act_ctx1_y, ax2, D.lob_act_ctx1_y + 24.f});
+        const float half_r = std::floor((ax2 - ax1 - 10.f) * 0.5f);
+        set_rect(D.rsend, {ax1, D.lob_act_ctx2_y, ax1 + half_r, D.lob_act_ctx2_y + abh});
+        set_rect(D.rnosend, {ax2 - half_r, D.lob_act_ctx2_y, ax2, D.lob_act_ctx2_y + abh});
+        set_rect(D.rline, {ax1, D.lob_act_ctx2_y + 4.f, ax2, D.lob_act_ctx2_y + 28.f});
+        set_rect(D.vote_mode_btn, {ax1, D.lob_act_ctx2_y, ax2, D.lob_act_ctx2_y + abh});
+        set_rect(D.civ_send_btn, {ax1, D.lob_act_ctx2_y, ax2 - 44.f, D.lob_act_ctx2_y + abh});
+        set_rect(D.civ_send_next, {ax2 - 40.f, D.lob_act_ctx2_y, ax2, D.lob_act_ctx2_y + abh});
+        set_rect(D.leave_btn, {ax1, D.lob_act_leave_y, ax2, D.lob_act_leave_y + abh});
+    } else {
+        // Compact single-column fallback (800x600)
+        set_panel_rect(D.bg_players_card, {bx1, by1, bx2, by1 + 196.f});
+        set_panel_rect(D.bg_chat_card, {bx1, by1 + 204.f, bx2, by1 + 372.f});
+        set_panel_rect(D.bg_actions_card, {bx1, by1 + 380.f, bx2, by2});
+        const float px1 = bx1 + 12.f, px2 = bx2 - 12.f, pw = px2 - px1;
+        D.lob_players_w = pw;
+        set_rect(D.session, {px1, by1 + 6.f, px2, by1 + 28.f});
+        const float c_col = px1 + 235.f;
+        const float c_cbtn = c_col + 36.f;
+        const float c_stage = c_col + (g_layout_fix ? 74.f : 62.f);
+        const float c_ping = px2 - 154.f;
+        const float c_ready = px2 - 84.f;
+        D.lob_color_x1 = c_col;
+        D.lob_color_btn_x1 = c_cbtn;
+        D.lob_stage_x1 = c_stage;
+        D.lob_row_y0 = by1 + 54.f;
+        D.lob_row_pitch = 24.f;
+        set_rect(D.col_player_hdr, {px1, by1 + 32.f, c_col - 4.f, by1 + 52.f});
+        set_rect(D.col_color_hdr, {c_col, by1 + 32.f, c_stage - 4.f, by1 + 52.f});
+        set_rect(D.stage_hdr, {c_stage, by1 + 32.f, c_ping - 4.f, by1 + 52.f});
+        set_rect(D.col_ping_hdr, {c_ping, by1 + 32.f, c_ready - 4.f, by1 + 52.f});
+        set_rect(D.col_ready_hdr, {c_ready, by1 + 32.f, px2, by1 + 52.f});
+        for (int i = 0; i < 4; i++) {
+            const float ry = D.lob_row_y0 + (float)i * D.lob_row_pitch;
+            set_rect(D.row_name[i], {px1, ry, c_col - 4.f, ry + 22.f});
+            set_rect(D.row_color[i], {c_col, ry, c_cbtn - 2.f, ry + 22.f});
+            set_panel_rect(D.row_swatch[i], {c_col + 2.f, ry + 4.f, c_col + 30.f, ry + 18.f});
+            set_rect(D.row_stage[i], {c_stage, ry, c_ping - 4.f, ry + 22.f});
+            set_rect(D.row_ping[i], {c_ping, ry, c_ready - 4.f, ry + 22.f});
+            set_rect(D.row_ready[i], {c_ready, ry, px2, ry + 22.f});
+        }
+        set_rect(D.color_btn, {c_cbtn, D.lob_row_y0, c_cbtn + 28.f, D.lob_row_y0 + 22.f});
+        set_rect(D.address, {px1, by1 + 150.f, px2, by1 + 170.f});
+        set_rect(D.world, {px1, by1 + 172.f, px2, by1 + 194.f});
+
+        // Compact Chat + Creation row
+        D.lob_chat_max_lines = 4;
+        D.lob_chat_wrap_w = std::max(280.f, (px2 - 40.f) - px1 - 24.f);
+        for (int i = 0; i < kMaxChatLines; i++) {
+            const float ly = by1 + 210.f + (float)i * 21.f;
+            set_rect(D.chat_lines[i], {px1, ly, px2 - 36.f, ly + 20.f});
+        }
+        set_rect(D.chat_up, {px2 - 32.f, by1 + 210.f, px2, by1 + 236.f});
+        set_rect(D.chat_down, {px2 - 32.f, by1 + 266.f, px2, by1 + 292.f});
+        D.lob_spot_x1 = px1;
+        D.lob_spot_x2 = px2;
+        D.lob_spot_by = by1 + 300.f;
+        D.lob_spot_bh = 28.f;
+        set_rect(D.creation_up, {px1, by1 + 274.f, px2 - 148.f, by1 + 298.f});
+        set_rect(D.cup_prev, {px2 - 140.f, by1 + 274.f, px2 - 74.f, by1 + 298.f});
+        set_rect(D.cup_next, {px2 - 68.f, by1 + 274.f, px2, by1 + 298.f});
+        set_rect(D.creation, {px1, by1 + 302.f, px2 - 220.f, by1 + 328.f});
+        set_rect(D.creation_prev, {px2 - 214.f, by1 + 300.f, px2 - 178.f, by1 + 328.f});
+        set_rect(D.creation_next, {px2 - 172.f, by1 + 300.f, px2 - 136.f, by1 + 328.f});
+        set_rect(D.browse_models_btn, {px2 - 130.f, by1 + 300.f, px2, by1 + 328.f});
+        set_rect(D.give_btn, {px2 - 150.f, by1 + 300.f, px2, by1 + 328.f});
+        set_rect(D.give_next, {px2 - 194.f, by1 + 300.f, px2 - 156.f, by1 + 328.f});
+        set_rect(D.jump_btn, {px2 - 330.f, by1 + 300.f, px2 - 200.f, by1 + 328.f});
+        D.lob_chat_x1 = px1;
+        D.lob_chat_x2 = px2;
+        D.lob_chat_ey1 = by1 + 336.f;
+        D.lob_chat_ey2 = by1 + 366.f;
+        D.lob_send_by1 = by1 + 334.f;
+        D.lob_send_by2 = by1 + 368.f;
+        layout_chat_send_row();
+
+        // Compact Actions
+        D.lob_act_x1 = px1;
+        D.lob_act_x2 = px2;
+        D.lob_act_bh = 30.f;
+        D.lob_act_row1_y = by1 + 388.f;
+        D.lob_act_row2_y = by1 + 388.f;
+        D.lob_act_leave_y = by1 + 388.f;
+        D.lob_act_ctx1_y = by1 + 424.f;
+        D.lob_act_ctx2_y = by1 + 424.f;
+        set_rect(D.ready_btn, {px1, by1 + 388.f, px1 + 200.f, by1 + 418.f});
+        set_rect(D.vote_reject_btn, {px1 + 210.f, by1 + 388.f, px1 + 430.f, by1 + 418.f});
+        set_rect(D.share_btn, {px1 + 210.f, by1 + 388.f, px1 + 430.f, by1 + 418.f});
+        set_rect(D.share_more, {px1 + 396.f, by1 + 388.f, px1 + 430.f, by1 + 418.f});
+        set_rect(D.leave_btn, {px2 - 200.f, by1 + 388.f, px2, by1 + 418.f});
+        set_rect(D.ask_btn, {px1, by1 + 424.f, px1 + 380.f, by1 + 452.f});
+        set_rect(D.lineage_btn, {px1 + 220.f, by1 + 424.f, px2, by1 + 452.f});
+        set_rect(D.rask, {px1, by1 + 426.f, px1 + 360.f, by1 + 450.f});
+        set_rect(D.rsend, {px1 + 370.f, by1 + 424.f, px1 + 520.f, by1 + 452.f});
+        set_rect(D.rnosend, {px1 + 530.f, by1 + 424.f, px2, by1 + 452.f});
+        set_rect(D.rline, {px1 + 390.f, by1 + 426.f, px2, by1 + 450.f});
+        set_rect(D.vote_mode_btn, {px1 + 390.f, by1 + 424.f, px2, by1 + 452.f});
+        set_rect(D.civ_send_btn, {px1 + 390.f, by1 + 424.f, px2 - 44.f, by1 + 452.f});
+        set_rect(D.civ_send_next, {px2 - 40.f, by1 + 424.f, px2, by1 + 452.f});
+    }
+
+    // ---- Creations & Models Gallery Page ----
+    {
+        set_panel_rect(D.bg_gal_card, {bx1, by1, bx2, by2});
+        const float gx1 = bx1 + 16.f, gx2 = bx2 - 16.f;
+        const float gy1 = by1 + 12.f;
+        const float search_w = c ? 148.f : 216.f;
+        Rect sr{gx2 - search_w, gy1 + 2.f, gx2, gy1 + 32.f};
+        set_panel_rect(D.bg_gal_search, {sr.x1 - 4.f, sr.y1 - 3.f, sr.x2 + 4.f, sr.y2 + 3.f});
+        set_rect(D.gal_search, sr);
+        const float sy = gy1 + 40.f;
+        set_rect(D.gal_sub_prev, {gx1, sy, gx1 + 36.f, sy + 28.f});
+        set_rect(D.gal_sub_lbl, {gx1 + 44.f, sy + 2.f, gx1 + 310.f, sy + 26.f});
+        set_rect(D.gal_sub_next, {gx1 + 316.f, sy, gx1 + 352.f, sy + 28.f});
+        set_rect(D.gal_status, {gx1 + 364.f, sy + 2.f, gx2, sy + 26.f});
+        const ui_layout::Box grid{gx1, sy + 36.f, gx2, by2 - (c ? 46.f : 52.f)};
+        const float gap = c ? 8.f : 12.f;
+        const float empty_ymid = std::floor(grid.y1 + grid.h() * 0.44f);
+        set_rect(D.gal_empty, {gx1 + 24.f, empty_ymid - 18.f, gx2 - 24.f, empty_ymid + 18.f});
+        for (int i = 0; i < kGalMaxCards; i++) {
+            if (i < sh.gal_per_page) {
+                ui_layout::Box cr = ui_layout::gallery_card_rect(grid, sh.gal_cols, sh.gal_rows, i, gap);
+                set_rect(D.gal_card[i], {cr.x1, cr.y1, cr.x2, cr.y2});
+                const float thumb_sz = std::min(106.f, std::min(cr.w() - 28.f, std::max(44.f, cr.h() - 68.f)));
+                const float tx1 = std::floor(cr.x1 + (cr.w() - thumb_sz) * 0.5f);
+                const float ty1 = cr.y1 + std::floor(std::max(6.f, (cr.h() - 60.f - thumb_sz) * 0.5f));
+                set_panel_rect(D.gal_thumb[i], {tx1, ty1, tx1 + thumb_sz, ty1 + thumb_sz});
+                set_rect(D.gal_name[i], {cr.x1 + 8.f, cr.y2 - 52.f, cr.x2 - 8.f, cr.y2 - 30.f});
+                set_rect(D.gal_badge[i], {cr.x1 + 8.f, cr.y2 - 30.f, cr.x2 - 8.f, cr.y2 - 10.f});
+            }
+        }
+        const float py = by2 - (c ? 38.f : 44.f);
+        const float ph = c ? 30.f : 36.f;
+        set_rect(D.gal_back, {gx1, py, gx1 + 176.f, py + ph});
+        set_rect(D.gal_prev, {gx2 - 208.f, py, gx2 - 144.f, py + ph});
+        set_rect(D.gal_pageno, {gx2 - 140.f, py + 4.f, gx2 - 68.f, py + ph - 4.f});
+        set_rect(D.gal_next, {gx2 - 64.f, py, gx2, py + ph});
+    }
+
+    // ---- Settings Page ----
+    {
+        set_panel_rect(D.bg_set_card, {bx1, by1, bx2, by2});
+        const float sx1 = bx1 + 18.f, sx2 = bx2 - 18.f;
+        const float sy1 = by1 + (c ? 8.f : 12.f);
+        D.set_top_y = sy1;
+        D.set_note_y = sy1 + (c ? 30.f : 36.f);
+        set_rect(D.set_title, {sx1, sy1 + 2.f, sx1 + 280.f, sy1 + 28.f});
+        set_rect(D.set_note, {sx1, D.set_note_y + 2.f, sx2, D.set_note_y + 24.f});
+        const float rows_top = sy1 + (c ? 58.f : 72.f);
+        const float rows_bot = by2 - (c ? 64.f : 78.f);
+        const float pitch = std::floor((rows_bot - rows_top) / (float)kSetRows);
+        const float rh = std::max(21.f, std::min(30.f, pitch - 4.f));
+        const float tag_x2 = sx2 - 4.f;
+        const float tag_x1 = tag_x2 - 166.f;
+        const float btn_x2 = tag_x1 - 10.f;
+        D.set_hdr_x1 = sx1 + 10.f;
+        D.set_label_x1 = sx1 + 26.f; // >= 44 px inside bg_set_card left rim (BUG-0905 label_starts safety)
+        D.set_btn_x2 = btn_x2;
+        for (int i = 0; i < kSetRows; i++) {
+            const float y = rows_top + (float)i * pitch;
+            set_rect(D.set_label[i], {D.set_label_x1, y + 1.f, btn_x2 - 164.f, y + rh});
+            set_rect(D.set_btn[i], {btn_x2 - 156.f, y, btn_x2, y + rh});
+            set_rect(D.set_tag[i], {tag_x1, y + 1.f, tag_x2, y + rh});
+        }
+        set_rect(D.set_line, {sx1, rows_bot + 4.f, sx2, rows_bot + 26.f});
+        const float py = by2 - (c ? 36.f : 44.f);
+        const float ph = c ? 30.f : 36.f;
+        set_rect(D.set_back, {sx1, py, sx1 + 180.f, py + ph});
+        set_rect(D.set_prev, {sx2 - 208.f, py, sx2 - 144.f, py + ph});
+        set_rect(D.set_pageno, {sx2 - 140.f, py + 4.f, sx2 - 68.f, py + ph - 4.f});
+        set_rect(D.set_next, {sx2 - 64.f, py, sx2, py + ph});
+    }
+
+    // ---- Space & Rivals Pages ----
+    {
+        set_panel_rect(D.bg_space_card, {bx1, by1, bx2, by2});
+        set_panel_rect(D.bg_rivals_card, {bx1, by1, bx2, by2});
+        const float sx1 = bx1 + 18.f, sx2 = bx2 - 18.f;
+        D.sr_x1 = sx1;
+        D.sr_x2 = sx2;
+        set_rect(D.space_title, {sx1, by1 + 12.f, sx2, by1 + 38.f});
+        set_rect(D.rivals_title, {sx1, by1 + 12.f, sx2, by1 + 38.f});
+        const float rows_top = by1 + 44.f;
+        const float rows_bot = by2 - (c ? 44.f : 54.f);
+        const float pitch = std::floor((rows_bot - rows_top) / (float)kSpaceRows);
+        const float rh = std::max(22.f, std::min(32.f, pitch - 5.f));
+        for (int i = 0; i < kSpaceRows; i++) {
+            const float y = rows_top + (float)i * pitch;
+            set_rect(D.space_text[i], {sx1, y + 2.f, sx2 - 178.f, y + rh});
+            set_rect(D.space_button[i], {sx2 - 168.f, y, sx2, y + rh});
+        }
+        for (int i = 0; i < kRivalsRows; i++) {
+            const float y = rows_top + (float)i * pitch;
+            set_rect(D.rivals_text[i], {sx1, y + 2.f, sx2 - 178.f, y + rh});
+            set_rect(D.rivals_button[i], {sx2 - 168.f, y, sx2, y + rh});
+        }
+        const float py = by2 - (c ? 36.f : 44.f);
+        const float ph = c ? 30.f : 36.f;
+        for (Win w : {D.space_back, D.rivals_back})
+            set_rect(w, {sx1, py, sx1 + 180.f, py + ph});
+        for (Win w : {D.space_prev, D.rivals_prev})
+            set_rect(w, {sx2 - 208.f, py, sx2 - 144.f, py + ph});
+        for (Win w : {D.space_pageno, D.rivals_pageno})
+            set_rect(w, {sx2 - 140.f, py + 4.f, sx2 - 68.f, py + ph - 4.f});
+        for (Win w : {D.space_next, D.rivals_next})
+            set_rect(w, {sx2 - 64.f, py, sx2, py + ph});
+    }
 }
 static bool g_dd_open = false;
 static bool g_dd_want_close = false;
@@ -766,17 +1300,13 @@ static bool clicks_locked()
 }
 
 static Win add_button(std::vector<Win>& page, const char* name, const Rect& r, const std::string& t,
-                      std::function<void()> fn)
+                      std::function<void()> fn, ui_theme::BtnStyle style = ui_theme::BtnStyle::Blue)
 {
     Win w = sui::button_like(D.root, D.like_button, r, t);
     if (!w)
         return nullptr;
     sui::set_font(w, D.font_body); // the dialog text font reads better than the small button font
-    if (void* b = sui::as_button(w)) {
-        // High-contrast dark ink on bright pale-yellow hover/active states (keeps idle state 0 white-on-gold intact)
-        for (uint32_t st : {2u, 3u, 6u, 7u})
-            skg::vcall<void>(b, 0x4C / 4, st, 0xFF141820u);
-    }
+    ui_theme::style_button(w, style);
     page.push_back(w);
     g_named[name] = w;
     g_cache[w] = Cache{t, 0, 1};
@@ -1510,8 +2040,20 @@ static float tip_text_width(const std::string& s)
     return i18n::lang() == i18n::Lang::Ru ? std::round(w * 1.08f) : w;
 }
 
+static void do_gal_pick(int slot);
+static void apply_rule_preset(int preset_id);
+static void open_creations_gallery();
+
+static void release_dialog_thumbs()
+{
+    ui_theme::release_thumb_drawable(D.spot_thumb_drw);
+    for (int i = 0; i < kGalMaxCards; i++)
+        ui_theme::release_thumb_drawable(D.gal_thumb_drw[i]);
+}
+
 static void build_dialog()
 {
+    release_dialog_thumbs();
     Win root = sui::find(sui::main_window(), kIdDialog);
     if (root) { // left over from before a hot reload: its handlers are dead
         if (Win p = sui::parent(root))
@@ -1539,65 +2081,125 @@ static void build_dialog()
     H->log(M, SK_DEBUG, "ui: dialog font %08X", D.font_body);
     D.like_button = login;
     D.font_button = sui::font(login);
-    // keep the frame, glow, logo and close button; hide the account dialog's own content
-    for (uint32_t id : {0x0451D381u, 0x0519E168u, 0x06555818u, 0x065D20A8u, 0x0519D9B8u, 0x0451A4C0u})
-        if (Win w = sui::find(root, id))
-            sui::set_visible(w, false);
-    if (Win x = sui::find(root, 0xFFFFFFF2u)) {
-        g_named["close"] = x;
-        auto close_fn = [] { open(false); };
-        sui::add_handler(x, [x, close_fn](Win, const sui::Msg& m) {
+    // Strip the legacy 760x660 account dialog chrome: hide all original children and clear root drawable.
+    for (Win child : sui::children(root))
+        sui::set_visible(child, false);
+    sui::set_drawable(root, nullptr);
+
+    const ui_theme::Chrome& ch = ui_theme::ensure();
+
+    // ---- Cosmic Glass background & section card layers (back-to-front, NOT in g_cache) ----
+    D.bg_scrim = sui::panel(root, {0, 0, g_shell.sw, g_shell.sh}, ch.scrim, false);
+    if (D.bg_scrim) {
+        sui::add_handler(D.bg_scrim, [](Win, const sui::Msg& m) {
             if (sui::is_click(m)) {
-                trace::line("ui", "click close");
-                g_btn_native[x] = H->time_seconds();
-                close_fn();
-                return true;
+                if (g_dd_open) {
+                    close_dropdown();
+                    g_dirty = true;
+                }
+                return true; // absorb clicks on translucent backdrop so 3D world does not react
             }
             return false;
         });
-        g_btn_fn[x] = close_fn; // BUG-1623: ensure X close works under input lock / modal boxes too
     }
-    place_window(root);
+    D.bg_shell = sui::panel(root, {0, 0, 760, 660}, ch.shell, true);
+    D.bg_hdr_div = sui::panel(root, {0, 0, 700, 3}, ch.divider, true);
+    D.bg_foot_div = sui::panel(root, {0, 0, 700, 3}, ch.divider, true);
+    D.bg_connect_card = sui::panel(root, {0, 0, 700, 400}, ch.card, true);
+    D.bg_players_card = sui::panel(root, {0, 0, 600, 260}, ch.card, true);
+    D.bg_chat_card = sui::panel(root, {0, 0, 600, 360}, ch.card, true);
+    D.bg_creation_card = sui::panel(root, {0, 0, 440, 320}, ch.card, true);
+    D.bg_spot_frame = sui::panel(root, {0, 0, 120, 120}, ch.card_gold, true);
+    D.bg_actions_card = sui::panel(root, {0, 0, 440, 300}, ch.card, true);
+    D.bg_gal_card = sui::panel(root, {0, 0, 1000, 600}, ch.card, true);
+    D.bg_set_card = sui::panel(root, {0, 0, 1000, 600}, ch.card, true);
+    D.bg_space_card = sui::panel(root, {0, 0, 1000, 600}, ch.card, true);
+    D.bg_rivals_card = sui::panel(root, {0, 0, 1000, 600}, ch.card, true);
 
+    // Recessed Cosmic Glass input field backings (drawn behind each ITextEdit)
+    D.bg_name_input = sui::panel(root, {0, 0, 200, 36}, ch.input, true);
+    D.bg_port_input = sui::panel(root, {0, 0, 120, 36}, ch.input, true);
+    D.bg_hostpw_input = sui::panel(root, {0, 0, 200, 36}, ch.input, true);
+    D.bg_addr_input = sui::panel(root, {0, 0, 200, 36}, ch.input, true);
+    D.bg_joinpw_input = sui::panel(root, {0, 0, 200, 36}, ch.input, true);
+    D.bg_chat_input = sui::panel(root, {0, 0, 300, 36}, ch.input, true);
+    D.bg_gal_search = sui::panel(root, {0, 0, 200, 34}, ch.input, true);
+
+    // ---- Common header & footer chrome ----
     std::vector<Win> common;
-    D.subtitle = add_label(common, {0, 70, kW, 96}, T("CO-OP"), kGold, sui::kAlignCenter);
-    // every page: which SporeCoop and game build run, and a report for bug reports
+    D.subtitle = add_label(common, {40, 20, 400, 48}, T("CO-OP"), kGold, sui::kAlignLeft);
+    D.close_btn = add_button(common, "close", {700, 18, 734, 52}, "", [] { open(false); }, ui_theme::BtnStyle::Close);
+    if (D.close_btn)
+        sui::set_button_borders(D.close_btn, 0.f, 0.f, 0.f, 0.f);
     D.version = add_label(common, {40, 608, 500, 630}, A.version_line ? format_footer_version(A.version_line()) : "", kDim);
-    D.report_btn = add_button(common, "report", {510, 602, 720, 634}, T("Report a problem"),
-                              do_report);
+    D.report_btn = add_button(common, "report", {510, 602, 720, 634}, T("Report a problem"), do_report,
+                              ui_theme::BtnStyle::Blue);
+
+    // Top navigation bar tabs (visible while in a session across Lobby / Creations / Settings / Rivals / Space)
+    std::vector<Win> nav_tabs;
+    D.tab_lobby = add_button(nav_tabs, "tablobby", {200, 18, 300, 50}, T("Lobby"), [] {
+        tooltip_clear();
+        g_creations_page = g_settings_page = g_space_page = g_rivals_page = false;
+        g_dirty = true;
+    }, ui_theme::BtnStyle::TabOn);
+    D.creations_btn = add_button(nav_tabs, "creations", {306, 18, 430, 50}, T("Creations"), [] {
+        open_creations_gallery();
+    }, ui_theme::BtnStyle::TabOff);
+    D.settings_btn = add_button(nav_tabs, "settings", {436, 18, 560, 50}, T("Settings"), [] {
+        tooltip_clear();
+        g_settings_page = true;
+        g_creations_page = g_space_page = g_rivals_page = false;
+        g_set_line.clear();
+        g_dirty = true;
+    }, ui_theme::BtnStyle::TabOff);
+    D.rivals_btn = add_button(nav_tabs, "rivals", {566, 18, 680, 50}, T("Rivals"), [] {
+        tooltip_clear();
+        g_rivals_page = true;
+        D.path_picker = {};
+        g_creations_page = g_space_page = g_settings_page = false;
+        g_dirty = true;
+    }, ui_theme::BtnStyle::TabOff);
+    D.space_btn = add_button(nav_tabs, "space", {686, 18, 790, 50}, T("Space"), [] {
+        tooltip_clear();
+        g_space_page = true;
+        g_creations_page = g_rivals_page = g_settings_page = false;
+        g_dirty = true;
+    }, ui_theme::BtnStyle::TabOff);
 
     // ---- step 1: the name (first start) ----
     auto& N = D.page_name;
-    add_static_label(N, {40, 116, 720, 144}, "Welcome to SporeCoop!", "Добро пожаловать в SporeCoop!", kGold);
-    add_static_label(N, {40, 156, 720, 182}, "Choose the name the other players will see.",
-                     "Выберите имя, которое увидят другие игроки.", kWhite);
-    add_static_label(N, {40, 184, 720, 210}, "You can change it later.", "Его можно сменить позже.", kDim);
-    add_static_label(N, {40, 240, 225, 268}, "Your name", "Ваше имя", kWhite);
+    D.name_hdr = add_static_label(N, {40, 116, 720, 144}, "Welcome to SporeCoop!", "Добро пожаловать в SporeCoop!", kGold);
+    D.name_desc1 = add_static_label(N, {40, 156, 720, 182}, "Choose the name the other players will see.",
+                                    "Выберите имя, которое увидят другие игроки.", kWhite);
+    D.name_desc2 = add_static_label(N, {40, 184, 720, 210}, "You can change it later.", "Его можно сменить позже.", kDim);
+    D.name_lbl = add_static_label(N, {40, 240, 225, 268}, "Your name", "Ваше имя", kWhite);
     D.name_edit = add_edit(N, "name", {230, 236, 520, 268}, A.name(), 24);
-    D.name_ok = add_button(N, "nameok", {540, 232, 720, 272}, T("Continue"), do_name_ok);
+    D.name_ok = add_button(N, "nameok", {540, 232, 720, 272}, T("Continue"), do_name_ok, ui_theme::BtnStyle::Gold);
 
     // ---- step 2: Host or Join ----
     auto& C = D.page_choose;
     D.me_line = add_label(C, {40, 112, 520, 140}, "", kWhite);
-    add_button(C, "rename", {540, 106, 720, 142}, T("Change name"), [] {
+    D.rename_btn = add_button(C, "rename", {540, 106, 720, 142}, T("Change name"), [] {
         g_step = kStepName;
         sui::set_edit_text(D.name_edit, A.name());
         set_status("", kYellow);
-    });
-    add_static_label(C, {40, 176, 720, 204}, "What would you like to do?", "Что вы хотите сделать?", kGold);
-    add_button(C, "gohost", {40, 214, 360, 264}, T("Host a game"), [] {
+    }, ui_theme::BtnStyle::Blue);
+    D.choose_hdr = add_static_label(C, {40, 176, 720, 204}, "What would you like to do?", "Что вы хотите сделать?", kGold);
+    D.gohost_btn = add_button(C, "gohost", {40, 214, 360, 264}, T("Host a game"), [] {
         g_step = kStepHost;
         set_status("", kYellow);
-    });
-    add_button(C, "gojoin", {400, 214, 720, 264}, T("Join a game"), [] {
+    }, ui_theme::BtnStyle::Gold);
+    D.gojoin_btn = add_button(C, "gojoin", {400, 214, 720, 264}, T("Join a game"), [] {
         g_step = kStepJoin;
         g_lan_first = 0;
         set_status("", kYellow);
-    });
-    add_static_label(C, {40, 272, 360, 296}, "Play your world, friends join you", "Ваш мир, друзья входят к вам", kDim);
-    add_static_label(C, {400, 272, 720, 296}, "Play in a friend's world", "Игра в мире друга", kDim);
-    add_static_label(C, {40, 330, 720, 354}, "Everyone needs SporeCoop and Spore with Galactic Adventures.",
-                     "Всем нужны SporeCoop и Spore с Galactic Adventures.", kDim);
+    }, ui_theme::BtnStyle::Blue);
+    D.choose_host_sub = add_static_label(C, {40, 272, 360, 296}, "Play your world, friends join you",
+                                         "Ваш мир, друзья входят к вам", kDim);
+    D.choose_join_sub = add_static_label(C, {400, 272, 720, 296}, "Play in a friend's world", "Игра в мире друга", kDim);
+    D.choose_req = add_static_label(C, {40, 330, 720, 354},
+                                    "Everyone needs SporeCoop and Spore with Galactic Adventures.",
+                                    "Всем нужны SporeCoop и Spore с Galactic Adventures.", kDim);
     // Saved co-op worlds in Game1..GameN (or return to Game0): shown on Choose only when non-Game0 saves exist
     {
         std::vector<Win> saves_dyn;
@@ -1615,18 +2217,18 @@ static void build_dialog()
             }
             if (!worlds.empty() || non_def)
                 open_worlds_dropdown(D.saves_btn, worlds, non_def ? cur_slot : "");
-        });
+        }, ui_theme::BtnStyle::Blue);
         if (D.saves_btn)
             show(D.saves_btn, false);
     }
 
     // ---- step 3a: Host ----
     auto& HP = D.page_host;
-    add_static_label(HP, {200, 108, 720, 134}, "Host a game", "Создать игру", kGold);
-    add_static_label(HP, {40, 170, 225, 198}, "Port (UDP)", "Порт (UDP)", kWhite);
+    D.host_title = add_static_label(HP, {200, 108, 720, 134}, "Host a game", "Создать игру", kGold);
+    D.port_lbl = add_static_label(HP, {40, 170, 225, 198}, "Port (UDP)", "Порт (UDP)", kWhite);
     D.port_edit = add_edit(HP, "port", {230, 166, 330, 198},
                            load_str("ui", "host_port", std::to_string(A.default_port).c_str()), 5);
-    add_static_label_fn(
+    D.port_hint = add_static_label_fn(
         HP, {340, 170, 720, 198},
         []() {
             return std::string("(") + std::to_string(net::kDefaultPort) +
@@ -1642,25 +2244,25 @@ static void build_dialog()
         if (D.host_pw_edit)
             sui::set_edit_password(D.host_pw_edit, !g_host_pw_show);
         g_dirty = true;
-    });
-    D.host_btn = add_button(HP, "host", {540, 258, 720, 298}, T("Host"), do_host);
+    }, ui_theme::BtnStyle::Blue);
+    D.host_btn = add_button(HP, "host", {540, 258, 720, 298}, T("Host"), do_host, ui_theme::BtnStyle::Gold);
     D.host_lan_note = add_label(HP, {40, 314, 720, 338},
                                 T("Friends on your network find your game in their list."),
                                 kDim);
-    add_static_label(HP, {40, 340, 720, 364}, "Over the internet: forward the UDP port on your router,",
-                     "Через интернет: откройте UDP-порт на роутере", kDim);
-    add_static_label(HP, {40, 366, 720, 390}, "or play over a VPN (ZeroTier, Tailscale, Radmin VPN).",
-                     "или играйте через VPN (ZeroTier, Tailscale, Radmin VPN).", kDim);
+    D.host_net1 = add_static_label(HP, {40, 340, 720, 364}, "Over the internet: forward the UDP port on your router,",
+                                   "Через интернет: откройте UDP-порт на роутере", kDim);
+    D.host_net2 = add_static_label(HP, {40, 366, 720, 390}, "or play over a VPN (ZeroTier, Tailscale, Radmin VPN).",
+                                   "или играйте через VPN (ZeroTier, Tailscale, Radmin VPN).", kDim);
     D.host_hint = add_label(HP, {40, 406, 720, 432}, "", kWhite);
 
     // ---- step 3b: Join ----
     auto& J = D.page_join;
-    add_static_label(J, {200, 108, 720, 134}, "Join a game", "Подключиться к игре", kGold);
+    D.join_title = add_static_label(J, {200, 108, 720, 134}, "Join a game", "Подключиться к игре", kGold);
     D.lan_hdr = add_label(J, {40, 144, 590, 168}, "", kDim);
     D.lan_more = add_button(J, "lanmore", {600, 140, 720, 170}, T("More >"), [] {
-        g_lan_first += 3; // refresh_connect wraps it to the first page
+        g_lan_first += 3;
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Blue);
     for (int i = 0; i < 3; i++) {
         char nm[16];
         snprintf(nm, sizeof nm, "lan%d", i);
@@ -1675,15 +2277,15 @@ static void build_dialog()
                 }
                 do_join(D.lan_addr[i]);
             }
-        });
+        }, ui_theme::BtnStyle::Blue);
     }
-    add_static_label(J, {40, 286, 720, 310}, "Or type the host's address", "Или введите адрес хоста", kGold);
-    add_static_label(J, {40, 320, 225, 348}, "Address", "Адрес", kWhite);
+    D.join_or_lbl = add_static_label(J, {40, 286, 720, 310}, "Or type the host's address", "Или введите адрес хоста", kGold);
+    D.addr_lbl = add_static_label(J, {40, 320, 225, 348}, "Address", "Адрес", kWhite);
     D.addr_edit = add_edit(J, "address", {230, 316, 520, 348}, load_str("ui", "last_address", ""), 64);
     if (D.addr_edit)
-        sui::set_edit_password(D.addr_edit, mask_ip_now()); // CORE-06, BUG-1692: mask visible IP in streamer mode
+        sui::set_edit_password(D.addr_edit, mask_ip_now());
     D.join_btn = add_button(J, "join", {540, 314, 720, 350}, T("Join"),
-                            [] { do_join(sui::edit_text(D.addr_edit)); });
+                            [] { do_join(sui::edit_text(D.addr_edit)); }, ui_theme::BtnStyle::Gold);
     D.join_pw_lbl = add_label(J, {40, 360, 225, 388}, T("Password"), kWhite);
     D.join_pw_edit = add_edit(J, "joinpw", {230, 356, 520, 388}, "", 64);
     if (D.join_pw_edit)
@@ -1693,8 +2295,8 @@ static void build_dialog()
         if (D.join_pw_edit)
             sui::set_edit_password(D.join_pw_edit, !g_join_pw_show);
         g_dirty = true;
-    });
-    add_static_label_fn(
+    }, ui_theme::BtnStyle::Blue);
+    D.join_ip_hint = add_static_label_fn(
         J, {40, 396, 720, 418},
         []() {
             return std::string(T("IP or host name (default port ")) +
@@ -1706,7 +2308,7 @@ static void build_dialog()
     D.rec_more = add_button(J, "recmore", {600, 420, 720, 450}, T("More >"), [] {
         g_rec_first += (g_compact_footer ? 2 : 3);
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Blue);
     for (int i = 0; i < 3; i++) {
         char nm[16];
         snprintf(nm, sizeof nm, "rec%d", i);
@@ -1716,7 +2318,7 @@ static void build_dialog()
                 set_status(std::string(T("Selected ")) + mask_addr_text(D.rec_addr[i]), kYellow, 8);
                 g_dirty = true;
             }
-        });
+        }, ui_theme::BtnStyle::Blue);
     }
 
     // shared by the connect steps: Back (Host / Join), the status line and the update button
@@ -1724,48 +2326,56 @@ static void build_dialog()
     D.back_btn = add_button(steps, "back", {40, 104, 180, 136}, T("< Back"), [] {
         g_step = kStepChoose;
         set_status("", kYellow);
-    });
+    }, ui_theme::BtnStyle::Blue);
     D.status = add_label(steps, {40, 548, 560, 576}, "", kYellow);
     D.update_btn = add_button(steps, "update", {570, 544, 720, 580}, "", [] {
         if (A.update_do)
             A.update_do();
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Gold);
 
     // ---- lobby page ----
     auto& L = D.page_lobby;
-    D.settings_btn = add_button(L, "settings", {40, 66, 250, 98}, T("Settings"), [] {
-        g_settings_page = true;
-        g_set_line.clear();
-        g_dirty = true;
-    });
     D.session = add_label(L, {40, 104, 720, 130}, "", kWhite);
-    add_static_label(L, {40, 138, 280, 162}, "Player", "Игрок", kDim);
-    add_static_label(L, {280, 138, 345, 162}, "Colour", "Цвет", kDim);
+    D.col_player_hdr = add_static_label(L, {40, 138, 280, 162}, "Player", "Игрок", kDim);
+    D.col_color_hdr = add_static_label(L, {280, 138, 345, 162}, "Colour", "Цвет", kDim);
     D.stage_hdr = add_label(L, {345, 138, 540, 162}, T("Stage"), kDim);
-    add_static_label(L, {540, 138, 620, 162}, "Ping", "Пинг", kDim);
-    add_static_label(L, {620, 138, 720, 162}, "Ready", "Готов", kDim);
+    D.col_ping_hdr = add_static_label(L, {540, 138, 620, 162}, "Ping", "Пинг", kDim);
+    D.col_ready_hdr = add_static_label(L, {620, 138, 720, 162}, "Ready", "Готов", kDim);
     for (int i = 0; i < 4; i++) {
         float y = 166.f + i * 28;
         D.row_name[i] = add_label(L, {40, y, 280, y + 26}, "", kWhite);
-        D.row_color[i] = add_label(L, {280, y, 318, y + 26}, "", kDim); // (the own row: ">" at 318..346)
+        D.row_swatch[i] = sui::panel(root, {282, y + 4, 312, y + 20}, ch.swatch, true);
+        D.row_color[i] = add_label(L, {280, y, 318, y + 26}, "", kDim);
         D.row_stage[i] = add_label(L, {345, y, 540, y + 26}, "", kWhite);
         D.row_ping[i] = add_label(L, {540, y, 620, y + 26}, "", kWhite);
         D.row_ready[i] = add_label(L, {620, y, 720, y + 26}, "", kWhite);
     }
-    D.color_btn = add_button(L, "colour", {318, 167, 346, 191}, ">", [] { // F2: moved onto the own row by refresh_lobby
+    D.color_btn = add_button(L, "colour", {318, 167, 346, 191}, ">", [] {
         std::string line;
         bool ok = A.color_next && A.color_next(line);
         set_status(line, ok ? kGreen : kRed, 6);
-    });
+    }, ui_theme::BtnStyle::Blue);
+    if (D.color_btn)
+        sui::set_button_borders(D.color_btn, 2.f, 2.f, 2.f, 2.f);
     D.address = add_label(L, {40, 282, 720, 306}, "", kDim);
     D.world = add_label(L, {40, 308, 720, 334}, "", kYellow);
-    for (int i = 0; i < 4; i++)
+    D.chat_hdr = add_static_label(L, {40, 314, 400, 336}, "Session chat", "Чат сессии", kGold);
+    for (int i = 0; i < kMaxChatLines; i++)
         D.chat_lines[i] = add_label(L, {40, 338.f + i * 23, 720, 360.f + i * 23}, "", kWhite);
-    std::vector<Win> arrows; // shown by refresh_lobby only when there is more to see
-    D.chat_up = add_button(arrows, "chatup", {722, 338, 756, 368}, "^", [] { g_chat_scroll++; g_dirty = true; });
-    D.chat_down = add_button(arrows, "chatdown", {722, 398, 756, 428}, "v", [] { g_chat_scroll--; g_dirty = true; });
-    // the own creation of this stage: "My creature: Kirgle  < >"
+    std::vector<Win> arrows;
+    D.chat_up = add_button(arrows, "chatup", {722, 338, 756, 368}, "^", [] { g_chat_scroll++; g_dirty = true; },
+                           ui_theme::BtnStyle::Blue);
+    D.chat_down = add_button(arrows, "chatdown", {722, 398, 756, 428}, "v", [] { g_chat_scroll--; g_dirty = true; },
+                             ui_theme::BtnStyle::Blue);
+    if (D.chat_up)
+        sui::set_button_borders(D.chat_up, 2.f, 2.f, 2.f, 2.f);
+    if (D.chat_down)
+        sui::set_button_borders(D.chat_down, 2.f, 2.f, 2.f, 2.f);
+
+    // Creation & Stage Spotlight panel
+    D.spot_hdr = add_static_label(L, {40, 404, 400, 428}, "My Creation & Stage", "Моё творение и этап", kGold);
+    D.spot_thumb = sui::panel(root, {0, 0, 104, 104}, nullptr, true);
     D.creation = add_label(L, {40, 434, 560, 460}, "", kGold);
     g_named["creationline"] = D.creation;
     D.creation_prev = add_button(L, "cprev", {570, 430, 640, 460}, "<", [] {
@@ -1778,23 +2388,22 @@ static void build_dialog()
             A.creation_cycle(-1);
         }
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Blue);
     D.jump_btn = add_button(L, "jump", {400, 430, 560, 460}, "", [] {
         if (A.jump_do)
             A.jump_do();
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Blue);
     D.give_btn = add_button(L, "give", {570, 430, 720, 460}, "", [] {
         if (A.give_do)
             A.give_do();
         g_dirty = true;
-    });
-    // 3 or 4 players: ">" picks the next other player as the recipient (BUG-0075)
+    }, ui_theme::BtnStyle::Gold);
     D.give_next = add_button(L, "givenext", {520, 430, 560, 460}, ">", [] {
         if (A.give_cycle)
             A.give_cycle();
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Blue);
     D.creation_next = add_button(L, "cnext", {650, 430, 720, 460}, ">", [] {
         bool civ_rivals_on = A.mode && A.mode() == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ);
         if (A.mode && A.mode() == 0x1654C04 && A.civ_role_cycle && !g_row_creation && !civ_rivals_on) {
@@ -1805,62 +2414,58 @@ static void build_dialog()
             A.creation_cycle(1);
         }
         g_dirty = true;
-    });
-    // BUG-1403: Civ, a guest playing the host's species: "My creature: ... < >" one line up (the chat's 4th line),
-    // "My role: ... < >" under it in the row above; these arrows always pick a creature
+    }, ui_theme::BtnStyle::Blue);
+    D.browse_models_btn = add_button(L, "browsemodels", {500, 430, 720, 460}, T("Browse Models"), [] {
+        open_creations_gallery();
+    }, ui_theme::BtnStyle::Blue);
+    if (D.creation_prev)
+        sui::set_button_borders(D.creation_prev, 2.f, 2.f, 2.f, 2.f);
+    if (D.creation_next)
+        sui::set_button_borders(D.creation_next, 2.f, 2.f, 2.f, 2.f);
+    if (D.give_next)
+        sui::set_button_borders(D.give_next, 2.f, 2.f, 2.f, 2.f);
+
     D.creation_up = add_label(L, {40, 404, 560, 430}, "", kGold);
     g_named["creationup"] = D.creation_up;
     D.cup_prev = add_button(L, "cupprev", {570, 404, 640, 430}, "<", [] {
         if (A.creation_cycle)
             A.creation_cycle(-1);
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Blue);
     D.cup_next = add_button(L, "cupnext", {650, 404, 720, 430}, ">", [] {
         if (A.creation_cycle)
             A.creation_cycle(1);
         g_dirty = true;
-    });
-    // BUG-1477: a guest's consent to its old cells as wild species (only in Cell with the host's setting on)
+    }, ui_theme::BtnStyle::Blue);
+    if (D.cup_prev)
+        sui::set_button_borders(D.cup_prev, 2.f, 2.f, 2.f, 2.f);
+    if (D.cup_next)
+        sui::set_button_borders(D.cup_next, 2.f, 2.f, 2.f, 2.f);
+
     D.lineage_btn = add_button(L, "lineage", {260, 558, 720, 590}, "", [] {
         if (A.lineage_toggle)
             A.lineage_toggle();
         g_dirty = true;
-    });
-    D.space_btn = add_button(L, "space", {520, 66, 720, 98}, T("Space >"), [] {
-        g_space_page = true;
-        g_rivals_page = false;
-        g_dirty = true;
-    });
-    // WP-R1 (BUG-0794): dedicated Rivals / Race page button in the lobby top bar (200 px wide so RU "Соперники >" fits on one line)
-    D.rivals_btn = add_button(L, "rivals", {520, 66, 720, 98}, T("Rivals >"), [] {
-        g_rivals_page = true;
-        D.path_picker = {};
-        g_space_page = false;
-        g_settings_page = false;
-        g_dirty = true;
-    });
-    // WP-R1 (BUG-0794, BUG-1551): stage transition vote mode preview/toggle button (host toggles before Ready; sits to the right of ask_btn)
+    }, ui_theme::BtnStyle::Blue);
     D.vote_mode_btn = add_button(L, "votemode", {450, 558, 720, 592}, "", [] {
         if (A.vote_toggle_next_stage)
             A.vote_toggle_next_stage();
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Blue);
     D.chat_edit = add_edit(L, "chatedit", {40, 466, 560, 498}, "", 120);
-    D.send_btn = add_button(L, "send", {570, 462, 720, 502}, T("Send"), do_send_chat);
+    D.send_btn = add_button(L, "send", {570, 462, 720, 502}, T("Send"), do_send_chat, ui_theme::BtnStyle::Blue);
     D.ready_btn = add_button(L, "ready", {40, 510, 240, 550}, "", [] {
         A.set_ready(!A.ready());
         g_dirty = true;
-    });
-    // GD-66 (BUG-1818): "Not yet" / superweapon "Veto" button shown next to "I'm ready" only while a vote is active
+    }, ui_theme::BtnStyle::Gold);
     D.vote_reject_btn = add_button(L, "votereject", {260, 510, 480, 550}, T("Not yet"), [] {
         if (A.vote_reject)
             A.vote_reject();
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Red);
     if (D.vote_reject_btn)
         show(D.vote_reject_btn, false);
     D.share_btn = add_button(L, "share", {260, 510, 480, 550}, T("Send my world"), [] {
-        // BUG-1946: never turn a vote click into a world transfer or vice versa.
         if (g_share_mode == ShareBtnMode::StartNow) {
             if (A.start_vote_now)
                 A.start_vote_now();
@@ -1869,7 +2474,7 @@ static void build_dialog()
         }
         if (A.vote_active && A.vote_active())
             return;
-        if (g_share_mode == ShareBtnMode::JoinAdventure) { // join_host_adventure rechecks the live offer and mode
+        if (g_share_mode == ShareBtnMode::JoinAdventure) {
             std::string err;
             if (A.join_adventure_do && A.join_adventure_do(err)) {
                 set_status(T("Joining adventure..."), kYellow, 8);
@@ -1885,13 +2490,13 @@ static void build_dialog()
             return;
         int why = share_blocked();
         std::string planet, said;
-        if (why == 1 && A.resume && A.resume(planet) && A.resume_do) { // BUG-1434: Continue <planet>
+        if (why == 1 && A.resume && A.resume(planet) && A.resume_do) {
             bool ok = A.resume_do(said);
             set_status(ok ? std::string(T("Loading ")) + planet + "..." : said, ok ? kYellow : kRed, 8);
             g_dirty = true;
             return;
         }
-        if (why) { // BUG-0597: say why nothing is sent (the button is greyed out, a locked click still comes here)
+        if (why) {
             set_status(why == 1 ? T("Start or load a game first: friends who join get it by themselves")
                                 : T("Nobody has joined yet: friends who join get your world by themselves"),
                        kYellow, 8);
@@ -1899,7 +2504,7 @@ static void build_dialog()
         }
         A.share_world();
         set_status(T("Sending the world to everyone..."), kYellow, g_status_fix ? 5 : 0);
-    });
+    }, ui_theme::BtnStyle::Blue);
     {
         std::vector<Win> more_dyn;
         D.share_more = add_button(more_dyn, "sharemore", {446, 510, 480, 550}, "v", [] {
@@ -1914,23 +2519,23 @@ static void build_dialog()
             bool non_def = A.non_default_slot && A.non_default_slot(cur_slot);
             if (!worlds.empty() || non_def)
                 open_worlds_dropdown(D.share_btn, worlds, non_def ? cur_slot : "");
-        });
-        if (D.share_more)
+        }, ui_theme::BtnStyle::Blue);
+        if (D.share_more) {
+            sui::set_button_borders(D.share_more, 2.f, 2.f, 2.f, 2.f);
             show(D.share_more, false);
+        }
     }
     D.leave_btn = add_button(L, "leave", {500, 510, 720, 550}, "", [] {
         A.leave();
         set_status(T("Left the session"), kYellow, g_status_fix ? 5 : 0);
-    });
-    // the host: ask every guest for its problem report (F4 of 0.7.12 does the asking), any time
+    }, ui_theme::BtnStyle::Red);
     D.ask_btn = add_button(L, "askreports", {40, 558, 440, 592},
                            T("Ask the players for their reports"), [] {
                                std::string line = A.ask_reports ? A.ask_reports()
                                                                 : T("Not available in this version yet");
                                if (!line.empty())
                                    set_status(line, kYellow, 10);
-                           });
-    // GD-39 (BUG-1818): Civ Together own-money transfer ($500 to partner; hidden outside Civ Together with civ.own_money)
+                           }, ui_theme::BtnStyle::Blue);
     D.civ_send_btn = add_button(L, "civsend", {450, 558, 676, 592}, "", [] {
         std::string err;
         bool ok = A.civ_send_money_do && A.civ_send_money_do(err);
@@ -1941,18 +2546,18 @@ static void build_dialog()
         else
             set_status(T("Sent $500"), kGreen, 5);
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Gold);
     D.civ_send_next = add_button(L, "civsendnext", {680, 558, 720, 592}, ">", [] {
         if (A.give_cycle)
             A.give_cycle();
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Blue);
+    if (D.civ_send_next)
+        sui::set_button_borders(D.civ_send_next, 2.f, 2.f, 2.f, 2.f);
     if (D.civ_send_btn)
         show(D.civ_send_btn, false);
     if (D.civ_send_next)
         show(D.civ_send_next, false);
-    // a guest asked by the host for its report (F4, BUG-0767): the question in the row of the host's button, what is
-    // sent in the status line
     D.rask = add_label(L, {40, 562, 400, 590}, "", kGold);
     g_named["rask"] = D.rask;
     D.rline = add_label(L, {450, 562, 720, 590}, "", kYellow);
@@ -1961,45 +2566,139 @@ static void build_dialog()
         if (A.report_answer)
             A.report_answer(true);
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Gold);
     D.rnosend = add_button(L, "rnosend", {570, 558, 720, 592}, T("Don't send"), [] {
         if (A.report_answer)
             A.report_answer(false);
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Red);
 
-    // ---- settings page (settings_core.h kDefs by group; docs/07-modes.md#modes-session-settings) ----
+    // ---- Visual Creations & Models Gallery Page ----
+    auto& CR = D.page_creations;
+    static const char* const kGalCatEn[5] = {"Cells", "Creatures", "Spaceships", "Civ Models", "Outfits & Captains"};
+    for (int i = 0; i < 5; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "galcat%d", i);
+        D.gal_cat_btn[i] = add_button(CR, nm, {40.f + i * 130.f, 96.f, 162.f + i * 130.f, 128.f}, T(kGalCatEn[i]),
+                                      [i] {
+                                          g_gal_cat = i;
+                                          g_gal_sub = 0;
+                                          g_gal_first = 0;
+                                          g_gal_status.clear();
+                                          g_dirty = true;
+                                      },
+                                      ui_theme::BtnStyle::TabOff);
+    }
+    D.gal_search_lbl = add_label(CR, {610, 98, 694, 126}, T("Search:"), kDim, sui::kAlignRight);
+    D.gal_search = add_edit(CR, "galsearch", {700, 96, 900, 128}, "", 40);
+    D.gal_sub_prev = add_button(CR, "galsubprev", {40, 136, 76, 164}, "<", [] {
+        int max_sub = (g_gal_cat == 3) ? 13 : 2;
+        g_gal_sub = (g_gal_sub + max_sub - 1) % max_sub;
+        g_gal_first = 0;
+        g_gal_status.clear();
+        g_dirty = true;
+    }, ui_theme::BtnStyle::Blue);
+    if (D.gal_sub_prev)
+        sui::set_button_borders(D.gal_sub_prev, 2.f, 2.f, 2.f, 2.f);
+    D.gal_sub_lbl = add_label(CR, {84, 138, 340, 162}, "", kGold);
+    D.gal_sub_next = add_button(CR, "galsubnext", {346, 136, 382, 164}, ">", [] {
+        int max_sub = (g_gal_cat == 3) ? 13 : 2;
+        g_gal_sub = (g_gal_sub + 1) % max_sub;
+        g_gal_first = 0;
+        g_gal_status.clear();
+        g_dirty = true;
+    }, ui_theme::BtnStyle::Blue);
+    if (D.gal_sub_next)
+        sui::set_button_borders(D.gal_sub_next, 2.f, 2.f, 2.f, 2.f);
+    D.gal_status = add_label(CR, {400, 138, 900, 162}, "", kDim);
+    D.gal_empty = add_label(CR, {80, 310, 860, 346}, "", kDim, sui::kAlignCenter);
+    for (int i = 0; i < kGalMaxCards; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "galcard%d", i);
+        // Empty caption on clickable card button so thumb/name/badge sit cleanly on top without text collisions.
+        D.gal_card[i] = add_button(CR, nm, {40, 180, 260, 340}, "", [i] { do_gal_pick(i); }, ui_theme::BtnStyle::CardIdle);
+        if (D.gal_card[i])
+            sui::set_button_borders(D.gal_card[i], 4.f, 4.f, 4.f, 4.f);
+        D.gal_thumb[i] = sui::panel(root, {80, 190, 180, 290}, nullptr, true);
+        D.gal_name[i] = add_label(CR, {48, 296, 252, 318}, "", kWhite, sui::kAlignCenter);
+        D.gal_badge[i] = add_label(CR, {48, 318, 252, 338}, "", kGreen, sui::kAlignCenter);
+        if (D.gal_name[i])
+            sui::set_flag(D.gal_name[i], sui::kFlagIgnoreMouse, true);
+        if (D.gal_badge[i])
+            sui::set_flag(D.gal_badge[i], sui::kFlagIgnoreMouse, true);
+    }
+    D.gal_back = add_button(CR, "galback", {40, 548, 216, 584}, T("< Lobby"), [] {
+        tooltip_clear();
+        g_creations_page = false;
+        g_dirty = true;
+    }, ui_theme::BtnStyle::Blue);
+    D.gal_prev = add_button(CR, "galprev", {500, 548, 564, 584}, "<", [] {
+        g_gal_first = std::max(0, g_gal_first - g_shell.gal_per_page);
+        g_dirty = true;
+    }, ui_theme::BtnStyle::Blue);
+    D.gal_pageno = add_label(CR, {568, 552, 640, 580}, "", kDim, sui::kAlignCenter);
+    D.gal_next = add_button(CR, "galnext", {644, 548, 708, 584}, ">", [] {
+        if (g_gal_first + g_shell.gal_per_page < g_gal_total)
+            g_gal_first += g_shell.gal_per_page;
+        g_dirty = true;
+    }, ui_theme::BtnStyle::Blue);
+
+    // ---- settings page (settings_core.h kDefs by group + local Display & Network groups + category chips + presets) ----
     auto& G = D.page_settings;
-    D.set_title = add_label(G, {40, 104, 720, 130}, T("Session settings"), kGold);
+    D.set_title = add_label(G, {40, 104, 300, 130}, T("Session settings"), kGold);
+    static const char* const kSetTabEn[ui_layout::kSetTabCount] = {
+        "All", "Gameplay", "Stages", "Display & UI", "Network & Library"};
+    for (int i = 0; i < ui_layout::kSetTabCount; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "settab%d", i);
+        D.set_tab_btn[i] = add_button(G, nm, {320.f + i * 110.f, 102.f, 424.f + i * 110.f, 130.f}, T(kSetTabEn[i]),
+                                      [i] {
+                                          close_dropdown();
+                                          tooltip_clear();
+                                          g_set_tab = i;
+                                          g_set_first = 0;
+                                          g_dirty = true;
+                                      },
+                                      ui_theme::BtnStyle::TabOff);
+    }
     D.set_note = add_label(G, {40, 130, 720, 154}, "", kDim);
+    D.preset_lbl = add_label(G, {320.f, 134.f, 396.f, 158.f}, T("Preset:"), kDim, sui::kAlignRight);
+    static const char* const kPresetEn[ui_layout::kPresetCount] = {"Classic", "Hardcore", "Rivals", "Casual"};
+    for (int i = 0; i < ui_layout::kPresetCount; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "preset%d", i);
+        D.preset_btn[i] = add_button(G, nm, {400.f + i * 96.f, 132.f, 490.f + i * 96.f, 158.f}, T(kPresetEn[i]),
+                                     [i] { apply_rule_preset(i); }, ui_theme::BtnStyle::Blue);
+    }
+    D.preset_reset_btn = add_button(G, "presetreset", {800.f, 132.f, 900.f, 158.f}, T("Defaults"),
+                                    [] { apply_rule_preset(ui_layout::kPresetClassic); }, ui_theme::BtnStyle::Blue);
     for (int i = 0; i < kSetRows; i++) {
         float y = 160.f + i * 27;
         char nm[16];
-        // BUG-2021: wider tag column (590..750 = 160 px) holds "выкл. (Соперн.)" cleanly while keeping full RU labels untruncated
-        D.set_label[i] = add_label(G, {40, y + 1, 422, y + 25}, "", kWhite);
+        D.set_label[i] = add_label(G, {56, y + 1, 422, y + 25}, "", kWhite);
         snprintf(nm, sizeof nm, "set%d", i);
-        D.set_btn[i] = add_button(G, nm, {428, y, 584, y + 25}, "", [i] { do_set_click(i); });
+        D.set_btn[i] = add_button(G, nm, {428, y, 584, y + 25}, "", [i] { do_set_click(i); }, ui_theme::BtnStyle::Blue);
         D.set_tag[i] = add_label(G, {590, y + 1, 750, y + 25}, "", kDim);
         D.set_id[i] = -1;
     }
     D.set_line = add_label(G, {40, 514, 720, 538}, "", kDim);
-    D.set_back = add_button(G, "setback", {40, 548, 240, 588}, T("< Lobby"), [] {
+    D.set_back = add_button(G, "setback", {40, 548, 220, 588}, T("< Lobby"), [] {
         tooltip_clear();
         g_settings_page = false;
         g_dirty = true;
-    });
-    D.set_prev = add_button(G, "setprev", {500, 548, 570, 588}, "<", [] {
+    }, ui_theme::BtnStyle::Blue);
+    D.set_prev = add_button(G, "setprev", {500, 548, 564, 588}, "<", [] {
         tooltip_clear();
         g_set_first = std::max(0, g_set_first - kSetRows);
         g_dirty = true;
-    });
-    D.set_pageno = add_label(G, {575, 554, 645, 582}, "", kDim, sui::kAlignCenter);
-    D.set_next = add_button(G, "setnext", {650, 548, 720, 588}, ">", [] {
+    }, ui_theme::BtnStyle::Blue);
+    D.set_pageno = add_label(G, {568, 554, 640, 582}, "", kDim, sui::kAlignCenter);
+    D.set_next = add_button(G, "setnext", {644, 548, 708, 588}, ">", [] {
         tooltip_clear();
         if (g_set_first + kSetRows < g_set_total)
             g_set_first += kSetRows;
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Blue);
 
     // ---- Space page ----
     auto& S = D.page_space;
@@ -2012,26 +2711,24 @@ static void build_dialog()
         D.space_button[i] = add_button(S, nm, {555, y, 720, y + 27}, "", [i] {
             if (!D.space_action[i])
                 return;
-            // game calls and UI changes of a feature: outside the frame (BUG-2221: owned cleanup on drop)
             sk_post_outside_frame(H, std::function<void()>(D.space_action[i]));
             g_dirty = true;
-        });
+        }, ui_theme::BtnStyle::Blue);
     }
-    D.space_back = add_button(S, "sback", {40, 548, 240, 588}, T("< Lobby"), [] {
+    D.space_back = add_button(S, "sback", {40, 548, 220, 588}, T("< Lobby"), [] {
         g_space_page = false;
         g_dirty = true;
-    });
-    // more rows than fit: pages
-    D.space_prev = add_button(S, "sprev", {500, 548, 570, 588}, "<", [] {
+    }, ui_theme::BtnStyle::Blue);
+    D.space_prev = add_button(S, "sprev", {500, 548, 564, 588}, "<", [] {
         g_space_first = std::max(0, g_space_first - kSpaceRows);
         g_dirty = true;
-    });
-    D.space_pageno = add_label(S, {575, 554, 645, 582}, "", kDim, sui::kAlignCenter);
-    D.space_next = add_button(S, "snext", {650, 548, 720, 588}, ">", [] {
+    }, ui_theme::BtnStyle::Blue);
+    D.space_pageno = add_label(S, {568, 554, 640, 582}, "", kDim, sui::kAlignCenter);
+    D.space_next = add_button(S, "snext", {644, 548, 708, 588}, ">", [] {
         if (g_space_first + kSpaceRows < g_space_total)
             g_space_first += kSpaceRows;
         g_dirty = true;
-    });
+    }, ui_theme::BtnStyle::Blue);
 
     // ---- Rivals / Race page (WP-R1, BUG-0794) ----
     auto& R = D.page_rivals;
@@ -2041,30 +2738,31 @@ static void build_dialog()
         char nm[16];
         D.rivals_text[i] = add_label(R, {40, y + 2, 545, y + 27}, "", kWhite);
         snprintf(nm, sizeof nm, "rrow%d", i);
-        g_named[nm] = D.rivals_text[i]; // BUG-1694: anchor whole-row tooltips for both Host and Guest
+        g_named[nm] = D.rivals_text[i];
         snprintf(nm, sizeof nm, "rbtn%d", i);
         D.rivals_button[i] = add_button(R, nm, {555, y, 720, y + 27}, "", [i] {
             if (!D.rivals_action[i])
                 return;
             sk_post_outside_frame(H, std::function<void()>(D.rivals_action[i]));
             g_dirty = true;
-        });
+        }, ui_theme::BtnStyle::Blue);
     }
-    D.rivals_back = add_button(R, "rback", {40, 548, 240, 588}, T("< Lobby"), [] {
+    D.rivals_back = add_button(R, "rback", {40, 548, 220, 588}, T("< Lobby"), [] {
         g_rivals_page = false;
         g_dirty = true;
-    });
-    D.rivals_prev = add_button(R, "rprev", {500, 548, 570, 588}, "<", [] {
+    }, ui_theme::BtnStyle::Blue);
+    D.rivals_prev = add_button(R, "rprev", {500, 548, 564, 588}, "<", [] {
         g_rivals_first = std::max(0, g_rivals_first - kRivalsRows);
         g_dirty = true;
-    });
-    D.rivals_pageno = add_label(R, {575, 554, 645, 582}, "", kDim, sui::kAlignCenter);
-    D.rivals_next = add_button(R, "rnext", {650, 548, 720, 588}, ">", [] {
+    }, ui_theme::BtnStyle::Blue);
+    D.rivals_pageno = add_label(R, {568, 554, 640, 582}, "", kDim, sui::kAlignCenter);
+    D.rivals_next = add_button(R, "rnext", {644, 548, 708, 588}, ">", [] {
         if (g_rivals_first + kRivalsRows < g_rivals_total)
             g_rivals_first += kRivalsRows;
         g_dirty = true;
-    });
-    // Enter in a field does what its button does: the chat sends, the address joins, the name continues
+    }, ui_theme::BtnStyle::Blue);
+
+    // Enter in text fields
     if (D.chat_edit)
         sui::add_handler(D.chat_edit, [](Win, const sui::Msg& m) {
             if (m.type == sui::kMsgKeyDown && (m.b & 0xFFFF) == VK_RETURN) {
@@ -2106,10 +2804,19 @@ static void build_dialog()
             }
             return false;
         });
-    // BUG-0874: native Spore-style hover tooltip overlay (true 9-slice StdDrawable + opaque dark fill backing, mouse-transparent)
+    if (D.gal_search)
+        sui::add_handler(D.gal_search, [](Win, const sui::Msg& m) {
+            if (m.type == sui::kMsgKeyDown) {
+                g_gal_first = 0;
+                g_dirty = true;
+            }
+            return false;
+        });
+
+    // BUG-0874: native Spore-style hover tooltip overlay (true 9-slice StdDrawable + opaque dark fill backing)
     D.tip_bg = sui::label(D.root, {0, 0, 220, 32}, "", D.font_body, 0, sui::kAlignLeft);
     if (D.tip_bg) {
-        skg::vcall<void>(D.tip_bg, 0xAC / 4, 0xF20D1828u); // IWindow::SetFillColor (opaque dark navy backing)
+        sui::set_fill_color(D.tip_bg, 0xF20A1628u);
         sui::set_flag(D.tip_bg, sui::kFlagIgnoreMouse, true);
         sui::set_flag(D.tip_bg, sui::kFlagAlwaysInFront, true);
         sui::set_visible(D.tip_bg, false);
@@ -2121,8 +2828,6 @@ static void build_dialog()
         if (img) {
             D.tip_drawable = sui::std_drawable_9slice(img);
             if (D.tip_drawable) {
-                // StdDrawable ctor defaults mScaleType (+0x30) to 1 (plain stretch), which distorted 48x48 corners into
-                // a translucent oval on wide cards. Mode 2 is true 9-slice with 12 px (0.25) unstretched corners.
                 uint8_t* drw = (uint8_t*)D.tip_drawable;
                 *(uint32_t*)(drw + 0x30) = 2u;
                 *(float*)(drw + 0x34) = 0.25f;
@@ -2146,12 +2851,11 @@ static void build_dialog()
             }
         }
     }
-    // Settings dropdown overlay for >2-option rows (GitHub #227): all elements are direct children of D.root
-    // with kFlagAlwaysInFront so WinButton ancestors never intercept clicks meant for D.dd_opt[i]; open_dropdown
-    // brings dd_catch -> dd_bg -> dd_opt[0..n-1] to front in z-order.
-    D.dd_catch = sui::label(D.root, {0, 0, kW, g_dlg_h > 100.f ? g_dlg_h : kH}, "", D.font_body, 0, sui::kAlignLeft);
+
+    // Cosmic Glass dropdown overlay for >2-option rows, saved worlds, and adventure invitations (GitHub #227)
+    D.dd_catch = sui::label(D.root, {0, 0, g_shell.sw, g_shell.sh}, "", D.font_body, 0, sui::kAlignLeft);
     if (D.dd_catch) {
-        skg::vcall<void>(D.dd_catch, 0xAC / 4, 0x48000000u); // subtle modal dim behind open dropdown
+        sui::set_fill_color(D.dd_catch, 0x54000000u);
         sui::set_flag(D.dd_catch, sui::kFlagIgnoreMouse, false);
         sui::set_flag(D.dd_catch, sui::kFlagAlwaysInFront, true);
         sui::set_visible(D.dd_catch, false);
@@ -2167,7 +2871,9 @@ static void build_dialog()
     }
     D.dd_bg = sui::label(D.root, {0, 0, 200, 120}, "", D.font_body, 0, sui::kAlignLeft);
     if (D.dd_bg) {
-        skg::vcall<void>(D.dd_bg, 0xAC / 4, 0xF60B1524u); // opaque dark navy panel backing
+        sui::set_fill_color(D.dd_bg, 0xF5091527u);
+        if (ch.shell)
+            sui::set_drawable(D.dd_bg, ch.shell);
         sui::set_flag(D.dd_bg, sui::kFlagIgnoreMouse, false);
         sui::set_flag(D.dd_bg, sui::kFlagAlwaysInFront, true);
         sui::set_visible(D.dd_bg, false);
@@ -2180,10 +2886,7 @@ static void build_dialog()
         if (!w)
             continue;
         sui::set_font(w, D.font_body);
-        if (void* b = sui::as_button(w)) {
-            for (uint32_t st : {2u, 3u, 6u, 7u})
-                skg::vcall<void>(b, 0x4C / 4, st, 0xFF141820u);
-        }
+        ui_theme::style_button(w, ui_theme::BtnStyle::Blue);
         sui::set_flag(w, sui::kFlagAlwaysInFront, true);
         g_named[nm] = w;
         g_cache[w] = Cache{"", 0, 0};
@@ -2201,13 +2904,15 @@ static void build_dialog()
         sui::set_visible(w, false);
         D.dd_opt[i] = w;
     }
-    for (Win w : common)
-        (void)w;
-    if (g_compact_footer)
-        apply_footer_layout();
+
+    // Place fullscreen overlay and compute responsive Cosmic Glass layout immediately.
+    g_placed_w = g_placed_h = -1;
+    place_window(root);
+    apply_fade_shade(H->time_seconds());
     sui::set_visible(root, false);
     g_cache[root] = Cache{"", 0, 0};
-    H->log(M, SK_INFO, "ui: co-op dialog ready");
+    H->log(M, SK_INFO, "ui: Cosmic Glass co-op dialog ready (%.0fx%.0f shell=%.0fx%.0f)",
+           g_shell.sw, g_shell.sh, g_shell.shell.w(), g_shell.shell.h());
 }
 
 // BUG-2019: localize the canonical English mode prefix of wire lobby_info ("Galaxy menu", "Creature - Earth", ...)
@@ -2383,33 +3088,222 @@ void test_hold_lobby(bool hold)
     g_dirty = true;
 }
 
+static void open_creations_gallery()
+{
+    tooltip_clear();
+    close_dropdown();
+    g_creations_page = true;
+    g_settings_page = g_space_page = g_rivals_page = false;
+    g_gal_first = 0;
+    g_gal_status.clear();
+    int sub = 0;
+    uint32_t m = A.mode ? A.mode() : 0u;
+    g_gal_cat = ui_layout::default_gallery_cat(m, sub);
+    g_gal_sub = sub;
+    if (D.gal_search)
+        sui::set_edit_text(D.gal_search, "");
+    g_dirty = true;
+}
+
+static void do_gal_pick(int slot)
+{
+    if (slot < 0 || slot >= kGalMaxCards || !D.gal_slot_valid[slot])
+        return;
+    const ModelEntry& item = D.gal_slot_item[slot];
+    std::string err;
+    bool ok = A.model_pick && A.model_pick(g_gal_cat, g_gal_sub, item.instance, item.type, item.group, err);
+    if (ok) {
+        g_gal_status = std::string(T("Selected: ")) + (item.world_default ? T("World's own") : item.name);
+        g_gal_status_color = kGreen;
+    } else {
+        g_gal_status = err.empty() ? T("Cannot select this model right now") : err;
+        g_gal_status_color = kRed;
+    }
+    trace::line("ui", "gallery pick cat=%d sub=%d inst=%08X ok=%d (%s)", g_gal_cat, g_gal_sub, item.instance,
+                ok ? 1 : 0, err.c_str());
+    g_dirty = true;
+}
+
+static void refresh_creations()
+{
+    const float gx1 = g_shell.body.x1 + 16.f;
+    const float gx2 = g_shell.body.x2 - 16.f;
+    const float gy1 = g_shell.body.y1 + 12.f;
+    const float search_box_x1 = D.gal_search ? sui::area(D.gal_search).x1 : gx2;
+    float search_x1 = search_box_x1 - 12.f;
+    if (D.gal_search_lbl) {
+        std::string sl = T("Search:");
+        float slw = std::max(56.f, std::round(text_width(sl) + 12.f));
+        float lx1 = search_box_x1 - 10.f - slw;
+        set_rect(D.gal_search_lbl, {lx1, gy1 + 4.f, search_box_x1 - 10.f, gy1 + 30.f});
+        text(D.gal_search_lbl, sl);
+        search_x1 = lx1 - 10.f;
+    }
+    static const char* const kGalCatEn[5] = {"Cells", "Creatures", "Spaceships", "Civ Models", "Outfits & Captains"};
+    float tx = gx1;
+    const float tab_h = g_shell.compact ? 28.f : 32.f;
+    const float tab_pad = i18n::lang() == i18n::Lang::En ? 48.f : 52.f;
+    // Fit all 5 category tabs cleanly left of the search input without clipping or overlap.
+    float widths[5];
+    float total_w = 0.f;
+    for (int i = 0; i < 5; i++) {
+        widths[i] = std::max(72.f, std::round(caption_width(T(kGalCatEn[i])) + tab_pad));
+        total_w += widths[i] + (i ? 6.f : 0.f);
+    }
+    const float avail_w = std::max(260.f, search_x1 - gx1);
+    if (total_w > avail_w) {
+        float scale = (avail_w - 24.f) / std::max(1.f, total_w - 24.f);
+        for (int i = 0; i < 5; i++)
+            widths[i] = std::max(54.f, std::floor(widths[i] * scale));
+    }
+    for (int i = 0; i < 5; i++) {
+        if (!D.gal_cat_btn[i])
+            continue;
+        set_rect(D.gal_cat_btn[i], {tx, gy1, tx + widths[i], gy1 + tab_h});
+        text(D.gal_cat_btn[i], T(kGalCatEn[i]));
+        ui_theme::style_button(D.gal_cat_btn[i], i == g_gal_cat ? ui_theme::BtnStyle::TabOn : ui_theme::BtnStyle::TabOff);
+        tx += widths[i] + 6.f;
+    }
+
+    const bool has_sub = (g_gal_cat == 3 || g_gal_cat == 4);
+    const float sy = gy1 + 40.f;
+    show(D.gal_sub_prev, has_sub);
+    show(D.gal_sub_next, has_sub);
+    if (has_sub) {
+        std::string slbl;
+        if (g_gal_cat == 3) {
+            if (g_gal_sub < 0 || g_gal_sub >= 13)
+                g_gal_sub = 0;
+            slbl = std::string(T("Slot: ")) + T(ui_layout::civ_slot_label(g_gal_sub)) +
+                   " (" + std::to_string(g_gal_sub + 1) + "/13)";
+        } else {
+            g_gal_sub = (g_gal_sub & 1);
+            slbl = (g_gal_sub == 0) ? std::string(T("Tribe Outfit")) + " (1/2)"
+                                    : std::string(T("Space Captain")) + " (2/2)";
+        }
+        float lbl_w = std::min(340.f, std::max(190.f, std::round(text_width(slbl) + 8.f)));
+        set_rect(D.gal_sub_prev, {gx1, sy, gx1 + 36.f, sy + 28.f});
+        set_rect(D.gal_sub_lbl, {gx1 + 44.f, sy + 2.f, gx1 + 44.f + lbl_w, sy + 26.f});
+        set_rect(D.gal_sub_next, {gx1 + 50.f + lbl_w, sy, gx1 + 86.f + lbl_w, sy + 28.f});
+        set_rect(D.gal_status, {gx1 + 98.f + lbl_w, sy + 2.f, gx2, sy + 26.f});
+        text(D.gal_sub_lbl, slbl);
+        color(D.gal_sub_lbl, kGold);
+        show(D.gal_sub_lbl, true);
+    } else {
+        show(D.gal_sub_lbl, false);
+        set_rect(D.gal_status, {gx1, sy + 2.f, gx2, sy + 26.f});
+    }
+
+    auto all_items = A.model_gallery ? A.model_gallery(g_gal_cat, g_gal_sub) : std::vector<ModelEntry>{};
+    std::string q = D.gal_search ? sui::edit_text(D.gal_search) : "";
+    auto filtered = ui_layout::filter_model_indices(all_items, q);
+    const int per_page = std::clamp(g_shell.gal_per_page, 1, kGalMaxCards);
+    g_gal_total = (int)filtered.size();
+    g_gal_first = ui_layout::clamp_page_first(g_gal_first, g_gal_total, per_page);
+    const int pages = std::max(1, (g_gal_total + per_page - 1) / per_page);
+
+    std::string st_txt = g_gal_status;
+    uint32_t st_col = g_gal_status_color;
+    const bool is_empty = all_items.empty();
+    if (D.gal_empty) {
+        show(D.gal_empty, is_empty);
+        if (is_empty) {
+            text(D.gal_empty, T("No creations of this type in My Creations yet - build one in an editor!"));
+            color(D.gal_empty, kDim);
+        }
+    }
+    if (st_txt.empty()) {
+        if (is_empty) {
+            st_txt.clear();
+        } else if (g_gal_total == 1) {
+            st_txt = T("1 model found - click the card to select");
+            st_col = kDim;
+        } else {
+            char sb[160];
+            snprintf(sb, sizeof sb, T("%d models found - click any card to select"), g_gal_total);
+            st_txt = sb;
+            st_col = kDim;
+        }
+    }
+    auto it_st = g_cache.find(D.gal_status);
+    const float status_w = (it_st != g_cache.end() && it_st->second.box.w() > 40.f) ? it_st->second.box.w() : (gx2 - gx1);
+    if (text_width(st_txt) > status_w)
+        st_txt = cut_caption("", st_txt, status_w + 48.f);
+    text(D.gal_status, st_txt);
+    color(D.gal_status, st_col);
+
+    for (int i = 0; i < kGalMaxCards; i++) {
+        int idx = g_gal_first + i;
+        bool have = (i < per_page) && (idx < g_gal_total);
+        D.gal_slot_valid[i] = have;
+        show(D.gal_card[i], have);
+        show_panel(D.gal_thumb[i], have);
+        show(D.gal_name[i], have);
+        show(D.gal_badge[i], have);
+        if (!have) {
+            g_locked_click.set_binding(D.gal_card[i], "");
+            continue;
+        }
+        const ModelEntry& item = all_items[filtered[idx]];
+        D.gal_slot_item[i] = item;
+        ui_theme::BtnStyle card_st = item.selected ? ui_theme::BtnStyle::CardSelected
+                                     : item.locked ? ui_theme::BtnStyle::CardLocked
+                                                   : ui_theme::BtnStyle::CardIdle;
+        ui_theme::style_button(D.gal_card[i], card_st);
+        enable(D.gal_card[i], true);
+        ui_theme::set_thumb_image(D.gal_thumb[i], D.gal_thumb_drw[i], item.instance, item.group, item.world_default);
+
+        std::string disp_name = item.world_default ? std::string(T("World's own")) : item.name;
+        const float card_w = D.gal_card[i] ? sui::area(D.gal_card[i]).w() - 18.f : 180.f;
+        if (caption_width(disp_name) > card_w)
+            disp_name = cut_caption("", disp_name, card_w + 48.f);
+        text(D.gal_name[i], disp_name);
+        color(D.gal_name[i], item.selected ? kGold : item.locked ? kOrange : kWhite);
+
+        std::string badge;
+        uint32_t bcol = kDim;
+        if (item.selected) {
+            badge = T("Active");
+            bcol = kGreen;
+        } else if (item.locked) {
+            badge = T("Starter locked");
+            bcol = kOrange;
+        } else if (item.world_default) {
+            badge = T("Default");
+            bcol = kDim;
+        }
+        text(D.gal_badge[i], badge);
+        color(D.gal_badge[i], bcol);
+
+        g_locked_click.set_binding(D.gal_card[i], "gal:" + std::to_string(g_gal_cat) + ":" + std::to_string(g_gal_sub) +
+                                                      ":" + std::to_string(item.instance) + ":" + disp_name);
+    }
+
+    show(D.gal_prev, pages > 1);
+    show(D.gal_next, pages > 1);
+    enable(D.gal_prev, g_gal_first > 0);
+    enable(D.gal_next, g_gal_first + per_page < g_gal_total);
+    show(D.gal_pageno, pages > 1);
+    text(D.gal_pageno, std::to_string(g_gal_first / per_page + 1) + "/" + std::to_string(pages));
+}
+
 static void refresh_lobby()
 {
-
-    static bool s_layout = g_layout_fix; // the switch changed: every left-aligned label is fitted anew
+    static bool s_layout = g_layout_fix;
     if (s_layout != g_layout_fix) {
         s_layout = g_layout_fix;
+        apply_shell_layout();
         for (auto& [w, c] : g_cache)
             if (c.left)
                 fit(w, c);
     }
-    { // BUG-0908: the Stage column starts after the colour button (318..346) with room, not at its edge
-        float x1 = g_layout_fix ? 362.f : 345.f;
-        for (int i = -1; i < 4; i++) {
-            Win w = i < 0 ? D.stage_hdr : D.row_stage[i];
-            if (!w)
-                continue;
-            auto& c = g_cache[w];
-            if (c.box.x1 != x1) {
-                c.box.x1 = x1;
-                fit(w, c);
-            }
-        }
-    }
+    const bool two_col = g_shell.two_col;
+    const float players_w = std::max(360.f, D.lob_players_w);
+
     // BUG-1579 / BUG-1760: keep the host lobby header on a single line across all 5 languages.
     {
         std::string sline = A.session_line();
-        if (caption_width(sline) + 30.f > 680.f) {
+        if (caption_width(sline) + 30.f > players_w) {
             std::string host_pfx = std::string(i18n::tr("Hosting on UDP port")) + " ";
             if (sline.rfind(host_pfx, 0) == 0)
                 sline.replace(0, host_pfx.size(), T("Host UDP "));
@@ -2417,16 +3311,16 @@ static void refresh_lobby()
                 sline.replace(0, 20, T("Host UDP "));
             std::string pl_tok = std::string(" ") + i18n::tr("players");
             size_t pl = sline.find(pl_tok);
-            if (pl != std::string::npos && caption_width(sline) + 30.f > 680.f)
+            if (pl != std::string::npos && caption_width(sline) + 30.f > players_w)
                 sline.replace(pl, pl_tok.size(), T(" pl."));
-            else if ((pl = sline.find(" players")) != std::string::npos && caption_width(sline) + 30.f > 680.f)
+            else if ((pl = sline.find(" players")) != std::string::npos && caption_width(sline) + 30.f > players_w)
                 sline.replace(pl, 8, T(" pl."));
             static const char kRuAutoFull[] = " (\xD0\xB0\xD0\xB2\xD1\x82\xD0\xBE\xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5)";
             size_t as = sline.find(kRuAutoFull);
-            if (as != std::string::npos && caption_width(sline) + 30.f > 680.f)
+            if (as != std::string::npos && caption_width(sline) + 30.f > players_w)
                 sline.replace(as, sizeof(kRuAutoFull) - 1, " (\xD0\xB0\xD0\xB2\xD1\x82\xD0\xBE\xD1\x81\xD0\xBE\xD1\x85\xD1\x80.)");
-            if (caption_width(sline) + 30.f > 680.f)
-                sline = cut_caption("", sline, 680.f + 18.f);
+            if (caption_width(sline) + 30.f > players_w)
+                sline = cut_caption("", sline, players_w + 18.f);
         }
         text(D.session, sline);
     }
@@ -2441,8 +3335,10 @@ static void refresh_lobby()
         show(D.row_stage[i], have);
         show(D.row_ping[i], have);
         show(D.row_ready[i], have);
-        if (!have)
+        if (!have) {
+            show_panel(D.row_swatch[i], false);
             continue;
+        }
         const auto& p = rows[i];
         std::string n = p.name;
         if (p.host)
@@ -2451,67 +3347,71 @@ static void refresh_lobby()
             n += T(" (you)");
         text(D.row_name[i], n);
         color(D.row_name[i], p.me ? kGold : kWhite);
-        // the player's colour (F2 of 0.7.12 assigns it): a swatch in that colour, "-" while it has none
+        // Cosmic Glass rounded swatch pill tinted to the player's exact ARGB color (keeps caption for tests).
         uint32_t pc = p.color ? p.color : g_test_color ? g_test_color : 0;
         text(D.row_color[i], pc ? "\xE2\x96\xA0\xE2\x96\xA0\xE2\x96\xA0" : "-");
-        color(D.row_color[i], pc ? (pc | 0xFF000000u) : kDim);
-        if (p.me && D.color_btn) { // F2: the own colour's ">" on the own row
-            float y = 166.f + i * 28;
-            static float s_y = -1;
-            if (s_y != y) {
-                sui::set_area(D.color_btn, {318, y + 1, 346, y + 25});
-                s_y = y;
-            }
+        if (pc && D.row_swatch[i]) {
+            sui::set_shade_color(D.row_swatch[i], pc | 0xFF000000u);
+            show_panel(D.row_swatch[i], true);
+            color(D.row_color[i], 0x00FFFFFFu); // hidden glyphs: crisp pill chip replaces block squares
+        } else {
+            show_panel(D.row_swatch[i], false);
+            color(D.row_color[i], pc ? (pc | 0xFF000000u) : kDim);
+        }
+        if (p.me && D.color_btn) {
+            float ry = D.lob_row_y0 + (float)i * D.lob_row_pitch;
+            set_rect(D.color_btn, {D.lob_color_btn_x1, ry + 1.f, D.lob_color_btn_x1 + 28.f, ry + (two_col ? 25.f : 22.f)});
         }
         text(D.row_stage[i], p.stage);
-        text(D.row_ping[i], p.me ? "" : (p.ping_ms >= 0 ? std::to_string(p.ping_ms) + T(" ms") : "?"));
+        text(D.row_ping[i], p.me ? "-" : (p.ping_ms >= 0 ? std::to_string(p.ping_ms) + T(" ms") : "?"));
+        color(D.row_ping[i], p.me ? kDim : kWhite);
         text(D.row_ready[i], p.ready ? T("ready") : "-");
         color(D.row_ready[i], p.ready ? kGreen : kDim);
     }
     show(D.color_btn, own_row >= 0 && A.color_next);
     std::string wl = A.world_line ? A.world_line() : "";
     int share_why = share_blocked();
-    if (wl.empty() && g_status.empty() && share_why) // BUG-0597: a host alone can play now
+    if (wl.empty() && g_status.empty() && share_why)
         wl = share_why == 1 && rows.size() <= 1
                  ? T("Start or load a game now: friends can join any time")
              : share_why == 2 ? T("Nobody has joined yet: friends who join get your world by themselves")
                               : "";
-    // BUG-1852: clamp D.world to 680 px so vote banners never wrap onto 2 lines and overlap D.address or chat.
     std::string wtxt = wl.empty() ? g_status : wl;
-    if (text_width(wtxt) > 680.f)
-        wtxt = cut_caption("", wtxt, 680.f + 18.f);
+    if (text_width(wtxt) > players_w)
+        wtxt = cut_caption("", wtxt, players_w + 48.f);
     text(D.world, wtxt);
+
+    // ---- Creation Spotlight & Stage Action Row ----
     int ck = 0, cown = 0;
-    bool hint = false; // the creation row says how to get a choice: it may take the arrows' room
+    bool have_creation = false;
+    bool hint = false;
     std::string cname, cl;
-    bool one = A.one_creature && A.one_creature(); // F5 (BUG-0769): the host's creature for everybody
+    bool one = A.one_creature && A.one_creature();
     g_creation_starter_warn = false;
     g_creation_warn_cost = 0;
     g_creation_warn_abil = 0;
     g_creation_warn_outfit = false;
     if (A.creation && A.creation(ck, cname, cown)) {
+        have_creation = true;
         if (one && ck != 2)
             cown = 0;
         cl = ck == 1 ? T("My cell: ") : ck == 2 ? T("My ship: ") : T("My creature: ");
         bool me_host = A.role() == 1;
         if (!cname.empty())
             cl += cname;
-        else // BUG-0598: say whose it is
+        else
             cl += ck == 2 ? T("your empire's ship")
                   : me_host ? T("your world's species") : T("the host's species");
         if (one && ck != 2)
             cl += T(" (the host evolves it for everybody)");
-        else if (ck == 1 && cown > 0 && A.creation_premades && A.creation_premades()) // BUG-1476
+        else if (ck == 1 && cown > 0 && A.creation_premades && A.creation_premades())
             cl += std::string(T("  (game cells: ")) + std::to_string(cown) + ")";
         else if (ck != 2 && cown > 0)
             cl += std::string(T("  (in My Creations: ")) + std::to_string(cown) + ")";
-        else if (ck != 2 && !me_host) { // no arrows: how to get a choice
+        else if (ck != 2 && !me_host) {
             cl += T(" (make one in an editor to pick it)");
             hint = true;
         }
-        // BUG-2021 / NET-01: warn Guest in Lobby (kMenu) ONLY when Host's current stage mode can
-        // actually enforce starter-tier limits (Cell for ck == 1; Menu/Creature for ck == 0; never
-        // Tribe/Civ/Space), and skip when choice_starter_blocked() detects recorded world progress.
         const uint32_t host_mode = host_stage_mode_now();
         if (!me_host && !one && A.mode && A.mode() == modes::kMenu && (ck == 0 || ck == 1) &&
             starter_warn_host_mode_allows(host_mode, ck)) {
@@ -2519,39 +3419,64 @@ static void refresh_lobby()
                 (creations::Kind)ck, &g_creation_warn_cost, &g_creation_warn_abil, &g_creation_warn_outfit);
         }
     }
+    // Update the large Creation Spotlight PNG thumbnail in 2-column mode
+    if (two_col && D.spot_thumb) {
+        uint32_t t_inst = 0, t_group = 0;
+        if (A.creation_thumb)
+            A.creation_thumb(have_creation ? ck : 0, t_inst, t_group);
+        const bool show_world_icon = (t_inst == 0);
+        ui_theme::set_thumb_image(D.spot_thumb, D.spot_thumb_drw, t_inst, t_group, show_world_icon);
+        show_panel(D.spot_thumb, true);
+        // When in Galaxy Menu on Host (before entering a stage), show the currently chosen species/creature under the spotlight.
+        if (!have_creation && cl.empty()) {
+            std::string pick_name;
+            if (A.model_gallery) {
+                auto items = A.model_gallery(1, 0);
+                for (const auto& it : items)
+                    if (it.selected) {
+                        pick_name = it.world_default ? std::string(T("World's species")) : it.name;
+                        break;
+                    }
+            }
+            if (pick_name.empty())
+                pick_name = A.role() == 2 ? T("Host's species") : T("World's species");
+            cl = std::string(T("My creature: ")) + pick_name;
+        }
+    } else {
+        show_panel(D.spot_thumb, false);
+    }
+
     std::string gwhat, gto;
-    // BUG-1579 / BUG-1680: hide Together-mode Give row and Civ Governor role selector in Rivals stages.
     bool civ_rivals_on = A.mode && A.mode() == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ);
     bool rivals_no_give = A.mode && (A.mode() == modes::kTribe || A.mode() == modes::kCiv) &&
                           rivals::stage_is_rivals(rivals::stage_from_mode(A.mode()));
     int gn = (!rivals_no_give && A.give) ? A.give(gwhat, gto) : 0;
     bool space = gwhat == "spice";
-    // BUG-1289: in Tribe and Civ the creature row of a guest without its own creature gives way to selected units
     if (!cl.empty() && gn > 0 && A.mode && (A.mode() == 0x1654C02 || A.mode() == 0x1654C04)) {
         cl.clear();
         hint = false;
     }
-    // BUG-1403 / BUG-1680: in Civ Together with nothing selected the creature row moves one line up and the role row sits under it
     std::string up_row;
     if (g_civ_rows_fix && !cl.empty() && gn == 0 && ck == 0 && cown > 0 && A.civ_role && A.mode &&
         A.mode() == 0x1654C04 && !civ_rivals_on)
         up_row.swap(cl);
-    // BUG-0909: give() names what is given only in Tribe, Civilization and Space; elsewhere (the galaxy menu, Cell,
-    // Creature) the row showed the Tribe / Civ hint "Select your units to give them to a partner"
     bool giving = A.give && !gto.empty() && (cl.empty() || space) && (!gwhat.empty() || !g_give_hint_fix);
-    if (space && gn < 0) // BUG-1943: an unavailable gift is different from an empty cargo hold.
-        cl = std::string(T("Partner")) + ": " + gto;
-    else if (space) // the ship can't be changed in flight: the row is for the cargo
-        cl = gn ? std::string(T("Spice in cargo: ")) + std::to_string(gn)
-                : T("No spice in cargo to give");
-    else if (giving) {
+    if (space) {
+        if (two_col && !cl.empty() && up_row.empty())
+            up_row.swap(cl); // Keep "My ship: <name>" visible on Spotlight card above spice status!
+        if (gn < 0)
+            cl = std::string(T("Partner")) + ": " + gto;
+        else
+            cl = gn ? std::string(T("Spice in cargo: ")) + std::to_string(gn)
+                    : T("No spice in cargo to give");
+    } else if (giving) {
         const char* w = gwhat == "city" ? T("the city whose menu you opened")
                         : gwhat == "vehicle" ? T("selected vehicles: ")
                                              : T("selected tribe members: ");
         cl = gn ? std::string(w) + (gwhat == "city" ? "" : std::to_string(gn))
                 : T("Select your units to give them to a partner");
     }
-    bool roles = giving && gn == 0 && A.civ_role && A.mode && A.mode() == 0x1654C04 && !civ_rivals_on; // Civ Together only
+    bool roles = giving && gn == 0 && A.civ_role && A.mode && A.mode() == 0x1654C04 && !civ_rivals_on;
     int cur_civ_role = roles ? (A.civ_role() & 3) : 0;
     int role_cd = (roles && A.civ_role_cooldown) ? A.civ_role_cooldown() : 0;
     if (roles) {
@@ -2563,7 +3488,7 @@ static void refresh_lobby()
         if (role_cd > 0)
             cl += std::string(" (") + std::to_string(role_cd) + T(" s)");
     }
-    if (!up_row.empty() && !roles) { // no role row here (no partner to give to): the creature row keeps its place
+    if (!up_row.empty() && !roles) {
         cl.swap(up_row);
         up_row.clear();
     }
@@ -2572,31 +3497,25 @@ static void refresh_lobby()
         std::string tag = T(" [high tier: blocked at start]");
         up_row = (!tag.empty() && tag.front() == ' ') ? tag.substr(1) : tag;
     }
+    const bool space_ship_up = two_col && space && !up_row.empty();
     const bool two_rows = !up_row.empty();
+    const float sx1 = D.lob_spot_x1, sx2 = D.lob_spot_x2, sby = D.lob_spot_by, sbh = D.lob_spot_bh;
     if (D.creation_up) {
         auto& cu = g_cache[D.creation_up];
-        float ux2 = warn_up ? 720.f : 560.f;
-        if (cu.box.x2 != ux2 && cu.left) {
+        float ux2 = (warn_up || space_ship_up) ? sx2 : (sx2 - (two_col ? 94.f : 148.f));
+        if (std::abs(cu.box.x2 - ux2) > 0.5f && cu.left) {
             cu.box.x2 = ux2;
             fit(D.creation_up, cu);
         }
+        if (text_width(up_row) > ux2 - sx1)
+            up_row = cut_caption("", up_row, (ux2 - sx1) + 48.f);
     }
     text(D.creation_up, up_row);
     color(D.creation_up, warn_up ? kOrange : kGold);
     show(D.creation_up, two_rows);
-    show(D.cup_prev, two_rows && !warn_up);
-    show(D.cup_next, two_rows && !warn_up);
-    if (D.creation) { // the row is wider while it has no arrows and no buttons
-        auto& c = g_cache[D.creation];
-        float x2 = hint && !giving && !roles ? 720.f : 560.f;
-        if (c.box.x2 != x2 && c.left) {
-            c.box.x2 = x2;
-            fit(D.creation, c);
-        }
-    }
-    text(D.creation, cl);
-    color(D.creation, (g_creation_starter_warn && !giving && !roles) ? kOrange : kGold);
-    show(D.give_btn, giving && gn > 0);
+    show(D.cup_prev, two_rows && !warn_up && !space_ship_up);
+    show(D.cup_next, two_rows && !warn_up && !space_ship_up);
+
     std::string give_prefix = T("Give to ");
     if (space) {
         char prefix[96];
@@ -2608,73 +3527,127 @@ static void refresh_lobby()
     std::string jto;
     bool jump = A.jump && A.jump(jto);
     std::string jump_cap = std::string(T("Jump to ")) + jto;
-    // BUG-1050 / BUG-1654: in 3-4p Space show ">" target picker for Jump even when cargo spice == 0.
     bool multi_choices = A.give_choices && A.give_choices() > 1;
     bool pick_give = giving && gn > 0 && multi_choices;
-    // BUG-1945: keep cycling possible when the current target has neither action.
     bool pick_space = multi_choices && A.give_pick_space && A.give_pick_space() && (space || jump);
     bool show_next = (pick_give && !space) || pick_space;
-    auto place = [](Win w, const Rect& r) {
-        if (w && (std::abs(sui::area(w).x1 - r.x1) > 0.5f || std::abs(sui::area(w).x2 - r.x2) > 0.5f))
+    bool show_give_row = (giving && gn > 0) || jump || pick_space;
+    bool can = (!cl.empty() && !giving && ck != 2 && cown > 0) || roles;
+    g_row_creation = !cl.empty() && !giving && !roles && ck != 2 && cown > 0;
+    std::string clock_why = A.creation_locked_reason ? A.creation_locked_reason() : "";
+    bool creation_locked = !clock_why.empty();
+    bool arrows_enabled = roles
+                              ? role_logic::ui_role_arrows_enabled((uint8_t)cur_civ_role, role_cd, g_civ_reclaim_role)
+                              : (g_row_creation ? !creation_locked : true);
+
+    if (D.creation) {
+        auto& c = g_cache[D.creation];
+        float cx2 = two_col ? sx2 : ((hint && !giving && !roles && !show_give_row) ? sx2 : (sx2 - 220.f));
+        if (std::abs(c.box.x2 - cx2) > 0.5f && c.left) {
+            c.box.x2 = cx2;
+            fit(D.creation, c);
+        }
+        // In 2-column Spotlight card D.creation is 46 px tall (2 wrapping lines), so never truncate full hints!
+        if (!two_col && text_width(cl) > cx2 - sx1)
+            cl = cut_caption("", cl, (cx2 - sx1) + 48.f);
+    }
+    text(D.creation, cl);
+    color(D.creation, (g_creation_starter_warn && !giving && !roles) ? kOrange : space_ship_up ? kDim : kGold);
+
+    auto place_btn = [](Win w, const Rect& r) {
+        if (w && (std::abs(sui::area(w).x1 - r.x1) > 0.5f || std::abs(sui::area(w).x2 - r.x2) > 0.5f ||
+                  std::abs(sui::area(w).y1 - r.y1) > 0.5f || std::abs(sui::area(w).y2 - r.y2) > 0.5f))
             sui::set_area(w, r);
     };
-    Rect r_next = pick_space ? Rect{694, 430, 720, 460} : Rect{520, 430, 560, 460};
-    Rect r_give = pick_space ? Rect{520, 430, 690, 460} : Rect{570, 430, 720, 460};
-    Rect r_jump = pick_space ? Rect{400, 430, (giving && gn > 0) ? 515.f : 690.f, 460} : Rect{400, 430, 560, 460};
-    { // BUG-1062: right to left, each button as wide as its caption needs (+48: the button's text
-        // borders are 23 px left and right, IButton +0x50: docs/08-ui.md#ui-give-fit)
-        auto need = [](const std::string& c, float base) { return std::max(base, std::round(caption_width(demo_text(c)) + 48)); };
-        if (g_give_clamp_fix && r_give.x2 - need(give_cap, r_give.x2 - r_give.x1) < kGiveMinX1) // BUG-1518
-            give_cap = cut_caption(give_prefix, gto, r_give.x2 - kGiveMinX1);
+    const float min_give_x1 = two_col ? sx1 : (sx1 + 360.f);
+    const float min_jump_x1 = two_col ? sx1 : (sx1 + 200.f);
+    Rect r_next = pick_space ? Rect{sx2 - 28.f, sby, sx2, sby + sbh} : Rect{sx2 - 206.f, sby, sx2 - 168.f, sby + sbh};
+    Rect r_give = pick_space ? Rect{sx2 - 196.f, sby, sx2 - 32.f, sby + sbh} : Rect{sx2 - 160.f, sby, sx2, sby + sbh};
+    Rect r_jump = pick_space ? Rect{sx1, sby, (giving && gn > 0) ? (sx2 - 202.f) : (sx2 - 32.f), sby + sbh}
+                             : Rect{sx1, sby, sx2 - 170.f, sby + sbh};
+    {
+        auto need = [](const std::string& cap, float base) {
+            return std::max(base, std::round(caption_width(demo_text(cap)) + 48.f));
+        };
+        float give_lim = pick_give && !space ? (min_give_x1 + 46.f) : min_give_x1;
+        if (g_give_clamp_fix && r_give.x2 - need(give_cap, r_give.x2 - r_give.x1) < give_lim)
+            give_cap = cut_caption(give_prefix, gto, std::max(100.f, r_give.x2 - give_lim));
         r_give.x1 = r_give.x2 - need(give_cap, r_give.x2 - r_give.x1);
-        if (pick_give && !space) // Tribe / Civ: ">" left of the give button
-            r_next = Rect{r_give.x1 - 50, 430, r_give.x1 - 10, 460};
-        float right_lim = (giving && gn > 0) ? r_give.x1 : (pick_space ? r_next.x1 : 720.f);
-        float jx2 = std::min(r_jump.x2, right_lim - 5.f);
-        if (g_give_clamp_fix && jx2 - need(jump_cap, 115.f) < kJumpMinX1) // BUG-1518
-            jump_cap = cut_caption(T("Jump to "), jto, jx2 - kJumpMinX1);
-        r_jump = Rect{jx2 - need(jump_cap, 115.f), 430, jx2, 460};
+        if (pick_give && !space)
+            r_next = Rect{r_give.x1 - 44.f, sby, r_give.x1 - 6.f, sby + sbh};
+        float right_lim = (giving && gn > 0) ? r_give.x1 : (pick_space ? r_next.x1 : sx2);
+        float jx2 = std::min(r_jump.x2, right_lim - 6.f);
+        if (g_give_clamp_fix && jx2 - need(jump_cap, 115.f) < min_jump_x1)
+            jump_cap = cut_caption(T("Jump to "), jto, std::max(96.f, jx2 - min_jump_x1));
+        r_jump = Rect{jx2 - need(jump_cap, 115.f), sby, jx2, sby + sbh};
     }
-    place(D.give_next, r_next);
-    place(D.give_btn, r_give);
-    place(D.jump_btn, r_jump);
+    place_btn(D.give_next, r_next);
+    place_btn(D.give_btn, r_give);
+    place_btn(D.jump_btn, r_jump);
+    show(D.give_btn, giving && gn > 0);
     show(D.give_next, show_next);
     text(D.give_btn, give_cap);
     show(D.jump_btn, jump);
     text(D.jump_btn, jump_cap);
     g_locked_click.set_binding(D.give_btn, giving && gn > 0 ? ("give:" + give_cap) : std::string{});
     g_locked_click.set_binding(D.jump_btn, jump ? ("jump:" + jump_cap) : std::string{});
-    bool can = (!cl.empty() && !giving && ck != 2 && cown > 0) || roles;
-    g_row_creation = !cl.empty() && !giving && !roles && ck != 2 && cown > 0; // BUG-1289: the arrows pick a creature
-    std::string clock_why = A.creation_locked_reason ? A.creation_locked_reason() : "";
-    bool creation_locked = !clock_why.empty();
-    bool arrows_enabled = roles
-                              ? role_logic::ui_role_arrows_enabled((uint8_t)cur_civ_role, role_cd, g_civ_reclaim_role)
-                              : (g_row_creation ? !creation_locked : true);
+
     show(D.creation_prev, can);
     show(D.creation_next, can);
     enable(D.creation_prev, arrows_enabled);
     enable(D.creation_next, arrows_enabled);
     enable(D.cup_prev, !creation_locked);
     enable(D.cup_next, !creation_locked);
-    // the chat history (50 lines kept): wrapped once per history revision, scrolled with the arrows (BUG-0129, BUG-1623, BUG-2002)
+
+    // Prominent "Browse Models" CTA on the Creation Spotlight card when not showing Give/Jump buttons
+    const bool show_browse = !show_give_row && (two_col || !hint);
+    if (D.browse_models_btn) {
+        show(D.browse_models_btn, show_browse);
+        if (show_browse) {
+            if (two_col) {
+                float bx1 = can ? (sx1 + 106.f) : sx1;
+                place_btn(D.browse_models_btn, {bx1, sby, sx2, sby + sbh});
+            } else {
+                float bw = std::max(126.f, std::min(180.f, std::round(caption_width(T("Browse Models")) + 52.f)));
+                place_btn(D.browse_models_btn, {sx2 - bw, sby, sx2, sby + sbh});
+                if (can) {
+                    place_btn(D.creation_next, {sx2 - bw - 40.f, sby, sx2 - bw - 6.f, sby + sbh});
+                    place_btn(D.creation_prev, {sx2 - bw - 80.f, sby, sx2 - bw - 46.f, sby + sbh});
+                }
+            }
+        }
+    }
+    if (two_col && can) {
+        place_btn(D.creation_prev, {sx1, sby, sx1 + 46.f, sby + sbh});
+        place_btn(D.creation_next, {sx1 + 52.f, sby, sx1 + 98.f, sby + sbh});
+    }
+
+    // ---- Chat history (up to 7 spacious lines at 1080p, wrapped to card width) ----
     static const std::vector<ChatWrapCache::Line> kEmptyChat;
     const ChatState* cs = A.chat_state ? A.chat_state() : nullptr;
+    const float wrap_w = std::max(260.f, D.lob_chat_wrap_w);
+    static float s_last_wrap_w = 0.f;
+    if (std::abs(s_last_wrap_w - wrap_w) > 2.f) {
+        s_last_wrap_w = wrap_w;
+        g_chat_wrap.reset();
+    }
     const auto& chat = cs ? g_chat_wrap.sync(
                                 cs->revision, g_layout_fix, cs->messages, kWhite,
-                                [](const std::string& line) {
-                                    return g_layout_fix ? tooltip_wrap::wrap(line, 630.f, 16)
+                                [wrap_w](const std::string& line) {
+                                    return g_layout_fix ? tooltip_wrap::wrap(line, wrap_w, 16)
                                                         : notify_text::wrap(line, kChatCols);
                                 })
                           : kEmptyChat;
-    const int nchat = two_rows ? 3 : 4; // BUG-1403: the creature row above the role row takes the 4th line
+    const int nchat = two_col ? D.lob_chat_max_lines : (two_rows ? 3 : 4);
     g_chat_scroll = std::max(0, std::min(g_chat_scroll, (int)chat.size() - nchat));
     size_t first = chat.size() > (size_t)nchat ? chat.size() - nchat - (size_t)g_chat_scroll : 0;
-    static uint32_t s_chat_col[4] = {kWhite, kWhite, kWhite, kWhite};
-    static Win s_chat_w[4] = {};
-    for (int i = 0; i < 4; i++) {
-        text(D.chat_lines[i], i < nchat && first + i < chat.size() ? chat[first + i].text : "");
-        uint32_t c = first + i < chat.size() ? chat[first + i].color : kWhite;
+    static uint32_t s_chat_col[kMaxChatLines] = {};
+    static Win s_chat_w[kMaxChatLines] = {};
+    for (int i = 0; i < kMaxChatLines; i++) {
+        bool vis_ln = (i < nchat);
+        show(D.chat_lines[i], vis_ln);
+        text(D.chat_lines[i], vis_ln && first + i < chat.size() ? chat[first + i].text : "");
+        uint32_t c = vis_ln && first + i < chat.size() ? chat[first + i].color : kWhite;
         if (D.chat_lines[i] && (c != s_chat_col[i] || D.chat_lines[i] != s_chat_w[i])) {
             sui::set_label_color(D.chat_lines[i], c);
             s_chat_col[i] = c;
@@ -2683,19 +3656,20 @@ static void refresh_lobby()
     }
     show(D.chat_up, first > 0);
     show(D.chat_down, g_chat_scroll > 0);
+
+    // ---- Session Action Buttons ----
     bool host = A.role() == 1;
-    int offer = A.evolve_offer && !one ? A.evolve_offer() : 0; // BUG-0516: the host evolves now, this guest may follow
-    if (offer > 0)
-        text(D.ready_btn, T("Evolve now"));
-    else
-        text(D.ready_btn, A.ready() ? T("Not ready") : T("I'm ready"));
+    int offer = A.evolve_offer && !one ? A.evolve_offer() : 0;
+    std::string ready_cap = (offer > 0) ? std::string(T("Evolve now"))
+                                        : std::string(A.ready() ? T("Not ready") : T("I'm ready"));
+    text(D.ready_btn, ready_cap);
     std::string adv_join_title;
     bool vote_now = A.vote_active && A.vote_active();
     bool can_start = vote_now && host && A.can_start_vote_now && A.can_start_vote_now();
     bool join_adv = show_adventure_join(A.role(), vote_now,
-                                               A.join_adventure_offer && A.join_adventure_offer(adv_join_title));
+                                        A.join_adventure_offer && A.join_adventure_offer(adv_join_title));
     show(D.share_btn, vote_now ? can_start : host || join_adv);
-    std::string resume; // BUG-1434: a host in the galaxy menu continues the co-op world it played last
+    std::string resume;
     bool can_resume = host && !join_adv && share_why == 1 && A.resume && A.resume(resume);
     auto adv_offers = join_adv ? adventure::host_invites() : std::vector<adventure::InviteChoice>{};
     bool show_more = join_adv && adv_offers.size() > 1;
@@ -2705,81 +3679,108 @@ static void refresh_lobby()
         bool non_def = A.non_default_slot && A.non_default_slot(cur_slot);
         show_more = worlds.size() > 1 || non_def;
     }
-    auto set_btn_rect = [](Win w, const Rect& want) {
-        if (!w)
-            return;
-        Rect cur = sui::area(w);
-        if (std::abs(cur.x1 - want.x1) > 0.5f || std::abs(cur.x2 - want.x2) > 0.5f ||
-            std::abs(cur.y1 - want.y1) > 0.5f || std::abs(cur.y2 - want.y2) > 0.5f)
-            sui::set_area(w, want);
-    };
-    const float sy1 = g_compact_footer ? 504.f : 510.f, sy2 = g_compact_footer ? 534.f : 550.f;
     bool sw_vote = vote_now && A.vote_is_superweapon && A.vote_is_superweapon();
-    if (vote_now) {
-        std::string reject_cap = sw_vote ? T("Veto") : T("Not yet");
-        if (can_start) {
-            // BUG-2018: size the 4-button vote row dynamically from measured caption widths so RU/HU/ES never clip.
-            std::string ready_cap = (offer > 0) ? std::string(T("Evolve now"))
-                                                : std::string(A.ready() ? T("Not ready") : T("I'm ready"));
-            std::string start_cap = T("Start now");
-            std::string leave_cap = host ? T("Close session") : T("Leave");
-            constexpr float kRowX1 = 40.f, kRowX2 = 720.f, kGap = 8.f;
-            constexpr float kAvail = (kRowX2 - kRowX1) - 3.f * kGap; // 656 px
-            float w[4] = {
-                std::max(100.f, std::round(caption_width(ready_cap) + 48.f)),
-                std::max(96.f, std::round(caption_width(reject_cap) + 48.f)),
-                std::max(116.f, std::round(caption_width(start_cap) + 48.f)),
-                std::max(116.f, std::round(caption_width(leave_cap) + 48.f)),
-            };
-            float sum = w[0] + w[1] + w[2] + w[3];
-            if (sum > kAvail) {
-                float scale = kAvail / sum;
-                for (int i = 0; i < 4; i++)
-                    w[i] = std::floor(w[i] * scale);
+    const float ax1 = D.lob_act_x1, ax2 = D.lob_act_x2, abh = D.lob_act_bh;
+    std::string reject_cap = sw_vote ? T("Veto") : T("Not yet");
+    std::string leave_cap = host ? T("Close session") : T("Leave");
+    float share_room = ax2 - ax1;
+    if (two_col) {
+        if (vote_now) {
+            const float gap = 8.f;
+            const float avail = (ax2 - ax1) - gap;
+            float w0 = std::max(110.f, std::round(caption_width(ready_cap) + 50.f));
+            float w1 = std::max(100.f, std::round(caption_width(reject_cap) + 50.f));
+            if (w0 + w1 > avail) {
+                float sc = avail / (w0 + w1);
+                w0 = std::floor(w0 * sc);
+                w1 = avail - w0;
             } else {
-                float extra = std::floor((kAvail - sum) / 4.f);
-                for (int i = 0; i < 4; i++)
-                    w[i] += extra;
+                float half = std::floor(avail * 0.5f);
+                w0 = std::max(w0, half);
+                w1 = avail - w0;
             }
-            float x = kRowX1;
-            set_btn_rect(D.ready_btn, {x, sy1, x + w[0], sy2});
-            x += w[0] + kGap;
-            set_btn_rect(D.vote_reject_btn, {x, sy1, x + w[1], sy2});
-            x += w[1] + kGap;
-            set_btn_rect(D.share_btn, {x, sy1, x + w[2], sy2});
-            x += w[2] + kGap;
-            set_btn_rect(D.leave_btn, {x, sy1, kRowX2, sy2});
+            place_btn(D.ready_btn, {ax1, D.lob_act_row1_y, ax1 + w0, D.lob_act_row1_y + abh});
+            place_btn(D.vote_reject_btn, {ax1 + w0 + gap, D.lob_act_row1_y, ax2, D.lob_act_row1_y + abh});
+            place_btn(D.share_btn, {ax1, D.lob_act_row2_y, ax2, D.lob_act_row2_y + abh});
+            text(D.vote_reject_btn, reject_cap);
+            show(D.vote_reject_btn, true);
         } else {
-            set_btn_rect(D.ready_btn, {40, sy1, 240, sy2});
-            set_btn_rect(D.vote_reject_btn, {260, sy1, 480, sy2});
-            set_btn_rect(D.leave_btn, {500, sy1, 720, sy2});
+            place_btn(D.ready_btn, {ax1, D.lob_act_row1_y, ax2, D.lob_act_row1_y + abh});
+            float sx_end = show_more ? (ax2 - 42.f) : ax2;
+            share_room = sx_end - ax1;
+            place_btn(D.share_btn, {ax1, D.lob_act_row2_y, sx_end, D.lob_act_row2_y + abh});
+            if (D.share_more)
+                place_btn(D.share_more, {ax2 - 38.f, D.lob_act_row2_y, ax2, D.lob_act_row2_y + abh});
+            show(D.vote_reject_btn, false);
         }
-        text(D.vote_reject_btn, reject_cap);
-        show(D.vote_reject_btn, true);
+        place_btn(D.leave_btn, {ax1, D.lob_act_leave_y, ax2, D.lob_act_leave_y + abh});
     } else {
-        set_btn_rect(D.ready_btn, {40, sy1, 240, sy2});
-        set_btn_rect(D.share_btn, show_more ? Rect{260, sy1, 442, sy2} : Rect{260, sy1, 480, sy2});
-        set_btn_rect(D.leave_btn, {500, sy1, 720, sy2});
-        show(D.vote_reject_btn, false);
+        const float sy1 = D.lob_act_row1_y, sy2 = sy1 + abh;
+        if (vote_now) {
+            if (can_start) {
+                std::string start_cap = T("Start now");
+                const float kGap = 8.f;
+                const float kAvail = (ax2 - ax1) - 3.f * kGap;
+                float w[4] = {
+                    std::max(100.f, std::round(caption_width(ready_cap) + 48.f)),
+                    std::max(96.f, std::round(caption_width(reject_cap) + 48.f)),
+                    std::max(116.f, std::round(caption_width(start_cap) + 48.f)),
+                    std::max(116.f, std::round(caption_width(leave_cap) + 48.f)),
+                };
+                float sum = w[0] + w[1] + w[2] + w[3];
+                if (sum > kAvail) {
+                    float scale = kAvail / sum;
+                    for (int i = 0; i < 4; i++)
+                        w[i] = std::floor(w[i] * scale);
+                } else {
+                    float extra = std::floor((kAvail - sum) / 4.f);
+                    for (int i = 0; i < 4; i++)
+                        w[i] += extra;
+                }
+                float x = ax1;
+                place_btn(D.ready_btn, {x, sy1, x + w[0], sy2});
+                x += w[0] + kGap;
+                place_btn(D.vote_reject_btn, {x, sy1, x + w[1], sy2});
+                x += w[1] + kGap;
+                place_btn(D.share_btn, {x, sy1, x + w[2], sy2});
+                x += w[2] + kGap;
+                place_btn(D.leave_btn, {x, sy1, ax2, sy2});
+            } else {
+                place_btn(D.ready_btn, {ax1, sy1, ax1 + 210.f, sy2});
+                place_btn(D.vote_reject_btn, {ax1 + 220.f, sy1, ax2 - 220.f, sy2});
+                place_btn(D.leave_btn, {ax2 - 210.f, sy1, ax2, sy2});
+            }
+            text(D.vote_reject_btn, reject_cap);
+            show(D.vote_reject_btn, true);
+        } else {
+            place_btn(D.ready_btn, {ax1, sy1, ax1 + 210.f, sy2});
+            float sx_end = show_more ? (ax2 - 258.f) : (ax2 - 220.f);
+            share_room = sx_end - (ax1 + 220.f);
+            place_btn(D.share_btn, {ax1 + 220.f, sy1, sx_end, sy2});
+            if (D.share_more)
+                place_btn(D.share_more, {ax2 - 254.f, sy1, ax2 - 220.f, sy2});
+            place_btn(D.leave_btn, {ax2 - 210.f, sy1, ax2, sy2});
+            show(D.vote_reject_btn, false);
+        }
     }
     if (D.share_more)
         show(D.share_more, show_more && !vote_now);
     enable(D.share_btn, vote_now ? can_start : join_adv || !share_why || can_resume);
-    g_share_mode = join_adv ? ShareBtnMode::JoinAdventure
-                   : vote_now     ? ShareBtnMode::StartNow
-                   : can_resume   ? ShareBtnMode::ContinueWorld
-                                  : ShareBtnMode::SendWorld;
+    g_share_mode = join_adv   ? ShareBtnMode::JoinAdventure
+                   : vote_now ? ShareBtnMode::StartNow
+                   : can_resume ? ShareBtnMode::ContinueWorld
+                                : ShareBtnMode::SendWorld;
+    ui_theme::style_button(D.share_btn, g_share_mode == ShareBtnMode::StartNow ? ui_theme::BtnStyle::Gold
+                                                                                : ui_theme::BtnStyle::Blue);
     std::string share_cap;
-    if (join_adv) {
+    if (join_adv)
         share_cap = T("Join Adventure");
-    } else if (vote_now) {
+    else if (vote_now)
         share_cap = T("Start now");
-    } else if (can_resume) {
-        float share_room = show_more ? (442.f - 260.f) : (480.f - 260.f);
+    else if (can_resume)
         share_cap = cut_caption(T("Continue "), resume, share_room);
-    } else {
+    else
         share_cap = T("Send my world");
-    }
     text(D.share_btn, share_cap);
     std::string share_bind = "share:" + std::to_string((int)g_share_mode) + "\n" + share_cap;
     if (join_adv) {
@@ -2791,15 +3792,12 @@ static void refresh_lobby()
         }
     }
     g_locked_click.set_binding(D.share_btn, share_bind);
-    text(D.leave_btn, host ? T("Close session") : T("Leave"));
+    text(D.leave_btn, leave_cap);
+
     std::string vm_label;
     bool show_vm = host && rivals::enabled() && A.vote_next_stage_mode && A.vote_next_stage_mode(vm_label);
     bool round = host && A.report_round && A.report_round();
-    // BUG-1551: keep ask_btn, rline, and vote_mode_btn disjoint in every state.
-    // Normally ask_btn occupies 40..440 and vote_mode_btn occupies 450..720; while a report round runs
-    // simultaneously (ask_btn is already disabled and rline occupies 450..720), vote_mode_btn moves to 40..440.
     show(D.ask_btn, host && !(show_vm && round));
-    // F4 (BUG-0767): the guest's question and the host's line about the round, in the status line
     std::string rq;
     int asked = !host && A.report_prompt ? A.report_prompt(rq) : 0;
     show(D.rask, asked);
@@ -2807,7 +3805,7 @@ static void refresh_lobby()
     show(D.rnosend, asked);
     if (asked)
         text(D.rask, rq);
-    { // BUG-1477 / BUG-1759: hide guest lineage checkbox while a host report prompt occupies y=558..592
+    {
         const int lb = A.lineage_box ? A.lineage_box() : -1;
         const bool in_space = A.mode && A.mode() == modes::kSpace;
         show(D.lineage_btn, !in_space && !asked && lb >= 0);
@@ -2817,15 +3815,20 @@ static void refresh_lobby()
         }
     }
     enable(D.ask_btn, !round);
-    show(D.rline, round); // the answers while the round runs ("Reports: 1 of 3 answered"); the status keeps "Report saved"
+    show(D.rline, round);
     show(D.vote_mode_btn, show_vm);
     if (show_vm) {
-        const float vy1 = g_compact_footer ? 537.f : 558.f, vy2 = g_compact_footer ? 565.f : 592.f;
-        sui::set_area(D.vote_mode_btn, round ? Rect{40, vy1, 440, vy2} : Rect{450, vy1, 720, vy2});
+        if (two_col) {
+            float vy = round ? D.lob_act_ctx1_y : D.lob_act_ctx2_y;
+            place_btn(D.vote_mode_btn, {ax1, vy, ax2, vy + abh});
+        } else {
+            float vy1 = D.lob_act_ctx1_y, vy2 = vy1 + 28.f;
+            place_btn(D.vote_mode_btn, round ? Rect{ax1, vy1, ax1 + 380.f, vy2} : Rect{ax1 + 390.f, vy1, ax2, vy2});
+        }
         text(D.vote_mode_btn, vm_label);
     }
     g_locked_click.set_binding(D.vote_mode_btn, show_vm ? ("votemode:" + vm_label) : std::string{});
-    { // GD-39 (BUG-1818): Civ Together own-money transfer button in the unused right slot of the bottom lobby row
+    {
         std::string send_to;
         bool show_civ_send = !round && !show_vm && !asked && A.civ_send_money_to && A.civ_send_money_to(send_to);
         bool show_civ_next = multi_choices && (show_civ_send || (g_wallet_pick_fix && !send_to.empty()));
@@ -2834,14 +3837,16 @@ static void refresh_lobby()
         show(D.civ_send_next, show_civ_next);
         g_locked_click.set_binding(D.civ_send_btn, show_civ_send ? ("civsend:" + send_to) : std::string{});
         if (show_civ_send || show_civ_next) {
-            const float vy1 = g_compact_footer ? 537.f : 558.f, vy2 = g_compact_footer ? 565.f : 592.f;
-            float sx2 = show_civ_next ? 676.f : 720.f;
-            set_btn_rect(D.civ_send_btn, {450, vy1, sx2, vy2});
+            float cx1 = two_col ? ax1 : (ax1 + 390.f);
+            float vy1 = two_col ? D.lob_act_ctx2_y : D.lob_act_ctx1_y;
+            float vy2 = vy1 + (two_col ? abh : 28.f);
+            float cx2 = show_civ_next ? (ax2 - 44.f) : ax2;
+            place_btn(D.civ_send_btn, {cx1, vy1, cx2, vy2});
             if (show_civ_next)
-                set_btn_rect(D.civ_send_next, {680, vy1, 720, vy2});
+                place_btn(D.civ_send_next, {ax2 - 40.f, vy1, ax2, vy2});
             std::string pfx = T("Send $500 to ");
             std::string scap = pfx + send_to;
-            float max_w = sx2 - 450.f;
+            float max_w = cx2 - cx1;
             if (caption_width(scap) + 48.f > max_w)
                 scap = cut_caption(pfx, send_to, max_w);
             text(D.civ_send_btn, scap);
@@ -2859,19 +3864,21 @@ static void refresh_lobby()
             set_status(rl, asked ? kWhite : is_err ? kRed : kGreen, asked ? 0 : 60);
         }
     }
-    // the address to give to friends (the host) or the host's (a guest)
     std::string addr = A.host_address ? A.host_address() : "";
     if (!g_demo_addr.empty() && !addr.empty())
         addr = g_demo_addr;
-    text(D.address, format_address_line(host, addr));
-    // the settings button says how many settings differ from the active mode's preset defaults (F3: the lobby shows it)
+    std::string addr_line = format_address_line(host, addr);
+    if (text_width(addr_line) > players_w)
+        addr_line = cut_caption("", addr_line, players_w + 18.f);
+    text(D.address, addr_line);
+
     const bool rivals_base = active_base_is_rivals();
     int changed = 0;
     for (int i = 0; i < settings::kCount; i++)
         changed += !(setting_masked_by_rivals(i) || setting_stage_is_rivals(i)) &&
                    settings::get((settings::Id)i) != active_setting_default(i, rivals_base);
     char sb[80];
-    if (changed && g_layout_fix) // BUG-0904: the long caption wrapped out of the button; the page marks them with *
+    if (changed && g_layout_fix)
         snprintf(sb, sizeof sb, T("Settings (%d)"), changed);
     else if (changed)
         snprintf(sb, sizeof sb, T("Settings (%d changed)"), changed);
@@ -2880,40 +3887,80 @@ static void refresh_lobby()
     text(D.settings_btn, sb);
 }
 
-// BUG-0865 / BUG-0866: local Display settings (frame rate cap, borderless window, third-person FOV)
-// shown as a local group at the end of the Settings page (editable by host and guest alike; no wire)
+// BUG-0865 / BUG-0866 + Cosmic Glass UI: local Display & UI and Network & Library settings
+// (editable by host and guest alike; persisted locally in sporekit.ini / coop.ini)
 static bool g_display_settings_fix = true;
 COOP_FIX("ui.display_settings", "BUG-0865", g_display_settings_fix,
          "ui: Display local settings (frame rate cap, borderless window, third-person FOV) in Settings");
 
-constexpr int kEmptyRow = -20000; // BUG-1623: page-break pad so a group header never sits orphaned on a page's last row
+constexpr int kEmptyRow = -20000;
 constexpr int kLocalHdr = -10000;
+constexpr int kLocalNetHdr = -10001;
 constexpr int kLocalFps = 10000;
 constexpr int kLocalBorderless = 10001;
 constexpr int kLocalFov = 10002;
-constexpr int kLocalHideIp = 10003; // BUG-1572: streamer mode IP masking
-constexpr int kLocalLang = 10004;   // BUG-1575: 5-language selector (Auto / EN / RU / HU / ES / ZH)
+constexpr int kLocalHideIp = 10003;
+constexpr int kLocalLang = 10004;
+constexpr int kLocalVsync = 10005;
+constexpr int kLocalBgMode = 10006;
+constexpr int kLocalOpacity = 10007;
+constexpr int kLocalAnim = 10008;
+constexpr int kLocalToasts = 10009;
+constexpr int kLocalHud = 10010;
+constexpr int kLocalLibForeign = 10011;
+constexpr int kLocalAutoLoad = 10012;
+constexpr int kLocalUpdCheck = 10013;
+constexpr int kLocalSyncCheck = 10014;
+constexpr int kLocalRepShot = 10015;
 
 static bool is_local_setting(int id)
 {
-    return id == kLocalFps || id == kLocalBorderless || id == kLocalFov || id == kLocalHideIp || id == kLocalLang;
+    return id >= kLocalFps && id <= kLocalRepShot;
 }
 
-// the settings page's entries: a group header (-1 - the index of its first setting) or a setting id. "All stages"
-// first, then the groups in the order of their first row; the rows of a group in kDefs order.
+static bool is_bool_setting(int id)
+{
+    if (is_local_setting(id)) {
+        return id == kLocalBorderless || id == kLocalHideIp || id == kLocalBgMode || id == kLocalAnim ||
+               id == kLocalToasts || id == kLocalHud || id == kLocalLibForeign || id == kLocalAutoLoad ||
+               id == kLocalUpdCheck || id == kLocalRepShot;
+    }
+    if (id >= 0 && id < settings::kCount) {
+        const auto& d = settings::kDefs[id];
+        return d.min == 0 && d.max == 1 && !d.names;
+    }
+    return false;
+}
+
+static bool group_matches_tab(const char* g, int tab)
+{
+    if (tab == ui_layout::kSetTabAll)
+        return true;
+    if (tab == ui_layout::kSetTabGameplay)
+        return !strcmp(g, "All stages") || !strcmp(g, "Adventure");
+    if (tab == ui_layout::kSetTabStages)
+        return !strcmp(g, "Cell") || !strcmp(g, "Creature") || !strcmp(g, "Tribe") || !strcmp(g, "Civilization") ||
+               !strcmp(g, "Space");
+    return false;
+}
+
 static std::vector<int> settings_entries()
 {
     std::vector<const char*> groups;
     for (int i = 0; i < settings::kCount; i++) {
         const char* g = settings::kDefs[i].group;
+        if (!group_matches_tab(g, g_set_tab))
+            continue;
         if (std::none_of(groups.begin(), groups.end(), [&](const char* x) { return !strcmp(x, g); }))
             groups.push_back(g);
     }
     std::stable_partition(groups.begin(), groups.end(), [](const char* g) { return !strcmp(g, "All stages"); });
     std::vector<int> e;
-    auto push_hdr = [&](int hdr_id) {
-        if ((int)(e.size() % kSetRows) == kSetRows - 1)
-            e.push_back(kEmptyRow); // BUG-1623: start group on next page instead of an empty orphan header
+    auto push_hdr = [&](int hdr_id, int min_follow = 1) {
+        int rem = kSetRows - (int)(e.size() % kSetRows);
+        if (rem < min_follow + 1 && (e.size() % kSetRows) != 0)
+            while ((int)(e.size() % kSetRows) != 0)
+                e.push_back(kEmptyRow);
         e.push_back(hdr_id);
     };
     for (const char* g : groups) {
@@ -2921,32 +3968,44 @@ static std::vector<int> settings_entries()
         for (int i = 0; i < settings::kCount; i++)
             if (!strcmp(settings::kDefs[i].group, g)) {
                 if (!head)
-                    push_hdr(-i - 1);
+                    push_hdr(-i - 1, 1);
                 head = true;
                 e.push_back(i);
             }
     }
-    if (g_display_settings_fix) {
-        push_hdr(kLocalHdr);
+    if (g_display_settings_fix && (g_set_tab == ui_layout::kSetTabAll || g_set_tab == ui_layout::kSetTabDisplay)) {
+        // Keep Display header + Frame rate cap + Borderless + FOV together on one page (coop_display_settings.py)
+        push_hdr(kLocalHdr, 3);
         e.push_back(kLocalFps);
         e.push_back(kLocalBorderless);
         e.push_back(kLocalFov);
+        e.push_back(kLocalVsync);
+        e.push_back(kLocalBgMode);
+        e.push_back(kLocalOpacity);
+        e.push_back(kLocalAnim);
+        e.push_back(kLocalToasts);
+        e.push_back(kLocalHud);
         e.push_back(kLocalHideIp);
         e.push_back(kLocalLang);
+    }
+    if (g_display_settings_fix && (g_set_tab == ui_layout::kSetTabAll || g_set_tab == ui_layout::kSetTabNetwork)) {
+        push_hdr(kLocalNetHdr, 1);
+        e.push_back(kLocalLibForeign);
+        e.push_back(kLocalAutoLoad);
+        e.push_back(kLocalUpdCheck);
+        e.push_back(kLocalSyncCheck);
+        e.push_back(kLocalRepShot);
     }
     while (!e.empty() && e.back() == kEmptyRow)
         e.pop_back();
     return e;
 }
 
-// a setting's value as its button shows it: On / Off, a named value (creature.mode: Own / Host's), a number
 static std::string value_label(int id, int v)
 {
     return i18n::setting_value(settings::value_text(id, v));
 }
 
-// who may change setting `id` from this window now (settings_core.h can_set: a guest never, a session setting
-// only before the start; BUG-1850: all.shared_dna allows live 0 <-> 1 toggles while locking value 2 once started)
 static settings::Refusal set_refusal(int id, int candidate = -1)
 {
     int cur = (id >= 0 && id < settings::kCount) ? settings::get((settings::Id)id) : -1;
@@ -2954,6 +4013,41 @@ static settings::Refusal set_refusal(int id, int candidate = -1)
     if (rf == settings::Refusal::None && !settings::is_live((settings::Id)id) && settings::started())
         rf = settings::Refusal::SessionStarted;
     return rf;
+}
+
+static void apply_rule_preset(int preset_id)
+{
+    if (A.role() == 2) {
+        g_set_line = T("Only the host changes the settings");
+        g_set_line_color = kRed;
+        g_dirty = true;
+        return;
+    }
+    close_dropdown();
+    auto changes = ui_layout::preset_changes((ui_layout::RulePresetId)preset_id);
+    int applied = 0, locked = 0;
+    for (const auto& chg : changes) {
+        int cur = settings::get(chg.id);
+        if (cur == chg.value)
+            continue;
+        auto r = set_refusal((int)chg.id, chg.value);
+        if (r != settings::Refusal::None) {
+            locked++;
+            continue;
+        }
+        if (settings::set(chg.id, chg.value, false, nullptr))
+            applied++;
+    }
+    static const char* const kPresetEn[ui_layout::kPresetCount] = {"Classic", "Hardcore", "Rivals", "Casual"};
+    const char* pname = (preset_id >= 0 && preset_id < ui_layout::kPresetCount) ? T(kPresetEn[preset_id]) : T("Classic");
+    char buf[160];
+    if (locked > 0)
+        snprintf(buf, sizeof buf, T("Preset %s: %d updated (%d locked in play)"), pname, applied, locked);
+    else
+        snprintf(buf, sizeof buf, T("Preset %s applied (%d settings updated)"), pname, applied);
+    g_set_line = buf;
+    g_set_line_color = locked > 0 && applied == 0 ? kYellow : kGreen;
+    g_dirty = true;
 }
 
 struct DdOption {
@@ -2979,6 +4073,28 @@ static std::vector<DdOption> setting_options(int id)
         for (int s = 0; s <= 6 && s < Dialog::kDropdownMax; s++) {
             std::string lb = s == 0 ? T("Default") : "+" + std::to_string(s * 3) + "\xC2\xB0";
             opts.push_back({s, lb, s == cur});
+        }
+        return opts;
+    }
+    if (id == kLocalVsync) {
+        int cur = A.vsync ? A.vsync() : -1;
+        opts.push_back({-1, T("Auto"), cur < 0});
+        opts.push_back({0, T("Off"), cur == 0});
+        opts.push_back({1, T("On"), cur > 0});
+        return opts;
+    }
+    if (id == kLocalOpacity) {
+        opts.push_back({0, T("Light"), g_glass_opacity == 0});
+        opts.push_back({1, T("Medium"), g_glass_opacity == 1});
+        opts.push_back({2, T("Deep"), g_glass_opacity == 2});
+        return opts;
+    }
+    if (id == kLocalSyncCheck) {
+        int cur = A.sync_check ? A.sync_check() : 15;
+        static constexpr int kIntervals[4] = {0, 15, 30, 60};
+        for (int iv : kIntervals) {
+            std::string lb = iv == 0 ? T("Off") : std::to_string(iv) + T(" s");
+            opts.push_back({iv, lb, cur == iv});
         }
         return opts;
     }
@@ -3028,8 +4144,7 @@ static void apply_set_value(int id, int nv)
     if (id == kLocalFps) {
         if (A.set_frame_target)
             nv = A.set_frame_target(nv);
-        g_set_line = std::string(T("Frame rate cap: ")) +
-                     (nv == 0 ? T("Auto") : std::to_string(nv) + T(" fps"));
+        g_set_line = std::string(T("Frame rate cap: ")) + (nv == 0 ? T("Auto") : std::to_string(nv) + T(" fps"));
         g_set_line_color = kGreen;
         trace::line("ui", "display.frame_target -> %d", nv);
         g_dirty = true;
@@ -3037,8 +4152,7 @@ static void apply_set_value(int id, int nv)
     }
     if (id == kLocalBorderless) {
         bool nv_b = A.set_borderless ? A.set_borderless(nv != 0) : (nv != 0);
-        g_set_line = std::string(T("Borderless window: ")) +
-                     (nv_b ? T("On") : T("Off"));
+        g_set_line = std::string(T("Borderless window: ")) + (nv_b ? T("On") : T("Off"));
         g_set_line_color = kGreen;
         trace::line("ui", "display.borderless -> %d", nv_b ? 1 : 0);
         g_dirty = true;
@@ -3056,10 +4170,64 @@ static void apply_set_value(int id, int nv)
         g_dirty = true;
         return;
     }
+    if (id == kLocalVsync) {
+        if (A.set_vsync)
+            nv = A.set_vsync(nv);
+        g_set_line = std::string(T("VSync: ")) + (nv < 0 ? T("Auto") : nv == 0 ? T("Off") : T("On"));
+        g_set_line_color = kGreen;
+        trace::line("ui", "display.vsync -> %d", nv);
+        g_dirty = true;
+        return;
+    }
+    if (id == kLocalBgMode) {
+        bool b = A.set_background_mode ? A.set_background_mode(nv != 0) : (nv != 0);
+        g_set_line = std::string(T("Background mode (Alt-Tab): ")) + (b ? T("On") : T("Off"));
+        g_set_line_color = kGreen;
+        trace::line("ui", "display.background_mode -> %d", b ? 1 : 0);
+        g_dirty = true;
+        return;
+    }
+    if (id == kLocalOpacity) {
+        g_glass_opacity = std::clamp(nv, 0, 2);
+        save_str("ui", "glass_opacity", std::to_string(g_glass_opacity));
+        apply_fade_shade(H->time_seconds());
+        const char* lb = g_glass_opacity == 0 ? T("Light") : g_glass_opacity == 2 ? T("Deep") : T("Medium");
+        g_set_line = std::string(T("Menu glass opacity: ")) + lb;
+        g_set_line_color = kGreen;
+        trace::line("ui", "display.glass_opacity -> %d", g_glass_opacity);
+        g_dirty = true;
+        return;
+    }
+    if (id == kLocalAnim) {
+        g_ui_anim = (nv != 0);
+        save_str("ui", "animations", g_ui_anim ? "1" : "0");
+        if (!g_ui_anim)
+            g_fade.snap();
+        g_set_line = std::string(T("Menu animations: ")) + (g_ui_anim ? T("On") : T("Off"));
+        g_set_line_color = kGreen;
+        trace::line("ui", "display.animations -> %d", g_ui_anim ? 1 : 0);
+        g_dirty = true;
+        return;
+    }
+    if (id == kLocalToasts) {
+        bool b = A.set_toasts ? A.set_toasts(nv != 0) : (nv != 0);
+        g_set_line = std::string(T("Toast notifications: ")) + (b ? T("On") : T("Off"));
+        g_set_line_color = kGreen;
+        trace::line("ui", "display.toasts -> %d", b ? 1 : 0);
+        g_dirty = true;
+        return;
+    }
+    if (id == kLocalHud) {
+        bool b = A.set_hud_overlay ? A.set_hud_overlay(nv != 0) : (nv != 0);
+        g_set_line = std::string(T("HUD status overlay: ")) + (b ? T("On") : T("Off"));
+        g_set_line_color = kGreen;
+        trace::line("ui", "display.hud_overlay -> %d", b ? 1 : 0);
+        g_dirty = true;
+        return;
+    }
     if (id == kLocalHideIp) {
         set_hide_ip(nv != 0);
-        g_set_line = std::string(T("Hide IP (streamer mode): ")) +
-                     (g_hide_ip ? T("On") : T("Off"));
+        g_set_line = std::string(T("Hide IP (streamer mode): ")) + (g_hide_ip ? T("On") : T("Off"));
         g_set_line_color = kGreen;
         trace::line("ui", "display.hide_ip -> %d", g_hide_ip ? 1 : 0);
         g_dirty = true;
@@ -3075,6 +4243,47 @@ static void apply_set_value(int id, int nv)
                                       : std::string(i18n::lang_display(i18n::lang())));
         g_set_line_color = kGreen;
         trace::line("ui", "display.lang -> %s", kOrder[idx]);
+        g_dirty = true;
+        return;
+    }
+    if (id == kLocalLibForeign) {
+        bool b = A.set_library_foreign ? A.set_library_foreign(nv != 0) : (nv != 0);
+        g_set_line = std::string(T("Accept foreign creations: ")) + (b ? T("On") : T("Off"));
+        g_set_line_color = kGreen;
+        trace::line("ui", "client.library_foreign -> %d", b ? 1 : 0);
+        g_dirty = true;
+        return;
+    }
+    if (id == kLocalAutoLoad) {
+        bool b = A.set_auto_load_world ? A.set_auto_load_world(nv != 0) : (nv != 0);
+        g_set_line = std::string(T("Auto-load host world: ")) + (b ? T("On") : T("Off"));
+        g_set_line_color = kGreen;
+        trace::line("ui", "client.auto_load_world -> %d", b ? 1 : 0);
+        g_dirty = true;
+        return;
+    }
+    if (id == kLocalUpdCheck) {
+        bool b = A.set_update_check ? A.set_update_check(nv != 0) : (nv != 0);
+        g_set_line = std::string(T("Auto-check for updates: ")) + (b ? T("On") : T("Off"));
+        g_set_line_color = kGreen;
+        trace::line("ui", "client.update_check -> %d", b ? 1 : 0);
+        g_dirty = true;
+        return;
+    }
+    if (id == kLocalSyncCheck) {
+        if (A.set_sync_check)
+            nv = A.set_sync_check(nv);
+        g_set_line = std::string(T("Sync check interval: ")) + (nv == 0 ? T("Off") : std::to_string(nv) + T(" s"));
+        g_set_line_color = kGreen;
+        trace::line("ui", "client.sync_check -> %d", nv);
+        g_dirty = true;
+        return;
+    }
+    if (id == kLocalRepShot) {
+        bool b = A.set_report_shot_enabled ? A.set_report_shot_enabled(nv != 0) : (nv != 0);
+        g_set_line = std::string(T("Screenshot in bug reports: ")) + (b ? T("On") : T("Off"));
+        g_set_line_color = kGreen;
+        trace::line("ui", "client.report_shot -> %d", b ? 1 : 0);
         g_dirty = true;
         return;
     }
@@ -3105,6 +4314,8 @@ static void open_dropdown(int row, int id)
     }
     g_chat_wrap.reset();
     g_chat_scroll = 0;
+    g_set_line.clear();
+    g_gal_status.clear();
     tooltip_clear();
     if (D.tip_bg)
         sui::set_visible(D.tip_bg, false);
@@ -3117,18 +4328,19 @@ static void open_dropdown(int row, int id)
         std::string cap = (opts[i].selected ? "* " : "") + opts[i].label;
         max_w = std::max(max_w, std::round(caption_width(cap) + pad));
     }
-    float bw = std::min(260.f, std::max(168.f, max_w));
-    float pw = bw + 12.f;
+    float bw = std::min(280.f, std::max(br.w(), max_w));
+    float pw = bw + 14.f;
     constexpr float kItemH = 26.f;
     constexpr float kStepH = 28.f;
-    float ph = (float)n * kStepH + 10.f;
-    const float dlg_h = g_dlg_h > 100.f ? g_dlg_h : kH;
-    float px1 = std::max(24.f, std::min(kW - 24.f - pw, br.x2 + 6.f - pw));
-    float py1 = br.y2 + 2.f;
-    if (py1 + ph > dlg_h - 18.f)
-        py1 = std::max(44.f, br.y1 - ph - 2.f);
-    if (py1 + ph > dlg_h - 12.f)
-        py1 = std::max(44.f, dlg_h - 12.f - ph);
+    float ph = (float)n * kStepH + 12.f;
+    const auto& sh = g_shell.shell;
+    // Symmetric 7 px Cosmic Glass bezel aligned directly to the trigger button's left edge, with 6 px vertical clearance
+    float px1 = std::max(sh.x1 + 16.f, std::min(sh.x2 - 16.f - pw, br.x1 - 7.f));
+    float py1 = br.y2 + 6.f;
+    if (py1 + ph > sh.y2 - 22.f)
+        py1 = std::max(sh.y1 + 16.f, br.y1 - ph - 6.f);
+    if (py1 + ph > sh.y2 - 14.f)
+        py1 = std::max(sh.y1 + 16.f, sh.y2 - 14.f - ph);
     g_dd_open = true;
     g_dd_want_close = false;
     g_dd_mode = 1;
@@ -3137,7 +4349,7 @@ static void open_dropdown(int row, int id)
     D.dd_worlds.clear();
     D.dd_game0_idx = -1;
     D.dd_count = n;
-    sui::set_area(D.dd_catch, {0, 0, kW, dlg_h});
+    sui::set_area(D.dd_catch, {0.f, 0.f, g_shell.sw, g_shell.sh});
     sui::bring_to_front(D.root, D.dd_catch);
     sui::set_visible(D.dd_catch, true);
     sui::set_area(D.dd_bg, {px1, py1, px1 + pw, py1 + ph});
@@ -3148,8 +4360,9 @@ static void open_dropdown(int row, int id)
             continue;
         if (i < n) {
             D.dd_vals[i] = opts[i].val;
-            float iy1 = py1 + 6.f + (float)i * kStepH;
-            sui::set_area(D.dd_opt[i], {px1 + 6.f, iy1, px1 + 6.f + bw, iy1 + kItemH});
+            float iy1 = py1 + 7.f + (float)i * kStepH;
+            sui::set_area(D.dd_opt[i], {px1 + 7.f, iy1, px1 + 7.f + bw, iy1 + kItemH});
+            ui_theme::style_button(D.dd_opt[i], opts[i].selected ? ui_theme::BtnStyle::Gold : ui_theme::BtnStyle::Blue);
             text(D.dd_opt[i], (opts[i].selected ? "* " : "") + opts[i].label);
             bool opt_ok = is_local_setting(id) || set_refusal(id, opts[i].val) == settings::Refusal::None;
             enable(D.dd_opt[i], opt_ok);
@@ -3182,6 +4395,8 @@ static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worl
     }
     g_chat_wrap.reset();
     g_chat_scroll = 0;
+    g_set_line.clear();
+    g_gal_status.clear();
     tooltip_clear();
     if (D.tip_bg)
         sui::set_visible(D.tip_bg, false);
@@ -3212,25 +4427,25 @@ static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worl
     float max_w = br.x2 - br.x1;
     for (const auto& lb : labels)
         max_w = std::max(max_w, std::round(caption_width(lb) + pad));
-    float bw = std::min(420.f, std::max(220.f, max_w));
-    float pw = bw + 12.f;
+    float bw = std::min(440.f, std::max(220.f, max_w));
+    float pw = bw + 14.f;
     constexpr float kItemH = 26.f;
     constexpr float kStepH = 28.f;
-    float ph = (float)n * kStepH + 10.f;
-    const float dlg_h = g_dlg_h > 100.f ? g_dlg_h : kH;
-    float px1 = std::max(24.f, std::min(kW - 24.f - pw, br.x1));
+    float ph = (float)n * kStepH + 12.f;
+    const auto& sh = g_shell.shell;
+    float px1 = std::max(sh.x1 + 16.f, std::min(sh.x2 - 16.f - pw, br.x1));
     float py1 = br.y2 + 2.f;
-    if (py1 + ph > dlg_h - 18.f)
-        py1 = std::max(44.f, br.y1 - ph - 2.f);
-    if (py1 + ph > dlg_h - 12.f)
-        py1 = std::max(44.f, dlg_h - 12.f - ph);
+    if (py1 + ph > sh.y2 - 16.f)
+        py1 = std::max(sh.y1 + 16.f, br.y1 - ph - 2.f);
+    if (py1 + ph > sh.y2 - 12.f)
+        py1 = std::max(sh.y1 + 16.f, sh.y2 - 12.f - ph);
     g_dd_open = true;
     g_dd_want_close = false;
     g_dd_mode = 2;
     g_dd_row = -1;
     g_dd_id = -1;
     D.dd_count = n;
-    sui::set_area(D.dd_catch, {0, 0, kW, dlg_h});
+    sui::set_area(D.dd_catch, {0.f, 0.f, g_shell.sw, g_shell.sh});
     sui::bring_to_front(D.root, D.dd_catch);
     sui::set_visible(D.dd_catch, true);
     sui::set_area(D.dd_bg, {px1, py1, px1 + pw, py1 + ph});
@@ -3241,8 +4456,9 @@ static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worl
             continue;
         if (i < n) {
             D.dd_vals[i] = i;
-            float iy1 = py1 + 6.f + (float)i * kStepH;
-            sui::set_area(D.dd_opt[i], {px1 + 6.f, iy1, px1 + 6.f + bw, iy1 + kItemH});
+            float iy1 = py1 + 7.f + (float)i * kStepH;
+            sui::set_area(D.dd_opt[i], {px1 + 7.f, iy1, px1 + 7.f + bw, iy1 + kItemH});
+            ui_theme::style_button(D.dd_opt[i], ui_theme::BtnStyle::Blue);
             text(D.dd_opt[i], labels[i]);
             enable(D.dd_opt[i], true);
             sui::bring_to_front(D.root, D.dd_opt[i]);
@@ -3271,6 +4487,8 @@ static void open_adv_invites_dropdown(Win anchor, const std::vector<adventure::I
     }
     g_chat_wrap.reset();
     g_chat_scroll = 0;
+    g_set_line.clear();
+    g_gal_status.clear();
     tooltip_clear();
     if (D.tip_bg)
         sui::set_visible(D.tip_bg, false);
@@ -3294,25 +4512,25 @@ static void open_adv_invites_dropdown(Win anchor, const std::vector<adventure::I
     float max_w = br.x2 - br.x1;
     for (const auto& lb : labels)
         max_w = std::max(max_w, std::round(caption_width(lb) + pad));
-    float bw = std::min(420.f, std::max(220.f, max_w));
-    float pw = bw + 12.f;
+    float bw = std::min(440.f, std::max(220.f, max_w));
+    float pw = bw + 14.f;
     constexpr float kItemH = 26.f;
     constexpr float kStepH = 28.f;
-    float ph = (float)n * kStepH + 10.f;
-    const float dlg_h = g_dlg_h > 100.f ? g_dlg_h : kH;
-    float px1 = std::max(24.f, std::min(kW - 24.f - pw, br.x1));
+    float ph = (float)n * kStepH + 12.f;
+    const auto& sh = g_shell.shell;
+    float px1 = std::max(sh.x1 + 16.f, std::min(sh.x2 - 16.f - pw, br.x1));
     float py1 = br.y2 + 2.f;
-    if (py1 + ph > dlg_h - 18.f)
-        py1 = std::max(44.f, br.y1 - ph - 2.f);
-    if (py1 + ph > dlg_h - 12.f)
-        py1 = std::max(44.f, dlg_h - 12.f - ph);
+    if (py1 + ph > sh.y2 - 16.f)
+        py1 = std::max(sh.y1 + 16.f, br.y1 - ph - 2.f);
+    if (py1 + ph > sh.y2 - 12.f)
+        py1 = std::max(sh.y1 + 16.f, sh.y2 - 12.f - ph);
     g_dd_open = true;
     g_dd_want_close = false;
     g_dd_mode = 3;
     g_dd_row = -1;
     g_dd_id = -1;
     D.dd_count = n;
-    sui::set_area(D.dd_catch, {0, 0, kW, dlg_h});
+    sui::set_area(D.dd_catch, {0.f, 0.f, g_shell.sw, g_shell.sh});
     sui::bring_to_front(D.root, D.dd_catch);
     sui::set_visible(D.dd_catch, true);
     sui::set_area(D.dd_bg, {px1, py1, px1 + pw, py1 + ph});
@@ -3323,8 +4541,9 @@ static void open_adv_invites_dropdown(Win anchor, const std::vector<adventure::I
             continue;
         if (i < n) {
             D.dd_vals[i] = i;
-            float iy1 = py1 + 6.f + (float)i * kStepH;
-            sui::set_area(D.dd_opt[i], {px1 + 6.f, iy1, px1 + 6.f + bw, iy1 + kItemH});
+            float iy1 = py1 + 7.f + (float)i * kStepH;
+            sui::set_area(D.dd_opt[i], {px1 + 7.f, iy1, px1 + 7.f + bw, iy1 + kItemH});
+            ui_theme::style_button(D.dd_opt[i], offers[i].selected ? ui_theme::BtnStyle::Gold : ui_theme::BtnStyle::Blue);
             text(D.dd_opt[i], labels[i]);
             enable(D.dd_opt[i], true);
             sui::bring_to_front(D.root, D.dd_opt[i]);
@@ -3351,12 +4570,10 @@ static void do_dropdown_pick(int idx)
         std::string said;
         if (idx == g0_idx && A.return_to_game0) {
             bool ok = A.return_to_game0(said);
-            set_status(ok ? T("Switched galaxy menu back to Game0") : said,
-                       ok ? kGreen : kRed, 8);
+            set_status(ok ? T("Switched galaxy menu back to Game0") : said, ok ? kGreen : kRed, 8);
         } else if (!picked.slot.empty() && A.resume_pick) {
             bool ok = A.resume_pick(picked.slot, picked.planet, said);
-            set_status(ok ? std::string(T("Loading ")) + picked.planet + "..." : said,
-                       ok ? kYellow : kRed, 8);
+            set_status(ok ? std::string(T("Loading ")) + picked.planet + "..." : said, ok ? kYellow : kRed, 8);
         }
         g_dirty = true;
         return;
@@ -3389,13 +4606,11 @@ static void do_set_click(int row)
         return;
     }
     if (!is_local_setting(id)) {
-        // BUG-1797 (DESIGN-12) / BUG-2021: off_in_rivals settings are disabled both during active Rivals stages and in Lobby when Rivals applies.
         bool masked = setting_masked_by_rivals(id);
         bool riv_stage = !masked && setting_stage_is_rivals(id);
         if (masked || riv_stage) {
             close_dropdown();
-            g_set_line = masked ? T("Disabled during an active Rivals stage")
-                                : T("Disabled in Rivals mode");
+            g_set_line = masked ? T("Disabled during an active Rivals stage") : T("Disabled in Rivals mode");
             g_set_line_color = kDim;
             g_dirty = true;
             return;
@@ -3413,12 +4628,43 @@ static void do_set_click(int row)
     }
     close_dropdown();
     if (id == kLocalBorderless) {
-        bool cur = A.borderless ? A.borderless() : false;
-        apply_set_value(id, !cur ? 1 : 0);
+        apply_set_value(id, !(A.borderless && A.borderless()) ? 1 : 0);
+        return;
+    }
+    if (id == kLocalBgMode) {
+        apply_set_value(id, !(A.background_mode && A.background_mode()) ? 1 : 0);
+        return;
+    }
+    if (id == kLocalAnim) {
+        apply_set_value(id, !g_ui_anim ? 1 : 0);
+        return;
+    }
+    if (id == kLocalToasts) {
+        apply_set_value(id, !(A.toasts && A.toasts()) ? 1 : 0);
+        return;
+    }
+    if (id == kLocalHud) {
+        apply_set_value(id, !(A.hud_overlay && A.hud_overlay()) ? 1 : 0);
         return;
     }
     if (id == kLocalHideIp) {
         apply_set_value(id, !g_hide_ip ? 1 : 0);
+        return;
+    }
+    if (id == kLocalLibForeign) {
+        apply_set_value(id, !(A.library_foreign && A.library_foreign()) ? 1 : 0);
+        return;
+    }
+    if (id == kLocalAutoLoad) {
+        apply_set_value(id, !(A.auto_load_world && A.auto_load_world()) ? 1 : 0);
+        return;
+    }
+    if (id == kLocalUpdCheck) {
+        apply_set_value(id, !(A.update_check && A.update_check()) ? 1 : 0);
+        return;
+    }
+    if (id == kLocalRepShot) {
+        apply_set_value(id, !(A.report_shot_enabled && A.report_shot_enabled()) ? 1 : 0);
         return;
     }
     const auto& d = settings::kDefs[id];
@@ -3429,6 +4675,82 @@ static void do_set_click(int row)
 
 static void refresh_settings()
 {
+    const float sx1 = g_shell.body.x1 + 18.f;
+    const float sx2 = g_shell.body.x2 - 18.f;
+    const bool c = g_shell.compact;
+
+    // Lay out Settings category filter chips right-to-left on Row 1
+    static const char* const kSetTabEn[ui_layout::kSetTabCount] = {
+        "All", "Gameplay", "Stages", "Display & UI", "Network & Library"};
+    const float tab_h = c ? 26.f : 28.f;
+    const float tab_pad = i18n::lang() == i18n::Lang::En ? 48.f : 52.f;
+    float tab_x = sx2;
+    for (int i = ui_layout::kSetTabCount - 1; i >= 0; i--) {
+        if (!D.set_tab_btn[i])
+            continue;
+        std::string cap = T(kSetTabEn[i]);
+        float tw = std::max(64.f, std::round(caption_width(cap) + tab_pad));
+        if (c)
+            tw = std::min(tw, 130.f);
+        tab_x -= tw;
+        set_rect(D.set_tab_btn[i], {tab_x, D.set_top_y, tab_x + tw, D.set_top_y + tab_h});
+        text(D.set_tab_btn[i], cap);
+        ui_theme::style_button(D.set_tab_btn[i], i == g_set_tab ? ui_theme::BtnStyle::TabOn : ui_theme::BtnStyle::TabOff);
+        tab_x -= 6.f;
+    }
+    const bool local_only_tab = (g_set_tab == ui_layout::kSetTabDisplay || g_set_tab == ui_layout::kSetTabNetwork);
+    if (D.set_title) {
+        float title_x2 = std::max(sx1 + 90.f, tab_x - 6.f);
+        set_rect(D.set_title, {sx1, D.set_top_y + 2.f, title_x2, D.set_top_y + tab_h});
+        std::string ttl = g_set_tab == ui_layout::kSetTabDisplay   ? T("Display & UI")
+                          : g_set_tab == ui_layout::kSetTabNetwork ? T("Network & Library")
+                                                                   : T("Session settings");
+        if (text_width(ttl) > title_x2 - sx1)
+            ttl = cut_caption("", ttl, (title_x2 - sx1) + 48.f);
+        text(D.set_title, ttl);
+    }
+
+    // Host Rule Presets strip right-to-left on Row 2 (shown for host on session-rule tabs, hidden on local-only tabs)
+    bool guest = A.role() == 2, started = settings::started();
+    const bool show_presets = !guest && !c && g_set_tab <= ui_layout::kSetTabStages;
+    float preset_left = sx2;
+    if (D.preset_reset_btn) {
+        show(D.preset_reset_btn, show_presets);
+        if (show_presets) {
+            std::string rcap = T("Defaults");
+            float rw = std::max(72.f, std::round(caption_width(rcap) + 48.f));
+            preset_left -= rw;
+            set_rect(D.preset_reset_btn, {preset_left, D.set_note_y, preset_left + rw, D.set_note_y + 26.f});
+            text(D.preset_reset_btn, rcap);
+            preset_left -= 4.f;
+        }
+    }
+    static const char* const kPresetEn[ui_layout::kPresetCount] = {"Classic", "Hardcore", "Rivals", "Casual"};
+    for (int i = ui_layout::kPresetCount - 1; i >= 0; i--) {
+        if (!D.preset_btn[i])
+            continue;
+        show(D.preset_btn[i], show_presets);
+        if (show_presets) {
+            std::string pcap = T(kPresetEn[i]);
+            float pw = std::max(68.f, std::round(caption_width(pcap) + 48.f));
+            preset_left -= pw;
+            set_rect(D.preset_btn[i], {preset_left, D.set_note_y, preset_left + pw, D.set_note_y + 26.f});
+            text(D.preset_btn[i], pcap);
+            preset_left -= 4.f;
+        }
+    }
+    if (D.preset_lbl) {
+        show(D.preset_lbl, show_presets);
+        if (show_presets) {
+            std::string pl = T("Preset:");
+            float plw = std::max(48.f, std::round(text_width(pl) + 6.f));
+            preset_left -= plw;
+            set_rect(D.preset_lbl, {preset_left, D.set_note_y + 2.f, preset_left + plw, D.set_note_y + 24.f});
+            text(D.preset_lbl, pl);
+            preset_left -= 8.f;
+        }
+    }
+
     auto e = settings_entries();
     int n = (int)e.size(), pages = std::max(1, (n + kSetRows - 1) / kSetRows);
     g_set_total = n;
@@ -3437,29 +4759,34 @@ static void refresh_settings()
     g_set_first = (g_set_first / kSetRows) * kSetRows;
     if (g_set_first >= n)
         g_set_first = (pages - 1) * kSetRows;
-    bool guest = A.role() == 2, started = settings::started();
     const bool rivals_base = active_base_is_rivals();
-    std::string note = guest ? T("The host decides these settings: you see them here.")
-                       : started ? T("Live settings change now; the others are locked in play.")
-                                 : T("Click to change. Live settings can change in play too.");
-    if (text_width(note) > 680.f)
-        note = cut_caption("", note, 680.f + 18.f);
+    const float note_x2 = show_presets ? std::max(sx1 + 140.f, preset_left - 8.f) : sx2;
+    set_rect(D.set_note, {sx1, D.set_note_y + 2.f, note_x2, D.set_note_y + 24.f});
+    std::string note = local_only_tab ? T("Saved locally in coop.ini on this PC only.")
+                       : guest        ? T("The host decides these settings: you see them here.")
+                       : started      ? T("Live settings change now; the others are locked in play.")
+                                      : T("Click to change. Live settings can change in play too.");
+    if (text_width(note) > note_x2 - sx1)
+        note = cut_caption("", note, (note_x2 - sx1) + 48.f);
     text(D.set_note, note);
-    auto fit_set_btn = [](int row, const std::string& cap) {
+
+    auto fit_set_btn = [&](int row, const std::string& cap, bool is_toggle) {
         if (!D.set_btn[row])
             return;
-        float pad = i18n::lang() == i18n::Lang::En ? 66.f : 76.f;
-        float want_w = std::min(220.f, std::max(156.f, std::round(caption_width(cap) + pad)));
-        float bx1 = 584.f - want_w;
+        // Uniform control column width (204 px in desktop shell, 168 px in compact) so toggles & selectors align cleanly.
+        float pad = is_toggle ? 68.f : (i18n::lang() == i18n::Lang::En ? 66.f : 76.f);
+        float base_w = c ? 168.f : 204.f;
+        float want_w = std::min(242.f, std::max(base_w, std::round(caption_width(cap) + pad)));
+        float bx1 = D.set_btn_x2 - want_w;
         Rect br = sui::area(D.set_btn[row]);
-        if (std::abs(br.x1 - bx1) > 0.5f || std::abs(br.x2 - 584.f) > 0.5f) {
+        if (std::abs(br.x1 - bx1) > 0.5f || std::abs(br.x2 - D.set_btn_x2) > 0.5f) {
             br.x1 = bx1;
-            br.x2 = 584.f;
+            br.x2 = D.set_btn_x2;
             sui::set_area(D.set_btn[row], br);
         }
         if (D.set_label[row]) {
             auto& lc = g_cache[D.set_label[row]];
-            float lx2 = bx1 - 6.f;
+            float lx2 = bx1 - 10.f;
             if (std::abs(lc.box.x2 - lx2) > 0.5f) {
                 lc.box.x2 = lx2;
                 fit(D.set_label[row], lc);
@@ -3478,18 +4805,24 @@ static void refresh_settings()
             g_locked_click.set_binding(D.set_btn[i], "");
             continue;
         }
-        auto& c = g_cache[D.set_label[i]]; // a group header at the left, its settings indented
-        float x1 = id < 0 ? 40.f : 52.f;
-        bool box_changed = (c.box.x1 != x1);
-        c.box.x1 = x1;
-        if (id < 0 && std::abs(c.box.x2 - 464.f) > 0.5f) {
-            c.box.x2 = 464.f;
+        auto& lc = g_cache[D.set_label[i]];
+        float x1 = id < 0 ? D.set_hdr_x1 : D.set_label_x1;
+        bool box_changed = (std::abs(lc.box.x1 - x1) > 0.5f);
+        lc.box.x1 = x1;
+        if (id < 0 && std::abs(lc.box.x2 - D.set_btn_x2) > 0.5f) {
+            lc.box.x2 = D.set_btn_x2;
             box_changed = true;
         }
         if (box_changed)
-            fit(D.set_label[i], c);
+            fit(D.set_label[i], lc);
         if (id == kLocalHdr) {
-            text(D.set_label[i], T("Display (this PC)"));
+            text(D.set_label[i], T("Display & UI (this PC)"));
+            color(D.set_label[i], kGold);
+            g_locked_click.set_binding(D.set_btn[i], "");
+            continue;
+        }
+        if (id == kLocalNetHdr) {
+            text(D.set_label[i], T("Network & Library (this PC)"));
             color(D.set_label[i], kGold);
             g_locked_click.set_binding(D.set_btn[i], "");
             continue;
@@ -3502,37 +4835,97 @@ static void refresh_settings()
         }
         if (is_local_setting(id)) {
             std::string bcap;
+            bool bool_val = false;
+            const bool is_bool = is_bool_setting(id);
             if (id == kLocalFps) {
                 int fps = A.frame_target ? A.frame_target() : 0;
                 text(D.set_label[i], std::string(T("Frame rate cap")) + (fps ? " *" : ""));
                 color(D.set_label[i], fps ? kYellow : kWhite);
                 bcap = fps == 0 ? T("Auto") : std::to_string(fps) + T(" fps");
             } else if (id == kLocalBorderless) {
-                bool bl = A.borderless ? A.borderless() : false;
-                text(D.set_label[i], std::string(T("Borderless window")) + (bl ? " *" : ""));
-                color(D.set_label[i], bl ? kYellow : kWhite);
-                bcap = bl ? T("On") : T("Off");
+                bool_val = A.borderless ? A.borderless() : false;
+                text(D.set_label[i], std::string(T("Borderless window")) + (bool_val ? " *" : ""));
+                color(D.set_label[i], bool_val ? kYellow : kWhite);
+                bcap = bool_val ? T("On") : T("Off");
             } else if (id == kLocalFov) {
                 int st = A.fov_step ? A.fov_step() : 0;
                 text(D.set_label[i], std::string(T("Third-person FOV")) + (st ? " *" : ""));
                 color(D.set_label[i], st ? kYellow : kWhite);
                 bcap = st == 0 ? T("Default") : "+" + std::to_string(st * 3) + "\xC2\xB0";
+            } else if (id == kLocalVsync) {
+                int vs = A.vsync ? A.vsync() : -1;
+                text(D.set_label[i], std::string(T("VSync")) + (vs >= 0 ? " *" : ""));
+                color(D.set_label[i], vs >= 0 ? kYellow : kWhite);
+                bcap = vs < 0 ? T("Auto") : vs == 0 ? T("Off") : T("On");
+            } else if (id == kLocalBgMode) {
+                bool_val = A.background_mode ? A.background_mode() : true;
+                text(D.set_label[i], std::string(T("Background mode (Alt-Tab)")) + (!bool_val ? " *" : ""));
+                color(D.set_label[i], !bool_val ? kYellow : kWhite);
+                bcap = bool_val ? T("On") : T("Off");
+            } else if (id == kLocalOpacity) {
+                text(D.set_label[i], std::string(T("Menu glass opacity")) + (g_glass_opacity != 1 ? " *" : ""));
+                color(D.set_label[i], g_glass_opacity != 1 ? kYellow : kWhite);
+                bcap = g_glass_opacity == 0 ? T("Light") : g_glass_opacity == 2 ? T("Deep") : T("Medium");
+            } else if (id == kLocalAnim) {
+                bool_val = g_ui_anim;
+                text(D.set_label[i], std::string(T("Menu animations")) + (!bool_val ? " *" : ""));
+                color(D.set_label[i], !bool_val ? kYellow : kWhite);
+                bcap = bool_val ? T("On") : T("Off");
+            } else if (id == kLocalToasts) {
+                bool_val = A.toasts ? A.toasts() : true;
+                text(D.set_label[i], std::string(T("Toast notifications")) + (!bool_val ? " *" : ""));
+                color(D.set_label[i], !bool_val ? kYellow : kWhite);
+                bcap = bool_val ? T("On") : T("Off");
+            } else if (id == kLocalHud) {
+                bool_val = A.hud_overlay ? A.hud_overlay() : true;
+                text(D.set_label[i], std::string(T("HUD status overlay")) + (!bool_val ? " *" : ""));
+                color(D.set_label[i], !bool_val ? kYellow : kWhite);
+                bcap = bool_val ? T("On") : T("Off");
             } else if (id == kLocalHideIp) {
-                text(D.set_label[i], std::string(T("Hide IP (streamer mode)")) + (g_hide_ip ? " *" : ""));
-                color(D.set_label[i], g_hide_ip ? kYellow : kWhite);
-                bcap = g_hide_ip ? T("On") : T("Off");
-            } else {
+                bool_val = g_hide_ip;
+                text(D.set_label[i], std::string(T("Hide IP (streamer mode)")) + (bool_val ? " *" : ""));
+                color(D.set_label[i], bool_val ? kYellow : kWhite);
+                bcap = bool_val ? T("On") : T("Off");
+            } else if (id == kLocalLang) {
                 bool custom = !i18n::is_auto();
                 text(D.set_label[i], std::string(T("Language")) + (custom ? " *" : ""));
                 color(D.set_label[i], custom ? kYellow : kWhite);
                 bcap = i18n::is_auto() ? std::string(T("Auto")) : std::string(i18n::lang_display(i18n::lang()));
+            } else if (id == kLocalLibForeign) {
+                bool_val = A.library_foreign ? A.library_foreign() : true;
+                text(D.set_label[i], std::string(T("Accept foreign creations")) + (!bool_val ? " *" : ""));
+                color(D.set_label[i], !bool_val ? kYellow : kWhite);
+                bcap = bool_val ? T("On") : T("Off");
+            } else if (id == kLocalAutoLoad) {
+                bool_val = A.auto_load_world ? A.auto_load_world() : true;
+                text(D.set_label[i], std::string(T("Auto-load host world")) + (!bool_val ? " *" : ""));
+                color(D.set_label[i], !bool_val ? kYellow : kWhite);
+                bcap = bool_val ? T("On") : T("Off");
+            } else if (id == kLocalUpdCheck) {
+                bool_val = A.update_check ? A.update_check() : true;
+                text(D.set_label[i], std::string(T("Auto-check for updates")) + (!bool_val ? " *" : ""));
+                color(D.set_label[i], !bool_val ? kYellow : kWhite);
+                bcap = bool_val ? T("On") : T("Off");
+            } else if (id == kLocalSyncCheck) {
+                int iv = A.sync_check ? A.sync_check() : 15;
+                text(D.set_label[i], std::string(T("Sync check interval")) + (iv != 15 ? " *" : ""));
+                color(D.set_label[i], iv != 15 ? kYellow : kWhite);
+                bcap = iv == 0 ? T("Off") : std::to_string(iv) + T(" s");
+            } else {
+                bool_val = A.report_shot_enabled ? A.report_shot_enabled() : true;
+                text(D.set_label[i], std::string(T("Screenshot in bug reports")) + (!bool_val ? " *" : ""));
+                color(D.set_label[i], !bool_val ? kYellow : kWhite);
+                bcap = bool_val ? T("On") : T("Off");
             }
+            ui_theme::style_button(D.set_btn[i], is_bool ? (bool_val ? ui_theme::BtnStyle::ToggleOn
+                                                                     : ui_theme::BtnStyle::ToggleOff)
+                                                         : ui_theme::BtnStyle::Blue);
             text(D.set_btn[i], bcap);
-            fit_set_btn(i, bcap);
+            fit_set_btn(i, bcap, is_bool);
             enable(D.set_btn[i], true);
             g_locked_click.set_binding(D.set_btn[i], "set:" + std::to_string(id) + "\n" + bcap);
             text(D.set_tag[i], T("local"));
-            color(D.set_tag[i], kGreen);
+            color(D.set_tag[i], kCyan);
             continue;
         }
         const auto& d = settings::kDefs[id];
@@ -3541,22 +4934,27 @@ static void refresh_settings()
         bool riv_stage = !masked && setting_stage_is_rivals(id);
         bool off_riv = masked || riv_stage;
         bool differs = !off_riv && v != active_setting_default(id, rivals_base);
-        // BUG-2021: show effective Rivals value (value_label(id, 0), e.g. 100 % / Off) and disable button in BOTH
-        // active Rivals stages and Lobby when Rivals suppresses this setting (hover tooltip still shows preserved Together value).
-        std::string bcap = value_label(id, off_riv ? 0 : v);
+        int eff_v = off_riv ? 0 : v;
+        std::string bcap = value_label(id, eff_v);
+        auto r = set_refusal(id);
+        bool set_enabled = !off_riv && r == settings::Refusal::None;
+        const bool is_bool = is_bool_setting(id);
+        ui_theme::BtnStyle bst = is_bool ? (!set_enabled ? ui_theme::BtnStyle::ToggleDisabled
+                                            : eff_v      ? ui_theme::BtnStyle::ToggleOn
+                                                         : ui_theme::BtnStyle::ToggleOff)
+                                         : ui_theme::BtnStyle::Blue;
+        ui_theme::style_button(D.set_btn[i], bst);
         text(D.set_btn[i], bcap);
-        fit_set_btn(i, bcap);
+        fit_set_btn(i, bcap, is_bool);
         std::string lbl = i18n::setting_label(d.key, d.label);
         if (differs)
             lbl += " *";
         text(D.set_label[i], lbl);
         color(D.set_label[i], off_riv ? kDim : (differs ? kYellow : kWhite));
-        auto r = set_refusal(id);
-        bool set_enabled = !off_riv && r == settings::Refusal::None;
         enable(D.set_btn[i], set_enabled);
         g_locked_click.set_binding(D.set_btn[i], set_enabled ? ("set:" + std::to_string(id) + "\n" + bcap) : std::string{});
         bool live = settings::is_live((settings::Id)id);
-        bool locked = (!live || (id == settings::kSharedDna && settings::get(settings::kSharedDna) == 2)) && started; // (a guest too: the host's started flag)
+        bool locked = (!live || (id == settings::kSharedDna && settings::get(settings::kSharedDna) == 2)) && started;
         text(D.set_tag[i], off_riv ? T("off (Rivals)")
                            : locked ? T("locked")
                            : live   ? T("live")
@@ -3564,7 +4962,8 @@ static void refresh_settings()
         color(D.set_tag[i], off_riv ? kDim : locked ? kRed : live ? kGreen : kDim);
     }
     text(D.set_line, !g_set_line.empty() ? g_set_line
-                     : T("* differs from the default. Live: the host can change it in play."));
+                     : local_only_tab    ? T("* differs from the default. Local: applies only to this PC.")
+                                         : T("* differs from the default. Live: the host can change it in play."));
     color(D.set_line, !g_set_line.empty() ? g_set_line_color : kDim);
     show(D.set_prev, pages > 1);
     show(D.set_next, pages > 1);
@@ -3609,19 +5008,18 @@ static void refresh_space()
         text(D.space_text[i], rows[k].text);
         color(D.space_text[i], rows[k].color ? rows[k].color : kWhite);
         text(D.space_button[i], rows[k].button);
-        // BUG-1596: dynamically widen Space row buttons with full native border padding (+58 px, up to 280 px)
-        // so captions like "Propose alliance" and "Switch to allies" never wrap or collide vertically.
         if (!rows[k].button.empty() && rows[k].on_click && D.space_button[i]) {
-            float want_w = std::min(280.f, std::max(165.f, std::round(caption_width(rows[k].button) + 58.f)));
-            float bx1 = 720.f - want_w;
+            float want_w = std::min(300.f, std::max(165.f, std::round(caption_width(rows[k].button) + 58.f)));
+            float bx1 = D.sr_x2 - want_w;
             Rect br = sui::area(D.space_button[i]);
-            if (std::abs(br.x1 - bx1) > 0.5f) {
+            if (std::abs(br.x1 - bx1) > 0.5f || std::abs(br.x2 - D.sr_x2) > 0.5f) {
                 br.x1 = bx1;
+                br.x2 = D.sr_x2;
                 sui::set_area(D.space_button[i], br);
             }
             if (D.space_text[i]) {
                 auto& tc = g_cache[D.space_text[i]];
-                float tx2 = bx1 - 8.f;
+                float tx2 = bx1 - 10.f;
                 if (std::abs(tc.box.x2 - tx2) > 0.5f) {
                     tc.box.x2 = tx2;
                     fit(D.space_text[i], tc);
@@ -3629,8 +5027,8 @@ static void refresh_space()
             }
         } else if (D.space_text[i]) {
             auto& tc = g_cache[D.space_text[i]];
-            if (std::abs(tc.box.x2 - 720.f) > 0.5f) {
-                tc.box.x2 = 720.f;
+            if (std::abs(tc.box.x2 - D.sr_x2) > 0.5f) {
+                tc.box.x2 = D.sr_x2;
                 fit(D.space_text[i], tc);
             }
         }
@@ -3640,7 +5038,6 @@ static void refresh_space()
     show(D.space_text[0], true);
     show(D.space_prev, pages > 1);
     show(D.space_next, pages > 1);
-    // BUG-1597: disable < / > pager buttons at first/last Space page just like Rivals/Settings pages.
     enable(D.space_prev, g_space_first > 0);
     enable(D.space_next, g_space_first + kSpaceRows < n);
     show(D.space_pageno, pages > 1);
@@ -3800,18 +5197,19 @@ static void refresh_rivals()
         text(D.rivals_text[i], rows[k].text);
         color(D.rivals_text[i], rows[k].color ? rows[k].color : kWhite);
         text(D.rivals_button[i], rows[k].button);
-        // BUG-1575, BUG-1593, BUG-1694: widen Rivals row buttons up to 320 px so Russian/Spanish/German labels never clip.
+        // BUG-1575, BUG-1593, BUG-1694: widen Rivals row buttons up to 340 px so Russian/Spanish/German labels never clip.
         if (!rows[k].button.empty() && rows[k].on_click && D.rivals_button[i]) {
-            float want_w = std::min(320.f, std::max(165.f, std::round(caption_width(rows[k].button) + 58.f)));
-            float bx1 = 720.f - want_w;
+            float want_w = std::min(340.f, std::max(165.f, std::round(caption_width(rows[k].button) + 58.f)));
+            float bx1 = D.sr_x2 - want_w;
             Rect br = sui::area(D.rivals_button[i]);
-            if (std::abs(br.x1 - bx1) > 0.5f) {
+            if (std::abs(br.x1 - bx1) > 0.5f || std::abs(br.x2 - D.sr_x2) > 0.5f) {
                 br.x1 = bx1;
+                br.x2 = D.sr_x2;
                 sui::set_area(D.rivals_button[i], br);
             }
             if (D.rivals_text[i]) {
                 auto& tc = g_cache[D.rivals_text[i]];
-                float tx2 = bx1 - 8.f;
+                float tx2 = bx1 - 10.f;
                 if (std::abs(tc.box.x2 - tx2) > 0.5f) {
                     tc.box.x2 = tx2;
                     fit(D.rivals_text[i], tc);
@@ -3819,8 +5217,8 @@ static void refresh_rivals()
             }
         } else if (D.rivals_text[i]) {
             auto& tc = g_cache[D.rivals_text[i]];
-            if (std::abs(tc.box.x2 - 720.f) > 0.5f) {
-                tc.box.x2 = 720.f;
+            if (std::abs(tc.box.x2 - D.sr_x2) > 0.5f) {
+                tc.box.x2 = D.sr_x2;
                 fit(D.rivals_text[i], tc);
             }
         }
@@ -4005,6 +5403,22 @@ static std::string tooltip_for(const std::string& name)
         return T("Save a zip with logs and diagnostics for bug reports");
     if (name == "settings")
         return T("View or change session rules and display options");
+    if (name == "tablobby")
+        return T("Return to the co-op lobby overview");
+    if (name == "creations" || name == "browsemodels")
+        return T("Browse visual thumbnails of your cells, creatures, ships, vehicles, buildings, outfits and captains");
+    if (name == "galback")
+        return T("Return to the co-op lobby");
+    if (name == "preset0")
+        return T("Apply balanced classic co-op session rules");
+    if (name == "preset1")
+        return T("Apply Hardcore co-op rules: higher difficulty, friendly fire on, rescue and revive off");
+    if (name == "preset2")
+        return T("Apply competitive Rivals rules: friendly fire on, separate DNA and economy");
+    if (name == "preset3")
+        return T("Apply relaxed Casual rules: 100% solo difficulty, full DNA gains, all rescues enabled");
+    if (name == "presetreset")
+        return T("Restore session rules to built-in defaults");
     if (name == "ready")
         return T("Mark yourself ready for stage transitions and votes");
     if (name == "share") {
@@ -4121,6 +5535,30 @@ static std::string tooltip_for(const std::string& name)
             title = T("Third-person FOV");
             scope = T("local");
             help = T("Widens the 3rd-person camera field of view (+3 to +18 deg) in Creature and Galactic Adventures stages. Default keeps Spore's original camera angle. Local to this PC.");
+        } else if (id == kLocalVsync) {
+            title = T("VSync");
+            scope = T("local");
+            help = T("Auto: let the game and driver decide. Off: lowest input latency (may tear). On: lock presentation to display refresh rate (takes effect cleanly on next frame/reset). Saved in sporekit.ini.");
+        } else if (id == kLocalBgMode) {
+            title = T("Background mode (Alt-Tab)");
+            scope = T("local");
+            help = T("On: keeps Spore running smoothly when Alt-Tabbed so co-op never pauses or disconnects. Off: restore Spore's original pause-on-minimize behavior. Saved in sporekit.ini.");
+        } else if (id == kLocalOpacity) {
+            title = T("Menu glass opacity");
+            scope = T("local");
+            help = T("Adjusts the translucency of the fullscreen Cosmic Glass co-op menu: Light (more world visible), Medium (balanced), or Deep (highest text contrast). Saved in coop.ini.");
+        } else if (id == kLocalAnim) {
+            title = T("Menu animations");
+            scope = T("local");
+            help = T("On: smooth fade-in transition when opening the F9 co-op menu. Off: instant open with zero animation delay. Saved in coop.ini.");
+        } else if (id == kLocalToasts) {
+            title = T("Toast notifications");
+            scope = T("local");
+            help = T("On: show compact on-screen event popups for joins, saves, and co-op alerts. Off: mute routine popups (critical votes and prompts still appear). Saved in coop.ini.");
+        } else if (id == kLocalHud) {
+            title = T("HUD status overlay");
+            scope = T("local");
+            help = T("On: show the co-op status HUD bar and partner indicators during gameplay. Off: hide the top-left HUD bar for a cleaner screen (F9 still works). Saved in coop.ini.");
         } else if (id == kLocalHideIp) {
             title = T("Hide IP (streamer mode)");
             scope = T("local");
@@ -4129,6 +5567,26 @@ static std::string tooltip_for(const std::string& name)
             title = T("Language");
             scope = T("local");
             help = T("Switch the SporeCoop interface language between Auto (system language), English, Russian, Hungarian, Spanish, and Chinese. Saved in coop.ini.");
+        } else if (id == kLocalLibForeign) {
+            title = T("Accept foreign creations");
+            scope = T("local");
+            help = T("On: save other players' custom creations shared during co-op into your Shared Library so they appear seamlessly. Off: refuse incoming foreign creations. Saved in coop.ini.");
+        } else if (id == kLocalAutoLoad) {
+            title = T("Auto-load host world");
+            scope = T("local");
+            help = T("On: automatically load the host's transferred world as soon as it arrives. Off: wait in the galaxy menu until you load it manually. Saved in coop.ini.");
+        } else if (id == kLocalUpdCheck) {
+            title = T("Auto-check for updates");
+            scope = T("local");
+            help = T("On: check GitHub for newer SporeCoop releases on startup and show a 1-click Update button. Off: skip startup update checks. Saved in coop.ini.");
+        } else if (id == kLocalSyncCheck) {
+            title = T("Sync check interval");
+            scope = T("local");
+            help = T("How often co-op verifies world consistency between host and guests (Off, 15 s, 30 s, or 60 s). Default is 15 s. Saved in coop.ini.");
+        } else if (id == kLocalRepShot) {
+            title = T("Screenshot in bug reports");
+            scope = T("local");
+            help = T("On: include a clean screenshot of the game inside bug report archives created with Report a problem. Off: omit screenshots from reports. Saved in coop.ini.");
         } else if (id >= 0 && id < settings::kCount) {
             const auto& d = settings::kDefs[id];
             bool live = settings::is_live((settings::Id)id);
@@ -4228,7 +5686,7 @@ static void tooltip_tick(double now, bool clicked)
                     y1 = std::min(y1, rb.y1);
                     y2 = std::max(y2, rb.y2);
                 } else if (D.root) {
-                    x2 = std::max(x2, sui::screen_rect(D.root).x1 + 720.f);
+                    x2 = std::max(x2, sui::screen_rect(D.root).x1 + D.sr_x2);
                 }
                 if (mx >= rt.x1 && mx < x2 && my >= y1 && my < y2) {
                     hit = "rrow" + std::to_string(i);
@@ -4310,8 +5768,12 @@ static void refresh_tooltip()
         hide_tip();
         return;
     }
-    constexpr float kTipMargin = 36.f;
-    constexpr float kTipMaxW = 680.f; // stays strictly inside [36, kW - 36] of the 760 px modal
+    const auto& sh = g_shell.shell;
+    const float min_x = sh.x1 + 20.f;
+    const float max_x = sh.x2 - 20.f;
+    const float min_y = sh.y1 + 20.f;
+    const float max_y = sh.y2 - 14.f;
+    const float max_tw = std::min(680.f, std::max(320.f, max_x - min_x));
     auto show_tip_bg = [&](float tx, float ty, float tw, float th) {
         if (!D.tip_bg)
             return;
@@ -4323,23 +5785,18 @@ static void refresh_tooltip()
     float wrap_px = i18n::lang() == i18n::Lang::Ru ? 540.f : 580.f;
     bool want_multi = g_settings_tooltips_fix &&
                       (g_tip_shown_text.find('\n') != std::string::npos ||
-                       tip_text_width(g_tip_shown_text) + 44.f > kTipMaxW);
+                       tip_text_width(g_tip_shown_text) + 44.f > max_tw);
     std::vector<std::string> lines = want_multi ? tooltip_wrap::wrap(g_tip_shown_text, wrap_px, kTipMaxLines) : std::vector<std::string>{};
-    const float dlg_h = g_dlg_h > 100.f ? g_dlg_h : kH;
     if (lines.size() <= 1) {
         hide_tip_lines();
-        float tw = std::min(kTipMaxW, std::max(140.f, std::round(tip_text_width(g_tip_shown_text) + 44.f)));
+        float tw = std::min(max_tw, std::max(140.f, std::round(tip_text_width(g_tip_shown_text) + 44.f)));
         float th = 32.f;
-        float tx = std::max(kTipMargin, std::min(kW - kTipMargin - tw, (br.x1 + br.x2 - tw) * 0.5f));
+        float tx = std::max(min_x, std::min(max_x - tw, (br.x1 + br.x2 - tw) * 0.5f));
         float ty = br.y1 - th - 6.f;
-        // BUG-1623: for lobby creation/give row buttons directly below the chat log (y=338..429), place the tooltip
-        // below the button so it does not cover chat lines.
-        bool lobby_below_chat = !g_settings_page && !g_space_page && !g_rivals_page && A.role() != 0 &&
-                                br.y1 >= 400.f && br.y1 <= 470.f && (br.y2 + th + 6.f <= dlg_h - 12.f);
-        if (ty < 40.f || lobby_below_chat)
+        if (ty < min_y)
             ty = br.y2 + 6.f;
-        if (ty + th > dlg_h - 12.f)
-            ty = std::max(40.f, dlg_h - 12.f - th);
+        if (ty + th > max_y)
+            ty = std::max(min_y, max_y - th);
         show_tip_bg(tx, ty, tw, th);
         sui::set_area(D.tip_win, {tx, ty, tx + tw, ty + th});
         sui::set_caption(D.tip_win, g_tip_shown_text);
@@ -4347,22 +5804,20 @@ static void refresh_tooltip()
         sui::set_visible(D.tip_win, true);
         return;
     }
-    // BUG-1584: multi-line wrapped 9-slice tooltip card with opaque dark backing inside the modal frame
-    // and flush-left child labels (gold header on Settings rows).
     float max_w = 0.f;
     for (const auto& ln : lines)
         max_w = std::max(max_w, tip_text_width(ln));
-    float tw = std::min(kTipMaxW, std::max(300.f, std::round(max_w + 68.f)));
+    float tw = std::min(max_tw, std::max(300.f, std::round(max_w + 68.f)));
     float th = 30.f + (float)lines.size() * 20.f;
     bool is_set = is_setting_tip(g_tip_shown_btn) || is_rivals_tip(g_tip_shown_btn);
-    float tx = is_set ? std::round((kW - tw) * 0.5f)
-                      : std::max(kTipMargin, std::min(kW - kTipMargin - tw, (br.x1 + br.x2 - tw) * 0.5f));
-    tx = std::max(kTipMargin, std::min(kW - kTipMargin - tw, tx));
+    float tx = is_set ? std::round(sh.x1 + (sh.w() - tw) * 0.5f)
+                      : std::max(min_x, std::min(max_x - tw, (br.x1 + br.x2 - tw) * 0.5f));
+    tx = std::max(min_x, std::min(max_x - tw, tx));
     float ty = br.y1 - th - 6.f;
-    if (ty < 108.f)
+    if (ty < g_shell.body.y1 + 24.f)
         ty = br.y2 + 6.f;
-    if (ty + th > dlg_h - 12.f)
-        ty = std::max(44.f, dlg_h - 12.f - th);
+    if (ty + th > max_y)
+        ty = std::max(min_y, max_y - th);
     show_tip_bg(tx, ty, tw, th);
     sui::set_area(D.tip_win, {tx, ty, tx + tw, ty + th});
     sui::set_caption(D.tip_win, "");
@@ -4389,8 +5844,8 @@ static void refresh_static_labels()
 {
     if (!D.root)
         return;
-    // Update static button/header labels on live language switch (BUG-1575) and widen Report button (BUG-1579:
-    // +72 px accounts for Spore's 46 px pill borders + Cyrillic glyph width so "Сообщить об ошибке" never clips).
+    // Update static button/header labels on live language switch (BUG-1575) and anchor Report button to footer.x2
+    // (preserving exact 210 px width in EN and widening dynamically in RU/HU/ES/ZH for coop_ui_privacy_i18n.py).
     std::string rcap = T("Report a problem");
     text(D.report_btn, rcap);
     if (D.report_btn) {
@@ -4398,24 +5853,32 @@ static void refresh_static_labels()
                            ? 210.f
                            : std::min(320.f, std::max(210.f, std::round(caption_width(rcap) + 72.f)));
         Rect rr = sui::area(D.report_btn);
-        float rx1 = 720.f - want_w;
-        if (std::abs(rr.x1 - rx1) > 0.5f) {
+        float rx2 = g_shell.footer.x2;
+        float rx1 = rx2 - want_w;
+        if (std::abs(rr.x1 - rx1) > 0.5f || std::abs(rr.x2 - rx2) > 0.5f) {
             rr.x1 = rx1;
+            rr.x2 = rx2;
             sui::set_area(D.report_btn, rr);
         }
         if (D.version) {
             auto& vc = g_cache[D.version];
-            float vx2 = rx1 - 10.f;
+            float vx2 = rx1 - 12.f;
             if (std::abs(vc.box.x2 - vx2) > 0.5f) {
                 vc.box.x2 = vx2;
                 fit(D.version, vc);
             }
         }
     }
+    text(D.tab_lobby, T("Lobby"));
+    text(D.creations_btn, T("Creations"));
+    text(D.browse_models_btn, T("Browse Models"));
+    text(D.gal_back, T("< Lobby"));
     text(D.settings_btn, T("Settings"));
-    text(D.space_btn, T("Space >"));
-    text(D.rivals_btn, T("Rivals >"));
+    text(D.space_btn, T("Space"));
+    text(D.rivals_btn, T("Rivals"));
     text(D.send_btn, T("Send"));
+    layout_chat_send_row();
+    text(D.gal_search_lbl, T("Search:"));
     text(D.ask_btn, T("Ask the players for their reports"));
     text(D.rsend, T("Send"));
     text(D.rnosend, T("Don't send"));
@@ -4452,17 +5915,15 @@ static void refresh()
     g_pending = false;
     if (!g_ok || (g_hold_lobby_until > 0 && H->time_seconds() < g_hold_lobby_until))
         return;
-    // a session leaves the window on the step of its role (the next session of a guest is a join again), also one
-    // joined or hosted from the console while the window was closed
     if (int r = A.role())
         g_step = r == 2 ? kStepJoin : kStepHost;
-    if (!g_name_first_fix && g_step == kStepName) // (switched off after the start: the 0.7.11 window, no name step)
+    if (!g_name_first_fix && g_step == kStepName)
         g_step = kStepChoose;
     ensure_menu_button();
     pause_menu_tick();
     if (g_dialog.open && !D.root) {
         build_dialog();
-        g_lang_applied_rev = 0; // force initial label sizing (e.g. Report button width for non-English)
+        g_lang_applied_rev = 0;
     }
     if (!D.root)
         return;
@@ -4479,8 +5940,6 @@ static void refresh()
             g_dialog.raise = true;
     }
     if (g_dialog.open && g_dialog.raise) {
-        // on top of every UI layer (in game the HUD layers cover the menu layer and take
-        // the mouse): a direct child of the main window, brought to the front
         g_dialog.raise = false;
         Win main = sui::main_window();
         if (Win p = sui::parent(D.root))
@@ -4491,8 +5950,12 @@ static void refresh()
         sui::bring_to_front(main, D.root);
         sui::set_flag(D.root, sui::kFlagAlwaysInFront, true);
     }
-    if (g_dialog.open && g_recenter_fix)
+    if (g_dialog.open && g_recenter_fix) {
+        int prev_w = g_placed_w, prev_h = g_placed_h;
         place_window(D.root);
+        if (prev_w != g_placed_w || prev_h != g_placed_h)
+            refresh_static_labels();
+    }
     show(D.root, g_dialog.open && H->time_seconds() >= g_aside_until && !g_shot_hide);
     if (g_shot_hide && D.root && !sui::visible(D.root))
         g_shot_hidden_applied = true;
@@ -4511,6 +5974,8 @@ static void refresh()
             A.lan_scan(false);
         return;
     }
+    apply_fade_shade(H->time_seconds());
+
     int role = A.role();
     bool lobby = role != 0;
     bool space = lobby && A.mode && A.mode() == modes::kSpace;
@@ -4519,17 +5984,57 @@ static void refresh()
         g_space_page = false;
     if (!lobby || !rivals_on)
         g_rivals_page = false;
-    if (!lobby)
+    if (!lobby) {
         g_settings_page = false;
-    bool sett = lobby && g_settings_page && !g_space_page && !g_rivals_page;
-    bool rpage = lobby && g_rivals_page && !g_space_page && !sett;
+        g_creations_page = false;
+    }
+    bool cpage = lobby && g_creations_page && !g_space_page && !g_rivals_page && !g_settings_page;
+    bool sett = lobby && g_settings_page && !g_space_page && !g_rivals_page && !cpage;
+    bool rpage = lobby && g_rivals_page && !g_space_page && !sett && !cpage;
+    bool spage = lobby && g_space_page;
+    bool lpage = lobby && !spage && !sett && !rpage && !cpage;
     if (g_dd_open && ((g_dd_mode == 1 && !sett) ||
-                      ((g_dd_mode == 2 || g_dd_mode == 3) && (!in_menu() || sett || g_space_page || rpage))))
+                      ((g_dd_mode == 2 || g_dd_mode == 3) && (!in_menu() || !lpage))))
         close_dropdown();
     if (D.saves_btn && (lobby || g_step != kStepChoose || !in_menu()))
         show(D.saves_btn, false);
-    if (D.share_more && (!lobby || g_space_page || sett || rpage))
+    if (D.share_more && !lpage)
         show(D.share_more, false);
+
+    // Toggle Cosmic Glass cards & input field backings cleanly per active view
+    const bool pw_on = net::g_fix.session_password;
+    if (!lobby && g_step >= 0 && g_step < 4) {
+        set_panel_rect(D.bg_connect_card, D.bg_connect_rects[g_step]);
+        if (g_step == kStepHost || g_step == kStepJoin)
+            set_rect(D.back_btn, D.back_btn_rects[g_step]);
+    }
+    show_panel(D.bg_connect_card, !lobby);
+    show_panel(D.bg_name_input, !lobby && g_step == kStepName);
+    show_panel(D.bg_port_input, !lobby && g_step == kStepHost);
+    show_panel(D.bg_hostpw_input, !lobby && g_step == kStepHost && pw_on);
+    show_panel(D.bg_addr_input, !lobby && g_step == kStepJoin);
+    show_panel(D.bg_joinpw_input, !lobby && g_step == kStepJoin && pw_on);
+    show_panel(D.bg_players_card, lpage);
+    show_panel(D.bg_chat_card, lpage);
+    show_panel(D.bg_chat_input, lpage);
+    show_panel(D.bg_creation_card, lpage && g_shell.two_col);
+    show_panel(D.bg_spot_frame, lpage && g_shell.two_col);
+    show_panel(D.bg_actions_card, lpage);
+    show_panel(D.bg_gal_card, cpage);
+    show_panel(D.bg_gal_search, cpage);
+    show_panel(D.bg_set_card, sett);
+    show_panel(D.bg_space_card, spage);
+    show_panel(D.bg_rivals_card, rpage);
+    if (!lpage) {
+        for (int i = 0; i < 4; i++)
+            show_panel(D.row_swatch[i], false);
+        show_panel(D.spot_thumb, false);
+    }
+    if (!cpage) {
+        for (int i = 0; i < kGalMaxCards; i++)
+            show_panel(D.gal_thumb[i], false);
+    }
+
     for (Win w : D.page_name)
         show(w, !lobby && g_step == kStepName);
     for (Win w : D.page_choose)
@@ -4543,58 +6048,118 @@ static void refresh()
     if (lobby)
         show(D.update_btn, false);
     for (Win w : D.page_lobby)
-        show(w, lobby && !g_space_page && !sett && !rpage);
+        show(w, lpage);
+    if (lpage && !g_shell.two_col) {
+        show(D.chat_hdr, false);
+        show(D.spot_hdr, false);
+    }
+    for (Win w : D.page_creations)
+        show(w, cpage);
     for (Win w : D.page_settings)
         show(w, sett);
     for (Win w : D.page_space)
-        show(w, lobby && g_space_page);
+        show(w, spage);
     for (Win w : D.page_rivals)
         show(w, rpage);
-    bool show_sbtn = space && !g_space_page && !sett && !rpage;
-    show(D.space_btn, show_sbtn);
-    { // WP-R1 (BUG-0794): Rivals / Race button in lobby top bar (shares right side with Space > when in Space)
-        bool show_rbtn = lobby && rivals_on && !g_space_page && !sett && !rpage;
-        show(D.rivals_btn, show_rbtn);
-        if (show_rbtn) {
-            bool in_rivals_stage = rivals::valid_stage(rivals::current_stage()) && rivals::active_in_stage();
-            std::string rcap = in_rivals_stage ? T("Race >") : T("Rivals >");
-            text(D.rivals_btn, rcap);
-            if (show_sbtn) {
-                std::string scap = T("Space >");
-                float pad = i18n::lang() == i18n::Lang::En ? 60.f : 68.f;
-                float sw = std::max(116.f, std::min(144.f, std::round(caption_width(scap) + pad)));
-                float rw = std::max(128.f, std::min(172.f, std::round(caption_width(rcap) + pad)));
-                float sx1 = 720.f - sw;
-                float rx2 = sx1 - 6.f;
-                float rx1 = std::max(422.f, rx2 - rw);
-                sui::set_area(D.rivals_btn, {rx1, 66, rx2, 98});
-                sui::set_area(D.space_btn, {sx1, 66, 720, 98});
-            } else {
-                float rw = std::max(140.f, std::min(184.f, std::round(caption_width(rcap) + 64.f)));
-                sui::set_area(D.rivals_btn, {720.f - rw, 66, 720, 98});
-            }
-        } else if (show_sbtn) {
-            sui::set_area(D.space_btn, {580, 66, 720, 98});
-        }
-    }
-    if (!lobby || g_space_page || sett || rpage) {
+    if (!lpage) {
         show(D.chat_up, false);
         show(D.chat_down, false);
     }
-    text(D.subtitle, lobby && g_space_page ? T("CO-OP: SPACE")
-                     : rpage               ? T("CO-OP: RIVALS")
-                     : sett                ? T("CO-OP: SETTINGS")
-                     : lobby && show_sbtn && rivals_on && i18n::lang() != i18n::Lang::En ? T("LOBBY")
-                     : lobby               ? T("CO-OP LOBBY")
-                                           : T("CO-OP"));
+
+    // ---- Top Header Navigation Tabs (always visible when in session) ----
+    {
+        // Update dynamic tab captions BEFORE measuring so buttons never clip in any of the 5 languages
+        const bool rivals_base = active_base_is_rivals();
+        int changed = 0;
+        for (int i = 0; i < settings::kCount; i++)
+            changed += !(setting_masked_by_rivals(i) || setting_stage_is_rivals(i)) &&
+                       settings::get((settings::Id)i) != active_setting_default(i, rivals_base);
+        char sb[80];
+        if (changed && g_layout_fix)
+            snprintf(sb, sizeof sb, T("Settings (%d)"), changed);
+        else if (changed)
+            snprintf(sb, sizeof sb, T("Settings (%d changed)"), changed);
+        else
+            snprintf(sb, sizeof sb, "%s", T("Settings"));
+        text(D.settings_btn, sb);
+        bool in_rivals_stage = rivals::valid_stage(rivals::current_stage()) && rivals::active_in_stage();
+        text(D.rivals_btn, in_rivals_stage ? T("Race") : T("Rivals"));
+        text(D.space_btn, T("Space"));
+        text(D.tab_lobby, T("Lobby"));
+        text(D.creations_btn, T("Creations"));
+
+        const bool show_tabs = lobby;
+        const bool show_lobby_tab = show_tabs && !g_shell.compact;
+        show(D.tab_lobby, show_lobby_tab);
+        show(D.creations_btn, show_tabs);
+        show(D.settings_btn, show_tabs);
+        show(D.rivals_btn, show_tabs && rivals_on);
+        show(D.space_btn, show_tabs && space);
+
+        const float close_x1 = D.close_btn ? sui::area(D.close_btn).x1 : (g_shell.header.x2 - 34.f);
+        const float hy_mid = g_shell.header.y1 + g_shell.header.h() * 0.5f;
+        const float tab_h = g_shell.compact ? 30.f : 34.f;
+        const float ty1 = std::floor(hy_mid - tab_h * 0.5f);
+        const float ty2 = ty1 + tab_h;
+        float tabs_left = close_x1 - 12.f;
+
+        if (show_tabs) {
+            struct TabSpec {
+                Win w;
+                bool vis;
+                bool active;
+            };
+            // Right-to-left order: Space, Rivals, Settings, Creations, Lobby
+            TabSpec specs[5] = {
+                {D.space_btn, space, spage},
+                {D.rivals_btn, rivals_on, rpage},
+                {D.settings_btn, true, sett},
+                {D.creations_btn, true, cpage},
+                {D.tab_lobby, show_lobby_tab, lpage},
+            };
+            const float pad = i18n::lang() == i18n::Lang::En ? 52.f : 56.f;
+            for (const auto& sp : specs) {
+                if (!sp.vis || !sp.w)
+                    continue;
+                std::string cap = sui::caption(sp.w);
+                float tw = std::max(78.f, std::min(210.f, std::round(caption_width(cap) + pad)));
+                tabs_left -= tw;
+                set_rect(sp.w, {tabs_left, ty1, tabs_left + tw, ty2});
+                ui_theme::style_button(sp.w, sp.active ? ui_theme::BtnStyle::TabOn : ui_theme::BtnStyle::TabOff);
+                tabs_left -= 8.f;
+            }
+        }
+        std::string sub_txt = spage   ? T("CO-OP: SPACE")
+                              : rpage ? T("CO-OP: RIVALS")
+                              : sett  ? T("CO-OP: SETTINGS")
+                              : cpage ? T("CO-OP: CREATIONS")
+                              : lobby ? T("CO-OP: LOBBY")
+                                      : T("CO-OP");
+        float sub_avail = (show_tabs ? tabs_left : (close_x1 - 12.f)) - g_shell.header.x1;
+        if (sub_avail < 68.f) {
+            show(D.subtitle, false);
+        } else {
+            show(D.subtitle, true);
+            if (text_width(sub_txt) > sub_avail)
+                sub_txt = T("CO-OP");
+            if (text_width(sub_txt) > sub_avail)
+                sub_txt = cut_caption("", sub_txt, sub_avail + 48.f);
+            set_rect(D.subtitle, {g_shell.header.x1, std::floor(hy_mid - 14.f),
+                                  g_shell.header.x1 + sub_avail, std::floor(hy_mid + 14.f)});
+            text(D.subtitle, sub_txt);
+        }
+    }
+
     if (A.version_line)
         text(D.version, format_footer_version(A.version_line()));
     if (A.lan_scan)
         A.lan_scan(!lobby);
-    if (lobby && g_space_page)
+    if (spage)
         refresh_space();
     else if (rpage)
         refresh_rivals();
+    else if (cpage)
+        refresh_creations();
     else if (sett)
         refresh_settings();
     else if (lobby) {
@@ -4618,12 +6183,13 @@ void init(const SkHost* host, SkMod* mod, Api api)
     std::string lang = load_str("ui", "lang", "auto");
     set_lang(lang);
     g_hide_ip = load_str("ui", "hide_ip", "0") == "1";
+    g_glass_opacity = std::clamp(std::atoi(load_str("ui", "glass_opacity", "1").c_str()), 0, 2);
+    g_ui_anim = load_str("ui", "animations", "1") != "0";
     g_dialog.vote_auto = false;
     if (g_ok) {
         sui::set_state_provider(debug_state);
         sui::register_commands();
     }
-    // BUG-0765: the first start (no name chosen yet: coop.ini still has the default name) begins with the name
     bool chosen = load_str("ui", "name_chosen", "0") == "1";
     g_step = g_name_first_fix && !chosen && (A.name().empty() || A.name() == "Player") ? kStepName : kStepChoose;
 }
@@ -4631,19 +6197,24 @@ void init(const SkHost* host, SkMod* mod, Api api)
 void first_start()
 {
     g_step = kStepName;
-    g_settings_page = g_space_page = false;
+    g_settings_page = g_space_page = g_rivals_page = g_creations_page = false;
     g_dialog.name_pending = true;
     set_status("", kYellow);
 }
 
 void open(bool on)
 {
-    if (g_dialog.request(on) && !on) {
-        g_locked_click.cancel_dialog();
-        g_locked_edit_ctl.cancel_dialog();
-        g_chat_wrap.reset();
-        g_chat_scroll = 0;
-        tooltip_clear();
+    if (g_dialog.request(on)) {
+        if (on) {
+            g_fade.start(H ? H->time_seconds() : 0.0, g_ui_anim);
+        } else {
+            g_fade.snap();
+            g_locked_click.cancel_dialog();
+            g_locked_edit_ctl.cancel_dialog();
+            g_chat_wrap.reset();
+            g_chat_scroll = 0;
+            tooltip_clear();
+        }
     }
     g_dirty = true;
 }
@@ -4654,7 +6225,9 @@ void open_for_vote()
     g_settings_page = false;
     g_space_page = false;
     g_rivals_page = false;
-    g_dialog.request(true, true);
+    g_creations_page = false;
+    if (g_dialog.request(true, true))
+        g_fade.start(H ? H->time_seconds() : 0.0, g_ui_anim);
     g_dirty = true;
 }
 
@@ -4688,19 +6261,27 @@ void test_reset()
     g_settings_page = false;
     g_space_page = false;
     g_rivals_page = false;
+    g_creations_page = false;
     g_rivals_first = 0;
+    g_gal_first = 0;
+    g_set_tab = ui_layout::kSetTabAll;
+    g_fade.snap();
     g_shot_hide = false;
     g_shot_hidden_applied = false;
     g_shot_tag.clear();
     g_shot_caption.clear();
     g_chat_wrap.reset();
     g_chat_scroll = 0;
+    g_set_line.clear();
+    g_gal_status.clear();
     tooltip_clear();
     g_tip_clicked = false;
     if (D.host_pw_edit)
         sui::set_edit_text(D.host_pw_edit, "");
     if (D.join_pw_edit)
         sui::set_edit_text(D.join_pw_edit, "");
+    if (D.gal_search)
+        sui::set_edit_text(D.gal_search, "");
     open(false);
 }
 
@@ -4709,6 +6290,7 @@ void open_lobby()
     g_settings_page = false;
     g_space_page = false;
     g_rivals_page = false;
+    g_creations_page = false;
     open(true);
 }
 
@@ -4738,14 +6320,23 @@ static bool on_window_key(int vk, bool down)
     return true;
 }
 
+// Intercept mouse wheel while F9 Cosmic Glass menu is open so scrolling pages/chat never zooms the 3D camera behind it.
+static bool on_window_wheel(int delta, uint16_t)
+{
+    if (!g_dialog.open || !D.root || !sui::visible(D.root) || game_modal())
+        return false;
+    if (delta != 0)
+        g_wheel_accum = g_wheel_accum + delta;
+    return true;
+}
+
 void tick()
 {
     if (!g_ok)
         return;
-    // F9: show/hide the co-op window anywhere in the game. BUG-0713: a press the game window took (mouse.h), not
-    // the physical key: F9 in another program toggled the window (input.window off: the old polling)
     mouse::install((HWND)H->game_window());
     mouse::set_key_handler(on_window_key);
+    mouse::set_ui_wheel_handler(on_window_wheel);
     if (g_esc_close_pending) {
         g_esc_close_pending = false;
         if (g_dd_open) {
@@ -4755,23 +6346,34 @@ void tick()
             open(false);
         }
     }
+    if (g_wheel_accum != 0) {
+        int acc = g_wheel_accum;
+        g_wheel_accum = 0;
+        if (g_dialog.open && !g_dd_open && A.role() != 0) {
+            const int step = acc > 0 ? -1 : 1; // wheel up -> previous page / older chat
+            if (g_creations_page) {
+                const int per = std::max(1, g_shell.gal_per_page);
+                g_gal_first = ui_layout::clamp_page_first(g_gal_first + step * per, g_gal_total, per);
+            } else if (g_settings_page) {
+                g_set_first = ui_layout::clamp_page_first(g_set_first + step * kSetRows, g_set_total, kSetRows);
+            } else if (g_space_page) {
+                g_space_first = ui_layout::clamp_page_first(g_space_first + step * kSpaceRows, g_space_total, kSpaceRows);
+            } else if (g_rivals_page) {
+                g_rivals_first = ui_layout::clamp_page_first(g_rivals_first + step * kRivalsRows, g_rivals_total, kRivalsRows);
+            } else {
+                g_chat_scroll = std::max(0, g_chat_scroll - step * 2);
+            }
+            g_dirty = true;
+        }
+    }
     static uint32_t s_f9_seen = mouse::key_presses(VK_F9);
     bool f9_press = mouse::key_pressed(VK_F9, s_f9_seen);
     bool f9 = mouse::g_window_input ? f9_press : (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     if (f9 && (mouse::g_window_input || !g_f9_down))
         open(!g_dialog.open);
     g_f9_down = f9;
-    // The galaxy menu's intro cinematic (~10 s, starting ~16 s after the menu came up unless the
-    // start-up video was skipped with Escape) holds the game's input lock: the game drops every click
-    // on the menu, so a click on our "Co-op" item did nothing (seen in coop_ui.py on GOG 2024, where
-    // the menu is reached faster; docs/re/space.md 7.9). The button press is seen here instead: on our
-    // item the mod presses Escape for the player (the game's own skip of the intro, the menu's key
-    // handler) and opens the window once the menu takes clicks again. (Ending the intro with EndCinematic in the
-    // menu, as before a load, left the menu broken: an access violation in UTFWin::Window::SetFlag
-    // from App::Canvas::Tick 10 s later, or a game that stopped answering.)
     if (g_menu_drop_fix && g_menu_btn && !in_menu())
         g_menu_btn = g_menu_parent = nullptr;
-    // BUG-0145: the primary click from the window's messages (mouse.h), not the physical left button
     HWND gw = (HWND)H->game_window();
     mouse::install(gw);
     uint32_t nclicks = mouse::clicks();
@@ -4781,7 +6383,6 @@ void tick()
     locked_edit_tick(mouse::g_fix && lb);
     if (mouse::g_fix)
         g_lb_down = false;
-    // menu_intro_playing() (mode-checked) before any call on the item
     if (lb && !g_lb_down && gw && g_menu_btn && !g_dialog.open && !g_skip_since &&
         (!g_menu_drop_fix || world::menu_intro_playing()) && sui::visible(g_menu_btn) &&
         world::menu_intro_playing()) {
@@ -4799,8 +6400,6 @@ void tick()
         }
     }
     g_lb_down = lb;
-    // the game also drops clicks for ~2-3 s after the intro is over (a click 1 s or 2 s after its end
-    // did nothing, 3 s after it worked; GOG 2024 lane 9): the window opens when it takes clicks
     if (g_skip_since) {
         double t = H->time_seconds();
         if (world::menu_intro_playing())
@@ -4812,19 +6411,19 @@ void tick()
             if (A.mode && A.mode() == modes::kMenu)
                 open(true);
         } else if (t - g_skip_since > 20) {
-            g_skip_since = g_intro_over = 0; // (the intro ends on its own after ~10 s; a load may have left the menu)
+            g_skip_since = g_intro_over = 0;
         }
     }
     double now = H->time_seconds();
     tooltip_tick(now, mouse::g_fix && lb);
     shot_hide_tick(now);
     report_tick(now);
-    if (g_status_until > 0 && now >= g_status_until) { // a message of a finished action (BUG-0104)
+    if (g_status_until > 0 && now >= g_status_until) {
         g_status.clear();
         g_status_until = 0;
         g_dirty = true;
     }
-    double period = g_dialog.open ? 0.25 : 1.0;
+    double period = (g_dialog.open && g_fade.active) ? 0.016 : (g_dialog.open ? 0.25 : 1.0);
     if (!g_pending && (g_dirty || now - g_last_refresh >= period)) {
         g_pending = true;
         g_dirty = false;
@@ -4838,6 +6437,8 @@ void shutdown()
     g_locked_click.cancel_dialog();
     g_locked_edit_ctl.cancel_dialog();
     mouse::set_key_handler(nullptr);
+    mouse::set_ui_wheel_handler(nullptr);
+    g_wheel_accum = 0;
     g_esc_close_pending = false;
     g_shot_hide = false;
     g_shot_hidden_applied = false;
@@ -4845,6 +6446,8 @@ void shutdown()
     g_shot_caption.clear();
     g_chat_wrap.reset();
     g_chat_scroll = 0;
+    g_set_line.clear();
+    g_gal_status.clear();
     tooltip_clear();
     close_dropdown();
     if (D.tip_bg)
@@ -4853,8 +6456,10 @@ void shutdown()
         sui::set_visible(D.tip_win, false);
     if (D.root)
         sui::set_visible(D.root, false);
+    release_dialog_thumbs();
+    ui_theme::shutdown();
     if (g_ok)
-        if (Win pm = pause_menu()) // the next mod instance makes its own (this one's handler dies with the DLL)
+        if (Win pm = pause_menu())
             if (Win mine = sui::find(pm, kIdPauseReport))
                 sui::set_visible(mine, false);
     if (g_menu_btn && (!g_menu_drop_fix || in_menu()))
@@ -4865,7 +6470,11 @@ std::string debug_state()
 {
     static const char* const steps[] = {"name", "choose", "host", "join"};
     std::string s = "open=" + std::to_string(g_dialog.open) + " page=" +
-                    (A.role() ? (g_space_page ? "space" : g_rivals_page ? "rivals" : g_settings_page ? "settings" : "lobby")
+                    (A.role() ? (g_space_page      ? "space"
+                                 : g_rivals_page   ? "rivals"
+                                 : g_creations_page ? "creations"
+                                 : g_settings_page ? "settings"
+                                                   : "lobby")
                               : "connect") +
                     " step=" + steps[g_step & 3] +
                     " menu_button=" + (g_menu_btn ? "yes" : "no") + " in_menu=" + (in_menu() ? "1" : "0") +
@@ -4882,18 +6491,17 @@ std::string debug_state()
     H->screen_size(&sw, &sh);
     snprintf(b, sizeof b, "screen %d %d\n", sw, sh);
     s += b;
-    if (D.root) { // the window's frame on the screen (tests: ui_golden crops it)
-        Rect r = sui::screen_rect(D.root);
+    if (D.root) { // Report Cosmic Glass shell rect as `window` (ui_golden crops shell; dropdown outside-click uses it)
+        Rect r = sui::screen_rect(D.bg_shell ? D.bg_shell : D.root);
         snprintf(b, sizeof b, "window %.0f %.0f %.0f %.0f %d\n", r.x1, r.y1, r.x2, r.y2, (int)sui::visible(D.root));
         s += b;
-        // the texts that vary between runs (ui_golden masks them): addresses, ports, pings, the version, chat, LAN
         std::vector<std::pair<std::string, Win>> areas = {
             {"session", D.session}, {"hostaddr", D.address}, {"version", D.version}, {"lanhdr", D.lan_hdr},
-            {"statusline", D.status}, {"world", D.world}, {"creationline", D.creation}, {"creationupline", D.creation_up}, {"setline", D.set_line},
-            {"meline", D.me_line}, {"hosthint", D.host_hint}};
+            {"statusline", D.status}, {"world", D.world}, {"creationline", D.creation}, {"creationupline", D.creation_up},
+            {"setline", D.set_line}, {"meline", D.me_line}, {"hosthint", D.host_hint}};
         for (int i = 0; i < 4; i++)
             areas.push_back({"ping" + std::to_string(i), D.row_ping[i]});
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < kMaxChatLines; i++)
             areas.push_back({"chatline" + std::to_string(i), D.chat_lines[i]});
         for (auto& [nm, w] : areas)
             if (w) {
@@ -4903,7 +6511,7 @@ std::string debug_state()
                 s += b;
             }
     }
-    if (g_menu_btn && in_menu()) { // never a call on an item of a menu that is gone (BUG-0163)
+    if (g_menu_btn && in_menu()) {
         Rect r = sui::screen_rect(g_menu_btn);
         snprintf(b, sizeof b, "menu %.0f %.0f %.0f %.0f %d '%s'\n", r.x1, r.y1, r.x2, r.y2,
                  (int)sui::visible(g_menu_btn), sui::caption(g_menu_btn).c_str());
@@ -4914,18 +6522,22 @@ std::string debug_state()
         bool vis = sui::visible(w) && D.root && sui::visible(D.root);
         std::string cap;
         if (name == "hostpw" || name == "joinpw")
-            cap.assign(sui::edit_text(w).size(), '*'); // BUG-0867: never leak raw password in uistate / logs
+            cap.assign(sui::edit_text(w).size(), '*');
         else if (name == "address")
-            cap = mask_addr_text(sui::edit_text(w)); // CORE-06: never leak raw IP when streamer mode is on
-        else if (name == "name" || name == "port" || name == "chatedit")
+            cap = mask_addr_text(sui::edit_text(w));
+        else if (name == "name" || name == "port" || name == "chatedit" || name == "galsearch")
             cap = sui::edit_text(w);
-        else
+        else if (name.rfind("galcard", 0) == 0) {
+            int idx = atoi(name.c_str() + 7);
+            if (idx >= 0 && idx < kGalMaxCards && D.gal_slot_valid[idx])
+                cap = D.gal_slot_item[idx].world_default ? std::string(T("World's own")) : D.gal_slot_item[idx].name;
+        } else
             cap = sui::caption(w);
         snprintf(b, sizeof b, "%s %.0f %.0f %.0f %.0f %d '%s'\n", name.c_str(), r.x1, r.y1, r.x2, r.y2, (int)vis,
                  cap.c_str());
         s += b;
     }
-    if (D.tip_win) { // BUG-0874, BUG-1584: hover tooltip state for UI tests (flattened to single line, no 256-byte truncation)
+    if (D.tip_win) {
         Rect tr = sui::screen_rect(D.tip_win);
         bool tvis = sui::visible(D.tip_win) && D.root && sui::visible(D.root);
         snprintf(b, sizeof b, "tooltip %.0f %.0f %.0f %.0f %d '", tr.x1, tr.y1, tr.x2, tr.y2, (int)tvis);
@@ -4944,7 +6556,7 @@ std::string debug_state()
             s += "row " + std::to_string(i) + " '" + sui::caption(D.row_name[i]) + "' '" + sui::caption(D.row_color[i]) +
                  "' '" + sui::caption(D.row_stage[i]) +
                  "' '" + sui::caption(D.row_ping[i]) + "' '" + sui::caption(D.row_ready[i]) + "'\n";
-    { // F2: the colour of each row's swatch (ARGB; tests)
+    {
         auto rows = A.players ? A.players() : std::vector<PlayerRow>{};
         for (size_t i = 0; i < rows.size() && i < 4; i++) {
             char cb[96];
@@ -4952,13 +6564,12 @@ std::string debug_state()
             s += cb;
         }
     }
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < kMaxChatLines; i++)
         if (D.chat_lines[i] && !sui::caption(D.chat_lines[i]).empty())
             s += "chat '" + sui::caption(D.chat_lines[i]) + "'\n";
     if (D.session)
         s += "session '" + sui::caption(D.session) + "'\n";
     if (D.world) {
-        // BUG-1805: refresh() returns early while F9 is closed, leaving stale text on D.world; read live world_line.
         std::string wl = (!g_dialog.open && A.world_line) ? A.world_line() : sui::caption(D.world);
         if (!g_dialog.open && wl.empty())
             wl = g_status;
@@ -4972,6 +6583,10 @@ std::string debug_state()
     std::string dbg_join = mask_ip_now() ? i18n::redact_ip_error(g_join_line, g_join_addr) : g_join_line;
     s += "status '" + dbg_status + "'\n";
     s += "joinline '" + dbg_join + "'\n";
+    if (g_creations_page) {
+        s += "galpage cat=" + std::to_string(g_gal_cat) + " sub=" + std::to_string(g_gal_sub) +
+             " first=" + std::to_string(g_gal_first) + " total=" + std::to_string(g_gal_total) + "\n";
+    }
     s += "spage first=" + std::to_string(g_space_first) + " rows=" + std::to_string(kSpaceRows) + "\n";
     if (g_space_page) {
         for (int i = 0; i < kSpaceRows; i++)
@@ -4991,21 +6606,33 @@ std::string debug_state()
     if (D.address)
         s += "hostaddr '" + sui::caption(D.address) + "'\n";
     s += "privacy hide_ip=" + std::string(g_hide_ip ? "1" : "0") + " vote_auto=" + (g_dialog.vote_auto ? "1" : "0") +
-         " lang=" + i18n::lang_code(i18n::lang()) + "\n";
-    for (int i = 0; i < kSetRows; i++) // the settings rows on the page now: key, value, editable, tag
+         " lang=" + i18n::lang_code(i18n::lang()) + " glass_opacity=" + std::to_string(g_glass_opacity) +
+         " animations=" + (g_ui_anim ? "1" : "0") + "\n";
+    for (int i = 0; i < kSetRows; i++)
         if (D.set_id[i] >= 0 && D.set_btn[i] && sui::visible(D.set_btn[i])) {
             int id = D.set_id[i];
             if (is_local_setting(id)) {
-                const char* key = id == kLocalFps ? "display.frame_target"
-                                  : id == kLocalBorderless ? "display.borderless"
-                                  : id == kLocalFov ? "display.fov"
-                                  : id == kLocalHideIp ? "display.hide_ip"
-                                                       : "display.lang";
-                int val = id == kLocalFps ? (A.frame_target ? A.frame_target() : 0)
-                          : id == kLocalBorderless ? (A.borderless && A.borderless() ? 1 : 0)
-                          : id == kLocalFov ? (A.fov_step ? A.fov_step() : 0)
-                          : id == kLocalHideIp ? (g_hide_ip ? 1 : 0)
-                                               : (int)i18n::lang();
+                const char* key = "display.unknown";
+                int val = 0;
+                switch (id) {
+                case kLocalFps: key = "display.frame_target"; val = A.frame_target ? A.frame_target() : 0; break;
+                case kLocalBorderless: key = "display.borderless"; val = (A.borderless && A.borderless()) ? 1 : 0; break;
+                case kLocalFov: key = "display.fov"; val = A.fov_step ? A.fov_step() : 0; break;
+                case kLocalVsync: key = "display.vsync"; val = A.vsync ? A.vsync() : -1; break;
+                case kLocalBgMode: key = "display.background_mode"; val = (A.background_mode && A.background_mode()) ? 1 : 0; break;
+                case kLocalOpacity: key = "display.glass_opacity"; val = g_glass_opacity; break;
+                case kLocalAnim: key = "display.animations"; val = g_ui_anim ? 1 : 0; break;
+                case kLocalToasts: key = "display.toasts"; val = (A.toasts && A.toasts()) ? 1 : 0; break;
+                case kLocalHud: key = "display.hud_overlay"; val = (A.hud_overlay && A.hud_overlay()) ? 1 : 0; break;
+                case kLocalHideIp: key = "display.hide_ip"; val = g_hide_ip ? 1 : 0; break;
+                case kLocalLang: key = "display.lang"; val = (int)i18n::lang(); break;
+                case kLocalLibForeign: key = "client.library_foreign"; val = (A.library_foreign && A.library_foreign()) ? 1 : 0; break;
+                case kLocalAutoLoad: key = "client.auto_load_world"; val = (A.auto_load_world && A.auto_load_world()) ? 1 : 0; break;
+                case kLocalUpdCheck: key = "client.update_check"; val = (A.update_check && A.update_check()) ? 1 : 0; break;
+                case kLocalSyncCheck: key = "client.sync_check"; val = A.sync_check ? A.sync_check() : 15; break;
+                case kLocalRepShot: key = "client.report_shot"; val = (A.report_shot_enabled && A.report_shot_enabled()) ? 1 : 0; break;
+                default: break;
+                }
                 s += "setting " + std::to_string(i) + " " + key + " " + std::to_string(val) + " " +
                      ((sui::flags(D.set_btn[i]) & sui::kFlagEnabled) ? "1" : "0") + " '" + sui::caption(D.set_tag[i]) +
                      "'\n";
@@ -5046,6 +6673,8 @@ void set_russian(bool ru)
     g_lang_rev++;
     g_chat_wrap.reset();
     g_chat_scroll = 0;
+    g_set_line.clear();
+    g_gal_status.clear();
     tooltip_clear();
     if (g_dd_open)
         g_dd_want_close = true;
@@ -5064,6 +6693,8 @@ bool set_lang(const std::string& code)
     g_lang_rev++;
     g_chat_wrap.reset();
     g_chat_scroll = 0;
+    g_set_line.clear();
+    g_gal_status.clear();
     tooltip_clear();
     if (g_dd_open)
         g_dd_want_close = true;
