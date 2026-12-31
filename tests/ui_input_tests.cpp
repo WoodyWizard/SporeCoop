@@ -1,9 +1,19 @@
 // Portable host unit tests for F9 locked UI input fallback dispatch, typing isolation,
-// and dynamic row identity (BUG-2235, BUG-2236, BUG-2234).
+// dynamic row identity, vote/notify dismissal, player label dedup, and modal/History yield
+// (BUG-2235, BUG-2236, BUG-2234, BUG-2240, BUG-2260, BUG-2261, BUG-2262).
 #define COOP_UI_PURE_HELPERS_ONLY
 #include "coop_ui.h"
 #include "ui_layout.h"
 #undef COOP_UI_PURE_HELPERS_ONLY
+#define NOTIFY_PORTABLE_ONLY
+#include "notify.h"
+#undef NOTIFY_PORTABLE_ONLY
+#define VOTE_PURE_ONLY
+#include "vote.cpp"
+#undef VOTE_PURE_ONLY
+#define PFIND_PORTABLE_ONLY
+#include "find.h"
+#undef PFIND_PORTABLE_ONLY
 
 #include <cstdio>
 #include <deque>
@@ -1038,6 +1048,227 @@ static void test_cosmic_glass_layout_and_gallery()
     }
 }
 
+static void test_bug2260_vote_notices_and_dismiss_kind()
+{
+    printf("BUG-2260: quiet landfall arrival wait, initiator vote split, and notify::dismiss_kind\n");
+
+    // 1. Normal vote splits initiator ("waiting for other players...") vs peer ("press I'm ready (F9)") and opens F9.
+    {
+        i18n::set_lang(i18n::Lang::En);
+        auto n = coop_core::make_vote_start_notices("Alice wants to evolve (Creature)", false, true);
+        CHECK(n.open_ui);
+        CHECK(n.initiator_msg == "Alice wants to evolve (Creature) (waiting for other players...)");
+        CHECK(n.peer_msg == "Alice wants to evolve (Creature): press I'm ready (F9)");
+        CHECK(n.initiator_msg.find("press I'm ready") == std::string::npos);
+
+        // Russian localization
+        i18n::set_lang(i18n::Lang::Ru);
+        auto n_ru = coop_core::make_vote_start_notices(
+            std::string("Alice") + i18n::tr(" wants to evolve (") + i18n::tr("Creature") + ")", false, true);
+        CHECK(n_ru.open_ui);
+        CHECK(n_ru.initiator_msg.find("Существо") != std::string::npos);
+        CHECK(n_ru.initiator_msg.find("ждём остальных игроков") != std::string::npos);
+        CHECK(n_ru.peer_msg.find("нажмите «Я готов»") != std::string::npos);
+        CHECK(std::string(notify_text::kind_of(n_ru.initiator_msg)) == "vote");
+        CHECK(std::string(notify_text::kind_of(n_ru.peer_msg)) == "vote");
+        i18n::set_lang(i18n::Lang::En);
+    }
+
+    // 2. Post-Cell landfall arrival wait (vote.arrival_quiet ON vs OFF).
+    {
+        i18n::set_lang(i18n::Lang::En);
+        auto quiet = coop_core::make_vote_start_notices("Alice wants to evolve (Creature)", true, true);
+        CHECK(!quiet.open_ui);
+        CHECK(quiet.initiator_msg == "Waiting for teammates to arrive in Creature...");
+        CHECK(quiet.peer_msg == quiet.initiator_msg);
+        CHECK(quiet.peer_msg.find("press I'm ready") == std::string::npos);
+        CHECK(std::string(notify_text::kind_of(quiet.initiator_msg)) == "vote");
+
+        // Off switch restores legacy forced popup + second-vote prompt
+        auto legacy = coop_core::make_vote_start_notices("Alice wants to evolve (Creature)", true, false);
+        CHECK(legacy.open_ui);
+        CHECK(legacy.peer_msg.find("press I'm ready") != std::string::npos);
+
+        // All 5 locales classify arrival wait and "Vote for this stage is already running" as "vote"
+        const i18n::Lang langs[5] = {
+            i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh
+        };
+        for (i18n::Lang l : langs) {
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "Waiting for teammates to arrive in Creature..."))) == "vote");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "Vote for this stage is already running"))) == "vote");
+            CHECK(std::string(notify_text::kind_of(std::string("P1") + i18n::tr_lang(l, " (waiting for other players...)"))) == "vote");
+        }
+    }
+
+    // 3. notify::QueueState::dismiss_kind drops queued/recent vote notices and stamps sequence cutoff
+    //    without dismissing unrelated kinds or newer completion notices posted right after.
+    {
+        notify::QueueState qs;
+        CHECK(qs.enqueue("Alice wants to evolve (Creature): press I'm ready (F9)", nullptr, 10.0));
+        CHECK(qs.enqueue("Bob joined", "join", 10.1));
+        CHECK(qs.enqueue("Vote for this stage is already running", "vote", 10.2));
+        const uint64_t stale_vote_seq = qs.queue.front().seq;
+        const uint64_t join_seq = qs.queue[1].seq;
+
+        size_t dropped = qs.dismiss_kind("vote");
+        CHECK(dropped == 2);
+        CHECK(qs.queue.size() == 1);
+        CHECK(qs.queue.front().text == "Bob joined");
+        CHECK(qs.is_dismissed("vote", stale_vote_seq));
+        CHECK(!qs.is_dismissed("join", join_seq));
+
+        // Completion notice posted right after dismiss_kind("vote") has kind_of == "vote" (contains "ready"),
+        // yet MUST NOT be dismissed because its seq is strictly greater than the cutoff.
+        CHECK(qs.enqueue("Evolution starts (everybody is ready)", nullptr, 10.3));
+        CHECK(qs.queue.size() == 2);
+        const uint64_t done_seq = qs.queue.back().seq;
+        CHECK(!qs.is_dismissed("vote", done_seq));
+    }
+}
+
+static void test_bug2261_no_double_player_label()
+{
+    printf("BUG-2261: strict 1:1 mutual exclusion between off-screen player arrows and world nametags\n");
+
+    const int sw = 1440, sh = 1080;
+
+    // 1. Off-screen left and bottom edge players get ONLY an arrow (never both arrow + clamped nametag).
+    {
+        pfind::PlayerLabelDeduper d;
+        d.begin_frame();
+        // Player 1 off-screen left (sx = -35, sy = 500): arrow queued
+        d.note_arrow(1);
+        CHECK(d.has_arrow(1));
+        CHECK(!d.allow_world_tag("player", 1, -35.f, 500.f, sw, sh, true));
+        // Even if head projection (p.y + h) lands slightly on-screen while body p got an arrow: still suppressed!
+        CHECK(!d.allow_world_tag("player", 1, 8.f, 500.f, sw, sh, true));
+
+        // Player 2 off-screen bottom (sx = 640, sy = 1095): arrow queued, head projects at sy = 1070
+        d.note_arrow(2);
+        CHECK(!d.allow_world_tag("player", 2, 640.f, 1095.f, sw, sh, true));
+        CHECK(!d.allow_world_tag("player", 2, 640.f, 1070.f, sw, sh, true));
+
+        // Player 3 off-screen left with arrows disabled (no note_arrow): off-screen tag STILL rejected!
+        CHECK(!d.allow_world_tag("player", 3, -12.f, 400.f, sw, sh, true));
+        CHECK(!d.allow_world_tag("player", 3, 1440.f, 400.f, sw, sh, true));
+        CHECK(!d.allow_world_tag("player", 3, 500.f, -1.f, sw, sh, true));
+        CHECK(!d.allow_world_tag("player", 3, 500.f, 1080.f, sw, sh, true));
+
+        // With fix disabled, legacy behavior allows the off-screen tag (twin verification)
+        CHECK(d.allow_world_tag("player", 1, -35.f, 500.f, sw, sh, false));
+    }
+
+    // 2. On-screen player (including near-edge inside [0, sw) x [0, sh)) gets ONLY a nametag.
+    {
+        pfind::PlayerLabelDeduper d;
+        d.begin_frame();
+        CHECK(!d.has_arrow(4));
+        CHECK(d.allow_world_tag("player", 4, 720.f, 540.f, sw, sh, true));
+        CHECK(d.allow_world_tag("player", 4, 0.f, 0.f, sw, sh, true));
+        CHECK(d.allow_world_tag("player", 4, 1439.f, 1079.f, sw, sh, true));
+        // Non-"player" labels (e.g. Tribe "chief" / Civ "city") remain unaffected by player arrow dedup.
+        d.note_arrow(4);
+        CHECK(!d.allow_world_tag("player", 4, 720.f, 540.f, sw, sh, true));
+        CHECK(d.allow_world_tag("chief", 4, 720.f, 540.f, sw, sh, true));
+        CHECK(d.allow_world_tag("city", 4, 720.f, 540.f, sw, sh, true));
+
+        // Next frame resets per-frame arrow state cleanly
+        d.begin_frame();
+        CHECK(!d.has_arrow(4));
+        CHECK(d.allow_world_tag("player", 4, 720.f, 540.f, sw, sh, true));
+    }
+}
+
+static void test_bug2262_modal_history_yield_and_editor_labels()
+{
+    printf("BUG-2262: auto-F9 modal yield, History edge close, stage-specific editor labels, and RU i18n contracts\n");
+
+    // 1. Interactive native modal detection (W1B1-16): visible + !IgnoreMouse + non-empty rect only.
+    CHECK(coop_ui::modal_window_is_interactive(0x43u, 530.f, 532.f, 909.f, 548.f));  // "game saved" box
+    CHECK(!coop_ui::modal_window_is_interactive(0x53u, 0.f, 0.f, 1440.f, 1080.f));   // CRG_ClaimNest IgnoreMouse
+    CHECK(!coop_ui::modal_window_is_interactive(0x42u, 530.f, 532.f, 909.f, 548.f)); // hidden (!kFlagVisible)
+    CHECK(!coop_ui::modal_window_is_interactive(0x43u, 530.f, 532.f, 530.f, 548.f)); // zero-width rect
+
+    // 2. Smart Option B modal yield: yields auto-opened F9 (vote_auto), keeps manual F9 usable for
+    //    chat_modal / chat_pause / ui_modal_tribe, and respects ui.modal_yield switch.
+    CHECK(coop_ui::should_yield_to_native_modal(true, true, true, true));
+    CHECK(!coop_ui::should_yield_to_native_modal(true, false, true, true));  // manual F9 stays visible
+    CHECK(!coop_ui::should_yield_to_native_modal(true, true, false, true));  // no interactive modal (or CRG_ClaimNest)
+    CHECK(!coop_ui::should_yield_to_native_modal(false, true, true, true));  // dialog closed
+    CHECK(!coop_ui::should_yield_to_native_modal(true, true, true, false));  // fix off (twin)
+
+    // 3. History yield (W1B1-14): closes F9 on false -> true edge only; explicit F9 while History stays up works.
+    {
+        coop_ui::HistoryYieldState hs;
+        CHECK(!hs.should_close_dialog(false, true, true));  // History closed
+        CHECK(hs.should_close_dialog(true, true, true));    // false -> true while F9 open: close F9!
+        CHECK(!hs.should_close_dialog(true, true, true));   // user manually toggled F9 back open while History stays up
+        CHECK(!hs.should_close_dialog(false, true, true));  // History closes
+        CHECK(hs.should_close_dialog(true, true, true));    // next History open closes F9 again
+        CHECK(!hs.should_close_dialog(true, false, true));  // already closed -> no-op
+        hs.reset();
+        CHECK(!hs.should_close_dialog(true, true, false));  // fix off -> does not close
+    }
+
+    // 4. Stage-specific Editor labels (W1B1-13)
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x1654C00u)) == "Cell Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x1654C06u, 0x1654C01u)) == "Creature Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x1654C02u)) == "Tribe Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x1654C04u)) == "Civ Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x1654C05u)) == "Space Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x1654C10u)) == "Adventure Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0u)) == "Editor");
+    CHECK(std::string(coop_ui::hud_mode_label_key(0x00DBDBA1u, 0x2CCD1D2u)) == "Editor");
+
+    // 5. RU fixes & Subagent 2/3 i18n contracts across all 5 languages
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "%s is down! Stand next to them within %d s to revive them.")) ==
+          "%s в нокауте! Успейте постоять рядом за %d с, чтобы оживить.");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, " (autosave on)")) == " (автосохр. вкл.)");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Revive CD: ")) == "Перезарядка оживления: ");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Revive CD: %d s")) == "Перезарядка оживления: %d с");
+    CHECK(std::string(i18n::tr_lang(
+              i18n::Lang::Ru,
+              "Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u")) ==
+          "Стая: %s  |  защита %s  |  совм. удары %u, спасения %u  |  удары хост %u, союзн. %u");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Stage Modes")) == "Режимы этапов");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "no partner")) == "нет напарника");
+
+    const char* const kNewKeys[] = {
+        "no partner",
+        "+%d food (+%d DNA) from %s's meals",
+        "+%d food (+%d DNA) from your partners' meals",
+        "+%d food from %s's meals",
+        "+%d food from your partners' meals",
+        "Stage Modes",
+        "Cell Editor",
+        "Creature Editor",
+        "Tribe Editor",
+        "Civ Editor",
+        "Space Editor",
+        "Adventure Editor",
+        "Transition Editor",
+        " (waiting for other players...)",
+        "Waiting for teammates to arrive in Creature...",
+        "Vote for this stage is already running",
+        "Queued DNA credited: +",
+        " (added to your DNA)",
+        " (shared pool)",
+        "Revive CD: %d s",
+    };
+    const i18n::Lang langs[5] = {
+        i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh
+    };
+    for (const char* key : kNewKeys) {
+        CHECK(i18n::string_map().count(key) == 1);
+        for (i18n::Lang l : langs) {
+            const char* tr = i18n::tr_lang(l, key);
+            CHECK(tr && *tr);
+            if (l != i18n::Lang::En)
+                CHECK(std::string(tr) != key);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1047,6 +1278,9 @@ int main()
     test_bug2234_reassigned_dynamic_row_click();
     test_bug2240_ignoremouse_modal_occlusion();
     test_cosmic_glass_layout_and_gallery();
+    test_bug2260_vote_notices_and_dismiss_kind();
+    test_bug2261_no_double_player_label();
+    test_bug2262_modal_history_yield_and_editor_labels();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

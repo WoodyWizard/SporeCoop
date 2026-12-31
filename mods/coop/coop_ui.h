@@ -71,6 +71,73 @@ inline bool modal_window_occludes_point(int cx, int cy, uint32_t win_flags, floa
     return modal_rect_contains_point(cx, cy, x1, y1, x2, y2);
 }
 
+// BUG-2262 (W1B1-16): visible, non-empty, interactive (!kFlagIgnoreMouse) native modal window check.
+inline bool modal_window_is_interactive(uint32_t win_flags, float x1, float y1, float x2, float y2)
+{
+    constexpr uint32_t kVisible = 0x01u;
+    constexpr uint32_t kIgnoreMouse = 0x10u;
+    if ((win_flags & kVisible) == 0 || (win_flags & kIgnoreMouse) != 0)
+        return false;
+    return (x2 > x1) && (y2 > y1);
+}
+
+// BUG-2262 (W1B1-16): temporarily hide auto-opened F9 (vote_auto) while an interactive native Spore modal
+// is visible so native dialogs never overlap F9 or lose clicks; manually opened F9 stays usable.
+inline bool should_yield_to_native_modal(bool dialog_open, bool vote_auto, bool interactive_native_modal,
+                                         bool fix_on = true)
+{
+    return fix_on && dialog_open && vote_auto && interactive_native_modal;
+}
+
+// BUG-2262 (W1B1-14): edge-triggered yield when Spore's fullscreen History transitions false -> true.
+// While History remains open (true -> true), explicit F9 toggle still opens F9 if desired.
+struct HistoryYieldState {
+    bool prev_history_up = false;
+
+    void reset() { prev_history_up = false; }
+
+    bool should_close_dialog(bool history_up, bool dialog_open, bool fix_on = true)
+    {
+        const bool rising = history_up && !prev_history_up;
+        prev_history_up = history_up;
+        return fix_on && rising && dialog_open;
+    }
+};
+
+// BUG-2262 (W1B1-13): stage-specific editor labels for HUD player list and F9 Lobby rows.
+inline bool is_editor_stage_mode(uint32_t mode)
+{
+    return mode == 0x1654C00u || mode == 0x1654C01u || mode == 0x1654C02u ||
+           mode == 0x1654C04u || mode == 0x1654C05u || mode == 0x1654C10u;
+}
+
+inline const char* hud_mode_label_key(uint32_t mode, uint32_t last_stage = 0)
+{
+    switch (mode) {
+    case 0x1654C00u: return "Cell";
+    case 0x1654C01u: return "Creature";
+    case 0x1654C02u: return "Tribe";
+    case 0x1654C04u: return "Civilization";
+    case 0x1654C05u: return "Space";
+    case 0x1654C06u:
+    case 0x00DBDBA1u:
+        switch (last_stage) {
+        case 0x1654C00u: return "Cell Editor";
+        case 0x1654C01u: return "Creature Editor";
+        case 0x1654C02u: return "Tribe Editor";
+        case 0x1654C04u: return "Civ Editor";
+        case 0x1654C05u: return "Space Editor";
+        case 0x1654C10u: return "Adventure Editor";
+        default: return "Editor";
+        }
+    case 0x1654C08u: return "Loading";
+    case 0x1654C10u: return "Adventure";
+    case 0x2CCD1D2u: return "Galaxy menu";
+    case 0u: return "-";
+    default: return "other";
+    }
+}
+
 inline bool should_suppress_locked_edit(bool native_modal_focused, bool click_occluded_by_modal)
 {
     return native_modal_focused || click_occluded_by_modal;
@@ -751,6 +818,7 @@ void tick();     // every frame (inside Present): only schedules UI work outside
 void open(bool on);
 // BUG-1572: auto-open for a vote (superweapon / stage transition); masks host/peer IP addresses while auto-opened
 void open_for_vote();
+void on_history_visible(bool up); // BUG-2262 (W1B1-14): close F9 when Spore History transitions false -> true
 void vote_changed(); // cancel deferred input for the previous vote or set of rules
 void set_civ_role_reclaim(uint8_t reclaim_role, uint8_t rejected_from_none_mask); // BUG-2164
 // tests (BUG-1139, the warm reset): the window closed and back on the lobby page, as at a cold start (a closed

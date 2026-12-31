@@ -58,6 +58,10 @@ COOP_FIX("find.layout", "BUG-0949", g_layout_fix, "all stages: partner arrows an
 // On: an arrow with no place along its edge tries above / below it, a tag is moved sideways into the screen first.
 static bool g_edge_fix = true;
 COOP_FIX("find.edge_labels", "BUG-1226", g_edge_fix, "all stages: a partner's arrow on the bottom bar moves above it and a name tag at the screen's side edge moves into the screen (they were hidden: neither tag nor arrow)");
+// BUG-2261 (W1A-16): prevent simultaneous world nametag and off-screen edge arrow for the same player.
+bool g_no_double_label_fix = true;
+COOP_FIX("hud.no_double_player_label", "BUG-2261", g_no_double_label_fix,
+         "hud: enforce 1:1 mutual exclusion between off-screen player edge arrows and world-space player nametags");
 static bool g_minimap_civ_ga_fix = true;
 COOP_FIX("ui.minimap_civ_ga", "BUG-2051", g_minimap_civ_ga_fix,
          "ui: draw partner blips on Civilization and Galactic Adventures Play minimaps");
@@ -312,6 +316,7 @@ struct Queued {
     float sx, sy, w[3];      // tags: the projected point and the world point (coop.find labels)
 };
 static std::vector<Queued> g_queue;
+static PlayerLabelDeduper g_label_deduper;
 static std::vector<findx::Box> g_hud;        // the game's UI windows (outside the frame)
 static findx::Box g_status{};                // the co-op status block
 static double g_hud_next = 0;
@@ -359,14 +364,18 @@ static void queue_arrow(uint8_t id, const std::string& label, uint32_t col, cons
     g_queue.push_back(q);
 }
 
+bool has_arrow_this_frame(uint8_t id) { return g_label_deduper.has_arrow(id); }
+
 void tag(const char* kind, uint8_t id, const std::string& text, float sx, float sy, const float world[3], int prio)
 {
+    int sw = 0, sh = 0;
+    H->screen_size(&sw, &sh);
+    if (!g_label_deduper.allow_world_tag(kind, id, sx, sy, sw, sh, g_no_double_label_fix))
+        return;
     uint32_t col = color_of(id);
     int tw = utf8::overlay_width(text);
     float x = (float)((int)sx - tw / 2), y = (float)((int)sy - 10);
     if (g_edge_fix && layout_on()) { // BUG-1226: inside the screen sideways (the layout slides tags only up)
-        int sw = 0, sh = 0;
-        H->screen_size(&sw, &sh);
         if (sw > tw)
             x = std::clamp(x, 0.f, (float)(sw - tw));
     }
@@ -398,6 +407,20 @@ void labels_flush()
 {
     if (g_queue.empty())
         return;
+    if (g_no_double_label_fix) {
+        // BUG-2261: strict 1:1 mutual exclusion per player id regardless of tag()/draw_arrows() order.
+        std::array<bool, 256> has_arr = g_label_deduper.arrow_ids;
+        for (const auto& q : g_queue)
+            if (q.arrow)
+                has_arr[q.id] = true;
+        g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(),
+                                     [&](const Queued& q) {
+                                         return !q.arrow && q.kind == "player" && has_arr[q.id];
+                                     }),
+                      g_queue.end());
+        if (g_queue.empty())
+            return;
+    }
     std::stable_sort(g_queue.begin(), g_queue.end(), [](const Queued& a, const Queued& b) { return a.prio < b.prio; });
     int sw = 0, sh = 0;
     H->screen_size(&sw, &sh);
@@ -548,6 +571,7 @@ int draw_arrows(const std::vector<Target>& targets, const float* me)
                 label += "  " + d;
             int tw = utf8::overlay_width(label), lx, ly;
             findx::label_at(a, kSize, tw, sw, sh, lx, ly);
+            g_label_deduper.note_arrow(t.id);
             queue_arrow(t.id, label, col, a, lx, ly, tw, sw, sh);
             n++;
             g_drawn_total++;
@@ -739,6 +763,8 @@ void labels_begin()
 {
     g_labels.clear();
     g_drawn.clear();
+    g_queue.clear();
+    g_label_deduper.begin_frame();
 }
 void note_label(const char* kind, uint8_t id, const std::string& text, const float sc[2], const float world[3])
 {

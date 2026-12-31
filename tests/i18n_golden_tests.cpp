@@ -357,12 +357,12 @@ void test_core_golden_fnv1a_hashes()
 
     static constexpr uint64_t kExpectedLangHash[5] = {
         0x6E0507E595B6C9B7ULL, // En
-        0x9492ECFD71095CD5ULL, // Ru
+        0x63AE1F6C1BCC6F57ULL, // Ru (BUG-2262: Pack rescue -> защита)
         0xB57067B1BCD2442AULL, // Hu
         0x92783ADDDE80ABFEULL, // Es
         0xF159AF15578DB9BBULL, // Zh
     };
-    static constexpr uint64_t kExpectedCombinedHash = 0x3F90C801A2BFCEEDULL;
+    static constexpr uint64_t kExpectedCombinedHash = 0x59D1054B0002D8F7ULL;
 
     uint64_t combined = kFnvOffsetBasis;
     for (int li = 0; li < 5; li++) {
@@ -397,7 +397,7 @@ void test_tr_precedence_and_lang_api()
     std::printf("i18n::tr 2-arg fallback vs kStrings[] precedence & Lang helpers\n");
 
     // 3a. Precedence: kStrings[] MUST override the 2nd arg for all languages.
-    // Note: " (autosave on)" has kStrings ru " (автосохр.)" while old callsites passed " (автосохранение)".
+    // Note: " (autosave on)" has kStrings ru " (автосохр. вкл.)" (BUG-2262 W3-50) while old callsites passed " (автосохранение)".
     struct PrecedenceCase {
         const char* en;
         const char* alt_ru;
@@ -408,7 +408,7 @@ void test_tr_precedence_and_lang_api()
     };
     const PrecedenceCase kPrec[] = {
         {"Host a game", "НЕВЕРНЫЙ_ПЕРЕВОД", "Создать игру", "Játék létrehozása", "Crear partida", "创建房间"},
-        {" (autosave on)", " (автосохранение)", " (автосохр.)", " (auto mentés)", " (autoguard.)", " (自动保存)"},
+        {" (autosave on)", " (автосохранение)", " (автосохр. вкл.)", " (auto mentés)", " (autoguard.)", " (自动保存)"},
         {"Autosave completed", "Другой текст", "Автосохранение выполнено", "Automatikus mentés kész",
          "Autoguardado completado", "自动保存完成"},
     };

@@ -1843,7 +1843,8 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
             else
                 dna_defer_host_add_raw(wallet_gain);
             feed(g_sess.name_of(from) + i18n::tr(" earned ") +
-                 std::to_string((int)wallet_gain) + i18n::tr(" DNA"));
+                 std::to_string((int)wallet_gain) + i18n::tr(" DNA") +
+                 (own_dna_on() ? i18n::tr(" (added to your DNA)") : i18n::tr(" (shared pool)")));
         } else if (add == dna_route::Add::Owe && wallet_gain > 0.f && g_dna_owed < 100000) {
             trace::line("dna", "from %u +%.0f kept as owed (no own creature now)", from, wallet_gain);
             if (g_dna_owed <= 0)

@@ -6,8 +6,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,24 +24,34 @@ constexpr size_t kMaxVisible = 5, kMaxRecent = 32;
 struct Pending {
     std::string text;
     std::string kind; // empty => infer via notify_text::kind_of(text)
+    uint64_t seq = 0; // monotonic enqueue sequence for kind-scoped dismissal (BUG-2260)
 };
 
 struct RecentEntry {
     std::string text;
     double shown_at = 0.0;
     std::string kind;
+    uint64_t seq = 0;
 };
 
 struct QueueState {
     std::deque<Pending> queue;
     std::deque<Pending> refresh;
     std::vector<RecentEntry> recent;
+    uint64_t next_seq = 1;
+    std::map<std::string, uint64_t> dismiss_seq;
+
+    static std::string effective_kind(const std::string& text, const std::string& given)
+    {
+        return !given.empty() ? given : std::string(notify_text::kind_of(text));
+    }
 
     void clear()
     {
         queue.clear();
         refresh.clear();
         recent.clear();
+        dismiss_seq.clear();
     }
 
     bool has_work() const { return !queue.empty() || !refresh.empty(); }
@@ -52,6 +64,7 @@ struct QueueState {
             if (item.text == text)
                 return false;
         }
+        const uint64_t seq = next_seq++;
         recent.erase(std::remove_if(recent.begin(), recent.end(),
                                     [now](const RecentEntry& e) {
                                         return now - e.shown_at >= kDedupWindow || now < e.shown_at;
@@ -61,6 +74,7 @@ struct QueueState {
             for (auto& e : recent) {
                 if (e.text == text) {
                     e.shown_at = now;
+                    e.seq = seq;
                     if (!given.empty())
                         e.kind = given;
                     const std::string& eff_kind = !given.empty() ? given : e.kind;
@@ -68,8 +82,9 @@ struct QueueState {
                                            [&](const Pending& p) { return p.text == text; });
                     if (it != refresh.end()) {
                         it->kind = eff_kind;
+                        it->seq = seq;
                     } else {
-                        refresh.push_back({text, eff_kind});
+                        refresh.push_back({text, eff_kind, seq});
                         while (refresh.size() > kMaxVisible)
                             refresh.pop_front();
                     }
@@ -78,12 +93,39 @@ struct QueueState {
             }
             if (recent.size() >= kMaxRecent)
                 recent.erase(recent.begin());
-            recent.push_back({text, now, given});
+            recent.push_back({text, now, given, seq});
         }
-        queue.push_back({text, given});
+        queue.push_back({text, given, seq});
         while (queue.size() > kMaxVisible)
             queue.pop_front();
         return true;
+    }
+
+    // BUG-2260: dismiss queued/recent notices matching `kind` and stamp a sequence cutoff so
+    // already-visible panels of that kind are purged without suppressing newer notices posted after.
+    size_t dismiss_kind(const char* kind)
+    {
+        if (!kind || !*kind)
+            return 0;
+        const std::string target(kind);
+        dismiss_seq[target] = next_seq++;
+        size_t removed = 0;
+        auto match_p = [&](const Pending& p) { return effective_kind(p.text, p.kind) == target; };
+        auto match_r = [&](const RecentEntry& e) { return effective_kind(e.text, e.kind) == target; };
+        auto it_q = std::remove_if(queue.begin(), queue.end(), match_p);
+        removed += (size_t)std::distance(it_q, queue.end());
+        queue.erase(it_q, queue.end());
+        auto it_rf = std::remove_if(refresh.begin(), refresh.end(), match_p);
+        removed += (size_t)std::distance(it_rf, refresh.end());
+        refresh.erase(it_rf, refresh.end());
+        recent.erase(std::remove_if(recent.begin(), recent.end(), match_r), recent.end());
+        return removed;
+    }
+
+    bool is_dismissed(const std::string& kind, uint64_t seq) const
+    {
+        auto it = dismiss_seq.find(kind);
+        return it != dismiss_seq.end() && seq <= it->second;
     }
 
     void take(std::deque<Pending>& out_q, std::deque<Pending>& out_refresh)
@@ -208,6 +250,9 @@ void init(const SkHost* host, SkMod* mod, std::function<uint32_t()> font);
 // queue a notification (any thread, inside or outside the frame); kind: "chat", "join", "leave",
 // "danger", "good", "vote", "info", "social_prompt", or null: guessed from the (English, system) text
 void show(const std::string& text, const char* kind = nullptr);
+// BUG-2260: immediately drop queued/visible toasts matching `kind` (effective kind_of or explicit kind);
+// newer notices posted after this call are unaffected.
+void dismiss_kind(const char* kind);
 // every frame: slide panels in / out
 void tick(double now, bool can_answer);
 // remove every panel (session end is not needed: they expire; unload is)

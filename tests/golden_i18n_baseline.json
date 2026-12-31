@@ -141,7 +141,7 @@
   ],
   " (autosave on)": [
     " (autosave on)",
-    " (автосохр.)",
+    " (автосохр. вкл.)",
     " (auto mentés)",
     " (autoguard.)",
     " (自动保存)"
@@ -1772,7 +1772,7 @@
   ],
   "%s is down! Stand next to them within %d s to revive them.": [
     "%s is down! Stand next to them within %d s to revive them.",
-    "%s в нокауте! Постойте рядом в течение %d с, чтобы оживить.",
+    "%s в нокауте! Успейте постоять рядом за %d с, чтобы оживить.",
     "%s kiütve! Állj mellé %d mp-en belül az újraélesztéshez.",
     "%s está derribado! Quédate a su lado en %d s para revivirlo.",
     "%s 已倒地! 请在 %d 秒内靠近将其复活。"
@@ -5636,7 +5636,7 @@
   ],
   "Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u": [
     "Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u",
-    "Стая: %s  |  спасение %s  |  совм. удары %u, спасения %u  |  удары хост %u, союзн. %u",
+    "Стая: %s  |  защита %s  |  совм. удары %u, спасения %u  |  удары хост %u, союзн. %u",
     "Falka: %s  |  mentés %s  |  közös ütés %u, mentés %u  |  ütés szerver %u, társak %u",
     "Manada: %s  |  rescate %s  |  golpes conj. %u, rescates %u  |  anfitr. %u, aliados %u",
     "群体: %s  |  救援 %s  |  联手 %u, 救援 %u  |  房主命中 %u, 队友 %u"
@@ -6077,7 +6077,7 @@
   ],
   "Revive CD: ": [
     "Revive CD: ",
-    "Перезарядка спасения: ",
+    "Перезарядка оживления: ",
     "Újraélesztés töltés: ",
     "Enfr. revivir: ",
     "复活冷却: "

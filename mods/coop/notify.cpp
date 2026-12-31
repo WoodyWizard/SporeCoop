@@ -18,7 +18,7 @@ static const SkHost* H;
 static std::function<uint32_t()> g_font;
 static std::mutex g_mu;
 static QueueState g_pending; // waiting toasts, duplicate refreshes, and recent dedup table
-static bool g_build_queued, g_anim_queued;
+static bool g_build_queued, g_anim_queued, g_dismiss_pending;
 // UI is touched only while frames run (not under a modal game box). BUG-1023: written by tick (main thread), read by
 // show() from any caller: atomic, not "under g_mu by contract"
 static std::atomic<double> g_last_frame{0};
@@ -34,6 +34,7 @@ struct Toast {
     sui::Win w = nullptr;
     std::vector<sui::Win> labels; // ours (sui::label keeps one reference for the mod: BUG-1025)
     std::string text, kind;
+    uint64_t seq = 0;
     ToastTiming timing;
     float y = -1; // current top (slides when panels above go away)
     float h = kH; // adaptive height (58 px for 1-2 lines, 78 px for 3 lines; BUG-1694)
@@ -142,11 +143,35 @@ static void remove(Toast& t)
 
 static bool frames_running() { return H->time_seconds() - g_last_frame < 0.25; }
 
+static bool toast_dismissed(const std::map<std::string, uint64_t>& dismiss_snap, const std::string& kind,
+                            uint64_t seq)
+{
+    auto it = dismiss_snap.find(kind);
+    return it != dismiss_snap.end() && seq <= it->second;
+}
+
+static void purge_dismissed_toasts(const std::map<std::string, uint64_t>& dismiss_snap)
+{
+    if (dismiss_snap.empty())
+        return;
+    for (size_t i = 0; i < g_toasts.size();) {
+        if (toast_dismissed(dismiss_snap, g_toasts[i].kind, g_toasts[i].seq)) {
+            remove(g_toasts[i]);
+            g_toasts.erase(g_toasts.begin() + i);
+        } else {
+            i++;
+        }
+    }
+    if (g_toasts.empty())
+        g_last_anim_at = 0.0;
+}
+
 // outside the frame: build the queued panels
 static void build(void*)
 {
     std::deque<Pending> q;
     std::deque<Pending> refresh;
+    std::map<std::string, uint64_t> dismiss_snap;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_build_queued = false;
@@ -155,6 +180,8 @@ static void build(void*)
         if (!frames_running()) // a modal box (e.g. "game saved") holds the frames: later (tick)
             return;
         g_pending.take(q, refresh);
+        dismiss_snap = g_pending.dismiss_seq;
+        g_dismiss_pending = false;
     }
     sui::Win root = sui::main_window();
     if (root != g_root) { // another main window (should not happen): forget the old panels
@@ -164,13 +191,14 @@ static void build(void*)
     }
     if (!root)
         return;
+    purge_dismissed_toasts(dismiss_snap);
     const double now = H->time_seconds();
     const bool can_answer = g_can_answer.load();
     const double total_cov = cover_snapshot(now).second;
     auto refresh_visible = [&](const std::string& text) -> bool {
         for (auto& t : g_toasts) {
-            if (t.text == text && t.timing.age(now, total_cov) < t.timing.life &&
-                !notify_text::expired(t.kind, can_answer)) {
+            if (t.text == text && !toast_dismissed(dismiss_snap, t.kind, t.seq) &&
+                t.timing.age(now, total_cov) < t.timing.life && !notify_text::expired(t.kind, can_answer)) {
                 t.timing.refresh_live(now, total_cov);
                 return true;
             }
@@ -189,6 +217,9 @@ static void build(void*)
     for (auto& item : to_build) {
         const std::string& text = item.text;
         const std::string& given = item.kind;
+        std::string kind = given.empty() ? kind_of(text) : given;
+        if (toast_dismissed(dismiss_snap, kind, item.seq))
+            continue;
         if (notify_text::expired(given, can_answer))
             continue;
         if (refresh_visible(text))
@@ -197,7 +228,6 @@ static void build(void*)
             remove(g_toasts.front());
             g_toasts.erase(g_toasts.begin());
         }
-        std::string kind = given.empty() ? kind_of(text) : given;
         char name[32];
         snprintf(name, sizeof name, "toast_%s", kind == "social_prompt" ? "info" : kind.c_str());
         uint32_t font = g_font && g_font() ? g_font() : kDialogFont;
@@ -230,6 +260,7 @@ static void build(void*)
         t.labels = std::move(labels);
         t.text = text;
         t.kind = kind;
+        t.seq = item.seq;
         const double created_at = H->time_seconds();
         t.timing.init(created_at, notify_text::life_of(kind), cover_snapshot(created_at).second);
         t.y = y;
@@ -242,12 +273,21 @@ static void build(void*)
 // outside the frame: move the panels
 static void animate(void*)
 {
-    g_anim_queued = false;
+    std::map<std::string, uint64_t> dismiss_snap;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_anim_queued = false;
+        g_dismiss_pending = false;
+        dismiss_snap = g_pending.dismiss_seq;
+    }
     if (g_closed || !g_root || g_toasts.empty() || !frames_running()) {
         if (g_toasts.empty())
             g_last_anim_at = 0.0;
         return;
     }
+    purge_dismissed_toasts(dismiss_snap);
+    if (g_toasts.empty())
+        return;
     float sw, sh;
     screen(sw, sh, g_root);
     double now = H->time_seconds();
@@ -324,35 +364,63 @@ void set_enabled(bool on)
 
 void show(const std::string& text, const char* kind)
 {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (g_closed || !H)
-        return;
-    const bool keep_critical = kind && (std::string_view(kind) == "vote" || std::string_view(kind) == "social_prompt");
-    if (!g_enabled.load(std::memory_order_acquire) && !keep_critical)
-        return;
-    if (!g_pending.enqueue(text, kind, H->time_seconds()))
-        return;
-    if (!g_build_queued && frames_running()) {
-        g_build_queued = true;
-        H->run_outside_frame(build, nullptr); // UI windows are never built inside Present
+    bool post_build = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_closed || !H)
+            return;
+        const bool keep_critical = kind && (std::string_view(kind) == "vote" || std::string_view(kind) == "social_prompt");
+        if (!g_enabled.load(std::memory_order_acquire) && !keep_critical)
+            return;
+        if (!g_pending.enqueue(text, kind, H->time_seconds()))
+            return;
+        if (!g_build_queued && frames_running()) {
+            g_build_queued = true;
+            post_build = true;
+        }
     }
+    if (post_build)
+        H->run_outside_frame(build, nullptr); // UI windows are never built inside Present
+}
+
+void dismiss_kind(const char* kind)
+{
+    bool post_anim = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_closed || !H || !kind || !*kind)
+            return;
+        g_pending.dismiss_kind(kind);
+        g_dismiss_pending = true;
+        if (!g_anim_queued && frames_running()) {
+            g_anim_queued = true;
+            post_anim = true;
+        }
+    }
+    if (post_anim)
+        H->run_outside_frame(animate, nullptr);
 }
 
 void tick(double now, bool can_answer)
 {
     g_can_answer = can_answer;
     g_last_frame = now;
+    bool post_build = false, post_anim = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (g_pending.has_work() && !g_build_queued) {
             g_build_queued = true;
-            H->run_outside_frame(build, nullptr);
+            post_build = true;
+        }
+        if ((!g_toasts.empty() || g_dismiss_pending) && !g_anim_queued) {
+            g_anim_queued = true;
+            post_anim = true;
         }
     }
-    if (!g_toasts.empty() && !g_anim_queued) {
-        g_anim_queued = true;
+    if (post_build)
+        H->run_outside_frame(build, nullptr);
+    if (post_anim)
         H->run_outside_frame(animate, nullptr);
-    }
 }
 
 void shutdown()
@@ -364,7 +432,7 @@ void shutdown()
         g_closed = true;
         g_pending.clear();
         g_cover.reset();
-        g_build_queued = g_anim_queued = false;
+        g_build_queued = g_anim_queued = g_dismiss_pending = false;
     }
     for (auto& t : g_toasts)
         remove(t);
