@@ -85,6 +85,7 @@ void on_warm_resume_host(uint8_t peer); // BUG-0869: immediately re-sync Cell st
 void on_warm_resume_guest();            // BUG-0869: reset round/food queues on guest after warm reconnect ack
 void draw_overlay();
 void dna_note(const char* when); // BUG-0351: food, spent DNA and the editor budget in the log
+int dna_delta_for_food(int before, int after); // BUG-2255: real DNA delta for a Cell food change (0..1000 -> -1 if unavailable)
 int editor_budget();
 bool spent_dna(int& v);           // W1: cCellSerializableData +0x2C, the DNA the editors spent (false: not in Cell)
 void set_spent_dna(int v);              // BUG-0560: DNAForFood(food) - spent, what the game's request gives the editor (-1: none)
@@ -122,6 +123,7 @@ extern unsigned g_partner_scaled; // tests (BUG-1512, coop.cpp partners()): part
 bool rivals_active(); // WP-R2 (BUG-1546): Cell stage Rivals mode is active on this connected session
 bool downed();        // BUG-1685: local player is currently Knocked Out in Cell stage
 int ko_cooldown_seconds(); // GD-69: remaining seconds on local Cell KO rescue cooldown (0 if ready)
+bool screen_faded_or_transitioning(); // BUG-2256: true during Cell screen fade, death/mating/egg/evolve cutscene, or hatch fade
 // BUG-2035: non-lethal hurt feedback (anim/VFX/audio) and partner KO label for pfind arrow
 void play_hurt_feedback(uint8_t* victim, uint32_t attacker_idx, uint32_t attacker_res, bool is_player_att,
                         int dmg_type);

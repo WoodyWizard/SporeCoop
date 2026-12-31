@@ -396,6 +396,7 @@ std::unordered_map<int, FoodTx> g_food_tx; // host: what each guest got last
 // (it rebuilds the whole level).
 constexpr double kDownTime = 10.0, kReviveHold = 1.5;
 double g_last_regen, g_invuln_until, g_last_tick;
+static double g_hatch_fade_until = 0.0; // BUG-2256: post-respawn / hatch screen fade window
 static double g_last_hurt_at = -100.0; // BUG-1807 (GD-25): timestamp of last combat damage taken by avatar
 void note_avatar_hurt()
 {
@@ -637,6 +638,9 @@ void note_ff_attacker(uint8_t attacker_id)
 static bool g_fix_ko_revive_filter = true;
 COOP_FIX("cell.ko_revive_filter", "BUG-1685", g_fix_ko_revive_filter,
          "cell: exclude recent friendly-fire attackers and War enemies from proximity auto-revive and block mating/editor/evolve while Knocked Out");
+static bool g_fix_war_rivals_only = true;
+COOP_FIX("cell.war_rivals_only", "BUG-2253", g_fix_war_rivals_only,
+         "cell: ignore stale Rivals War diplomacy outside Cell Rivals for Symbiosis KO/spawn anchors and protect mating/cinematic locks from PvP");
 
 // the nearest partner; `helper`: one who can help: rescue (a lethal hit becomes a knockout), revive,
 // the spot to respawn at. A knocked-out partner (held at hp 1, never flagged dead) cannot (BUG-0131: two cells
@@ -655,7 +659,8 @@ std::string nearest_partner(float max_dist, net::Vec3* where, float* dist, bool 
                 continue;
             auto ko_it = g_ko.find(pl.id);
             bool is_ko = ko_it != g_ko.end() && ko_it->second.state == KO_OUT;
-            bool war = rivals::at_war(me_id, pl.id);
+            bool war = cell_logic::effective_cell_war(rivals_active(), rivals::at_war(me_id, pl.id),
+                                                      g_fix_war_rivals_only);
             auto ff_it = g_recent_ff_attacker.find(pl.id);
             double ff_at = ff_it != g_recent_ff_attacker.end() ? ff_it->second : -1.0;
             if (!cell_logic::can_partner_revive(true, is_ko, war, now, ff_at, g_fix_ko_revive_filter))
@@ -690,9 +695,66 @@ std::string nearest_partner(float max_dist, net::Vec3* where, float* dist, bool 
 // for a respawn) keeps the old rule. Off: 0.7.12.
 bool g_fix_spawn_slots = true;
 COOP_FIX("cell.spawn_slots", "BUG-0792", g_fix_spawn_slots, "cell: with 3-4 players each guest is placed at its own spot around the host after a load or a knockout respawn (they landed on one spot)");
+bool g_fix_spawn_invuln = true;
+COOP_FIX("cell.spawn_invuln", "BUG-2254", g_fix_spawn_invuln,
+         "cell: grant 3 s spawn invulnerability on fresh avatar respawn/teleport, enforce kInvuln across all damage hooks, and pick predator-safe spawn angles");
 static int g_spawn_slot = -1; // tests: the slot of our last placement (-1: the old rule)
 bool guest_knocked_out(uint32_t from);
 uint8_t* puppet_cell(int id);
+
+// BUG-2254: Pick the safest of 8 angles around `anchor` at the spawn radius, maximizing distance
+// to nearby hostile/carnivore/poison cells while keeping 3-4p peer slot separation.
+static net::Vec3 safe_spawn_point(const net::Vec3& anchor, float base_dx, float base_dy, uint8_t* anchor_cell)
+{
+    if (!g_fix_spawn_invuln)
+        return {anchor.x + base_dx, anchor.y + base_dy, 0.f};
+    uint8_t* av = avatar();
+    std::vector<cell_logic::SpawnPoint2D> threats;
+    std::vector<cell_logic::SpawnPoint2D> peers;
+    const float scan2 = cell_logic::kSpawnThreatScanRadius * cell_logic::kSpawnThreatScanRadius;
+    for_each_cell([&](uint8_t* c, uint32_t idx) {
+        if (!c || c == av || c == anchor_cell || F<uint8_t>(c, kDead) || F<uint8_t>(c, kDying))
+            return;
+        if (idx != 0 && idx == mate_idx())
+            return;
+        net::Vec3 p = pos_of(c);
+        if (!views::finite_pos(p))
+            return;
+        float dx = p.x - anchor.x, dy = p.y - anchor.y;
+        if (dx * dx + dy * dy > scan2)
+            return;
+        if (modes::cell_is_puppet(c)) {
+            peers.push_back({p.x, p.y});
+            return;
+        }
+        if (mate_copy_cell(c))
+            return;
+        int ct = -1, ai = -1;
+        if (!res_types(c, &ct, &ai))
+            return;
+        if (ct == 5) { // poison cloud
+            threats.push_back({p.x, p.y});
+            return;
+        }
+        if (ct != 2 || ai == 0)
+            return;
+        if (av && o_NoAttack && o_NoAttack(c, av))
+            return;
+        bool hostile = false;
+        auto* k = (uint32_t*)(c + kModelKey);
+        uint8_t* md = (a_ModelData && k[0]) ? skg::cdecl_call<uint8_t*>(a_ModelData, k[0], k[1], k[2]) : nullptr;
+        if (md && skg::readable(md, 0x1252))
+            hostile = (md[0x1250] != 0); // carnivore
+        if (!hostile && av && a_ScaleDiff)
+            hostile = skg::cdecl_call<int>(a_ScaleDiff, av, c) >= (md ? 3 : 2);
+        if (hostile)
+            threats.push_back({p.x, p.y});
+    });
+    auto off = cell_logic::pick_safe_spawn_offset(anchor.x, anchor.y, base_dx, base_dy, threats.data(), threats.size(),
+                                                  peers.data(), peers.size(), g_fix_spawn_invuln);
+    return {anchor.x + off.x, anchor.y + off.y, 0.f};
+}
+
 // where our cell goes next to the others: *at (and the anchor's distance in *dist); false: nobody to go to.
 // helper: the anchor must be able to help (a respawn: not knocked out). old_dx / old_dy: the old offset.
 // anchor_name (optional, BUG-1883): receives the display name of the anchor actually chosen (host or nearest partner).
@@ -708,15 +770,16 @@ static bool spawn_spot_named(net::Vec3* at, float* dist, bool helper, float old_
         double now = H ? H->time_seconds() : 0.0;
         auto ff_it = g_recent_ff_attacker.find(0);
         double ff_at = ff_it != g_recent_ff_attacker.end() ? ff_it->second : -1.0;
-        host_helper_ok = cell_logic::can_partner_revive(true, guest_knocked_out(0),
-                                                        rivals::at_war(C.sess->my_id(), 0), now, ff_at,
-                                                        g_fix_ko_revive_filter);
+        host_helper_ok = cell_logic::can_partner_revive(
+            true, guest_knocked_out(0),
+            cell_logic::effective_cell_war(rivals_active(), rivals::at_war(C.sess->my_id(), 0), g_fix_war_rivals_only),
+            now, ff_at, g_fix_ko_revive_filter);
     }
     if (a && hc && host_helper_ok) {
         net::Vec3 h = pos_of(hc);
         float dx, dy;
         cell_logic::player_spawn_offset(C.sess->my_id(), 4.f, &dx, &dy);
-        *at = {h.x + dx, h.y + dy, 0.f};
+        *at = safe_spawn_point(h, dx, dy, hc);
         if (dist)
             *dist = net::dist(pos_of(a), h);
         g_spawn_slot = C.sess->my_id();
@@ -732,7 +795,7 @@ static bool spawn_spot_named(net::Vec3* at, float* dist, bool helper, float old_
     std::string who = nearest_partner(1e9f, &p, dist, helper);
     if (who.empty())
         return false;
-    *at = {p.x + old_dx, p.y + old_dy, 0.f};
+    *at = safe_spawn_point(p, old_dx, old_dy, nullptr);
     g_spawn_slot = -1;
     if (anchor_name)
         *anchor_name = std::move(who);
@@ -986,6 +1049,7 @@ static void downed_tick(uint8_t* a, double now, double dt)
     set_body(a, kSmall);
     F<float>(a, kOpacity) = 1.f;
     g_n.respawns++;
+    g_hatch_fade_until = std::max(g_hatch_fade_until, now + cell_logic::kHatchFadeSec); // BUG-2256: hatch fade overlay suppression
     effect(a, "cell_egg_L0_autohatch");
     send_ko(KO_RESPAWNED, 0, 0);
     if (C.notice)
@@ -1530,6 +1594,49 @@ LIFECYCLE_STATE("cell.join", lifecycle::kSession | lifecycle::kWorld, &g_fix_ses
     g_join_tries = 0;
 }, []() -> size_t { return g_join_avatar || g_join_since >= 0 || g_join_check >= 0 ? 1 : 0; });
 
+static uint32_t g_spawn_invuln_avatar = 0; // BUG-2254: track fresh live avatar_idx() for spawn invulnerability
+LIFECYCLE_STATE("cell.spawn_invuln_avatar", lifecycle::kSession | lifecycle::kWorld, &g_fix_session_reset,
+                [] { g_spawn_invuln_avatar = 0; }, []() -> size_t { return g_spawn_invuln_avatar ? 1 : 0; });
+LIFECYCLE_STATE("cell.hatch_fade", lifecycle::kSession | lifecycle::kWorld, &g_fix_session_reset,
+                [] { g_hatch_fade_until = 0.0; }, []() -> size_t { return g_hatch_fade_until > 0.0 ? 1 : 0; });
+
+bool screen_faded_or_transitioning()
+{
+    if (!in_cell())
+        return false;
+    bool ui_fade = false;
+    if (a_CellUI && skg::readable((void*)a_CellUI, 4)) {
+        uint8_t* ui = *(uint8_t**)a_CellUI;
+        if (ui && skg::readable(ui + 0x936, 1))
+            ui_fade = (F<uint8_t>(ui, 0x936) != 0);
+    }
+    uint8_t* av = avatar();
+    bool has_av = av && skg::readable(av, 0x1B4);
+    bool dying = has_av && F<uint8_t>(av, kDying) != 0;
+    bool dead = has_av && F<uint8_t>(av, kDead) != 0;
+    bool lock_17c = has_av && F<uint8_t>(av, 0x17C) != 0;
+    uint32_t anim = has_av ? F<uint32_t>(av, 0x1B0) : 0u;
+    double now = H ? H->time_seconds() : 0.0;
+    return cell_logic::cell_screen_faded_or_transitioning(true, ui_fade, has_av, dying, dead, lock_17c, anim, now,
+                                                          g_hatch_fade_until);
+}
+
+void grant_spawn_invuln(uint8_t* a, double now, double secs)
+{
+    if (!g_fix_spawn_invuln || !a || !skg::readable(a, kInvuln + 1) || !(secs > 0.0) || !std::isfinite(now))
+        return;
+    F<uint8_t>(a, kInvuln) = 1;
+    g_invuln_until = std::max(g_invuln_until, now + secs);
+}
+
+bool avatar_invulnerable(uint8_t* a)
+{
+    if (!a || !skg::readable(a, kInvuln + 1))
+        return false;
+    const double now = H ? H->time_seconds() : 0.0;
+    return cell_logic::spawn_invuln_active(F<uint8_t>(a, kInvuln) != 0, now, g_invuln_until, g_fix_spawn_invuln);
+}
+
 // ---------------- both ----------------
 // BUG-0762 (F3 of 0.7.12): the regeneration near a partner is the host's live session setting cell.regen. Off
 // (`coop.fix settings.cell_regen off`): the setting is not read, the regeneration always runs (0.7.11).
@@ -1542,6 +1649,16 @@ static void symbiosis_tick(double now)
     g_last_tick = now;
     if (!a)
         return;
+    // BUG-2254: grant 3.0 s spawn invulnerability whenever avatar_idx() changes to a fresh live cell (RebuildLevel / respawn)
+    const uint32_t cur_av = avatar_idx();
+    if (cur_av != 0 && cur_av != g_spawn_invuln_avatar && !F<uint8_t>(a, kDead) && !F<uint8_t>(a, kDying) &&
+        F<int>(a, kHp) > 0) {
+        const bool respawned_in_cell = (g_spawn_invuln_avatar != 0);
+        g_spawn_invuln_avatar = cur_av;
+        grant_spawn_invuln(a, now, cell_logic::kSpawnInvulnSec);
+        if (respawned_in_cell)
+            g_hatch_fade_until = std::max(g_hatch_fade_until, now + cell_logic::kHatchFadeSec); // BUG-2256
+    }
     if (g_body < 1.f && std::fabs(F<float>(a, kTargetSize) - g_body_size) > g_body_size * 0.01f)
         g_body = 1.f; // the game resized the avatar (level change): full size again
     if (C.puppets) // a partner's cell replaced by a new one (the partner blinked out and in)
@@ -1588,10 +1705,21 @@ static void symbiosis_tick(double now)
     }
 }
 
+bool avatar_mating_locked(uint8_t* a)
+{
+    if (!g_fix_war_rivals_only || !a || !skg::readable(a, 0x1B4))
+        return false;
+    return cell_logic::is_mating_or_cine_locked(F<uint8_t>(a, 0x17C) != 0, F<uint8_t>(a, 0x188) != 0,
+                                                F<uint32_t>(a, 0x1B0));
+}
+
 bool avatar_can_take_hit(uint8_t* a)
 {
-    return a && cell_logic::can_take_player_hit(F<int>(a, kHp), F<uint8_t>(a, kInvuln), F<uint8_t>(a, kDying),
-                                                F<uint8_t>(a, kDead), F<int>(a, 0x18C));
+    if (!a || !skg::readable(a, 0x248))
+        return false;
+    return cell_logic::can_take_player_hit(F<int>(a, kHp), avatar_invulnerable(a), F<uint8_t>(a, kDying) != 0,
+                                           F<uint8_t>(a, kDead) != 0, F<int>(a, 0x18C), F<uint8_t>(a, 0x17C) != 0,
+                                           F<uint8_t>(a, 0x188) != 0, F<uint32_t>(a, 0x1B0), g_fix_war_rivals_only);
 }
 
 // Apply a forwarded bite or a Together hit to our own cell.
@@ -1684,6 +1812,7 @@ void reset_knockout()
     g_hold = 0;
     g_down_since = 0;
     g_invuln_until = 0;
+    g_hatch_fade_until = 0.0;
     g_ko_cd_until = 0;
     g_ko.clear();
 }
@@ -1870,6 +1999,14 @@ bool not_host_world()
 #endif
 static std::unordered_map<int, Owed> g_spend_owed;        // host: spends that came while it had no Cell game
 static std::unordered_map<int, uint32_t> g_spend_acked;   // host: the last spend of each guest in its count
+static cell_logic::EditorFoodBuf g_editor_food_buf;       // host (BUG-2255): guest meals buffered during Cell Editor entry
+static bool g_fix_editor_food_buf = true;
+#ifndef CELLSYNC_MEAL_SYNC_ONLY
+COOP_FIX("cell.editor_food_buf", "BUG-2255", g_fix_editor_food_buf,
+         "cell: buffer incoming guest food during Host Cell Editor entry and apply on return to Cell");
+LIFECYCLE_STATE("cell.editor_food_buf", lifecycle::kSession | lifecycle::kWorld, &g_fix_session_reset,
+                [] { g_editor_food_buf.clear(); }, []() -> size_t { return g_editor_food_buf.size(); });
+#endif
 static double g_cell_entered_at = -100;
 static bool g_host_in_cell_session = false; // BUG-2011: true while host is in Cell stage or its Cell Editor
 static unsigned g_spends_sent, g_spends_got, g_spends_owed_paid, g_spends_acked; // tests (coop.pool spend)
@@ -1954,6 +2091,33 @@ static void spend_tick(bool cell, bool was_in_cell)
             g_host_in_cell_session = false;
         if (uint8_t* hs = cell ? S() : nullptr)
             g_host_spent_last = F<int32_t>(hs, 0x2C);
+        // BUG-2255: drop buffered editor food if Host left Cell+Editor or switched worlds; apply on return to Cell
+        if (!g_editor_food_buf.empty()) {
+            const uint32_t m = game::mode_id(), w = modes::current_world();
+            const bool cell_or_ed = (m == modes::kCell || m == modes::kEditor || m == modes::kEdit);
+            g_editor_food_buf.drop_stale(cell_or_ed, cell, w);
+            if (cell && avatar() && S() && !g_editor_food_buf.empty()) {
+                auto batch = g_editor_food_buf.take_all();
+                for (const auto& e : batch) {
+                    if (!own_progress::active() && !rivals_active()) {
+                        food_in_step([e] {
+                            if (!in_cell() || !avatar())
+                                return;
+                            uint8_t* s0 = S();
+                            int before = s0 ? F<int32_t>(s0, 0x1C) : 0;
+                            o_AddFood(e.amount, e.plant);
+                            sync_mating_call_unlock(s0);
+                            if (C.food_cause && s0 && e.amount != 0)
+                                C.food_cause(e.from, before, e.amount);
+                        });
+                    }
+                    if (e.has_meal)
+                        ack_meal(e.from, e.meal);
+                    trace::ev("eat", "editor buf applied", "from %u buffered food +%d %s meal=%u (BUG-2255)",
+                              e.from, e.amount, e.plant ? "plant" : "meat", e.meal);
+                }
+            }
+        }
         if (g_fix_elsewhere_spend && !g_spend_owed.empty()) { // BUG-1507: owed only to the Cell stage of its world
             const uint32_t m = game::mode_id(), w = modes::current_world();
             const bool left = m != modes::kCell && m != modes::kEditor;
@@ -2113,10 +2277,12 @@ static void spend_forget(int id)
 {
     g_spend_owed.erase(id);
     g_spend_acked.erase(id);
+    g_editor_food_buf.erase_player((uint8_t)id);
 }
 static void spend_world_reset()
 {
     g_spend_owed.clear();
+    g_editor_food_buf.clear();
     g_own_ed_due = g_spent_seen_ok = false;
     g_own_ed_before = 0;
     g_spend_pending = 0;
@@ -2150,8 +2316,11 @@ void tick(double now)
     else
         food_drain(true); // BUG-0633: no cell step for 0.5 s (paused, away): applied here, as before
     if (!cell && (was_in_cell || !g_mirrors.empty()) && g_fix_forget) {
-        if (was_in_cell)
+        if (was_in_cell) {
             reset_knockout(); // no avatar any more: only our state is reset
+            g_spawn_invuln_avatar = 0;
+            g_hatch_fade_until = 0.0;
+        }
         forget_mirrors();
         partner_tiles_reset(false); // the tile pool went with the stage
         g_loot_recent.clear();
@@ -2418,27 +2587,38 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         } else if (type == net::MSG_CELL_STATE)
             g_n.leave_writes++;
     }
-    // BUG-0239: a guest's meal that reaches us in an editor (or without an avatar, around a rebuild)
-    // is acknowledged without its points, as a meal eaten first: the guest takes it back at our next
-    // total instead of keeping it "on the way" until a later meal drops it all at once
+    // BUG-0239 / BUG-2255: buffer incoming guest food while Host is in Cell Editor during an active Cell session
+    // (before Guest flips to solo pool), otherwise acknowledge away meals without adding points.
     if (!cell && is_host() && (type == net::MSG_CELL_EAT || type == net::MSG_CELL_FOOD)) {
         EatMsg e;
         FoodMsg f;
-        bool got = type == net::MSG_CELL_EAT ? read_eat(r, e) && e.has_meal : (f = read_food(r)).has_meal;
+        bool parsed = type == net::MSG_CELL_EAT ? read_eat(r, e) : (f = read_food(r)).valid;
+        bool got = parsed && (type == net::MSG_CELL_EAT ? e.has_meal : f.has_meal);
         uint32_t meal = type == net::MSG_CELL_EAT ? e.meal : f.meal;
         if (got && meal_is_duplicate(from, meal))
             return;
-        if (got) { // no game call here: outside Cell the pool can be gone, without an avatar AddFoodPoints is unsafe
-            if (meal != 0)
-                g_food_seen_meal[from] = meal;
-            ack_meal(from, meal); // (BUG-1431: after food still queued)
-        }
+        if (got && meal != 0)
+            g_food_seen_meal[from] = meal;
         const uint32_t m = game::mode_id();
-        const bool cell_session_active =
-            g_host_in_cell_session && (m == modes::kCell || m == modes::kEditor || m == modes::kEdit);
+        const bool in_editor = (m == modes::kEditor || m == modes::kEdit);
+        const bool cell_session_active = g_host_in_cell_session && (m == modes::kCell || in_editor);
         if (type == net::MSG_CELL_FOOD && f.has_spent && cell_session_active)
             spend_in(from, f.spent, f.meal, false); // BUG-1249 / BUG-2011: only during active Cell session/world
-
+        const int amt = parsed ? (type == net::MSG_CELL_EAT ? e.food : f.amount) : 0;
+        const bool plant = parsed && (type == net::MSG_CELL_EAT ? e.plant : f.plant);
+        const bool peer_elsewhere = g_fix_elsewhere_spend && own_world::peer_elsewhere(from);
+        if (cell_logic::should_buffer_editor_food(g_fix_editor_food_buf, g_host_in_cell_session, in_editor,
+                                                  g_test_away, own_progress::active(), rivals_active(),
+                                                  peer_elsewhere, amt) &&
+            g_editor_food_buf.push(from, amt, plant, got, meal, modes::current_world())) {
+            trace::ev("eat", "buffered editor",
+                      "from %u: food +%d %s meal=%u buffered while Host is in Cell Editor (BUG-2255)",
+                      from, amt, plant ? "plant" : "meat", meal);
+            return;
+        }
+        if (got) { // no game call here: outside Cell the pool can be gone, without an avatar AddFoodPoints is unsafe
+            ack_meal(from, meal); // (BUG-1431: after food still queued)
+        }
         trace::ev("eat", "refused away", "from %u: meal %u refused (this game is not in the Cell stage / has no cell)",
                   from, meal);
         return;
@@ -2626,11 +2806,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 trace::ev("eat", "from shrink", "from %u shrink c%u (%s) to level %d food=%d: %s", from, idx, what, (int)arg,
                           food, shrunk ? "applied" : !g_fix_plant_shrink ? "cell.plant_shrink off" : is_plant ? "refused" : "not a plant");
                 if (shrunk && food && !own_progress::active() && !rivals_active())
-                    food_in_step([food, plant = e.plant] {
+                    food_in_step([from, food, plant = e.plant] {
                         if (!in_cell() || !avatar())
                             return;
+                        uint8_t* s0 = S();
+                        int before = s0 ? F<int32_t>(s0, 0x1C) : 0;
                         o_AddFood(food, plant);
-                        sync_mating_call_unlock(S());
+                        sync_mating_call_unlock(s0);
+                        if (C.food_cause && s0 && food != 0)
+                            C.food_cause(from, before, food);
                     });
             }
             if (!shrunk && food) { // eaten/shrunk first or refused: no points for it (rollback)
@@ -2681,11 +2865,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 g_n.eats_in++;
                 modes::cell_destroy(idx, (arg & 1) != 0); // with the loot the game asked for on the guest
                 if (food && !own_progress::active() && !rivals_active()) // BUG-1469 / BUG-1546: guest's meal is its own food
-                    food_in_step([food, plant] {
+                    food_in_step([from, food, plant] {
                         if (!in_cell() || !avatar())
                             return;
+                        uint8_t* s0 = S();
+                        int before = s0 ? F<int32_t>(s0, 0x1C) : 0;
                         o_AddFood(food, plant);
-                        sync_mating_call_unlock(S());
+                        sync_mating_call_unlock(s0);
+                        if (C.food_cause && s0 && food != 0)
+                            C.food_cause(from, before, food);
                     });
             } else if (food) {
                 // somebody ate it first (or refused): no points for it. Roll back.
@@ -3240,6 +3428,16 @@ void dna_note(const char* when)
            F<int32_t>(s, 0x20), spent, dna, dna >= 0 ? dna - spent : -1);
 }
 
+int dna_delta_for_food(int before, int after)
+{
+    if (!a_DnaFor)
+        return -1;
+    using DnaFor_t = int(__fastcall*)(int);
+    const int b = std::clamp(before, 0, 1000);
+    const int a = std::clamp(after, 0, 1000);
+    return std::max(0, ((DnaFor_t)a_DnaFor)(a) - ((DnaFor_t)a_DnaFor)(b));
+}
+
 bool spent_dna(int& v)
 {
     uint8_t* s = in_cell() ? S() : nullptr;
@@ -3276,8 +3474,10 @@ void join_partner()
 {
     uint8_t* a = in_cell() ? avatar() : nullptr;
     net::Vec3 at;
-    if (a && spawn_spot(&at, nullptr, false, 2.5f, 1.f)) // BUG-0792
+    if (a && spawn_spot(&at, nullptr, false, 2.5f, 1.f)) { // BUG-0792
         stop_at(a, at);
+        grant_spawn_invuln(a, H ? H->time_seconds() : 0.0, cell_logic::kSpawnInvulnSec); // BUG-2254
+    }
 }
 
 } // namespace cellsync

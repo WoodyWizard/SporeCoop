@@ -1952,6 +1952,163 @@ int main(int argc, char** argv)
             CHECK(hp == 2 && rivals_killer == -1);
         }
     }
+    // BUG-2253: Cell Together ignores stale Rivals War diplomacy for KO/spawn helpers & PvP respects mating locks
+    {
+        printf("cell war_rivals_only & mating cutscene hit protection (BUG-2253)\n");
+        // Menu/stale War does not disqualify Symbiosis helpers when Cell Rivals is inactive
+        CHECK(!effective_cell_war(false, true, true));
+        CHECK(effective_cell_war(true, true, true));
+        CHECK(!effective_cell_war(true, false, true));
+        // OFF path (pre-fix): War leaked into Cell Together
+        CHECK(effective_cell_war(false, true, false));
+        CHECK(can_partner_revive(true, false, effective_cell_war(false, true, true), 100.0, -1.0, true));
+        CHECK(!can_partner_revive(true, false, effective_cell_war(false, true, false), 100.0, -1.0, true));
+        CHECK(!can_partner_revive(true, false, effective_cell_war(true, true, true), 100.0, -1.0, true));
+
+        // Mating / cinematic locks (+0x17C, +0x188, mating/egg animations 0x41/0x42/0x29) reject PvP hits
+        CHECK(is_mating_anim(0x41u) && is_mating_anim(0x42u) && is_mating_anim(0x29u));
+        CHECK(!is_mating_anim(0x0u) && !is_mating_anim(0x10u) && !is_mating_anim(0x43u));
+        CHECK(can_take_player_hit(6, false, false, false, 0, false, false, 0u, true));
+        CHECK(!can_take_player_hit(6, false, false, false, 0, true, false, 0u, true));  // +0x17C lock
+        CHECK(!can_take_player_hit(6, false, false, false, 0, false, true, 0u, true));  // +0x188 lock
+        CHECK(!can_take_player_hit(6, false, false, false, 0, false, false, 0x41u, true));
+        CHECK(!can_take_player_hit(6, false, false, false, 0, false, false, 0x42u, true));
+        CHECK(!can_take_player_hit(6, false, false, false, 0, false, false, 0x29u, true));
+        // OFF path (pre-fix): mating locks were bypassed
+        CHECK(can_take_player_hit(6, false, false, false, 0, true, true, 0x42u, false));
+    }
+    // BUG-2254: Cell spawn invulnerability window + 8-angle predator-safe spawn spot selection
+    {
+        printf("cell spawn invulnerability & predator-safe spawn angles (BUG-2254)\n");
+        CHECK(kSpawnInvulnSec == 3.0);
+        // Active while kInvuln flag is set or before invuln_until deadline
+        CHECK(spawn_invuln_active(true, 100.0, 0.0, true));
+        CHECK(spawn_invuln_active(false, 100.0, 103.0, true));
+        CHECK(!spawn_invuln_active(false, 103.0, 103.0, true));
+        CHECK(!spawn_invuln_active(false, 105.0, 103.0, true));
+        CHECK(!spawn_invuln_active(false, 100.0, 0.0, true));
+        CHECK(!spawn_invuln_active(false, NAN, 103.0, true));
+        // OFF path (pre-fix): timer ignored when kInvuln byte is 0
+        CHECK(!spawn_invuln_active(false, 100.0, 103.0, false));
+        CHECK(spawn_invuln_active(true, 100.0, 0.0, false));
+
+        // 8-angle safe spawn selection: no threats preserves exact default slot offset
+        auto p0 = pick_safe_spawn_offset(10.f, 20.f, 4.f, 0.f, nullptr, 0);
+        CHECK(std::fabs(p0.x - 4.f) < 1e-4f && std::fabs(p0.y) < 1e-4f);
+
+        // Single predator sitting directly on default slot (14, 20) -> picks opposite angle (-4, 0)
+        SpawnPoint2D threat_east[1] = {{14.f, 20.f}};
+        auto p1 = pick_safe_spawn_offset(10.f, 20.f, 4.f, 0.f, threat_east, 1);
+        CHECK(std::fabs(p1.x - (-4.f)) < 1e-3f && std::fabs(p1.y) < 1e-3f);
+        // OFF path keeps default offset right on top of the predator
+        auto p1_off = pick_safe_spawn_offset(10.f, 20.f, 4.f, 0.f, threat_east, 1, nullptr, 0, false);
+        CHECK(std::fabs(p1_off.x - 4.f) < 1e-4f && std::fabs(p1_off.y) < 1e-4f);
+
+        // Two predators at East (15, 20) and North (10, 25) -> picks Southwest (-2.828, -2.828)
+        SpawnPoint2D threats_ne[2] = {{15.f, 20.f}, {10.f, 25.f}};
+        auto p2 = pick_safe_spawn_offset(10.f, 20.f, 4.f, 0.f, threats_ne, 2);
+        CHECK(p2.x < -2.5f && p2.y < -2.5f);
+        CHECK(std::fabs(std::hypot(p2.x, p2.y) - 4.f) < 1e-3f);
+
+        // 3p peer spacing: Bob already occupies (-4, 0) -> Carol avoids crowding Bob while staying safe from East threat
+        SpawnPoint2D bob_peer[1] = {{6.f, 20.f}}; // anchor (10, 20) + (-4, 0)
+        auto p3 = pick_safe_spawn_offset(10.f, 20.f, -2.f, 3.4641f, threat_east, 1, bob_peer, 1);
+        float dist_to_bob = std::hypot((10.f + p3.x) - bob_peer[0].x, (20.f + p3.y) - bob_peer[0].y);
+        float dist_to_threat = std::hypot((10.f + p3.x) - threat_east[0].x, (20.f + p3.y) - threat_east[0].y);
+        CHECK(dist_to_bob >= kSpawnPeerMinDist - 1e-3f);
+        CHECK(dist_to_threat >= 4.0f);
+    }
+    // BUG-2255: Host Cell Editor food buffer queues guest bites in Editor and drops on stage/world exit
+    {
+        printf("cell editor food buffer & lifecycle drop (BUG-2255)\n");
+        CHECK(should_buffer_editor_food(true, true, true, false, false, false, false, 12));
+        CHECK(!should_buffer_editor_food(false, true, true, false, false, false, false, 12));  // fix off
+        CHECK(!should_buffer_editor_food(true, false, true, false, false, false, false, 12));  // not Cell session
+        CHECK(!should_buffer_editor_food(true, true, false, false, false, false, false, 12));  // not in Editor
+        CHECK(!should_buffer_editor_food(true, true, true, true, false, false, false, 12));    // test_away
+        CHECK(!should_buffer_editor_food(true, true, true, false, true, false, false, 12));    // own_progress
+        CHECK(!should_buffer_editor_food(true, true, true, false, false, true, false, 12));    // rivals
+        CHECK(!should_buffer_editor_food(true, true, true, false, false, false, true, 12));    // peer elsewhere
+        CHECK(!should_buffer_editor_food(true, true, true, false, false, false, false, 0));    // zero food
+        CHECK(!should_buffer_editor_food(true, true, true, false, false, false, false, 1000)); // oversized
+
+        EditorFoodBuf buf;
+        CHECK(buf.empty());
+        CHECK(buf.push(1, 12, true, true, 5u, 88u));
+        CHECK(buf.push(2, 20, false, true, 9u, 88u));
+        CHECK(!buf.push(1, 0, false, true, 6u, 88u));
+        CHECK(!buf.push(1, -5, false, true, 6u, 88u));
+        CHECK(!buf.push(1, 1000, false, true, 6u, 88u));
+        CHECK(buf.size() == 2u);
+
+        // Player departure drops only that player's entries
+        buf.erase_player(2);
+        CHECK(buf.size() == 1u && buf.entries.front().from == 1u);
+
+        // Same world return to Cell preserves buffered entries; different world drops them
+        buf.drop_stale(true, true, 88u);
+        CHECK(buf.size() == 1u);
+        buf.drop_stale(true, true, 99u);
+        CHECK(buf.empty());
+
+        // Leaving Cell+Editor altogether drops all buffered entries
+        CHECK(buf.push(1, 15, true, true, 7u, 88u));
+        buf.drop_stale(false, false, 88u);
+        CHECK(buf.empty());
+
+        // Bounded at kMaxEditorFoodBuf (64)
+        for (size_t i = 0; i < kMaxEditorFoodBuf; ++i)
+            CHECK(buf.push(1, 10, false, true, (uint32_t)(100 + i), 88u));
+        CHECK(!buf.push(1, 10, false, true, 999u, 88u));
+        auto taken = buf.take_all();
+        CHECK(taken.size() == kMaxEditorFoodBuf && buf.empty());
+    }
+    // BUG-2256: Cell puppet motion cues (+0x90 vel, +0x84 prev_pos, +0x1C4 accel) & screen_faded_or_transitioning
+    {
+        printf("cell puppet motion cues & screen fade suppression helper (BUG-2256)\n");
+        const float pos[3] = {10.f, 20.f, 0.f};
+        const float vel[3] = {6.f, 0.f, 0.f};
+        const float zero3[3] = {0.f, 0.f, 0.f};
+
+        // Swimming puppet preserves velocity, sets prev_pos = pos - vel * dt, and builds smooth thrust accel
+        auto c1 = compute_puppet_motion_cues(pos, vel, true, 1.f / 60.f, vel, zero3, true);
+        CHECK(std::fabs(c1.vel[0] - 6.f) < 1e-4f && std::fabs(c1.vel[1]) < 1e-4f);
+        CHECK(std::fabs(c1.prev_pos[0] - (10.f - 0.1f)) < 1e-4f && std::fabs(c1.prev_pos[1] - 20.f) < 1e-4f);
+        CHECK(c1.accel[0] > 0.1f && c1.accel[0] <= kPuppetCueMaxAccel && std::fabs(c1.accel[2]) < 1e-6f);
+
+        // Teleport spike (huge velocity / huge dt) is clamped so prev_pos never jumps more than kPuppetCueMaxStep
+        const float huge_vel[3] = {5000.f, 0.f, 0.f};
+        auto c_huge = compute_puppet_motion_cues(pos, huge_vel, true, 2.0f, zero3, zero3, true);
+        CHECK(std::fabs(c_huge.vel[0] - kPuppetCueMaxSpeed) < 1e-3f);
+        CHECK(std::fabs(pos[0] - c_huge.prev_pos[0]) <= kPuppetCueMaxStep + 1e-4f);
+        CHECK(std::hypot(c_huge.accel[0], c_huge.accel[1]) <= kPuppetCueMaxAccel + 1e-3f);
+
+        // Non-finite velocity / NaN dt produces finite zero cues
+        const float nan_vel[3] = {NAN, INFINITY, 0.f};
+        auto c_nan = compute_puppet_motion_cues(pos, nan_vel, true, NAN, zero3, zero3, true);
+        CHECK(std::isfinite(c_nan.vel[0]) && std::isfinite(c_nan.prev_pos[0]) && std::isfinite(c_nan.accel[0]));
+        CHECK(c_nan.vel[0] == 0.f && c_nan.prev_pos[0] == pos[0]);
+
+        // Stopped puppet zeroes velocity & prev_pos == pos
+        auto c_stop = compute_puppet_motion_cues(pos, zero3, false, 1.f / 60.f, zero3, zero3, true);
+        CHECK(c_stop.vel[0] == 0.f && c_stop.prev_pos[0] == pos[0] && c_stop.accel[0] == 0.f);
+
+        // OFF path (pre-fix): prev_pos == pos, vel == 0, accel == 0 even while swimming
+        auto c_off = compute_puppet_motion_cues(pos, vel, true, 1.f / 60.f, vel, zero3, false);
+        CHECK(c_off.vel[0] == 0.f && c_off.prev_pos[0] == pos[0] && c_off.accel[0] == 0.f);
+
+        // screen_faded_or_transitioning predicate
+        CHECK(!cell_screen_faded_or_transitioning(false, true, true, true, true, true, 0x42u, 10.0, 20.0));
+        CHECK(!cell_screen_faded_or_transitioning(true, false, true, false, false, false, 0x10u, 10.0, 0.0));
+        CHECK(cell_screen_faded_or_transitioning(true, true, true, false, false, false, 0u, 10.0, 0.0));   // cCellUI+0x936
+        CHECK(cell_screen_faded_or_transitioning(true, false, true, true, false, false, 0u, 10.0, 0.0));   // kDying
+        CHECK(cell_screen_faded_or_transitioning(true, false, true, false, true, false, 0u, 10.0, 0.0));   // kDead
+        CHECK(cell_screen_faded_or_transitioning(true, false, true, false, false, true, 0u, 10.0, 0.0));   // +0x17C
+        for (uint32_t anim : {0x29u, 0x2Eu, 0x41u, 0x42u})
+            CHECK(cell_screen_faded_or_transitioning(true, false, true, false, false, false, anim, 10.0, 0.0));
+        CHECK(cell_screen_faded_or_transitioning(true, false, true, false, false, false, 0u, 10.0, 12.0)); // hatch fade active
+        CHECK(!cell_screen_faded_or_transitioning(true, false, true, false, false, false, 0u, 12.0, 12.0)); // hatch fade ended
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;

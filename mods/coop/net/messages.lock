@@ -3,7 +3,7 @@
 # or wire files changed and its rev / minor in net/messages.def did not.
 session 1 6 2e7ff5e45eeed90d
 world 1 2 3e76419e3af137f0
-creature 1 8 f770c41843b78d2d
+creature 1 8 cee12171f067a138
 npc 1 3 5db54a1cb69c3737
 cell 1 4 86a8287fa0c466a6
 tribe 1 3 121d077db7f26ff8
@@ -73,3 +73,4 @@ creations 1 3 56d59736df30ae84
 # rebased session: BUG-2197: append optional backward-compatible Chronicle tie-break trailer to wire::rivals::Snapshot (v1 prefix unchanged)
 # rebased session: BUG-2198: extend optional wire::rivals::Snapshot trailer with flag 2 pending_payout_stage[4] (v1 prefix unchanged)
 # rebased space: add non-wire runtime callback set_armada_planet_guard in space_allies.h (no wire bytes changed)
+# rebased creature: BUG-2255: add non-wire dna_delta display field and meal toast formatting in dna_ledger.h (MSG_DNA wire bytes unchanged)

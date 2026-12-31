@@ -22,6 +22,9 @@ extern int g_local_loot_depth;
 bool is_recent_goldie(uint8_t* c, uint32_t idx);
 void note_guest_local_break(uint8_t* c);
 bool cell_singletons_ready();
+bool avatar_mating_locked(uint8_t* a);
+extern bool g_fix_spawn_invuln;
+bool avatar_invulnerable(uint8_t* a);
 }
 
 // BUG-0899 & VA-P1-09: Cell_IsDamageable (0xE52940, custom ESI = cell*, bool in AL) rejects puppets because they
@@ -566,7 +569,38 @@ void SK_CDECL h_Zap(uint8_t* att, uint32_t a2, uint32_t* first)
     uint8_t* av_before = (in_cell() && att && att != avatar()) ? avatar() : nullptr;
     int av_hp_before = av_before ? F<int>(av_before, kHp) : 0;
     if (!track_mirrors && !track_puppets) {
+        // BUG-2254 / BUG-2253: enforce kInvuln / g_invuln_until and mating lock on avatar against NPC electric zaps
+        const bool shield_av = av_before && ((g_fix_spawn_invuln && avatar_invulnerable(av_before)) ||
+                                             avatar_mating_locked(av_before));
+        uint8_t saved_inv = 0;
+        bool swapped_inv = false;
+        size_t inv_mark = 0;
+        if (shield_av && skg::readable(av_before, kInvuln + 1)) {
+            saved_inv = F<uint8_t>(av_before, kInvuln);
+            if (!saved_inv) {
+                if (game::lend_ledger_on()) {
+                    inv_mark = game::swap_open(game::swap_undo_u8, av_before + kInvuln, saved_inv,
+                                               "cell zap avatar spawn invuln");
+                    swapped_inv = true;
+                }
+                F<uint8_t>(av_before, kInvuln) = 1;
+            }
+        }
         o_Zap(att, a2, first);
+        if (shield_av && avatar() == av_before) {
+            if (!saved_inv && skg::readable(av_before, kInvuln + 1))
+                F<uint8_t>(av_before, kInvuln) = saved_inv;
+            if (swapped_inv)
+                game::swap_close(inv_mark);
+            if (F<int>(av_before, kHp) < av_hp_before) {
+                F<int>(av_before, kHp) = av_hp_before;
+                F<uint8_t>(av_before, kDead) = 0;
+                F<uint8_t>(av_before, kDying) = 0;
+            }
+            return;
+        }
+        if (swapped_inv)
+            game::swap_close(inv_mark);
         if (av_before && avatar() == av_before && F<int>(av_before, kHp) < av_hp_before)
             note_avatar_hurt(); // BUG-1807 (GD-25): NPC electric attack resets proximity regen combat timer
         return;
@@ -760,6 +794,9 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
         return false; // BUG-0899: the partner's machine is authoritative for its attacks on our cell
     if (mate_copy_refuse(victim)) // BUG-1432: a partner's mate is its owner's game's
         return false;
+    if (victim && victim == avatar() &&
+        ((g_fix_spawn_invuln && avatar_invulnerable(victim)) || avatar_mating_locked(victim)))
+        return false; // BUG-2253 / BUG-2254: protect avatar during spawn invuln and mating / egg-laying locks
     cell_logic::PoisonCloudHit poison_hit;
     if (victim && victim == avatar() && attacker && attacker != victim) {
         // BUG-0958: a partner's poison cloud (a mirror of the host's that is a player's product, or on the host a
@@ -903,6 +940,11 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
         return;
     }
     if (mate_copy_refuse(v)) { // BUG-1432: no chunk off a partner's mate (it fed the eater)
+        detach_pair_attachments(e, v);
+        return;
+    }
+    if (v == avatar() &&
+        ((g_fix_spawn_invuln && avatar_invulnerable(v)) || avatar_mating_locked(v))) { // BUG-2253 / BUG-2254
         detach_pair_attachments(e, v);
         return;
     }
@@ -1058,6 +1100,9 @@ void SK_CDECL h_Break(uint8_t* victim, uint8_t* attacker, float f)
     }
     if (mate_copy_refuse(victim)) // BUG-1432: the lethal bite's BreakOrSwallow (Bite asks no +0x111 there)
         return;
+    if (in_cell() && victim && victim == avatar() &&
+        ((g_fix_spawn_invuln && avatar_invulnerable(victim)) || avatar_mating_locked(victim)))
+        return; // BUG-2253 / BUG-2254: protect avatar from lethal break during spawn invuln / mating cutscene
     if (in_cell() && victim && C.puppet_owner) {
         int vo = C.puppet_owner(victim);
         if (vo >= 0) {
@@ -1450,6 +1495,15 @@ void SK_CDECL h_ExecInter(uint32_t* in, float dt)
             in[2] = k;
             return;
         }
+        // BUG-2254 / BUG-2253: downgrade predator swallow/proboscis interactions on an invulnerable or mating avatar
+        if (in[2] >= 9u && in[2] <= 13u &&
+            ((g_fix_spawn_invuln && avatar_invulnerable(avatar())) || avatar_mating_locked(avatar()))) {
+            uint32_t k = in[2];
+            in[2] = 1;
+            o_ExecInter(in, dt);
+            in[2] = k;
+            return;
+        }
         // BUG-1630: large predators swallowing the player avatar whole (kinds 9 / 10) bypass DamageCell / KillCell.
         // Route through go_down() so knockout triggers instead of instant death (normal death still runs if on cooldown / alone).
         if (cell_logic::ko_victim_swallow_block(g_fix_ko_swallow_victim, true, in[2], true, att_puppet) &&
@@ -1481,6 +1535,11 @@ void SK_CDECL h_Swallow(uint8_t* eater, uint8_t* food, int type)
     if (mate_copy_refuse(food)) { // BUG-1432: nobody swallows a partner's mate whole
         detach_pair_attachments(eater, food);
         return;
+    }
+    if (in_cell() && food && food == avatar() &&
+        ((g_fix_spawn_invuln && avatar_invulnerable(food)) || avatar_mating_locked(food))) {
+        detach_pair_attachments(eater, food);
+        return; // BUG-2253 / BUG-2254: protect avatar during spawn invuln / mating cutscene
     }
     if (in_cell() && food && C.puppet_owner) {
         int vo = C.puppet_owner(food);
