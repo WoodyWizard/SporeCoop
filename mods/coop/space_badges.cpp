@@ -39,6 +39,7 @@
 #include "space_kept.h"
 #include "kept_disk.h"
 #include "wire/space_badges.h"
+#include "modsdk_hooks.h"
 
 using skg::cdecl_call;
 using skg::thiscall;
@@ -257,6 +258,18 @@ static bool is_rivals_mode()
 
 static void SK_THISCALL h_AddProgress(void* mgr, int event_id, int delta)
 {
+    if (spaceext::in_space() && modsdk_hooks::has_hooks(SC_HOOK_SPACE_BADGE)) {
+        ScEvSpaceBadge ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(spaceext::my_id());
+        ev.badge_id = static_cast<uint32_t>(event_id);
+        ev.badge_level = delta > 0 ? static_cast<uint32_t>(delta) : 0u;
+        ev.archetype_id = 0u;
+        ev.is_joker_lock = 0u;
+        ev.is_host = spaceext::is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_SPACE_BADGE, &ev) == SC_HOOK_BLOCK)
+            return;
+    }
     bool coop_share = !g_applying_progress && !spaceext::applying_remote_action() && g_coop_badges_fix &&
                       spaceext::in_space() && spaceext::connected() && !is_rivals_mode() &&
                       !own_world::space_other() && delta > 0 && mgr == manager();

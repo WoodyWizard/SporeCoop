@@ -41,6 +41,7 @@
 #include "sporekit_game.hpp"
 #include "fixes.h"
 #include "wire/space_diplomacy.h"
+#include "modsdk_hooks.h"
 
 using skg::cdecl_call;
 using skg::thiscall;
@@ -604,6 +605,38 @@ static void SK_THISCALL h_OnTributeExpired(void* emp)
 // ---------------- hooks ----------------
 static float SK_THISCALL h_ApplyEv(void* mgr, void* map, uint32_t a, uint32_t b, uint32_t ev, float scale)
 {
+    if (spaceext::in_space() && g_depth == 0) {
+        if (modsdk_hooks::has_hooks(SC_HOOK_SPACE_DIPLOMACY)) {
+            ScEvSpaceDiplomacy sev{};
+            sev.struct_size = static_cast<uint32_t>(sizeof(sev));
+            sev.empire_a_id = a;
+            sev.empire_b_id = b;
+            sev.reason_code = ev;
+            sev.relation_delta = scale;
+            sev.new_relation = 0.f;
+            sev.is_host = spaceext::is_host() ? 1u : 0u;
+            const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_SPACE_DIPLOMACY, &sev);
+            if (rc == SC_HOOK_BLOCK)
+                return 0.f;
+            if (rc == SC_HOOK_MODIFIED && std::isfinite(sev.relation_delta))
+                scale = sev.relation_delta;
+        }
+        if (modsdk_hooks::has_hooks(SC_HOOK_DIPLOMACY_DELTA)) {
+            ScEvDiplomacyDelta dev{};
+            dev.struct_size = static_cast<uint32_t>(sizeof(dev));
+            dev.stage = SC_STAGE_SPACE;
+            dev.faction_a_id = a;
+            dev.faction_b_id = b;
+            dev.delta = scale;
+            dev.new_value = 0.f;
+            dev.is_host = spaceext::is_host() ? 1u : 0u;
+            const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_DIPLOMACY_DELTA, &dev);
+            if (rc == SC_HOOK_BLOCK)
+                return 0.f;
+            if (rc == SC_HOOK_MODIFIED && std::isfinite(dev.delta))
+                scale = dev.delta;
+        }
+    }
     bool riv_earn = !g_applying && g_depth == 0 && spaceext::in_space() && spacerivals::active();
     if (g_applying || g_depth > 0 || (!sharing() && !riv_earn) || !spaceext::in_space())
         return o_ApplyEv(mgr, map, a, b, ev, scale);

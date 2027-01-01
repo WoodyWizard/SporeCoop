@@ -21,6 +21,7 @@
 #include "net/protocol.h"
 #include "own_progress.h"
 #include "sporekit_game.hpp"
+#include "modsdk_hooks.h"
 
 namespace coop_core {
 bool is_host_away();
@@ -196,11 +197,25 @@ static std::vector<Key> unlock_missing(const std::set<Key>& want)
     void* items = C.items ? C.items() : nullptr;
     if (!items || !a_UnlockPart || !census(n, h, all, &locked))
         return done;
-    for (auto& k : locked)
-        if (want.count(k) && thiscall<bool>(a_UnlockPart, items, k.first, k.second, 0)) {
+    for (auto& k : locked) {
+        if (!want.count(k))
+            continue;
+        if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_PART_UNLOCK)) {
+            ScEvCreaturePartUnlock ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+            ev.part_lo = k.first;
+            ev.part_hi = k.second;
+            ev.source = 2u; // sync
+            ev.is_host = is_host() ? 1u : 0u;
+            if (modsdk_hooks::dispatch(SC_HOOK_CREATURE_PART_UNLOCK, &ev) == SC_HOOK_BLOCK)
+                continue;
+        }
+        if (thiscall<bool>(a_UnlockPart, items, k.first, k.second, 0)) {
             done.push_back(k);
             g_applied++;
         }
+    }
     return done;
 }
 
@@ -402,6 +417,18 @@ static void host_tick(double now)
     g_announced = std::move(now_set);
     if (!first)
         for (auto& [origin, keys] : news) {
+            if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_PART_UNLOCK)) {
+                for (const auto& k : keys) {
+                    ScEvCreaturePartUnlock ev{};
+                    ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+                    ev.peer_id = static_cast<uint32_t>(origin);
+                    ev.part_lo = k.first;
+                    ev.part_hi = k.second;
+                    ev.source = (origin == 0u) ? 0u : 2u;
+                    ev.is_host = 1u;
+                    modsdk_hooks::dispatch(SC_HOOK_CREATURE_PART_UNLOCK, &ev);
+                }
+            }
             host_send(kKindNews, origin, keys);
             H->log(M, SK_INFO, "parts: %zu new part(s) found by player %u, %zu in the party's set", keys.size(), origin,
                    g_announced.size());
@@ -434,11 +461,25 @@ static void guest_tick(double now)
         if (!census(n, h, all, &locked, &mine, items))
             return;
         size_t unlocked_now = 0;
-        for (auto& k : locked)
-            if (g_host_set.count(k) && thiscall<bool>(a_UnlockPart, items, k.first, k.second, 0)) {
+        for (auto& k : locked) {
+            if (!g_host_set.count(k))
+                continue;
+            if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_PART_UNLOCK)) {
+                ScEvCreaturePartUnlock ev{};
+                ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+                ev.peer_id = C.sess ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+                ev.part_lo = k.first;
+                ev.part_hi = k.second;
+                ev.source = 2u; // sync
+                ev.is_host = 0u;
+                if (modsdk_hooks::dispatch(SC_HOOK_CREATURE_PART_UNLOCK, &ev) == SC_HOOK_BLOCK)
+                    continue;
+            }
+            if (thiscall<bool>(a_UnlockPart, items, k.first, k.second, 0)) {
                 unlocked_now++;
                 g_applied++;
             }
+        }
         if (unlocked_now > 0)
             H->log(M, SK_INFO, "parts: %zu part(s) of the party's set unlocked here", unlocked_now);
     } else {
@@ -542,6 +583,14 @@ static void cell_collect_now(void*)
     uint8_t from = 0;
     for (int i = 0; i < kCellParts; i++)
         if ((q & (1u << i)) && st[i] == 0) {
+            if (modsdk_hooks::has_hooks(SC_HOOK_CELL_PART_UNLOCK)) {
+                ScEvCellPartUnlock ev{};
+                ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+                ev.peer_id = static_cast<uint32_t>(g_cell_queued_from[i]);
+                ev.part_key = {static_cast<uint32_t>(i), 0u, 0u};
+                if (modsdk_hooks::dispatch(SC_HOOK_CELL_PART_UNLOCK, &ev) == SC_HOOK_BLOCK)
+                    continue;
+            }
             cdecl_call<void>(a_CellCollect, i); // the game's own "a part token was collected"
             g_cell_collected++;
             got++;
@@ -735,8 +784,21 @@ static void cell_tick(double now)
         }
         g_cell_pending = 0;
         if (!g_cell_announced_valid || mine != g_cell_announced || now - g_cell_last_full >= kFullEvery) {
-            if (g_cell_announced_valid && mine != g_cell_announced)
+            if (g_cell_announced_valid && mine != g_cell_announced) {
                 H->log(M, SK_INFO, "parts: the party's Cell parts %04X -> %04X", g_cell_announced, mine);
+                const uint32_t added = mine & ~g_cell_announced;
+                if (added && modsdk_hooks::has_hooks(SC_HOOK_CELL_PART_UNLOCK)) {
+                    for (int i = 0; i < kCellParts; i++) {
+                        if (added & (1u << i)) {
+                            ScEvCellPartUnlock ev{};
+                            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+                            ev.peer_id = 0u;
+                            ev.part_key = {static_cast<uint32_t>(i), 0u, 0u};
+                            modsdk_hooks::dispatch(SC_HOOK_CELL_PART_UNLOCK, &ev);
+                        }
+                    }
+                }
+            }
             g_cell_announced = mine;
             g_cell_announced_valid = true;
             g_cell_last_full = now;

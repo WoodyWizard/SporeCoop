@@ -28,6 +28,7 @@
 #include "fixes.h"
 #include "game.h"
 #include "gamefixes.h"
+#include "modsdk_hooks.h"
 #include "pause_guard_rt.h"
 #include "history.h"
 #include "history_logic.h"
@@ -291,6 +292,17 @@ void* make_player_tool(int type, const net::Vec3& pos)
     void* t = g_ok ? player_tribe() : nullptr;
     if (!t || type < 1 || type > 10 || !a_ToolModelReset || !a_SetToolPurchased)
         return nullptr;
+    if (modsdk_hooks::has_hooks(SC_HOOK_TRIBE_BUILDING)) {
+        ScEvTribeBuilding ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.action = 0u; // place
+        ev.tribe_id = skg::readable(t, 0x28) ? game::object_serial(t) : 0u;
+        ev.building_type = static_cast<uint32_t>(type);
+        ev.pos = {pos.x, pos.y, pos.z};
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_TRIBE_BUILDING, &ev) == SC_HOOK_BLOCK)
+            return nullptr;
+    }
     // the palette's placement (0xD13C05): CreateTool (vt 0xB4), SetTribe (tool vt 0x64), 0xC9D2D0; the
     // finish (0xD10F90) puts it into a layout slot of the village and sets the purchased bit
     void* tool = vcall<void*>(t, 0xB4 / 4, type);
@@ -881,8 +893,24 @@ static int SK_THISCALL h_CommunityEditorDrop(void* editor, int a1, int a2)
     bool had_swap = swap_tool && tool_get_pose(swap_tool, swap_old_pos, swap_old_rot);
     int orig_slot = (in_tribe && editor && skg::readable((const uint8_t*)editor + 0xF8, 4)) ? F<int>(editor, 0xF8) : -1;
     int res = o_CommunityEditorDrop(editor, a1, a2);
-    if (had && game::alive(game::LiveRef{tool, ser, kToolNoun}))
+    if (had && game::alive(game::LiveRef{tool, ser, kToolNoun})) {
         relay_or_broadcast_tool_move(tool, old_pos, true);
+        if (modsdk_hooks::has_hooks(SC_HOOK_TRIBE_BUILDING)) {
+            ScEvTribeBuilding ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.action = 0u; // place
+            void* pt = player_tribe();
+            ev.tribe_id = (pt && skg::readable(pt, 0x28)) ? game::object_serial(pt) : 0u;
+            ev.building_type = 0u;
+            net::Vec3 cur_pos = old_pos;
+            net::Quat cur_rot = old_rot;
+            (void)tool_get_pose(tool, cur_pos, cur_rot);
+            ev.pos = {cur_pos.x, cur_pos.y, cur_pos.z};
+            ev.is_host = is_host() ? 1u : 0u;
+            ev.building = {ser, kToolNoun, reinterpret_cast<uintptr_t>(tool)};
+            modsdk_hooks::dispatch(SC_HOOK_TRIBE_BUILDING, &ev);
+        }
+    }
     if (had_swap && game::alive(game::LiveRef{swap_tool, swap_ser, kToolNoun})) {
         void* swap_tribe = F<void*>(swap_tool, 0x1F8);
         net::Vec3 cur_swap_pos{};
@@ -1026,6 +1054,21 @@ using TribeUISetStance_t = void(SK_THISCALL*)(void*, int, bool);
 static TribeUISetStance_t o_TribeUISetStance = nullptr;
 static void SK_THISCALL h_TribeUISetStance(void* ui, int stance, bool play_audio)
 {
+    if (game::mode_id() == modes::kTribe && modsdk_hooks::has_hooks(SC_HOOK_TRIBE_STANCE)) {
+        ScEvTribeStance ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        void* pt = player_tribe();
+        ev.tribe_id = (pt && skg::readable(pt, 0x28)) ? game::object_serial(pt) : 0u;
+        ev.other_tribe_id = 0u;
+        ev.old_stance = -1;
+        ev.new_stance = stance;
+        ev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_TRIBE_STANCE, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED)
+            stance = ev.new_stance;
+    }
     o_TribeUISetStance(ui, stance, play_audio);
     if (!is_guest() || !active() || local_play() || game::mode_id() != modes::kTribe)
         return;

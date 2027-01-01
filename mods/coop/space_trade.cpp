@@ -47,6 +47,7 @@
 #include "space_kept.h"
 #include "wire/space_trade.h"
 #include "fixes.h"
+#include "modsdk_hooks.h"
 
 
 using skg::cdecl_call;
@@ -323,7 +324,24 @@ static int money()
 static void add_money(int n)
 {
     void* e = empire();
-    if (e && a_AddMoney && n)
+    if (!e || !a_AddMoney || !n)
+        return;
+    if (modsdk_hooks::has_hooks(SC_HOOK_TRANSACTION)) {
+        ScEvTransaction ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.stage = SC_STAGE_SPACE;
+        ev.peer_id = static_cast<uint32_t>(spaceext::my_id());
+        ev.currency_id = 2u; // sporebucks
+        ev.delta = static_cast<int64_t>(n);
+        ev.new_balance = static_cast<int64_t>(money()) + static_cast<int64_t>(n);
+        ev.is_host = spaceext::is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_TRANSACTION, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED)
+            n = static_cast<int>(ev.delta);
+    }
+    if (n)
         thiscall<void>(a_AddMoney, e, n);
 }
 
@@ -547,7 +565,22 @@ static float spice_value(const Key& k)
     return base * mult;
 }
 
-static int unit_price(const Key& k) { return (int)std::lround(spice_value(k) * (is_rivals_mode() ? kOfferPremium : kSalePremium)); }
+static int unit_price(const Key& k)
+{
+    int p = (int)std::lround(spice_value(k) * (is_rivals_mode() ? kOfferPremium : kSalePremium));
+    if (modsdk_hooks::has_hooks(SC_HOOK_RESOURCE_REGISTER)) {
+        ScEvResourceRegister ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.resource_id = k.v[0];
+        ev.category = 0u; // spice
+        ev.base_value = p;
+        ev.max_stack = 99;
+        ev.icon_key = {k.v[0], k.v[1], k.v[2]};
+        if (modsdk_hooks::dispatch(SC_HOOK_RESOURCE_REGISTER, &ev) == SC_HOOK_MODIFIED && ev.base_value > 0)
+            p = ev.base_value;
+    }
+    return p;
+}
 
 // Pass 2 (#302 #3): Check exact free capacity before calling cSpaceInventory::AddItem, which
 // clamps overflow stacks to 99 while still returning true (silently discarding spice/cargo).
@@ -1497,6 +1530,29 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
         if (!note_applied_trade(origin, K_SELL, m.id))
             break;
         int n = m.n, price = m.price;
+        if (modsdk_hooks::has_hooks(SC_HOOK_SPACE_TRADE)) {
+            ScEvSpaceTrade tev{};
+            tev.struct_size = static_cast<uint32_t>(sizeof(tev));
+            tev.peer_id = static_cast<uint32_t>(origin);
+            tev.empire_id = 0u;
+            tev.resource_id = m.planet;
+            tev.quantity = -n;
+            tev.unit_price = price;
+            tev.is_host = spaceext::is_host() ? 1u : 0u;
+            const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_SPACE_TRADE, &tev);
+            if (rc == SC_HOOK_BLOCK) {
+                tw::SellAck a;
+                a.to = origin;
+                a.id = m.id;
+                a.got = 0;
+                net::Writer w;
+                a.write(w);
+                spaceext::send(K_SELL_ACK, w);
+                break;
+            }
+            if (rc == SC_HOOK_MODIFIED && tev.unit_price >= 0)
+                price = tev.unit_price;
+        }
         const std::string& nm = m.name;
         // GD-19 (BUG-1814): Export-bonus spice sales CONSUME the sold spice (do NOT duplicate into receiver's hold)
         // and enforce kDemand globally per colony planet on the colony owner.
@@ -1558,6 +1614,23 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
         }
         const Key& k = m.key;
         int n = m.n, price = m.price;
+        if (modsdk_hooks::has_hooks(SC_HOOK_SPACE_TRADE)) {
+            ScEvSpaceTrade tev{};
+            tev.struct_size = static_cast<uint32_t>(sizeof(tev));
+            tev.peer_id = static_cast<uint32_t>(origin);
+            tev.empire_id = 0u;
+            tev.resource_id = k.v[0];
+            tev.quantity = n;
+            tev.unit_price = price;
+            tev.is_host = spaceext::is_host() ? 1u : 0u;
+            const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_SPACE_TRADE, &tev);
+            if (rc == SC_HOOK_BLOCK) {
+                decline_offer(origin, id);
+                return;
+            }
+            if (rc == SC_HOOK_MODIFIED && tev.unit_price >= 0)
+                price = tev.unit_price;
+        }
         const std::string& nm = m.name;
         int sum = 0;
         net::money_total(n, price, sum); // (checked by read)

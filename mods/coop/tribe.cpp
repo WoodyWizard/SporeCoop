@@ -21,6 +21,7 @@ bool is_protected_npc_hit(void* npc_tribe, void* attacker, uint32_t attacker_pol
 #include "busy_model.h"
 #include "world_id.h"
 #include "player_life.h"
+#include "modsdk_hooks.h"
 
 #include <atomic>
 #include <algorithm>
@@ -1558,6 +1559,21 @@ using DoActionForObjects_t = int(SK_THISCALL*)(void*, void*, int, void*, void*);
 static DoActionForObjects_t o_DoActionForObjects;
 static int SK_THISCALL h_DoActionForObjects(void* self, void* vec, int action, void* target, void* prop)
 {
+    if (game::mode_id() == modes::kTribe && modsdk_hooks::has_hooks(SC_HOOK_TRIBE_COMMAND)) {
+        ScEvTribeCommand ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        ev.command_kind = static_cast<uint32_t>(action);
+        void* pt = player_tribe();
+        ev.tribe_id = (pt && skg::readable(pt, 0x28)) ? game::object_serial(pt) : 0u;
+        ev.target_net_id = (target && skg::readable(target, 0x28)) ? game::object_serial(target) : 0u;
+        net::Vec3 tp{};
+        if (target && game::object_position(target, tp))
+            ev.target_pos = {tp.x, tp.y, tp.z};
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_TRIBE_COMMAND, &ev) == SC_HOOK_BLOCK)
+            return 0;
+    }
     if (local_play()) {
         g_away_orders++;
         return o_DoActionForObjects(self, vec, action, target, prop);
@@ -1775,6 +1791,20 @@ using WalkSelected_t = int(SK_THISCALL*)(void*, const float*);
 static WalkSelected_t o_WalkSelected;
 static int SK_THISCALL h_WalkSelected(void* self, const float* pos)
 {
+    if (pos && game::mode_id() == modes::kTribe && modsdk_hooks::has_hooks(SC_HOOK_TRIBE_COMMAND)) {
+        ScEvTribeCommand ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        ev.command_kind = 4u;
+        void* pt = player_tribe();
+        ev.tribe_id = (pt && skg::readable(pt, 0x28)) ? game::object_serial(pt) : 0u;
+        ev.target_net_id = 0u;
+        if (skg::readable(pos, 12))
+            ev.target_pos = {pos[0], pos[1], pos[2]};
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_TRIBE_COMMAND, &ev) == SC_HOOK_BLOCK)
+            return 0;
+    }
     if (local_play()) {
         g_away_orders++;
         return o_WalkSelected(self, pos);
@@ -3022,6 +3052,25 @@ using AddSegment_t = void(SK_THISCALL*)(void*, int, const void*);
 static AddSegment_t o_AddSegment;
 static void SK_THISCALL h_AddSegment(void* totem, int kind, const void* color)
 {
+    if (modsdk_hooks::has_hooks(SC_HOOK_TRIBE_BUILDING)) {
+        ScEvTribeBuilding ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.action = 2u; // upgrade
+        void* pt = player_tribe();
+        ev.tribe_id = (pt && skg::readable(pt, 0x28)) ? game::object_serial(pt) : 0u;
+        ev.building_type = static_cast<uint32_t>(kind);
+        net::Vec3 p{};
+        if (totem && game::object_position(totem, p))
+            ev.pos = {p.x, p.y, p.z};
+        ev.is_host = is_host() ? 1u : 0u;
+        if (totem) {
+            const game::LiveRef lr = game::live_ref(totem);
+            if (lr)
+                ev.building = {lr.serial, lr.noun, reinterpret_cast<uintptr_t>(lr.p)};
+        }
+        if (modsdk_hooks::dispatch(SC_HOOK_TRIBE_BUILDING, &ev) == SC_HOOK_BLOCK)
+            return;
+    }
     if (g_totem_full_fix && totem && skg::readable((const uint8_t*)totem + 0x108, 0x20)) {
         const uintptr_t p_beg = F<uintptr_t>(totem, 0x11C);
         const uintptr_t p_end = F<uintptr_t>(totem, 0x120);
@@ -3963,6 +4012,37 @@ bool spend_together_food(int32_t cost)
     together_food_tick(H ? H->time_seconds() : 0.0);
     if (together_tribe_food() < cost)
         return false;
+    if (modsdk_hooks::has_hooks(SC_HOOK_TRIBE_FOOD_DELTA)) {
+        ScEvTribeFoodDelta ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.tribe_id = skg::readable(pt, 0x28) ? game::object_serial(pt) : 0u;
+        ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        ev.delta = -cost;
+        ev.new_total = together_tribe_food() - cost;
+        ev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_TRIBE_FOOD_DELTA, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return false;
+        if (rc == SC_HOOK_MODIFIED)
+            cost = std::max<int32_t>(0, -ev.delta);
+    }
+    if (modsdk_hooks::has_hooks(SC_HOOK_TRANSACTION)) {
+        ScEvTransaction tev{};
+        tev.struct_size = static_cast<uint32_t>(sizeof(tev));
+        tev.stage = SC_STAGE_TRIBE;
+        tev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        tev.currency_id = 1u; // food
+        tev.delta = -static_cast<int64_t>(cost);
+        tev.new_balance = static_cast<int64_t>(together_tribe_food()) - static_cast<int64_t>(cost);
+        tev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_TRANSACTION, &tev);
+        if (rc == SC_HOOK_BLOCK)
+            return false;
+        if (rc == SC_HOOK_MODIFIED)
+            cost = static_cast<int32_t>(std::max<int64_t>(0, -tev.delta));
+    }
+    if (cost <= 0)
+        return true;
     thiscall<void>(a_AddFood, pt, -cost);
     if (a_FoodFx)
         game::tribe_food_visuals(pt, (float)(-cost));
@@ -4011,6 +4091,9 @@ static bool together_baby_quota_allows(uint8_t buyer, double now, bool paid_alre
     int pop_cap = a_MaxPop ? thiscall<int>(a_MaxPop, pt) : 6;
     if (pop_cap <= 0)
         pop_cap = 6;
+    const uint32_t mod_pop_cap = modsdk_hooks::limit_effective(SC_LIMIT_TRIBE_POP);
+    if (mod_pop_cap > 12u)
+        pop_cap = std::max(pop_cap, static_cast<int>(mod_pop_cap));
     std::map<uint8_t, int> owned;
     int total_live = 0;
     for (void* c : members(pt)) {
@@ -5971,6 +6054,35 @@ void bonus_food(int n)
     void* pt = player_tribe();
     if (!pt || !a_AddFood)
         return;
+    if (modsdk_hooks::has_hooks(SC_HOOK_TRIBE_FOOD_DELTA)) {
+        ScEvTribeFoodDelta ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.tribe_id = skg::readable(pt, 0x28) ? game::object_serial(pt) : 0u;
+        ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        ev.delta = n;
+        ev.new_total = together_tribe_food() + n;
+        ev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_TRIBE_FOOD_DELTA, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED)
+            n = ev.delta;
+    }
+    if (modsdk_hooks::has_hooks(SC_HOOK_TRANSACTION)) {
+        ScEvTransaction tev{};
+        tev.struct_size = static_cast<uint32_t>(sizeof(tev));
+        tev.stage = SC_STAGE_TRIBE;
+        tev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        tev.currency_id = 1u; // food
+        tev.delta = static_cast<int64_t>(n);
+        tev.new_balance = static_cast<int64_t>(together_tribe_food()) + static_cast<int64_t>(n);
+        tev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_TRANSACTION, &tev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED)
+            n = static_cast<int>(tev.delta);
+    }
     thiscall<void>(a_AddFood, pt, n);
     if (a_FoodFx)
         game::tribe_food_visuals(pt, (float)n); // BUG-0585: not without the tribe's food mat

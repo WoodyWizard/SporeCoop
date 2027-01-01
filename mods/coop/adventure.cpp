@@ -43,6 +43,7 @@
 #include "net/protocol.h"
 #include "party_difficulty.h"
 #include "settings.h"
+#include "modsdk_hooks.h"
 #include "space_ext.h"
 #include "sporekit_game.hpp"
 
@@ -1995,6 +1996,17 @@ static void SK_THISCALL h_RestartPlayMode(void* sm)
     void* pm_before = nullptr;
     int32_t st_before = -1, act_before = -1, comp_before = -1;
     play_info(pm_before, st_before, act_before, comp_before);
+    if (in_scenario() && modsdk_hooks::has_hooks(SC_HOOK_ADV_CHECKPOINT)) {
+        const wire::Key3 mk = current_mission();
+        ScEvAdvCheckpoint cev{};
+        cev.struct_size = static_cast<uint32_t>(sizeof(cev));
+        cev.action = 1u; // restore_checkpoint
+        cev.act_index = act_before >= 0 ? static_cast<uint32_t>(act_before) : 0u;
+        cev.adventure_key = {mk.v[0], mk.v[1], mk.v[2]};
+        cev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_ADV_CHECKPOINT, &cev) == SC_HOOK_BLOCK)
+            return;
+    }
     bool prev_ended = (st_before == 5 || st_before == 6 || g_guest_journal.outcome_applied != 0);
     uint32_t prev_guest_run = g_guest_journal.run_id;
 
@@ -2047,6 +2059,27 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
         return;
     // JumpToAct (0x00F1F3C0) sets play+0xEC = 1 while re-stepping intermediate acts 0..target-1: pass through natively.
     const bool jumping_to_act = skg::readable(play, 0xED) && skg::field<uint8_t>(play, 0xEC) != 0;
+    if (!g_adv_applying && g_in_set_act == 0 && !jumping_to_act && in_scenario() &&
+        modsdk_hooks::has_hooks(SC_HOOK_ADV_GOAL)) {
+        void* gpm = nullptr;
+        int32_t gst = -1, gact = -1, gcomp = -1;
+        wire::adventure::GoalData ggd{};
+        if (play_info(gpm, gst, gact, gcomp) && gpm == play && gact >= 0 &&
+            read_goal_row(gpm, goal, static_cast<uint32_t>(gact), ggd)) {
+            ScEvAdvGoal gev{};
+            gev.struct_size = static_cast<uint32_t>(sizeof(gev));
+            gev.peer_id = static_cast<uint32_t>(my_id());
+            gev.act_index = static_cast<uint32_t>(gact);
+            gev.goal_index = static_cast<uint32_t>(ggd.slot);
+            const int32_t cur_prog = (goal && skg::readable(goal, 8)) ? skg::field<int32_t>(goal, 0x04) : 0;
+            gev.progress = cur_prog >= 0 ? static_cast<uint32_t>(cur_prog) : 0u;
+            gev.required = static_cast<uint32_t>(ggd.required);
+            gev.completed = (gev.required > 0u && gev.progress + 1u >= gev.required) ? 1u : 0u;
+            gev.is_host = is_host() ? 1u : 0u;
+            if (modsdk_hooks::dispatch(SC_HOOK_ADV_GOAL, &gev) == SC_HOOK_BLOCK)
+                return;
+        }
+    }
     if (g_adv_applying || g_in_set_act > 0 || jumping_to_act || !shared_enabled() || !connected() || !in_scenario()) {
         o_CreditGoal(play, goal, spatial1, spatial2);
         return;
@@ -3144,6 +3177,24 @@ static void SK_THISCALL h_SetCurrentAct(void* play, int act, bool skip_setup)
             o_SetCurrentAct(play, act, skip_setup);
         return;
     }
+    int32_t prev_act_sdk = -1;
+    if (!skip_setup && in_scenario() &&
+        (modsdk_hooks::has_hooks(SC_HOOK_ADV_ACT_CHANGE) || modsdk_hooks::has_hooks(SC_HOOK_ADV_CHECKPOINT))) {
+        void* apm = nullptr;
+        int32_t ast = -1, acomp = -1;
+        play_info(apm, ast, prev_act_sdk, acomp);
+        if (modsdk_hooks::has_hooks(SC_HOOK_ADV_ACT_CHANGE)) {
+            const wire::Key3 mk = current_mission();
+            ScEvAdvActChange aev{};
+            aev.struct_size = static_cast<uint32_t>(sizeof(aev));
+            aev.prev_act = prev_act_sdk >= 0 ? static_cast<uint32_t>(prev_act_sdk) : 0u;
+            aev.new_act = act >= 0 ? static_cast<uint32_t>(act) : 0u;
+            aev.adventure_key = {mk.v[0], mk.v[1], mk.v[2]};
+            aev.is_host = is_host() ? 1u : 0u;
+            if (modsdk_hooks::dispatch(SC_HOOK_ADV_ACT_CHANGE, &aev) == SC_HOOK_BLOCK)
+                return;
+        }
+    }
     // P1-46: Destroy any unregistered SpawnMissingActor creatures from other acts before SetCurrentAct
     // rebuilds the act cast so spawner/overflow creatures never leak across act transitions.
     if (in_scenario() && is_run_follower() && !g_spawned_missing.empty()) {
@@ -3173,6 +3224,16 @@ static void SK_THISCALL h_SetCurrentAct(void* play, int act, bool skip_setup)
     {
         callguard::Depth in_act(g_in_set_act);
         o_SetCurrentAct(play, act, skip_setup);
+    }
+    if (!skip_setup && in_scenario() && act > 0 && modsdk_hooks::has_hooks(SC_HOOK_ADV_CHECKPOINT)) {
+        const wire::Key3 mk = current_mission();
+        ScEvAdvCheckpoint cev{};
+        cev.struct_size = static_cast<uint32_t>(sizeof(cev));
+        cev.action = 0u; // save_checkpoint
+        cev.act_index = static_cast<uint32_t>(act);
+        cev.adventure_key = {mk.v[0], mk.v[1], mk.v[2]};
+        cev.is_host = is_host() ? 1u : 0u;
+        modsdk_hooks::dispatch(SC_HOOK_ADV_CHECKPOINT, &cev);
     }
 
     if (!shared_enabled() || !connected() || !in_scenario())
@@ -3231,12 +3292,52 @@ static void call_set_state(void* play, int state)
         g_scenario_tearing_down = false;
 }
 
+static uint32_t map_adv_state_sdk(int s) noexcept
+{
+    switch (s) {
+    case 0:
+    case 1:
+    case 2: return 0u; // intro
+    case 3:
+    case 4: return 1u; // playing
+    case 5: return 2u; // won
+    case 6: return 3u; // lost
+    default: return 4u; // editing/other
+    }
+}
+
 static void SK_THISCALL h_SetState(void* play, int state)
 {
     if (!game::on_main() || !o_SetState) {
         if (o_SetState)
             o_SetState(play, state);
         return;
+    }
+    if (in_scenario() &&
+        (modsdk_hooks::has_hooks(SC_HOOK_ADV_STATE) || (state == 5 && modsdk_hooks::has_hooks(SC_HOOK_ADV_REWARD)))) {
+        void* spm = nullptr;
+        int32_t old_st = -1, sact = -1, scomp = -1;
+        play_info(spm, old_st, sact, scomp);
+        const wire::Key3 mk = current_mission();
+        if (modsdk_hooks::has_hooks(SC_HOOK_ADV_STATE)) {
+            ScEvAdvState sev{};
+            sev.struct_size = static_cast<uint32_t>(sizeof(sev));
+            sev.old_state = old_st >= 0 ? map_adv_state_sdk(old_st) : 0u;
+            sev.new_state = map_adv_state_sdk(state);
+            sev.adventure_key = {mk.v[0], mk.v[1], mk.v[2]};
+            sev.is_host = is_host() ? 1u : 0u;
+            if (modsdk_hooks::dispatch(SC_HOOK_ADV_STATE, &sev) == SC_HOOK_BLOCK)
+                return;
+        }
+        if (state == 5 && modsdk_hooks::has_hooks(SC_HOOK_ADV_REWARD)) {
+            ScEvAdvReward rev{};
+            rev.struct_size = static_cast<uint32_t>(sizeof(rev));
+            rev.peer_id = static_cast<uint32_t>(my_id());
+            rev.captain_points = 100;
+            rev.adventure_key = {mk.v[0], mk.v[1], mk.v[2]};
+            rev.is_host = is_host() ? 1u : 0u;
+            modsdk_hooks::dispatch(SC_HOOK_ADV_REWARD, &rev);
+        }
     }
     if (g_adv_applying_outcome || !shared_enabled() || !connected() || !in_scenario()) {
         call_set_state(play, state);

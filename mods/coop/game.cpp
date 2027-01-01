@@ -25,6 +25,7 @@
 #include "gamefixes.h"
 #include "bone_rules.h"
 #include "social.h"
+#include "modsdk_hooks.h"
 
 namespace modes {
 int cell_scope_enter_guard_reset(bool& in_root_cell);
@@ -134,8 +135,73 @@ static void SK_THISCALL h_CreatureAddDnaGain(void* ui, float gain)
     o_CreatureAddDnaGain(ui, gain);
 }
 
+static uint32_t modsdk_stage_from_mode(uint32_t m) noexcept
+{
+    switch (m) {
+    case 0x1654C00u: return SC_STAGE_CELL;
+    case 0x1654C01u: return SC_STAGE_CREATURE;
+    case 0x1654C02u: return SC_STAGE_TRIBE;
+    case 0x1654C04u: return SC_STAGE_CIV;
+    case 0x1654C05u: return SC_STAGE_SPACE;
+    case 0x1654C10u: return SC_STAGE_ADVENTURE;
+    case 0x1654C06u:
+    case 0x00DBDBA1u: return SC_STAGE_EDITOR;
+    case 0x1654C08u: return SC_STAGE_LOAD;
+    case 0x2CCD1D2u: return SC_STAGE_MENU;
+    default: return SC_STAGE_NONE;
+    }
+}
+
+static ScEntityHandle modsdk_entity_handle(void* obj, uint32_t noun = 0)
+{
+    ScEntityHandle h{};
+    if (!obj)
+        return h;
+    LiveRef r = live_ref(obj, noun);
+    if (r) {
+        h.serial = r.serial;
+        h.noun = r.noun ? r.noun : noun_id(obj);
+        h.raw_hint = reinterpret_cast<uintptr_t>(r.p);
+    } else if (skg::readable(obj, 0x28)) {
+        h.serial = object_serial(obj);
+        h.noun = noun ? noun : noun_id(obj);
+        h.raw_hint = reinterpret_cast<uintptr_t>(obj);
+    }
+    return h;
+}
+
 static void SK_CDECL h_AddEvo(float delta)
 { // (the listener may scale the gain: BUG-0510, dna_pace.h)
+    if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_DNA_GAIN)) {
+        ScEvCreatureDnaGain ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        const uint8_t act = actor::current();
+        ev.peer_id = (act == actor::kNone) ? 0u : static_cast<uint32_t>(act);
+        ev.cause = 0u;
+        ev.amount = delta;
+        ev.is_host = (act == actor::kNone || act == 0u) ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CREATURE_DNA_GAIN, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED && std::isfinite(ev.amount))
+            delta = ev.amount;
+    }
+    if (delta != 0.f && modsdk_hooks::has_hooks(SC_HOOK_TRANSACTION)) {
+        ScEvTransaction tev{};
+        tev.struct_size = static_cast<uint32_t>(sizeof(tev));
+        tev.stage = modsdk_stage_from_mode(mode_id());
+        const uint8_t act = actor::current();
+        tev.peer_id = (act == actor::kNone) ? 0u : static_cast<uint32_t>(act);
+        tev.currency_id = 0u;
+        tev.delta = static_cast<int64_t>(std::llround(delta));
+        tev.new_balance = static_cast<int64_t>(std::llround(dna() + delta));
+        tev.is_host = (act == actor::kNone || act == 0u) ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_TRANSACTION, &tev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED)
+            delta = static_cast<float>(tev.delta);
+    }
     if (g_dna_listener && !g_dna_listener(delta))
         return;
     o_AddEvo(delta);
@@ -490,6 +556,46 @@ static int SK_THISCALL h_TakeDamage(void* combatant, float dmg, uint32_t pol, in
     void* self = (uint8_t*)combatant - kCombatOff;
     void* att = attacker_object(attacker);
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    if (in_creature_stage() && modsdk_hooks::has_hooks(SC_HOOK_CREATURE_DAMAGE)) {
+        ScEvCreatureDamage ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.damage_type = static_cast<uint32_t>(type);
+        ev.damage = dmg;
+        ev.attacker_net_id = (att && skg::readable(att, 0x28)) ? object_serial(att) : 0u;
+        ev.victim_net_id = skg::readable(self, 0x28) ? object_serial(self) : 0u;
+        const uint8_t act = actor::current();
+        ev.is_host = (act == actor::kNone || act == 0u) ? 1u : 0u;
+        ev.victim_is_player = (self == avatar() || is_puppet(self)) ? 1u : 0u;
+        ev.attacker = modsdk_entity_handle(att);
+        ev.victim = modsdk_entity_handle(self, 0x18EB45Eu);
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CREATURE_DAMAGE, &ev);
+        if (rc == SC_HOOK_BLOCK) {
+            dmglog_add(self, att, dmg, type, ret, 0);
+            return 0;
+        }
+        if (rc == SC_HOOK_MODIFIED && std::isfinite(ev.damage))
+            dmg = ev.damage;
+    }
+    if (modsdk_hooks::has_hooks(SC_HOOK_DAMAGE_GENERIC)) {
+        ScEvDamageGeneric ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.stage = modsdk_stage_from_mode(mode_id());
+        ev.damage_type = static_cast<uint32_t>(type);
+        ev.damage = dmg;
+        ev.attacker_net_id = (att && skg::readable(att, 0x28)) ? object_serial(att) : 0u;
+        ev.victim_net_id = skg::readable(self, 0x28) ? object_serial(self) : 0u;
+        const uint8_t act = actor::current();
+        ev.is_host = (act == actor::kNone || act == 0u) ? 1u : 0u;
+        ev.attacker = modsdk_entity_handle(att);
+        ev.victim = modsdk_entity_handle(self, 0x18EB45Eu);
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_DAMAGE_GENERIC, &ev);
+        if (rc == SC_HOOK_BLOCK) {
+            dmglog_add(self, att, dmg, type, ret, 0);
+            return 0;
+        }
+        if (rc == SC_HOOK_MODIFIED && std::isfinite(ev.damage))
+            dmg = ev.damage;
+    }
     if (g_damage_filter) {
         struct ScopedDamageType {
             int prev;
@@ -2404,7 +2510,22 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
     Vector3 p{pos.x, pos.y, pos.z};
     // static cCreatureAnimal* Create(const Vector3&, cSpeciesProfile*, int age,
     //                                cHerd*, bool isAvatar, bool reuse)   (cdecl)
-    return cdecl_call<void*>(a_CreatureCreate, &p, species, 1, herd, 0, reuse ? 1 : 0);
+    void* c = cdecl_call<void*>(a_CreatureCreate, &p, species, 1, herd, 0, reuse ? 1 : 0);
+    if (c && modsdk_hooks::has_hooks(SC_HOOK_NPC_LIFECYCLE)) {
+        ScEvNpcLifecycle ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.action = 0u;
+        ev.npc_net_id = skg::readable(c, 0x28) ? object_serial(c) : 0u;
+        ev.herd_id = skg::readable(herd, 0x28) ? object_serial(herd) : 0u;
+        const Key sk = species_key(c);
+        ev.species_key = {sk.instance, sk.type, sk.group};
+        ev.pos = {pos.x, pos.y, pos.z};
+        ev.is_alpha = alpha(c) ? 1u : 0u;
+        ev.is_host = 1u;
+        ev.npc = modsdk_entity_handle(c, 0x18EB45Eu);
+        modsdk_hooks::dispatch(SC_HOOK_NPC_LIFECYCLE, &ev);
+    }
+    return c;
 }
 
 // A cinematic of the creature stage (CRG_ClaimNest, CRG_SpeciesMigrate, ...) takes creatures as
@@ -2490,6 +2611,22 @@ static void remove_body(void* c, bool proxy, void (*before_destroy)(void*),
         if (!cinematic || before_destroy)
             g_destroy_pump.request(H->run_outside_frame, drain_destroys);
         return;
+    }
+    if (noun == 0x18EB45Eu && modsdk_hooks::has_hooks(SC_HOOK_NPC_LIFECYCLE)) {
+        ScEvNpcLifecycle ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.action = 2u;
+        ev.npc_net_id = skg::readable(c, 0x28) ? object_serial(c) : 0u;
+        void* hd = skg::readable(c, kHerdOff + 4) ? herd_of(c) : nullptr;
+        ev.herd_id = (hd && skg::readable(hd, 0x28)) ? object_serial(hd) : 0u;
+        const Key sk = species_key(c);
+        ev.species_key = {sk.instance, sk.type, sk.group};
+        const net::Vec3 curp = position(c);
+        ev.pos = {curp.x, curp.y, curp.z};
+        ev.is_alpha = alpha(c) ? 1u : 0u;
+        ev.is_host = 1u;
+        ev.npc = modsdk_entity_handle(c, noun);
+        modsdk_hooks::dispatch(SC_HOOK_NPC_LIFECYCLE, &ev);
     }
     puppet_unregister(c);
     void* nm = cdecl_call<void*>(a_NounGet);

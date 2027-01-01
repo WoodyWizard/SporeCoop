@@ -28,6 +28,7 @@
 #include <deque>
 
 #include "civ.h"
+#include "modsdk_hooks.h"
 #include "call_guard.h"
 #include "civ_logic.h"
 #include "civ_rivals.h"
@@ -204,7 +205,8 @@ static bool rivals_owns_vehicle_specialty(uint32_t did)
         return true;
     auto b = F<void**>(mc, 0x9C);
     auto e = F<void**>(mc, 0xA0);
-    if (!b || e < b || (size_t)(e - b) > 64)
+    const size_t max_cities = std::max<size_t>(64u, static_cast<size_t>(modsdk_hooks::limit_effective(SC_LIMIT_CITIES)));
+    if (!b || e < b || (size_t)(e - b) > max_cities)
         return true;
     bool any_city = false;
     for (void** p = b; p < e; ++p) {
@@ -221,6 +223,24 @@ static bool rivals_owns_vehicle_specialty(uint32_t did)
 // ---- the planner's apply: the shared civilization's design entry (skipped for our own work)
 static void SK_THISCALL h_Apply(void* planner, uint32_t id, const uint32_t* key)
 {
+    uint32_t mod_key[3] = {};
+    if (key && R(key, 12) && modsdk_hooks::has_hooks(SC_HOOK_CIV_DESIGN)) {
+        ScEvCivDesign ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = (S && S->connected()) ? static_cast<uint32_t>(S->my_id()) : 0u;
+        ev.slot_kind = id;
+        ev.design_key = {key[0], key[1], key[2]};
+        ev.is_host = (S && S->role() == net::Role::Host && S->connected()) ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CIV_DESIGN, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED) {
+            mod_key[0] = ev.design_key.instance;
+            mod_key[1] = ev.design_key.type;
+            mod_key[2] = ev.design_key.group;
+            key = mod_key;
+        }
+    }
     if (id == kUfoDesign || !active_return() || !R(key, 12)) {
         o_Apply(planner, id, key);
         return;
