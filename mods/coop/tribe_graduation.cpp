@@ -41,6 +41,15 @@ static void __fastcall h_Graduate(void* stage)
         H->log(M, SK_WARN, "tribe: the end of Tribe runs again (graduation %u) and the player tribe has no food mat any "
                            "more: the City Hall editor came twice (BUG-1325)", g_graduations);
     }
+    if (modsdk_hooks::has_hooks(SC_HOOK_TRIBE_GRADUATE)) {
+        ScEvTribeGraduate ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.tribe_id = (pt && skg::readable(pt, 0x28)) ? game::object_serial(pt) : 0u;
+        ev.outcome_card = 0u;
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_TRIBE_GRADUATE, &ev) == SC_HOOK_BLOCK)
+            return;
+    }
     if (!g_plant.empty()) { // tests (coop.tribe gradcine <name>): the race of lab 20261119-120449 on demand
         uintptr_t get = H->sym("Simulator::cCinematicManager::Get"), play = H->sym("Simulator::cCinematicManager::PlayCinematic");
         void* cm = get ? skg::cdecl_call<void*>(get) : nullptr;
@@ -53,15 +62,6 @@ static void __fastcall h_Graduate(void* stage)
         g_ended_id = world::cinematic_id();
         if (world::end_cinematic("when the end of Tribe starts (its City Hall cinematic would not play, BUG-1325)"))
             g_cines_ended++;
-    }
-    if (modsdk_hooks::has_hooks(SC_HOOK_TRIBE_GRADUATE)) {
-        ScEvTribeGraduate ev{};
-        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
-        ev.tribe_id = (pt && skg::readable(pt, 0x28)) ? game::object_serial(pt) : 0u;
-        ev.outcome_card = 0u;
-        ev.is_host = is_host() ? 1u : 0u;
-        if (modsdk_hooks::dispatch(SC_HOOK_TRIBE_GRADUATE, &ev) == SC_HOOK_BLOCK)
-            return;
     }
     o_Graduate(stage);
     g_after_id = world::cinematic_id();

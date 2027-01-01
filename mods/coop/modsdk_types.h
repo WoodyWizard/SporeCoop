@@ -71,8 +71,14 @@ uint32_t mod_id_hash_sv(std::string_view id);
 uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 0xCBF29CE484222325ull);
 uint64_t fnv1a_64_str(std::string_view s, uint64_t seed = 0xCBF29CE484222325ull);
 
-// Validates mod ID against ^[a-z0-9][a-z0-9._-]{1,35}$ (and rejects ".." path segments).
+// Validates mod ID against ^[a-z0-9][a-z0-9._-]{1,35}$ (rejects ".." and reserved "sporecoop.*" namespace).
 bool is_valid_mod_id(std::string_view id);
+
+// Validates declarative/SDK option key against ^[a-z0-9][a-z0-9._-]{0,47}$ (rejects "kv:" prefix).
+bool is_valid_option_key(std::string_view key);
+
+// Validates INI section/key token against ^[A-Za-z0-9._-]{1,64}$ (prevents section/line injection).
+bool is_valid_ini_token(std::string_view token);
 
 // Validates pstore feature name against ^[a-z0-9._-]{1,40}$ (mirrors pstore::feature_ok).
 bool is_valid_store_feature(std::string_view feature);
@@ -111,6 +117,7 @@ struct ModDependency {
 struct ModOptionDecl {
     std::string key;
     std::string label;
+    std::string tooltip;
     ModOptionKind kind = ModOptionKind::Toggle;
     int32_t default_val = 0;
     int32_t min_val = 0;
@@ -288,6 +295,36 @@ struct PackageHashSummary {
     ModTier inferred_tier = ModTier::ClientOnly;
 };
 
+// Incremental streaming accumulator matching hash_tgi_records() bit-for-bit (same seeds,
+// 'R'/'U' domain tags, u64 byte-length framing, and Gameplay/Asset/Cosmetic separation).
+// Callers must feed DBPF records sorted by (type, group, instance) to match hash_tgi_records().
+class TgiHashAccumulator {
+public:
+    TgiHashAccumulator();
+
+    void add_record(uint32_t type, uint32_t group, uint32_t instance, const uint8_t* data, size_t len);
+    void add_upe_audits(const std::vector<PropAuditEntry>& upe_audits);
+    PackageHashSummary finish() const;
+
+private:
+    uint64_t gh_ = 0;
+    uint64_t ah_ = 0;
+    uint64_t ch_ = 0;
+    bool has_g_ = false;
+    bool has_a_ = false;
+    bool has_c_ = false;
+    uint32_t gameplay_records_ = 0;
+    uint32_t asset_records_ = 0;
+    uint32_t cosmetic_records_ = 0;
+    uint32_t upe_audit_entries_ = 0;
+};
+
+// Combines per-package gameplay/asset hashes and post-init UPE PropertyList audits deterministically
+// (order-independent over both package hashes and UPE audits; filters UPE audits by TgiCategory).
+void combine_package_and_upe_hashes(const std::vector<std::pair<uint64_t, uint64_t>>& pkg_gp_asset_hashes,
+                                    const std::vector<PropAuditEntry>& upe_audits, uint64_t& out_gameplay_hash,
+                                    uint64_t& out_asset_hash);
+
 // Parses a DBPF 3.0 / DBBF package in memory and computes separated gameplay/asset/cosmetic 64-bit hashes,
 // mixing in any post-init UPE PropertyList audit entries deterministically.
 bool hash_dbpf_package(const std::vector<uint8_t>& package_bytes, PackageHashSummary& out,
@@ -362,11 +399,16 @@ std::string format_modlist_clipboard(const std::vector<wire::mods::ModManifestEn
 
 class ModNetLimiter {
 public:
-    static constexpr double kDefaultBytesPerSec = 64.0 * 1024.0;  // 64 KiB/s sustained
-    static constexpr double kDefaultBurstBytes = 128.0 * 1024.0;  // 128 KiB burst
-    static constexpr double kDefaultPacketsPerSec = 120.0;        // 120 pkt/s sustained
-    static constexpr double kDefaultPacketBurst = 120.0;          // 120 pkt burst
+    static constexpr double kDefaultBytesPerSec = 64.0 * 1024.0;      // 64 KiB/s sustained per (peer, mod)
+    static constexpr double kDefaultBurstBytes = 128.0 * 1024.0;      // 128 KiB burst per (peer, mod)
+    static constexpr double kDefaultPacketsPerSec = 120.0;            // 120 pkt/s sustained per (peer, mod)
+    static constexpr double kDefaultPacketBurst = 120.0;              // 120 pkt burst per (peer, mod)
+    static constexpr double kDefaultPeerBytesPerSec = 256.0 * 1024.0; // 256 KiB/s aggregate per peer
+    static constexpr double kDefaultPeerBurstBytes = 512.0 * 1024.0;  // 512 KiB aggregate burst per peer
+    static constexpr double kDefaultPeerPacketsPerSec = 300.0;        // 300 pkt/s aggregate per peer
+    static constexpr double kDefaultPeerPacketBurst = 300.0;          // 300 pkt aggregate burst per peer
     static constexpr size_t kMaxBuckets = 1024;
+    static constexpr size_t kMaxBucketsPerPeer = 256;
 
     struct Stats {
         uint64_t accepted_packets = 0;
@@ -378,9 +420,14 @@ public:
 
     explicit ModNetLimiter(double bytes_per_sec = kDefaultBytesPerSec, double burst_bytes = kDefaultBurstBytes,
                            double packets_per_sec = kDefaultPacketsPerSec,
-                           double packet_burst = kDefaultPacketBurst);
+                           double packet_burst = kDefaultPacketBurst,
+                           double peer_bytes_per_sec = kDefaultPeerBytesPerSec,
+                           double peer_burst_bytes = kDefaultPeerBurstBytes,
+                           double peer_packets_per_sec = kDefaultPeerPacketsPerSec,
+                           double peer_packet_burst = kDefaultPeerPacketBurst);
 
-    // Returns true if the packet is within this (peer_id, mod_id_hash) bucket's byte and packet budgets.
+    // Returns true if the packet is within BOTH the per-peer aggregate budget and this
+    // (peer_id, mod_id_hash) bucket's byte and packet budgets.
     bool allow(uint8_t peer_id, uint32_t mod_id_hash, size_t packet_bytes, double now_sec);
 
     void forget_peer(uint8_t peer_id);
@@ -389,6 +436,7 @@ public:
 
     Stats stats() const;
     bool bucket_stats(uint8_t peer_id, uint32_t mod_id_hash, Stats& out) const;
+    size_t peer_bucket_count(uint8_t peer_id) const;
 
 private:
     struct BucketKey {
@@ -414,13 +462,41 @@ private:
     double burst_bytes_;
     double packets_per_sec_;
     double packet_burst_;
+    double peer_bytes_per_sec_;
+    double peer_burst_bytes_;
+    double peer_packets_per_sec_;
+    double peer_packet_burst_;
+    std::map<uint8_t, Bucket> peer_buckets_;
     std::map<BucketKey, Bucket> buckets_;
     uint64_t total_accepted_packets_ = 0;
     uint64_t total_accepted_bytes_ = 0;
     uint64_t total_dropped_packets_ = 0;
     uint64_t total_dropped_bytes_ = 0;
 
+    void evict_oldest_for_peer(uint8_t peer_id);
     void evict_oldest_if_full();
+};
+
+// Per-peer rate limiter for MSG_MOD_MANIFEST (default: 2 packets / 5 s, burst 4).
+class ModManifestLimiter {
+public:
+    static constexpr double kDefaultPacketsPerSec = 2.0 / 5.0;
+    static constexpr double kDefaultBurst = 4.0;
+
+    explicit ModManifestLimiter(double packets_per_sec = kDefaultPacketsPerSec, double burst = kDefaultBurst);
+
+    bool allow(uint8_t peer_id, double now_sec);
+    void forget_peer(uint8_t peer_id);
+    void clear();
+
+private:
+    struct PeerBucket {
+        double tokens = 0.0;
+        double last_refill_sec = 0.0;
+    };
+    double packets_per_sec_;
+    double burst_;
+    std::map<uint8_t, PeerBucket> peers_;
 };
 
 } // namespace modsdk

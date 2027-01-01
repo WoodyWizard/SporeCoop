@@ -2243,6 +2243,8 @@ static bool pack_owners_add_capped(uint16_t id, uint8_t player, int max_pack)
 
 static void dispatch_npc_lifecycle(uint32_t action, uint16_t id, void* c)
 {
+    if (action == 2u)
+        modsdk_hooks::notify_entity_despawn(static_cast<uint32_t>(id));
     if (!modsdk_hooks::has_hooks(SC_HOOK_NPC_LIFECYCLE))
         return;
     ScEvNpcLifecycle ev{};

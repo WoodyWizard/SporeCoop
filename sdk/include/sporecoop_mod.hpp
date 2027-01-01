@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -1006,7 +1007,7 @@ protected:
 private:
     Bridge                     bridge_;
     std::vector<ScopedHook>    hooks_;
-    std::vector<ScopedChannel> channels_;
+    std::deque<ScopedChannel>  channels_;
     std::vector<ScopedHotkey>  hotkeys_;
     std::vector<ScopedSub>     subs_;
 };
@@ -1018,10 +1019,12 @@ private:
 #define SC_DEFINE_MOD_ENTRY(ModClass)                                                       \
     namespace {                                                                             \
     std::unique_ptr<ModClass> g_sc_mod_instance;                                            \
+    bool g_sc_mod_can_unload_cached = true;                                                 \
     ScModInfo g_sc_mod_info{};                                                              \
     void SC_CDECL sc_mod_on_unload_trampoline(void)                                         \
     {                                                                                       \
         if (g_sc_mod_instance) {                                                            \
+            g_sc_mod_can_unload_cached = g_sc_mod_instance->can_unload();                   \
             g_sc_mod_instance->detach();                                                    \
             g_sc_mod_instance.reset();                                                      \
         }                                                                                   \
@@ -1032,8 +1035,10 @@ private:
     {                                                                                       \
         if (!api || self == SC_MOD_HANDLE_INVALID)                                          \
             return nullptr;                                                                 \
+        g_sc_mod_can_unload_cached = true;                                                  \
         g_sc_mod_instance = std::make_unique<ModClass>();                                   \
         if (!g_sc_mod_instance->attach(api, self)) {                                        \
+            g_sc_mod_can_unload_cached = g_sc_mod_instance->can_unload();                   \
             g_sc_mod_instance.reset();                                                      \
             return nullptr;                                                                 \
         }                                                                                   \
@@ -1045,5 +1050,7 @@ private:
     }                                                                                       \
     extern "C" SC_MOD_EXPORT int32_t SC_CDECL sporecoop_mod_can_unload(void)                \
     {                                                                                       \
-        return (!g_sc_mod_instance || g_sc_mod_instance->can_unload()) ? 1 : 0;             \
+        if (g_sc_mod_instance)                                                              \
+            return g_sc_mod_instance->can_unload() ? 1 : 0;                                 \
+        return g_sc_mod_can_unload_cached ? 1 : 0;                                          \
     }

@@ -226,12 +226,13 @@ struct DraftState {
 };
 
 // Applies a validated concrete delta op (never OP_UNDO/OP_REDO) to `st`. Returns false if invalid.
-inline bool apply_concrete_op(DraftState& st, const wire::adv_editor::OpData& op, const OpExtra* extra = nullptr)
+inline bool apply_concrete_op(DraftState& st, const wire::adv_editor::OpData& op, const OpExtra* extra = nullptr,
+                              size_t max_markers = wire::adv_editor::kMaxMarkers)
 {
     using namespace wire::adv_editor;
     switch (op.kind) {
     case OP_CREATE_MARKER: {
-        if (op.uid == 0 || st.markers.count(op.uid) || st.markers.size() >= kMaxMarkers)
+        if (op.uid == 0 || st.markers.count(op.uid) || st.markers.size() >= max_markers)
             return false;
         MarkerRec m;
         m.uid = op.uid;
@@ -1303,6 +1304,7 @@ struct HostEditor {
     uint32_t resource_generation = 0;
     uint32_t act_layout = 0; // revision of the last structural edit, reversible with the edit
     uint8_t leader_id = 0;
+    size_t max_markers = wire::adv_editor::kMaxMarkers;
 
     static bool is_leader_only_op(uint8_t kind)
     {
@@ -1335,8 +1337,9 @@ struct HostEditor {
         state.current_act = current_act < state.num_acts ? current_act : 0;
         state.captain_key = captain_key;
         uint32_t max_u = 0;
+        const size_t cap = std::max<size_t>(wire::adv_editor::kMaxMarkers, max_markers);
         for (const auto& m : initial_markers) {
-            if (m.uid == 0 || state.markers.size() >= wire::adv_editor::kMaxMarkers)
+            if (m.uid == 0 || state.markers.size() >= cap)
                 continue;
             state.markers[m.uid] = m;
             if (m.uid > max_u)
@@ -1559,7 +1562,8 @@ struct HostEditor {
         }
         if (!create_entry)
             return false;
-        if (!apply_concrete_op(state, xop, &xex))
+        const size_t cap = std::max<size_t>(wire::adv_editor::kMaxMarkers, max_markers);
+        if (!apply_concrete_op(state, xop, &xex, cap))
             return false;
         for (int i = 0; i < 3; i++)
             create_entry->forward.pos[i] = xop.pos[i];
@@ -1608,9 +1612,10 @@ struct HostEditor {
         DeletedActSnapshot del_snap;
         bool cancel_create_erase = false;
         size_t cancel_create_idx = 0;
+        const size_t cap = std::max<size_t>(wire::adv_editor::kMaxMarkers, max_markers);
         switch (req.kind) {
         case OP_CREATE_MARKER: {
-            if (state.markers.size() >= kMaxMarkers) {
+            if (state.markers.size() >= cap) {
                 out_reject.reason = REJECT_LIMIT;
                 return false;
             }
@@ -1742,7 +1747,7 @@ struct HostEditor {
             return false;
         }
 
-        if (!apply_concrete_op(state, concrete, &fwd_extra)) {
+        if (!apply_concrete_op(state, concrete, &fwd_extra, cap)) {
             out_reject.reason = REJECT_INVALID;
             return false;
         }
@@ -1850,7 +1855,8 @@ struct HostEditor {
             if (target.kind == OP_DELETE_MARKER)
                 leases.force_clear(target.uid);
         } else if (target.kind == OP_CREATE_MARKER) {
-            if (state.markers.size() >= kMaxMarkers) {
+            const size_t create_cap = std::max<size_t>(wire::adv_editor::kMaxMarkers, max_markers);
+            if (state.markers.size() >= create_cap) {
                 out_reject.reason = REJECT_LIMIT;
                 return false;
             }
@@ -1859,6 +1865,7 @@ struct HostEditor {
                 return false;
             }
         }
+        const size_t cap = std::max<size_t>(wire::adv_editor::kMaxMarkers, max_markers);
         const bool restoring_deleted_act = is_undo && g.forward.kind == OP_DELETE_ACT && g.deleted_act.valid;
         std::vector<std::pair<uint32_t, uint8_t>> pre_undo_acts;
         if (restoring_deleted_act) {
@@ -1866,7 +1873,7 @@ struct HostEditor {
             for (const auto& [uid, m] : state.markers)
                 pre_undo_acts.push_back({uid, m.act});
         }
-        if (!apply_concrete_op(state, target, &target_extra)) {
+        if (!apply_concrete_op(state, target, &target_extra, cap)) {
             out_reject.reason = REJECT_INVALID;
             return false;
         }
@@ -1934,6 +1941,7 @@ struct GuestEditor {
     uint8_t my_id = 0;
     uint8_t my_undo_depth = 0;
     uint8_t my_redo_depth = 0;
+    size_t max_markers = wire::adv_editor::kMaxMarkers;
     std::map<uint32_t, wire::adv_editor::OpApplied> pending_ops;
     std::map<uint32_t, OpExtra> pending_op_extras;
 
@@ -2092,12 +2100,13 @@ struct GuestEditor {
         state.captain_key = snap_captain_key;
         state.markers.clear();
         state.marker_elevations.clear();
+        const size_t cap = std::max<size_t>(wire::adv_editor::kMaxMarkers, max_markers);
         for (const auto& [idx, vec] : snap_chunks) {
             auto eit = snap_chunk_elevs.find(idx);
             const bool has_e = (eit != snap_chunk_elevs.end() && eit->second.size() == vec.size());
             for (size_t i = 0; i < vec.size(); i++) {
                 const auto& m = vec[i];
-                if (m.uid != 0 && state.markers.size() < wire::adv_editor::kMaxMarkers) {
+                if (m.uid != 0 && state.markers.size() < cap) {
                     state.markers[m.uid] = m;
                     if (has_e && valid_elevation(eit->second[i]))
                         state.marker_elevations[m.uid] = eit->second[i];
@@ -2155,7 +2164,7 @@ struct GuestEditor {
                 cur_ex = eit->second;
                 pending_op_extras.erase(eit);
             }
-            apply_concrete_op(state, cur.op, &cur_ex);
+            apply_concrete_op(state, cur.op, &cur_ex, std::max<size_t>(wire::adv_editor::kMaxMarkers, max_markers));
             state.rev = cur.rev;
             if (cur.actor_id == my_id) {
                 my_undo_depth = cur.actor_undo_depth;

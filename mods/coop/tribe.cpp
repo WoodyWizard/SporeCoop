@@ -1566,7 +1566,7 @@ static int SK_THISCALL h_DoActionForObjects(void* self, void* vec, int action, v
         ev.command_kind = static_cast<uint32_t>(action);
         void* pt = player_tribe();
         ev.tribe_id = (pt && skg::readable(pt, 0x28)) ? game::object_serial(pt) : 0u;
-        ev.target_net_id = (target && skg::readable(target, 0x28)) ? game::object_serial(target) : 0u;
+        ev.target_net_id = modsdk_hooks::net_id_of(target);
         net::Vec3 tp{};
         if (target && game::object_position(target, tp))
             ev.target_pos = {tp.x, tp.y, tp.z};

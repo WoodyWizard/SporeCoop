@@ -1996,6 +1996,7 @@ static void SK_THISCALL h_RestartPlayMode(void* sm)
     void* pm_before = nullptr;
     int32_t st_before = -1, act_before = -1, comp_before = -1;
     play_info(pm_before, st_before, act_before, comp_before);
+    uint32_t override_act = 0xFFFFFFFFu;
     if (in_scenario() && modsdk_hooks::has_hooks(SC_HOOK_ADV_CHECKPOINT)) {
         const wire::Key3 mk = current_mission();
         ScEvAdvCheckpoint cev{};
@@ -2004,8 +2005,11 @@ static void SK_THISCALL h_RestartPlayMode(void* sm)
         cev.act_index = act_before >= 0 ? static_cast<uint32_t>(act_before) : 0u;
         cev.adventure_key = {mk.v[0], mk.v[1], mk.v[2]};
         cev.is_host = is_host() ? 1u : 0u;
-        if (modsdk_hooks::dispatch(SC_HOOK_ADV_CHECKPOINT, &cev) == SC_HOOK_BLOCK)
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_ADV_CHECKPOINT, &cev);
+        if (rc == SC_HOOK_BLOCK)
             return;
+        if (rc == SC_HOOK_MODIFIED && cev.act_index <= wire::adventure::kMaxAct)
+            override_act = cev.act_index;
     }
     bool prev_ended = (st_before == 5 || st_before == 6 || g_guest_journal.outcome_applied != 0);
     uint32_t prev_guest_run = g_guest_journal.run_id;
@@ -2025,6 +2029,10 @@ static void SK_THISCALL h_RestartPlayMode(void* sm)
     bool have_play = play_info(pm, state, act, completed);
     if (have_play && state == 3)
         g_scenario_tearing_down = false;
+    if (override_act != 0xFFFFFFFFu && have_play && pm &&
+        (is_run_leader() || !connected()) && static_cast<int32_t>(override_act) != act) {
+        queue_jump_to_act(static_cast<int32_t>(override_act));
+    }
 
     if (!shared_enabled() || !connected() || !in_scenario())
         return;
@@ -2076,8 +2084,21 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
             gev.required = static_cast<uint32_t>(ggd.required);
             gev.completed = (gev.required > 0u && gev.progress + 1u >= gev.required) ? 1u : 0u;
             gev.is_host = is_host() ? 1u : 0u;
-            if (modsdk_hooks::dispatch(SC_HOOK_ADV_GOAL, &gev) == SC_HOOK_BLOCK)
+            const ScHookResult grc = modsdk_hooks::dispatch(SC_HOOK_ADV_GOAL, &gev);
+            if (grc == SC_HOOK_BLOCK)
                 return;
+            if (grc == SC_HOOK_MODIFIED && goal && skg::readable(goal, 8) && !IsBadWritePtr((uint8_t*)goal + 4, 4)) {
+                if (gev.completed != 0u && gev.required > 0u) {
+                    const int32_t pre = static_cast<int32_t>(gev.required) - 1;
+                    if (skg::field<int32_t>(goal, 0x04) < pre)
+                        skg::field<int32_t>(goal, 0x04) = pre;
+                } else {
+                    const uint32_t orig_prog = cur_prog >= 0 ? static_cast<uint32_t>(cur_prog) : 0u;
+                    if (gev.progress != orig_prog)
+                        skg::field<int32_t>(goal, 0x04) =
+                            static_cast<int32_t>(std::min<uint32_t>(gev.progress, 100000u));
+                }
+            }
         }
     }
     if (g_adv_applying || g_in_set_act > 0 || jumping_to_act || !shared_enabled() || !connected() || !in_scenario()) {

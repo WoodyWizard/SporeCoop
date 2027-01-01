@@ -1226,7 +1226,11 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
         if (!model_paint::decode_bem(r.data, bem))
             continue;
         bool changed = false;
-        for (uint32_t bi = 0; bi < bem.block_count; bi++) {
+        const uint32_t orig_count = bem.block_count;
+        std::vector<uint8_t> omit_mask(orig_count, 0u);
+        std::vector<uint32_t> omit_fallback_id(orig_count, 0u);
+        bool any_omit = false;
+        for (uint32_t bi = 0; bi < orig_count; bi++) {
             size_t off = (size_t)bi * model_paint::kBemBlockBytes;
             if (off + 8 > bem.blocks.size())
                 break;
@@ -1236,14 +1240,17 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
                 continue;
             int fe = fe_count(bid);
             uint32_t sub = 0;
+            uint32_t sub_grp = bg;
             uint32_t hint_flags = SC_PART_HINT_NONE;
             if (modsdk_hooks::part_hint_has_any()) {
                 ScPartFallbackHint hint{};
                 if (modsdk_hooks::part_hint_lookup({bid, 0x00B1B104u, bg}, &hint)) {
                     hint_flags = hint.flags;
                     const uint32_t fg = hint.fallback_key.group ? hint.fallback_key.group : bg;
-                    if (hint.fallback_key.instance != 0u && part_known(hint.fallback_key.instance, fg))
+                    if (hint.fallback_key.instance != 0u && part_known(hint.fallback_key.instance, fg)) {
                         sub = hint.fallback_key.instance;
+                        sub_grp = fg;
+                    }
                 }
             }
             if (!sub && descs) { // BUG-0559: the sender's description of the part
@@ -1252,19 +1259,24 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
                     uint32_t s = lookalike_of(bid, bg, d->second);
                     if (s && part_known(s, bg)) {
                         sub = s;
+                        sub_grp = bg;
                         g_lookalikes++;
                     }
                 }
             }
             if (!sub && bg == kPartGroup) { // the Creepy & Cute table first (creature parts)
                 uint32_t s = substitute_of(bid);
-                if (s && part_known(s, kPartGroup))
+                if (s && part_known(s, kPartGroup)) {
                     sub = s;
+                    sub_grp = kPartGroup;
+                }
             }
-            if (!sub && !(hint_flags & SC_PART_HINT_OMIT_ON_FALLBACK)) {
+            bool want_omit = (!sub && (hint_flags & SC_PART_HINT_OMIT_ON_FALLBACK) != 0u);
+            if (!sub && !want_omit) {
                 uint32_t s = (bg == kOutfitPartGroup) ? outfit_part_fallback() : part_fallback(k, fe);
                 if (s) {
                     sub = s;
+                    sub_grp = bg;
                     fb++;
                 }
             }
@@ -1273,24 +1285,66 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
                 pev.struct_size = static_cast<uint32_t>(sizeof(pev));
                 pev.peer_id = 0u;
                 pev.missing_part = {bid, 0x00B1B104u, bg};
-                pev.replacement_part = {sub, 0x00B1B104u, bg};
+                pev.replacement_part = {sub, 0x00B1B104u, sub_grp};
                 pev.hint_flags = hint_flags;
-                pev.omit_part = (hint_flags & SC_PART_HINT_OMIT_ON_FALLBACK) ? 1u : 0u;
+                pev.omit_part = want_omit ? 1u : 0u;
                 const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_PART_SUBSTITUTE, &pev);
                 if (rc == SC_HOOK_BLOCK)
                     continue;
                 if (rc == SC_HOOK_MODIFIED) {
-                    if (pev.omit_part)
-                        continue;
-                    if (pev.replacement_part.instance != 0u)
-                        sub = pev.replacement_part.instance;
+                    if (pev.omit_part) {
+                        want_omit = true;
+                        sub = 0;
+                    } else {
+                        want_omit = false;
+                        const uint32_t rep_grp = pev.replacement_part.group ? pev.replacement_part.group : bg;
+                        if (pev.replacement_part.instance != 0u &&
+                            part_known(pev.replacement_part.instance, rep_grp)) {
+                            sub = pev.replacement_part.instance;
+                            sub_grp = rep_grp;
+                        }
+                    }
                 }
+            }
+            if (want_omit) {
+                omit_mask[bi] = 1u;
+                omit_fallback_id[bi] = (bg == kOutfitPartGroup) ? outfit_part_fallback() : part_fallback(k, fe);
+                any_omit = true;
+                continue;
             }
             if (!sub)
                 continue;
+            if (sub_grp != bg)
+                model_paint::put_u32_le(bem.blocks.data() + off, sub_grp);
             model_paint::put_u32_le(bem.blocks.data() + off + 4, sub);
             changed = true;
             n++;
+        }
+        if (any_omit) {
+            const std::vector<uint8_t> wanted_omit = omit_mask;
+            const uint32_t stripped = model_paint::strip_bem_blocks(bem, omit_mask);
+            if (stripped > 0u) {
+                changed = true;
+                n += stripped;
+            }
+            // Any block requested to be omitted that could not be stripped (block 0 or ancestor of
+            // a surviving block) must be substituted with a known vanilla part so ensure_content()
+            // never rejects the creation and EditorRigblock::Load never fails.
+            uint32_t ni = 0u;
+            for (uint32_t bi = 0; bi < orig_count; bi++) {
+                if (omit_mask[bi])
+                    continue;
+                if (wanted_omit[bi] && omit_fallback_id[bi] != 0u) {
+                    const size_t noff = (size_t)ni * model_paint::kBemBlockBytes;
+                    if (noff + 8 <= bem.blocks.size()) {
+                        model_paint::put_u32_le(bem.blocks.data() + noff + 4, omit_fallback_id[bi]);
+                        changed = true;
+                        n++;
+                        fb++;
+                    }
+                }
+                ni++;
+            }
         }
         if (changed)
             model_paint::encode_bem(bem, r.data);

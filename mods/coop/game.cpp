@@ -172,14 +172,16 @@ static ScEntityHandle modsdk_entity_handle(void* obj, uint32_t noun = 0)
 
 static void SK_CDECL h_AddEvo(float delta)
 { // (the listener may scale the gain: BUG-0510, dna_pace.h)
-    if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_DNA_GAIN)) {
+    const uint8_t act = actor::current();
+    const uint32_t peer = (act == actor::kNone) ? modsdk_hooks::event_peer_id_now() : static_cast<uint32_t>(act);
+    const uint8_t host_flag = modsdk_hooks::is_host_now() ? 1u : 0u;
+    if (delta > 0.f && modsdk_hooks::has_hooks(SC_HOOK_CREATURE_DNA_GAIN)) {
         ScEvCreatureDnaGain ev{};
         ev.struct_size = static_cast<uint32_t>(sizeof(ev));
-        const uint8_t act = actor::current();
-        ev.peer_id = (act == actor::kNone) ? 0u : static_cast<uint32_t>(act);
+        ev.peer_id = peer;
         ev.cause = 0u;
         ev.amount = delta;
-        ev.is_host = (act == actor::kNone || act == 0u) ? 1u : 0u;
+        ev.is_host = host_flag;
         const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CREATURE_DNA_GAIN, &ev);
         if (rc == SC_HOOK_BLOCK)
             return;
@@ -190,12 +192,11 @@ static void SK_CDECL h_AddEvo(float delta)
         ScEvTransaction tev{};
         tev.struct_size = static_cast<uint32_t>(sizeof(tev));
         tev.stage = modsdk_stage_from_mode(mode_id());
-        const uint8_t act = actor::current();
-        tev.peer_id = (act == actor::kNone) ? 0u : static_cast<uint32_t>(act);
+        tev.peer_id = peer;
         tev.currency_id = 0u;
         tev.delta = static_cast<int64_t>(std::llround(delta));
         tev.new_balance = static_cast<int64_t>(std::llround(dna() + delta));
-        tev.is_host = (act == actor::kNone || act == 0u) ? 1u : 0u;
+        tev.is_host = host_flag;
         const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_TRANSACTION, &tev);
         if (rc == SC_HOOK_BLOCK)
             return;
@@ -561,10 +562,9 @@ static int SK_THISCALL h_TakeDamage(void* combatant, float dmg, uint32_t pol, in
         ev.struct_size = static_cast<uint32_t>(sizeof(ev));
         ev.damage_type = static_cast<uint32_t>(type);
         ev.damage = dmg;
-        ev.attacker_net_id = (att && skg::readable(att, 0x28)) ? object_serial(att) : 0u;
-        ev.victim_net_id = skg::readable(self, 0x28) ? object_serial(self) : 0u;
-        const uint8_t act = actor::current();
-        ev.is_host = (act == actor::kNone || act == 0u) ? 1u : 0u;
+        ev.attacker_net_id = modsdk_hooks::net_id_of(att);
+        ev.victim_net_id = modsdk_hooks::net_id_of(self);
+        ev.is_host = modsdk_hooks::is_host_now() ? 1u : 0u;
         ev.victim_is_player = (self == avatar() || is_puppet(self)) ? 1u : 0u;
         ev.attacker = modsdk_entity_handle(att);
         ev.victim = modsdk_entity_handle(self, 0x18EB45Eu);
@@ -582,10 +582,9 @@ static int SK_THISCALL h_TakeDamage(void* combatant, float dmg, uint32_t pol, in
         ev.stage = modsdk_stage_from_mode(mode_id());
         ev.damage_type = static_cast<uint32_t>(type);
         ev.damage = dmg;
-        ev.attacker_net_id = (att && skg::readable(att, 0x28)) ? object_serial(att) : 0u;
-        ev.victim_net_id = skg::readable(self, 0x28) ? object_serial(self) : 0u;
-        const uint8_t act = actor::current();
-        ev.is_host = (act == actor::kNone || act == 0u) ? 1u : 0u;
+        ev.attacker_net_id = modsdk_hooks::net_id_of(att);
+        ev.victim_net_id = modsdk_hooks::net_id_of(self);
+        ev.is_host = modsdk_hooks::is_host_now() ? 1u : 0u;
         ev.attacker = modsdk_entity_handle(att);
         ev.victim = modsdk_entity_handle(self, 0x18EB45Eu);
         const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_DAMAGE_GENERIC, &ev);
@@ -2515,13 +2514,13 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
         ScEvNpcLifecycle ev{};
         ev.struct_size = static_cast<uint32_t>(sizeof(ev));
         ev.action = 0u;
-        ev.npc_net_id = skg::readable(c, 0x28) ? object_serial(c) : 0u;
+        ev.npc_net_id = modsdk_hooks::net_id_of(c);
         ev.herd_id = skg::readable(herd, 0x28) ? object_serial(herd) : 0u;
         const Key sk = species_key(c);
         ev.species_key = {sk.instance, sk.type, sk.group};
         ev.pos = {pos.x, pos.y, pos.z};
         ev.is_alpha = alpha(c) ? 1u : 0u;
-        ev.is_host = 1u;
+        ev.is_host = modsdk_hooks::is_host_now() ? 1u : 0u;
         ev.npc = modsdk_entity_handle(c, 0x18EB45Eu);
         modsdk_hooks::dispatch(SC_HOOK_NPC_LIFECYCLE, &ev);
     }
@@ -2612,21 +2611,26 @@ static void remove_body(void* c, bool proxy, void (*before_destroy)(void*),
             g_destroy_pump.request(H->run_outside_frame, drain_destroys);
         return;
     }
-    if (noun == 0x18EB45Eu && modsdk_hooks::has_hooks(SC_HOOK_NPC_LIFECYCLE)) {
-        ScEvNpcLifecycle ev{};
-        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
-        ev.action = 2u;
-        ev.npc_net_id = skg::readable(c, 0x28) ? object_serial(c) : 0u;
-        void* hd = skg::readable(c, kHerdOff + 4) ? herd_of(c) : nullptr;
-        ev.herd_id = (hd && skg::readable(hd, 0x28)) ? object_serial(hd) : 0u;
-        const Key sk = species_key(c);
-        ev.species_key = {sk.instance, sk.type, sk.group};
-        const net::Vec3 curp = position(c);
-        ev.pos = {curp.x, curp.y, curp.z};
-        ev.is_alpha = alpha(c) ? 1u : 0u;
-        ev.is_host = 1u;
-        ev.npc = modsdk_entity_handle(c, noun);
-        modsdk_hooks::dispatch(SC_HOOK_NPC_LIFECYCLE, &ev);
+    if (noun == 0x18EB45Eu) {
+        const uint32_t nid = modsdk_hooks::net_id_of(c);
+        if (nid != 0xFFFFFFFFu)
+            modsdk_hooks::notify_entity_despawn(nid);
+        if (modsdk_hooks::has_hooks(SC_HOOK_NPC_LIFECYCLE)) {
+            ScEvNpcLifecycle ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.action = 2u;
+            ev.npc_net_id = nid;
+            void* hd = skg::readable(c, kHerdOff + 4) ? herd_of(c) : nullptr;
+            ev.herd_id = (hd && skg::readable(hd, 0x28)) ? object_serial(hd) : 0u;
+            const Key sk = species_key(c);
+            ev.species_key = {sk.instance, sk.type, sk.group};
+            const net::Vec3 curp = position(c);
+            ev.pos = {curp.x, curp.y, curp.z};
+            ev.is_alpha = alpha(c) ? 1u : 0u;
+            ev.is_host = modsdk_hooks::is_host_now() ? 1u : 0u;
+            ev.npc = modsdk_entity_handle(c, noun);
+            modsdk_hooks::dispatch(SC_HOOK_NPC_LIFECYCLE, &ev);
+        }
     }
     puppet_unregister(c);
     void* nm = cdecl_call<void*>(a_NounGet);

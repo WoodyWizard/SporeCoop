@@ -90,4 +90,22 @@ void part_hint_clear_for_mod(ScModHandle owner);
 // Convenience teardown removing hooks, limits, part hints, and mod ID for an unloading mod.
 void clear_mod(ScModHandle owner);
 
+// ---- Atomic Session Authority, Net-ID Lookup & Entity Despawn Bridge ----
+// Allows low-level gameplay TUs (game.cpp, modes.cpp, tribe.cpp, world.cpp) to query
+// accurate session host/guest authority and replicated net_id without introducing header cycles.
+
+void set_session_authority(uint32_t role, uint32_t local_peer_id) noexcept;
+uint32_t session_role_now() noexcept;
+bool is_host_now() noexcept;
+uint32_t local_peer_id_now() noexcept;
+uint32_t event_peer_id_now() noexcept;
+
+using NetIdLookupFn = uint32_t (*)(void* raw_obj);
+void set_net_id_lookup(NetIdLookupFn fn) noexcept;
+uint32_t net_id_of(void* raw_obj) noexcept;
+
+using EntityDespawnFn = void (*)(uint32_t net_id);
+void set_entity_despawn_cb(EntityDespawnFn fn) noexcept;
+void notify_entity_despawn(uint32_t net_id) noexcept;
+
 } // namespace modsdk_hooks

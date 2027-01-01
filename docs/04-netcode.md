@@ -142,7 +142,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 82 | `ADV_EDITOR` | RU | any | Module | AdvEditor | creature | u8 kind (wire/adv_editor.h): shared Adventure Editor (hello/snapshot, op req/applied/reject, per-marker renewable leases, 10 Hz live drag preview, per-player Undo/Redo; WP-AE, BUG-0863) |
 | 83 | `MOD_MANIFEST` | R | any | Session | ModManifest | mods | peer mod inventory, handshake digest, mismatch policy, and diff/ack status (net/wire/mods.h) |
 | 84 | `MOD_NET` | RU | any | Session | ModNet | mods | multiplexed custom mod transport envelope with mod_id_hash, channel_id, opcode, routing flags, and bounded payload (net/wire/mods.h) |
-| 85 | `MOD_SYNC` | R | any | Session | ModSync | mods | mod synchronized state updates: OptionSync, EntityExtState, LimitGuardSync, WorldStoreDelta (net/wire/mods.h) |
+| 85 | `MOD_SYNC` | R | host | Session | ModSync | mods | mod synchronized state updates: OptionSync, EntityExtState, LimitGuardSync, WorldStoreDelta (net/wire/mods.h) |
 
 | Family | Id | Rev | Used in | Covers |
 |---|---|---|---|---|

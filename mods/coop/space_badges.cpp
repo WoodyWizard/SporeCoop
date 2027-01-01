@@ -265,9 +265,10 @@ static void SK_THISCALL h_AddProgress(void* mgr, int event_id, int delta)
         ev.badge_id = static_cast<uint32_t>(event_id);
         ev.badge_level = delta > 0 ? static_cast<uint32_t>(delta) : 0u;
         ev.archetype_id = 0u;
-        ev.is_joker_lock = 0u;
+        ev.is_joker_lock = (event_id == 0x1D) ? 1u : 0u;
         ev.is_host = spaceext::is_host() ? 1u : 0u;
-        if (modsdk_hooks::dispatch(SC_HOOK_SPACE_BADGE, &ev) == SC_HOOK_BLOCK)
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_SPACE_BADGE, &ev);
+        if (rc == SC_HOOK_BLOCK || (event_id == 0x1D && rc == SC_HOOK_MODIFIED && ev.is_joker_lock == 0u))
             return;
     }
     bool coop_share = !g_applying_progress && !spaceext::applying_remote_action() && g_coop_badges_fix &&

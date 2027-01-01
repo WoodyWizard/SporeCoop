@@ -295,6 +295,8 @@ int c_say(void*, int argc, const char* const* argv, SkOut* out)
         SAY("not connected");
         return 1;
     }
+    if (!dispatch_outbound_chat_hook(t))
+        return 0;
     g_sess.send_chat(t);
     SAY("sent");
     return 0;

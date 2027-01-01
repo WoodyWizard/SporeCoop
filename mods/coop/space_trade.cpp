@@ -1535,7 +1535,7 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
             tev.struct_size = static_cast<uint32_t>(sizeof(tev));
             tev.peer_id = static_cast<uint32_t>(origin);
             tev.empire_id = 0u;
-            tev.resource_id = m.planet;
+            tev.resource_id = m.key.v[0];
             tev.quantity = -n;
             tev.unit_price = price;
             tev.is_host = spaceext::is_host() ? 1u : 0u;

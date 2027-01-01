@@ -1306,6 +1306,11 @@ void* g_creature_game; // BUG-0720 tests: the creature game whose handler builds
 static bool SK_THISCALL h_CreatureGameMsg(void* self, uint32_t id, void* data)
 {
     g_creature_game = self;
+    if (id == 0x30C11C7u && data && skg::readable(data, 0x48)) {
+        modes::note_editor_result(skg::field<uint32_t>(data, 0x14), skg::field<uint32_t>(data, 0x18),
+                                  skg::field<uint32_t>(data, 0x1C), skg::field<uint32_t>(data, 0x20),
+                                  skg::field<uint8_t>(data, 0x44) != 0);
+    }
     if (id == 0x30C11C7u && g_own_editor_charge_due && data && skg::readable(data, 0x48)) {
         uint32_t tag = skg::field<uint32_t>(data, 0xC);
         int left = skg::field<int32_t>(data, 0x34);

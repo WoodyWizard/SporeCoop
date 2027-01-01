@@ -806,6 +806,11 @@ public:
     {
         return track_hook<ScEvTick>([this](ScEvTick&) { tick_hits++; });
     }
+
+    sc::ScopedChannel& open_and_track(const char* name)
+    {
+        return track_channel(bridge().open_channel(name, SC_NET_CH_RELIABLE));
+    }
 };
 
 static void test_cpp_wrapper_raii()
@@ -936,9 +941,20 @@ static void test_cpp_wrapper_raii()
         t0.destroy(t0.user);
         CHECK(task_ran == 1 && task_destroyed == 1);
 
-        // ModBase attach / detach test.
+        // ModBase attach / detach test + P2-1 deque pointer stability across multiple channels.
         SampleNativeMod mod;
         CHECK(mod.attach(&host.api, 777u));
+        sc::ScopedChannel* first_ch = nullptr;
+        for (int i = 0; i < 10; i++) {
+            std::string cname = "ch_" + std::to_string(i);
+            sc::ScopedChannel& ref = mod.open_and_track(cname.c_str());
+            CHECK(ref.valid());
+            if (i == 0)
+                first_ch = &ref;
+        }
+        CHECK(first_ch != nullptr && first_ch->valid());
+        const ScChannelId first_id = first_ch->id();
+        CHECK(first_id != 0u);
         ScEvTick tev{};
         tev.struct_size = sizeof(tev);
         modsdk_hooks::dispatch(SC_HOOK_TICK, &tev);
@@ -970,6 +986,51 @@ static void test_cpp_wrapper_raii()
     modsdk_hooks::clear_all();
 }
 
+static void test_hooks_authority_netid_and_invalid_owner()
+{
+    modsdk_hooks::clear_all();
+
+    // P0-4: Reject SC_MOD_HANDLE_INVALID in modsdk_hooks::add.
+    int dummy = 0;
+    CHECK(modsdk_hooks::add(SC_MOD_HANDLE_INVALID, SC_HOOK_TICK, 0, &simple_inc_cb, &dummy, nullptr) ==
+          SC_HOOK_HANDLE_INVALID);
+    CHECK(!modsdk_hooks::has_hooks(SC_HOOK_TICK));
+
+    // P0-8: Atomic session authority & local peer ID.
+    CHECK(!modsdk_hooks::is_host_now()); // Solo default: is_host == false (authoritative via is_solo)
+    CHECK(modsdk_hooks::session_role_now() == SC_ROLE_SOLO);
+    CHECK(modsdk_hooks::event_peer_id_now() == SC_PEER_HOST);
+
+    modsdk_hooks::set_session_authority(SC_ROLE_GUEST, 3u);
+    CHECK(!modsdk_hooks::is_host_now());
+    CHECK(modsdk_hooks::local_peer_id_now() == 3u);
+    CHECK(modsdk_hooks::event_peer_id_now() == 3u);
+
+    modsdk_hooks::set_session_authority(SC_ROLE_HOST, 0u);
+    CHECK(modsdk_hooks::is_host_now());
+    CHECK(modsdk_hooks::event_peer_id_now() == 0u);
+
+    // P0-8: Net-ID lookup bridge defaults to 0xFFFFFFFFu and delegates when installed.
+    CHECK(modsdk_hooks::net_id_of(reinterpret_cast<void*>(0x1234u)) == 0xFFFFFFFFu);
+    modsdk_hooks::set_net_id_lookup([](void* raw) -> uint32_t {
+        return raw == reinterpret_cast<void*>(0x1234u) ? 42u : 0xFFFFFFFFu;
+    });
+    CHECK(modsdk_hooks::net_id_of(reinterpret_cast<void*>(0x1234u)) == 42u);
+    CHECK(modsdk_hooks::net_id_of(nullptr) == 0xFFFFFFFFu);
+
+    // P1-2: Entity despawn notification callback bridge.
+    static uint32_t s_despawned_id = 0u;
+    s_despawned_id = 0u;
+    modsdk_hooks::set_entity_despawn_cb([](uint32_t nid) { s_despawned_id = nid; });
+    modsdk_hooks::notify_entity_despawn(42u);
+    CHECK(s_despawned_id == 42u);
+
+    modsdk_hooks::clear_all();
+    CHECK(!modsdk_hooks::is_host_now());
+    CHECK(modsdk_hooks::session_role_now() == SC_ROLE_SOLO);
+    CHECK(modsdk_hooks::net_id_of(reinterpret_cast<void*>(0x1234u)) == 0xFFFFFFFFu);
+}
+
 int main()
 {
     test_sdk_has_forward_compat();
@@ -978,6 +1039,7 @@ int main()
     test_crash_attribution();
     test_limit_guards_and_part_hints();
     test_cpp_wrapper_raii();
+    test_hooks_authority_netid_and_invalid_owner();
     printf("modsdk_abi_tests: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;
 }

@@ -142,6 +142,7 @@ inline bool sync_pose_generation(net::SnapshotBuffer& buf, uint32_t& seen_genera
 #include "find.h"
 #include "mirror_fx.h"
 #include "modsdk.h"
+#include "modsdk_hooks.h"
 #include "nest.h"
 #include "notify_text.h"
 #include "own_world.h"
@@ -1131,6 +1132,7 @@ LIFECYCLE_HOOK("core.session", lifecycle::kSessionEnd, -10, [](const lifecycle::
 
 void end_session(EndPath path, bool cell)
 {
+    modsdk::sync_session_authority();
     lifecycle::Ctx c;
     c.event = lifecycle::kSessionEnd;
     c.path = (uint8_t)path;
@@ -1274,6 +1276,7 @@ static void handle_connected()
     g_role_client_sync.reset();
     g_role_tracker.on_join(g_sess.my_id(), g_sess.player_key(g_sess.my_id()));
     coop_ui::set_civ_role_reclaim(0, 0);
+    modsdk::sync_session_authority();
     modsdk::on_peer_connected(0);
     feed_kind(i18n::tr("Connected to host"), "join");
     coop_ui::session_event(true, ""); // BUG-0104: "Connecting to ..." ends here
@@ -1472,6 +1475,7 @@ static void handle_disconnected(const std::string& why)
     coop_ui::session_event(false, wtr);
     chat_log(std::string("* ") + i18n::tr("disconnected: ") + wtr);
     g_lobby.clear_ready_and_rtt();
+    modsdk::sync_session_authority();
     end_session(EndPath::Disconnect, true);
 }
 
@@ -2220,10 +2224,45 @@ static void handle_player_state(const net::PlayerState& s)
         []() { observe_dna_host_world(guest_dna_host_world()); });
 }
 
+bool dispatch_outbound_chat_hook(std::string& text)
+{
+    if (!modsdk_hooks::has_hooks(SC_HOOK_CHAT_MESSAGE))
+        return true;
+    ScEvChatMessage ev{};
+    ev.struct_size = sizeof(ev);
+    ev.sender_peer_id = g_sess.connected() ? static_cast<uint32_t>(g_sess.my_id()) : SC_PEER_HOST;
+    ev.is_system = 0u;
+    ev.is_local = 1u;
+    ev.sender_name = g_name.c_str();
+    ev.text = text.c_str();
+    ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CHAT_MESSAGE, &ev);
+    if (rc == SC_HOOK_BLOCK)
+        return false;
+    if (rc == SC_HOOK_MODIFIED && ev.text)
+        text = utf8::clean_text(ev.text, 400);
+    return true;
+}
+
 static void handle_chat_message(uint8_t id, const std::string& t)
 {
-    feed_kind("<" + g_sess.name_of(id) + "> " + t, "chat"); // never guessed from the words (BUG-0129)
-    chat_log(g_sess.name_of(id) + ": " + t, pfind::color_of(id), id, MessageType::Player); // F2 / BUG-2002
+    std::string text = t;
+    std::string sender = g_sess.name_of(id);
+    if (id != g_sess.my_id() && modsdk_hooks::has_hooks(SC_HOOK_CHAT_MESSAGE)) {
+        ScEvChatMessage ev{};
+        ev.struct_size = sizeof(ev);
+        ev.sender_peer_id = static_cast<uint32_t>(id);
+        ev.is_system = 0u;
+        ev.is_local = 0u;
+        ev.sender_name = sender.c_str();
+        ev.text = text.c_str();
+        ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CHAT_MESSAGE, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED && ev.text)
+            text = utf8::clean_text(ev.text, 400);
+    }
+    feed_kind("<" + sender + "> " + text, "chat"); // never guessed from the words (BUG-0129)
+    chat_log(sender + ": " + text, pfind::color_of(id), id, MessageType::Player); // F2 / BUG-2002
 }
 
 void setup_callbacks()
@@ -2367,6 +2406,7 @@ bool do_host(uint16_t port, std::string& err)
     world::on_host_start(); // BUG-0869: clear any guest-side warm reconnect receipt
     if (!g_sess.host(port, g_name, err))
         return false;
+    modsdk::sync_session_authority();
     support::on_session_start();
     pfind::on_session_start(); // F2: the host takes its colour
     g_role_tracker.on_join(0, g_sess.player_key(0));

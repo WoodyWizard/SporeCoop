@@ -21,6 +21,12 @@
 
 namespace modsdk {
 
+struct PeerLiveState {
+    uint32_t raw_mode_id = 0;
+    uint32_t place_id = 0;
+    bool has_state = false;
+};
+
 struct Ctx {
     net::Session* sess = nullptr;
     std::function<void(const std::string&)> feed;
@@ -36,6 +42,8 @@ struct Ctx {
     std::function<void*()> local_entity;
     std::function<uint32_t(void* raw_obj)> entity_net_id;
     std::function<void*(uint32_t net_id)> entity_by_net_id;
+    std::function<PeerLiveState(uint8_t peer_id)> peer_live_state;
+    std::function<bool()> is_autosave_active;
 };
 
 void init(const SkHost* host, SkMod* mod, Ctx ctx);
@@ -43,6 +51,7 @@ void load_all();
 void tick(double now, float dt);
 void on_overlay(void* d3d_dev);
 void on_stage_change(uint32_t prev_mode, uint32_t new_mode);
+void sync_session_authority();
 void shutdown();
 
 // Session handshake & Family 11 network hooks
@@ -54,10 +63,11 @@ void on_mod_manifest(uint8_t from, net::Reader& r);
 void on_mod_net(uint8_t from, net::Reader& r);
 void on_mod_sync(uint8_t from, net::Reader& r);
 
-// Autosave coordination, HUD extra line & crash/support diagnostics
+// Autosave coordination, HUD extra lines & crash/support diagnostics
 bool autosave_inhibited();
 const char* autosave_inhibit_reason();
 std::string hud_extra_line(uint32_t* out_argb = nullptr);
+std::vector<std::pair<std::string, uint32_t>> hud_extra_lines(size_t max_lines = 2u);
 std::string diag_summary();
 std::string fault_attribution(const char* fault_arg);
 

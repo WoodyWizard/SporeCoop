@@ -65,6 +65,13 @@ constexpr double kMemPollIntervalSec = 5.0;
 constexpr ScModHandle kRemoteSyncOwner = 0xFFFFFFFEu;
 constexpr const char* kDiagRpcModId = "sporecoop.diag";
 constexpr uint16_t kDiagRpcChannelId = 1u;
+constexpr size_t kDiagRpcMaxPayload = 256u;
+constexpr size_t kMaxSyncKvPerMod = 256u;
+constexpr size_t kMaxExtEntitiesPerMod = 1024u;
+constexpr size_t kMaxExtKeysPerEntity = 32u;
+constexpr int kManagedPkgBasePrio = 1100;
+constexpr uint16_t kPropTypeUInt32 = 0x000Au;
+constexpr uint16_t kPropTypeFloat = 0x000Du;
 
 // ---------------------------------------------------------------- UTF-8 / Win32 Path Helpers
 
@@ -126,9 +133,31 @@ std::string sanitize_id_part(std::string_view raw, size_t max_len = 30)
     return out;
 }
 
-bool is_safe_rel_path(std::string_view p)
+std::wstring to_lower_w(std::wstring_view s)
 {
-    if (p.empty() || p.front() == '/' || p.front() == '\\' || p.find(':') != std::string_view::npos)
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t c : s)
+        out.push_back((c >= L'A' && c <= L'Z') ? (wchar_t)(c - L'A' + L'a') : c);
+    return out;
+}
+
+bool ends_with_ascii_ci(std::string_view s, std::string_view suffix)
+{
+    if (s.size() < suffix.size())
+        return false;
+    std::string_view tail = s.substr(s.size() - suffix.size());
+    for (size_t i = 0; i < suffix.size(); i++) {
+        if (std::tolower((unsigned char)tail[i]) != std::tolower((unsigned char)suffix[i]))
+            return false;
+    }
+    return true;
+}
+
+bool is_safe_rel_path(std::string_view p, std::string_view required_ext = {})
+{
+    if (p.empty() || p.front() == '/' || p.front() == '\\' || p.back() == '/' || p.back() == '\\' ||
+        p.find(':') != std::string_view::npos)
         return false;
     size_t i = 0;
     while (i < p.size()) {
@@ -140,6 +169,8 @@ bool is_safe_rel_path(std::string_view p)
             return false;
         i = j + 1;
     }
+    if (!required_ext.empty() && !ends_with_ascii_ci(p, required_ext))
+        return false;
     return true;
 }
 
@@ -310,77 +341,37 @@ bool stream_hash_dbpf_file(const std::wstring& path, PackageHashSummary& out, ui
         return a.offset < b.offset;
     });
 
-    uint64_t h_gp = 0xCBF29CE484222325ull;
-    uint64_t h_as = 0xCBF29CE484222325ull;
-    uint64_t h_co = 0xCBF29CE484222325ull;
-    auto fold_u32 = [](uint64_t h, uint32_t v) {
-        uint8_t b[4] = {(uint8_t)(v & 0xFFu), (uint8_t)((v >> 8) & 0xFFu), (uint8_t)((v >> 16) & 0xFFu),
-                        (uint8_t)((v >> 24) & 0xFFu)};
-        return fnv1a_64(b, 4, h);
-    };
-
+    TgiHashAccumulator acc;
     std::vector<uint8_t> raw;
     std::vector<uint8_t> decoded;
     for (const auto& e : entries) {
-        TgiCategory cat = classify_tgi(e.key.type, e.key.group, e.key.instance);
-        uint64_t* target = nullptr;
-        if (cat == TgiCategory::GameplayCritical) {
-            target = &h_gp;
-            out.gameplay_records++;
-        } else if (cat == TgiCategory::AssetPart) {
-            target = &h_as;
-            out.asset_records++;
-        } else {
-            target = &h_co;
-            out.cosmetic_records++;
-        }
-        *target = fold_u32(*target, e.key.type);
-        *target = fold_u32(*target, e.key.group);
-        *target = fold_u32(*target, e.key.instance);
-
-        if (cat == TgiCategory::CosmeticClientOnly) {
-            *target = fold_u32(*target, e.usize);
-            continue;
-        }
         if (e.offset <= file_size && e.size <= file_size - e.offset && e.size <= kMaxDbpfDecodeRaw &&
             e.usize <= kMaxDbpfDecodeOut) {
             raw.resize(e.size);
             if (e.size == 0 || read_at_offset(f, e.offset, raw.data(), e.size)) {
                 decoded.clear();
                 if (dbpf::decode(e, raw.data(), decoded)) {
-                    *target = fold_u32(*target, (uint32_t)decoded.size());
-                    if (!decoded.empty())
-                        *target = fnv1a_64(decoded.data(), decoded.size(), *target);
+                    acc.add_record(e.key.type, e.key.group, e.key.instance, decoded.data(), decoded.size());
                 } else {
-                    *target = fold_u32(*target, e.size);
-                    if (!raw.empty())
-                        *target = fnv1a_64(raw.data(), raw.size(), *target);
+                    acc.add_record(e.key.type, e.key.group, e.key.instance, raw.data(), raw.size());
                 }
+            } else {
+                acc.add_record(e.key.type, e.key.group, e.key.instance, nullptr, 0);
             }
         } else {
-            *target = fold_u32(*target, e.usize);
+            uint32_t sample = 0;
             if (e.offset < file_size) {
-                uint32_t sample = (uint32_t)std::min<uint64_t>(65536u, file_size - e.offset);
+                sample = (uint32_t)std::min<uint64_t>(65536u, file_size - e.offset);
                 raw.resize(sample);
-                if (sample > 0 && read_at_offset(f, e.offset, raw.data(), sample))
-                    *target = fnv1a_64(raw.data(), raw.size(), *target);
+                if (sample == 0 || !read_at_offset(f, e.offset, raw.data(), sample))
+                    sample = 0;
             }
+            acc.add_record(e.key.type, e.key.group, e.key.instance, sample ? raw.data() : nullptr, sample);
         }
     }
     CloseHandle(f);
 
-    if (out.gameplay_records > 0)
-        out.gameplay_hash = h_gp;
-    if (out.asset_records > 0)
-        out.asset_hash = h_as;
-    if (out.cosmetic_records > 0)
-        out.cosmetic_hash = h_co;
-    if (out.gameplay_records > 0)
-        out.inferred_tier = ModTier::GameplaySync;
-    else if (out.asset_records > 0)
-        out.inferred_tier = ModTier::AssetCompat;
-    else
-        out.inferred_tier = ModTier::ClientOnly;
+    out = acc.finish();
     return true;
 }
 
@@ -428,13 +419,36 @@ bool get_module_image_bounds(HMODULE mod, uintptr_t& out_base, uint32_t& out_siz
 
 // ---------------------------------------------------------------- Runtime State Structures
 
+// Ownership-safe callback holder: snapshot invocations hold a std::shared_ptr<CallbackBox<Fn>>
+// outside g_mu so re-entrant unregister/unload can mark `removed = true` without UAF, and
+// ~CallbackBox() runs destroy(user) exactly once outside g_mu after the last caller finishes.
+template <typename Fn>
+struct CallbackBox {
+    Fn fn = nullptr;
+    void* user = nullptr;
+    ScDestroyFn destroy = nullptr;
+    std::atomic<bool> removed{false};
+
+    CallbackBox(Fn f, void* u, ScDestroyFn d) : fn(f), user(u), destroy(d) {}
+    ~CallbackBox()
+    {
+        if (destroy) {
+            ScDestroyFn d = destroy;
+            void* u = user;
+            destroy = nullptr;
+            user = nullptr;
+            d(u);
+        }
+    }
+    CallbackBox(const CallbackBox&) = delete;
+    CallbackBox& operator=(const CallbackBox&) = delete;
+};
+
 struct OptionRuntime {
     ModOptionDecl decl;
     std::string tooltip;
     int32_t value = 0;
-    ScOptionChangedFn on_change = nullptr;
-    void* user = nullptr;
-    ScDestroyFn destroy = nullptr;
+    std::shared_ptr<CallbackBox<ScOptionChangedFn>> cb;
 };
 
 struct ChannelRuntime {
@@ -443,9 +457,7 @@ struct ChannelRuntime {
     uint32_t mod_id_hash = 0;
     std::string name;
     uint32_t flags = 0;
-    ScNetRecvFn handler = nullptr;
-    void* user = nullptr;
-    ScDestroyFn destroy = nullptr;
+    std::shared_ptr<CallbackBox<ScNetRecvFn>> cb;
 };
 
 struct SyncKvSub {
@@ -453,9 +465,7 @@ struct SyncKvSub {
     ScModHandle owner = SC_MOD_HANDLE_INVALID;
     uint32_t mod_id_hash = 0;
     std::string prefix;
-    ScSyncKvFn fn = nullptr;
-    void* user = nullptr;
-    ScDestroyFn destroy = nullptr;
+    std::shared_ptr<CallbackBox<ScSyncKvFn>> cb;
 };
 
 struct ExtStateSub {
@@ -463,9 +473,7 @@ struct ExtStateSub {
     ScModHandle owner = SC_MOD_HANDLE_INVALID;
     uint32_t mod_id_hash = 0;
     std::string prefix;
-    ScExtStateFn fn = nullptr;
-    void* user = nullptr;
-    ScDestroyFn destroy = nullptr;
+    std::shared_ptr<CallbackBox<ScExtStateFn>> cb;
 };
 
 struct HotkeyRuntime {
@@ -474,9 +482,7 @@ struct HotkeyRuntime {
     std::string action_id;
     uint32_t vk_code = 0;
     uint32_t mod_mask = 0;
-    ScHotkeyFn fn = nullptr;
-    void* user = nullptr;
-    ScDestroyFn destroy = nullptr;
+    std::shared_ptr<CallbackBox<ScHotkeyFn>> cb;
     bool was_down = false;
 };
 
@@ -486,6 +492,8 @@ struct ModTaskBox {
     ScDestroyFn destroy = nullptr;
     void* user = nullptr;
     bool claimed = false;
+    bool in_flight = false;
+    bool cancelled = false;
 };
 
 struct ModRecord {
@@ -495,6 +503,7 @@ struct ModRecord {
     std::wstring dir_w;
     std::wstring src_dll_w;
     std::wstring shadow_dll_w;
+    std::vector<std::wstring> pkg_files_w;
     std::string path_hint;
     HMODULE module = nullptr;
     uintptr_t img_base = 0;
@@ -503,8 +512,11 @@ struct ModRecord {
     bool from_disk = false;
     bool is_bridge = false;
     bool is_package_entry = false;
+    bool is_managed_pkg = false;
     bool is_external_info = false;
     bool is_hazard = false;
+    bool load_failed = false;
+    std::string load_error;
     bool enabled = true;
     bool loaded = false;
     bool toggleable = true;
@@ -522,9 +534,7 @@ struct ModRecord {
     std::map<std::string, std::pair<std::string, uint32_t>> hud_lines;
     std::vector<OptionRuntime> options;
     std::map<std::string, std::map<std::string, std::string>> i18n_strings;
-    ScDiagContextFn diag_fn = nullptr;
-    void* diag_user = nullptr;
-    ScDestroyFn diag_destroy = nullptr;
+    std::shared_ptr<CallbackBox<ScDiagContextFn>> diag_cb;
 };
 
 struct PackageRecord {
@@ -545,6 +555,21 @@ struct PropKeyLess {
     }
 };
 
+// Spore App::Property inline value layout (size 0x14, verified EP1 0x428010 / 0x4280A0 / 0x542B80).
+struct SporeInlineProperty {
+    uint32_t data[4] = {0, 0, 0, 0};
+    uint16_t flags = 0; // 0 = inline scalar (no heap allocation)
+    uint16_t type = 0;  // 0x0A = uint32, 0x0D = float
+};
+static_assert(sizeof(SporeInlineProperty) == 0x14, "App::Property layout mismatch");
+
+struct SavedPropOverride {
+    bool existed_locally = false;
+    uint16_t orig_type = 0;
+    uint32_t orig_bits = 0;
+    std::vector<ScModHandle> owners;
+};
+
 struct SyncKvEntry {
     std::vector<uint8_t> data;
     uint32_t seq = 0;
@@ -557,10 +582,24 @@ SkMod* g_M = nullptr;
 Ctx g_ctx{};
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_in_overlay{false};
+std::atomic<uint32_t> g_hotkey_count{0u};
+std::atomic<bool> g_pending_pkg_mount{false};
+std::atomic<bool> g_pkg_mount_queued{false};
+
+// Verified Spore engine symbols for managed .package DBPF mounting & App::IPropManager bridge
+uintptr_t a_RmPtr = 0;
+uintptr_t a_OpNew = 0;
+uintptr_t a_DbCtor = 0;
+uintptr_t a_PropMgrGet = 0;
+uintptr_t a_GetPropList = 0;
+uintptr_t a_PropGetUInt32 = 0;
+uintptr_t a_PropGetFloat = 0;
 
 std::mutex g_mu;
 std::vector<std::unique_ptr<ModRecord>> g_mods;
 std::vector<PackageRecord> g_packages;
+std::map<std::wstring, void*> g_mounted_mod_dbs; // canonical lowercase path -> Resource::DatabasePackedFile*
+int g_next_pkg_prio_off = 0;
 std::set<std::string> g_disabled_ids;
 MismatchPolicy g_policy = MismatchPolicy::Warn;
 uint32_t g_next_mod_handle = 1u;
@@ -569,6 +608,7 @@ uint32_t g_next_hotkey_handle = 1u;
 int g_shadow_gen = 0;
 int g_load_seq = 0;
 uint32_t g_hook_collisions = 0;
+bool g_cur_save_was_autosave = false;
 
 std::vector<ChannelRuntime> g_channels;
 std::vector<SyncKvSub> g_kv_subs;
@@ -583,6 +623,7 @@ std::map<uint8_t, std::vector<wire::mods::ModManifestEntry>> g_peer_manifests;
 std::map<uint8_t, ModMatchReport> g_peer_reports;
 MismatchPolicy g_host_policy = MismatchPolicy::Warn;
 ModNetLimiter g_net_limiter;
+ModManifestLimiter g_manifest_limiter;
 std::map<uint32_t, std::map<std::string, SyncKvEntry>> g_sync_kv;
 std::map<uint32_t, std::map<uint32_t, std::map<std::string, std::vector<uint8_t>>>> g_entity_ext;
 uint64_t g_session_tick = 0;
@@ -594,9 +635,8 @@ uint32_t g_last_store_serial = 0;
 std::map<std::string, std::map<std::string, std::vector<uint8_t>>> g_world_store_cache;
 std::map<std::string, std::map<std::string, std::map<std::string, std::vector<uint8_t>>>> g_player_store_cache;
 
-// In-memory PropertyList override store & UPE audit list
-std::map<std::pair<ScResourceKey, uint32_t>, uint32_t, PropKeyLess> g_prop_u32_overrides;
-std::map<std::pair<ScResourceKey, uint32_t>, float, PropKeyLess> g_prop_f32_overrides;
+// Saved original App::PropertyList entries (restored on mod unload) & UPE audit list
+std::map<std::pair<ScResourceKey, uint32_t>, SavedPropOverride, PropKeyLess> g_prop_saved;
 std::vector<PropAuditEntry> g_upe_audits;
 
 // Throttled 32-bit VA & 4GB/LAA status
@@ -616,21 +656,379 @@ void send_manifest_to_peer(uint8_t peer_id, uint8_t msg_flags, uint8_t diff_stat
 void push_host_sync_state_to_peer(uint8_t peer_id);
 void broadcast_option_sync(uint32_t mod_hash, const std::string& key, int32_t val);
 void broadcast_limit_sync(ScLimitKind kind, uint32_t cap);
+int32_t clamp_option_value(const ModOptionDecl& d, int32_t val);
+ModRecord* find_mod_by_id_locked(std::string_view id);
+
+void mount_pending_managed_packages();
+void restore_props_for_mod(ScModHandle owner);
+
+// ---------------------------------------------------------------- Managed DBPF Mounting (Spore IResourceManager)
+
+// Serialize cResourceManager::RegisterDatabase (EP1 0x008E1000) against background resource loader threads
+// using RM+0x2C EA::Thread::Mutex::Lock/Unlock (0x00922440 / 0x00922500), mirroring creations.cpp/space_adv_dbpf.cpp.
+class ModRmListLock {
+    void* mutex_ = nullptr;
+    uintptr_t unlock_ = 0;
+
+public:
+    explicit ModRmListLock(void* rm)
+    {
+        if (!g_H || !rm || !skg::readable(rm, 0x30))
+            return;
+        uint8_t* list = *(uint8_t**)((uint8_t*)rm + 0x2C);
+        if (!list || !skg::readable(list, 0x30))
+            return;
+        uintptr_t lock_fn = g_H->rebase(0x00922440u);
+        uintptr_t unlock_fn = g_H->rebase(0x00922500u);
+        if (!lock_fn || !unlock_fn || !skg::readable((const void*)lock_fn, 8) ||
+            !skg::readable((const void*)unlock_fn, 7))
+            return;
+        const auto* lb = (const uint8_t*)lock_fn;
+        const auto* ub = (const uint8_t*)unlock_fn;
+        if (lb[0] != 0x53 || lb[1] != 0x56 || lb[2] != 0x8B || lb[3] != 0xF1 ||
+            ub[0] != 0xFF || ub[1] != 0x49 || ub[2] != 0x20)
+            return;
+        void* m = list + 0x10;
+        const uint32_t kInfinite = 0xFFFFFFFFu;
+        skg::thiscall<int>(lock_fn, m, &kInfinite);
+        mutex_ = m;
+        unlock_ = unlock_fn;
+    }
+    ~ModRmListLock()
+    {
+        if (mutex_ && unlock_)
+            skg::thiscall<int>(unlock_, mutex_);
+    }
+    ModRmListLock(const ModRmListLock&) = delete;
+    ModRmListLock& operator=(const ModRmListLock&) = delete;
+};
+
+void* get_resource_manager()
+{
+    if (!a_RmPtr || !skg::readable((const void*)a_RmPtr, sizeof(void*)))
+        return nullptr;
+    void* rm = *(void**)a_RmPtr;
+    if (!rm || !skg::readable(rm, 0x30))
+        return nullptr;
+    return rm;
+}
+
+void release_unexposed_mod_db(void* db)
+{
+    if (!db || !skg::readable(db, 8))
+        return;
+    if (skg::vcall<int>(db, 0x10 / 4) != 1)
+        return;
+    skg::vcall<bool>(db, 0x1C / 4);       // Close
+    skg::vcall<int>((uint8_t*)db + 4, 1); // Release -> 0: deleting dtor
+}
+
+// Mounts a single .package file into Spore's IResourceManager at `priority` (> 1000).
+// Returns 1 on mounted (or already mounted), 0 if IResourceManager not ready yet (defer), -1 on failure.
+int mount_managed_dbpf_file(const std::wstring& full_path, int priority, std::string& err)
+{
+    if (full_path.empty()) {
+        err = "Empty package path";
+        return -1;
+    }
+    const std::wstring key = to_lower_w(full_path);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_mounted_mod_dbs.count(key))
+            return 1;
+    }
+    if (!a_RmPtr || !a_OpNew || !a_DbCtor) {
+        err = "ResourceManager symbols unavailable";
+        return -1;
+    }
+    void* rm = get_resource_manager();
+    if (!rm)
+        return 0; // IResourceManager not initialized yet; defer to first tick outside Present()
+
+    if (GetFileAttributesW(full_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        err = "Package file not found: " + narrow_utf8(full_path);
+        return -1;
+    }
+
+    void* db = skg::cdecl_call<void*>(a_OpNew, 0x388u, "SporeCoop mod pkg", 0, 0, 0, 0);
+    if (!db || !skg::readable(db, 8)) {
+        err = "Failed to allocate DatabasePackedFile";
+        return -1;
+    }
+    skg::thiscall<void*>(a_DbCtor, db, (const wchar_t*)full_path.c_str(), (void*)nullptr);
+    skg::vcall<int>((uint8_t*)db + 4, 0); // AddRef
+    skg::vcall<bool>(db, 0x04 / 4);       // Initialize
+    if (!skg::vcall<bool>(db, 0x18 / 4, 1, 6, false)) { // Open(read, default, not lazy)
+        release_unexposed_mod_db(db);
+        err = "DatabasePackedFile::Open failed for " + narrow_utf8(full_path);
+        return -1;
+    }
+    bool reg_ok = false;
+    {
+        ModRmListLock lock(rm);
+        reg_ok = skg::vcall<bool>(rm, 0x50 / 4, true, db, priority);
+    }
+    if (!reg_ok) {
+        release_unexposed_mod_db(db);
+        err = "IResourceManager::RegisterDatabase failed for " + narrow_utf8(full_path);
+        return -1;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_mounted_mod_dbs[key] = db;
+    }
+    if (g_H && g_M)
+        g_H->log(g_M, SK_INFO, "modsdk: mounted managed package '%s' (prio %d)", narrow_utf8(full_path).c_str(),
+                 priority);
+    return 1;
+}
+
+ModRecord* find_mod_by_id_locked(std::string_view id);
+
+void mount_pending_managed_packages()
+{
+    if (!get_resource_manager()) {
+        g_pending_pkg_mount.store(true, std::memory_order_release);
+        return;
+    }
+
+    struct PkgWork {
+        std::string id;
+        std::vector<std::wstring> files;
+        bool is_pure_package = false;
+    };
+    std::vector<PkgWork> work;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto& m : g_mods) {
+            if (!m->enabled || m->has_conflict || m->pkg_files_w.empty())
+                continue;
+            bool need_any = false;
+            for (const auto& pf : m->pkg_files_w) {
+                if (!g_mounted_mod_dbs.count(to_lower_w(pf))) {
+                    need_any = true;
+                    break;
+                }
+            }
+            if (need_any)
+                work.push_back({m->manifest.id, m->pkg_files_w,
+                                m->manifest.kind == ModKind::Package || m->is_managed_pkg});
+        }
+    }
+
+    bool any_deferred = false;
+    for (const auto& w : work) {
+        bool all_ok = true;
+        bool deferred = false;
+        std::string first_err;
+        for (const auto& pf : w.files) {
+            int prio = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                prio = kManagedPkgBasePrio + (++g_next_pkg_prio_off);
+            }
+            std::string err;
+            int rc = mount_managed_dbpf_file(pf, prio, err);
+            if (rc == 0) {
+                deferred = true;
+                any_deferred = true;
+                break;
+            }
+            if (rc < 0) {
+                all_ok = false;
+                if (first_err.empty())
+                    first_err = err;
+            }
+        }
+        if (deferred)
+            continue;
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (ModRecord* rec = find_mod_by_id_locked(w.id)) {
+            if (all_ok) {
+                if (w.is_pure_package) {
+                    rec->loaded = true;
+                    rec->restart_needed = false;
+                }
+            } else {
+                rec->load_failed = true;
+                rec->load_error = first_err.empty() ? "Failed to mount managed .package" : first_err;
+                rec->has_conflict = true;
+                rec->conflict_reason = rec->load_error;
+                if (w.is_pure_package)
+                    rec->loaded = false;
+                if (g_H && g_M)
+                    g_H->log(g_M, SK_WARN, "modsdk: %s: %s", rec->manifest.id.c_str(), rec->load_error.c_str());
+            }
+        }
+    }
+    g_pending_pkg_mount.store(any_deferred, std::memory_order_release);
+}
+
+void mount_pending_packages_task(void*)
+{
+    g_pkg_mount_queued.store(false, std::memory_order_release);
+    if (!g_initialized.load(std::memory_order_acquire))
+        return;
+    mount_pending_managed_packages();
+}
+
+// ---------------------------------------------------------------- App::IPropManager Bridge Helpers
+
+int32_t open_spore_prop_list(const ScResourceKey& key, void*& out_pl)
+{
+    out_pl = nullptr;
+    if (!a_PropMgrGet || !a_GetPropList)
+        return SC_ERR_UNSUPPORTED;
+    void* pm = skg::cdecl_call<void*>(a_PropMgrGet);
+    if (!pm || !skg::readable(pm, 0x10))
+        return SC_ERR_UNSUPPORTED;
+    void* pl = nullptr;
+    bool ok = skg::thiscall<bool>(a_GetPropList, pm, key.instance, key.group, &pl);
+    if (!ok || !pl || !skg::readable(pl, 0x38))
+        return SC_ERR_NOT_FOUND;
+    out_pl = pl;
+    return SC_OK;
+}
+
+void release_spore_prop_list(void* pl)
+{
+    if (pl && skg::readable(pl, 4))
+        skg::vcall<uint32_t>(pl, 1); // Release
+}
+
+// Probes whether `prop_id` is stored directly in `pl`'s own property vector (+0x18..+0x1C)
+// as opposed to inherited from `mpParent` (+0x30) or absent.
+bool probe_local_prop(void* pl, uint32_t prop_id, bool& out_local, uint16_t& out_type, uint32_t& out_bits)
+{
+    out_local = false;
+    out_type = 0;
+    out_bits = 0;
+    if (!pl || !skg::readable(pl, 0x38))
+        return false;
+    void* prop_ptr = nullptr;
+    if (!skg::vcall<bool>(pl, 0x24 / 4, prop_id, &prop_ptr) || !prop_ptr || !skg::readable(prop_ptr, 0x14))
+        return false;
+    const uintptr_t begin = skg::field<uintptr_t>(pl, 0x18);
+    const uintptr_t end = skg::field<uintptr_t>(pl, 0x1C);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(prop_ptr);
+    out_local = (begin != 0u && end > begin && addr >= begin && addr < end);
+    out_type = *(const uint16_t*)((const uint8_t*)prop_ptr + 0x12);
+    out_bits = *(const uint32_t*)prop_ptr;
+    return true;
+}
+
+void remove_upe_audit_locked(uint32_t group, uint32_t instance, uint32_t prop_id)
+{
+    g_upe_audits.erase(std::remove_if(g_upe_audits.begin(), g_upe_audits.end(),
+                                      [&](const PropAuditEntry& e) {
+                                          return e.group == group && e.instance == instance && e.prop_id == prop_id;
+                                      }),
+                       g_upe_audits.end());
+}
+
+void restore_props_for_mod(ScModHandle owner)
+{
+    if (owner == SC_MOD_HANDLE_INVALID)
+        return;
+    struct RestoreItem {
+        ScResourceKey key;
+        uint32_t prop_id = 0;
+        bool existed_locally = false;
+        uint16_t orig_type = 0;
+        uint32_t orig_bits = 0;
+    };
+    std::vector<RestoreItem> to_restore;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto it = g_prop_saved.begin(); it != g_prop_saved.end();) {
+            auto& owners = it->second.owners;
+            owners.erase(std::remove(owners.begin(), owners.end(), owner), owners.end());
+            if (owners.empty()) {
+                to_restore.push_back({it->first.first, it->first.second, it->second.existed_locally,
+                                      it->second.orig_type, it->second.orig_bits});
+                remove_upe_audit_locked(it->first.first.group, it->first.first.instance, it->first.second);
+                it = g_prop_saved.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& item : to_restore) {
+        void* pl = nullptr;
+        if (open_spore_prop_list(item.key, pl) != SC_OK || !pl)
+            continue;
+        if (item.existed_locally && (item.orig_type == kPropTypeUInt32 || item.orig_type == kPropTypeFloat)) {
+            SporeInlineProperty prop{};
+            prop.data[0] = item.orig_bits;
+            prop.flags = 0;
+            prop.type = item.orig_type;
+            skg::vcall<void>(pl, 0x14 / 4, item.prop_id, (const void*)&prop); // SetProperty
+        } else if (!item.existed_locally) {
+            skg::vcall<void>(pl, 0x18 / 4, item.prop_id); // RemoveProperty
+        }
+        release_spore_prop_list(pl);
+    }
+}
+
+void on_entity_despawn_cb(uint32_t net_id)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto it = g_entity_ext.begin(); it != g_entity_ext.end();) {
+        it->second.erase(net_id);
+        if (it->second.empty())
+            it = g_entity_ext.erase(it);
+        else
+            ++it;
+    }
+}
 
 // ---------------------------------------------------------------- Lifecycle & Player State Reset
 
 void reset_session_state()
 {
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_peer_manifests.clear();
-    g_peer_reports.clear();
-    g_host_policy = g_policy;
-    g_net_limiter.clear();
-    g_sync_kv.clear();
-    g_entity_ext.clear();
-    g_session_tick = 0;
-    g_session_started = false;
-    modsdk_hooks::limit_clear_for_mod(kRemoteSyncOwner);
+    struct OptNotify {
+        std::shared_ptr<CallbackBox<ScOptionChangedFn>> cb;
+        std::string key;
+        int32_t val = 0;
+    };
+    std::vector<OptNotify> restored_opts;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_peer_manifests.clear();
+        g_peer_reports.clear();
+        g_host_policy = g_policy;
+        g_net_limiter.clear();
+        g_manifest_limiter.clear();
+        g_sync_kv.clear();
+        g_entity_ext.clear();
+        g_session_tick = 0;
+        g_session_started = false;
+        modsdk_hooks::limit_clear_for_mod(kRemoteSyncOwner);
+
+        // Reload local INI values for host_synced options so Guest solo play never inherits stale Host rules.
+        for (auto& m : g_mods) {
+            std::string sec = "mod." + m->manifest.id;
+            for (auto& o : m->options) {
+                if (!o.decl.host_synced)
+                    continue;
+                int32_t local_val = (g_H && g_M)
+                                        ? g_H->config_int(g_M, sec.c_str(), ("opt." + o.decl.key).c_str(),
+                                                          o.decl.default_val)
+                                        : o.decl.default_val;
+                local_val = clamp_option_value(o.decl, local_val);
+                if (local_val != o.value) {
+                    o.value = local_val;
+                    if (o.cb && o.cb->fn)
+                        restored_opts.push_back({o.cb, o.decl.key, local_val});
+                }
+            }
+        }
+    }
+    modsdk_hooks::set_session_authority(SC_ROLE_SOLO, SC_PEER_INVALID);
+    for (const auto& n : restored_opts) {
+        if (n.cb && n.cb->fn && !n.cb->removed.load(std::memory_order_acquire))
+            n.cb->fn(n.cb->user, n.key.c_str(), n.val);
+    }
 }
 
 size_t session_state_held()
@@ -646,6 +1044,7 @@ void forget_player_state(uint8_t id)
     g_peer_manifests.erase(id);
     g_peer_reports.erase(id);
     g_net_limiter.forget_peer(id);
+    g_manifest_limiter.forget_peer(id);
 }
 
 size_t player_state_held(uint8_t id)
@@ -791,6 +1190,7 @@ void on_lifecycle_event(const lifecycle::Ctx& c)
     if (!g_initialized.load(std::memory_order_acquire))
         return;
     if (c.event == lifecycle::kSessionEnd) {
+        modsdk_hooks::set_session_authority(SC_ROLE_SOLO, SC_PEER_INVALID);
         if (modsdk_hooks::has_hooks(SC_HOOK_SESSION_END)) {
             ScEvSessionEnd ev{};
             ev.struct_size = sizeof(ev);
@@ -800,17 +1200,18 @@ void on_lifecycle_event(const lifecycle::Ctx& c)
         return;
     }
     if (c.event == lifecycle::kWorldChange) {
+        uint32_t prev_w = 0;
+        uint32_t new_w = g_ctx.world ? g_ctx.world() : c.to_world;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g_world_store_cache.clear();
             g_player_store_cache.clear();
             g_last_store_serial = 0;
             hydrate_store_from_disk_locked();
+            prev_w = g_last_world_id;
+            g_last_world_id = new_w;
         }
         std::string wname = g_ctx.world_name ? g_ctx.world_name() : std::string();
-        uint32_t new_w = g_ctx.world ? g_ctx.world() : c.to_world;
-        uint32_t prev_w = g_last_world_id;
-        g_last_world_id = new_w;
         if (modsdk_hooks::has_hooks(SC_HOOK_WORLD_CHANGE)) {
             ScEvWorldChange ev{};
             ev.struct_size = sizeof(ev);
@@ -824,7 +1225,7 @@ void on_lifecycle_event(const lifecycle::Ctx& c)
             ev.struct_size = sizeof(ev);
             ev.world_id = new_w;
             ev.stage = (uint32_t)stage_from_mode(g_ctx.mode ? g_ctx.mode() : 0u);
-            ev.is_host = (g_ctx.sess && g_ctx.sess->role() == net::Role::Host) ? 1u : 0u;
+            ev.is_host = (g_ctx.sess && g_ctx.sess->connected() && g_ctx.sess->role() == net::Role::Host) ? 1u : 0u;
             ev.is_resumed = 0u;
             ev.world_name = wname.c_str();
             modsdk_hooks::dispatch(SC_HOOK_WORLD_ENTER, &ev);
@@ -908,20 +1309,31 @@ bool savestrip_key_filter(uint32_t key[3])
 
 void savestrip_before_save()
 {
+    const bool is_auto = g_ctx.is_autosave_active && g_ctx.is_autosave_active();
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_cur_save_was_autosave = is_auto;
+    }
     if (!modsdk_hooks::has_hooks(SC_HOOK_SAVE_BEFORE))
         return;
     std::string wn = g_ctx.world_name ? g_ctx.world_name() : std::string();
     ScEvSaveBefore ev{};
     ev.struct_size = sizeof(ev);
     ev.world_id = g_ctx.world ? g_ctx.world() : 0u;
-    ev.is_autosave = 0u;
-    ev.is_host = (g_ctx.sess && g_ctx.sess->role() == net::Role::Host) ? 1u : 0u;
+    ev.is_autosave = is_auto ? 1u : 0u;
+    ev.is_host = (g_ctx.sess && g_ctx.sess->connected() && g_ctx.sess->role() == net::Role::Host) ? 1u : 0u;
     ev.world_name = wn.c_str();
     modsdk_hooks::dispatch(SC_HOOK_SAVE_BEFORE, &ev);
 }
 
 void savestrip_after_save(bool wrote)
 {
+    bool is_auto = g_ctx.is_autosave_active && g_ctx.is_autosave_active();
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        is_auto = is_auto || g_cur_save_was_autosave;
+        g_cur_save_was_autosave = false;
+    }
     if (!modsdk_hooks::has_hooks(SC_HOOK_SAVE_AFTER))
         return;
     std::string wn = g_ctx.world_name ? g_ctx.world_name() : std::string();
@@ -929,7 +1341,7 @@ void savestrip_after_save(bool wrote)
     ev.struct_size = sizeof(ev);
     ev.world_id = g_ctx.world ? g_ctx.world() : 0u;
     ev.wrote_ok = wrote ? 1u : 0u;
-    ev.is_autosave = 0u;
+    ev.is_autosave = is_auto ? 1u : 0u;
     ev.world_name = wn.c_str();
     modsdk_hooks::dispatch(SC_HOOK_SAVE_AFTER, &ev);
 }
@@ -1103,6 +1515,7 @@ void init_options_from_manifest_locked(ModRecord& rec)
             continue;
         OptionRuntime rt;
         rt.decl = decl;
+        rt.tooltip = decl.tooltip;
         std::string k = "opt." + decl.key;
         int32_t val = decl.default_val;
         if (g_H && g_M)
@@ -1125,16 +1538,33 @@ void mod_task_run(void* raw)
         std::lock_guard<std::mutex> lk(g_tasks_mu);
         if (!box->claimed) {
             box->claimed = true;
+            box->in_flight = true;
             fn = box->fn;
             user = box->user;
             box->fn = nullptr;
+            // Keep `box` inside g_pending_tasks until mod_task_destroy runs so cancel_tasks_for_mod
+            // never misses an in-flight or post-run task before FreeLibrary().
+        }
+    }
+    if (fn)
+        fn(user);
+
+    ScDestroyFn deferred_destroy = nullptr;
+    void* deferred_user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_tasks_mu);
+        box->in_flight = false;
+        if (box->cancelled && box->destroy) {
+            deferred_destroy = box->destroy;
+            deferred_user = box->user;
+            box->destroy = nullptr;
             auto it = std::find(g_pending_tasks.begin(), g_pending_tasks.end(), box);
             if (it != g_pending_tasks.end())
                 g_pending_tasks.erase(it);
         }
     }
-    if (fn)
-        fn(user);
+    if (deferred_destroy)
+        deferred_destroy(deferred_user);
 }
 
 void mod_task_destroy(void* raw)
@@ -1174,12 +1604,18 @@ void cancel_tasks_for_mod(ScModHandle owner)
             ModTaskBox* box = *it;
             if (box->owner == owner) {
                 box->claimed = true;
+                box->cancelled = true;
                 box->fn = nullptr;
-                if (box->destroy) {
-                    to_destroy.push_back({box->destroy, box->user});
-                    box->destroy = nullptr;
+                if (!box->in_flight) {
+                    if (box->destroy) {
+                        to_destroy.push_back({box->destroy, box->user});
+                        box->destroy = nullptr;
+                    }
+                    it = g_pending_tasks.erase(it);
+                } else {
+                    // Currently executing on stack: mod_task_run will run destroy(user) as soon as fn returns.
+                    ++it;
                 }
-                it = g_pending_tasks.erase(it);
             } else {
                 ++it;
             }
@@ -1197,72 +1633,101 @@ extern const ScModApi g_api;
 
 int32_t SC_CDECL api_register_mod(const ScModInfo* info, const ScModDescriptor* desc, ScModHandle* out_handle)
 {
-    if (!info || !out_handle || !info->id || !is_valid_mod_id(info->id))
+    if (!info || !out_handle || !SC_STRUCT_HAS(info, ScModInfo, id) || !info->id || !is_valid_mod_id(info->id))
         return SC_ERR_INVALID_ARG;
     if (info->abi_version == 0 || info->abi_version > SC_MOD_ABI_VERSION)
         return SC_ERR_UNSUPPORTED;
     *out_handle = SC_MOD_HANDLE_INVALID;
 
+    // Validate minimum SporeCoop version if provided.
+    std::string min_coop_ver;
+    if (desc && SC_STRUCT_HAS(desc, ScModDescriptor, min_coop_version) && desc->min_coop_version &&
+        *desc->min_coop_version) {
+        min_coop_ver = desc->min_coop_version;
+        if (!version_satisfies(COOP_VERSION, min_coop_ver))
+            return SC_ERR_UNSUPPORTED;
+    }
+
     std::lock_guard<std::mutex> lk(g_mu);
     if (find_mod_by_id_locked(info->id) != nullptr)
         return SC_ERR_ALREADY_EXISTS;
 
-    // Enforce exclusive claims against currently loaded mods.
-    std::vector<std::string> claims;
-    if (desc && desc->struct_size >= offsetof(ScModDescriptor, claims) + sizeof(desc->claims) && desc->claims) {
-        for (uint32_t i = 0; i < desc->claim_count; i++) {
-            if (!desc->claims[i])
+    // Validate required dependencies against currently loaded mods.
+    std::vector<ModDependency> deps;
+    if (desc && SC_STRUCT_HAS(desc, ScModDescriptor, dep_ids) && desc->dep_ids && desc->dep_count > 0) {
+        const bool has_min_vers =
+            SC_STRUCT_HAS(desc, ScModDescriptor, dep_min_versions) && desc->dep_min_versions != nullptr;
+        for (uint32_t i = 0; i < desc->dep_count; i++) {
+            if (!desc->dep_ids[i] || !*desc->dep_ids[i])
                 continue;
-            std::string cl = desc->claims[i];
+            ModDependency dep;
+            dep.id = desc->dep_ids[i];
+            if (has_min_vers && desc->dep_min_versions[i])
+                dep.min_version = desc->dep_min_versions[i];
+            ModRecord* target = find_mod_by_id_locked(dep.id);
+            if (!target || !target->enabled || !target->loaded)
+                return SC_ERR_NOT_FOUND;
+            if (!dep.min_version.empty() && !version_satisfies(target->manifest.version, dep.min_version))
+                return SC_ERR_CONFLICT;
+            deps.push_back(std::move(dep));
+        }
+    }
+
+    // Enforce exclusive claims case-insensitively against currently loaded mods.
+    std::vector<std::string> claims;
+    if (desc && SC_STRUCT_HAS(desc, ScModDescriptor, claims) && desc->claims) {
+        for (uint32_t i = 0; i < desc->claim_count; i++) {
+            if (!desc->claims[i] || !*desc->claims[i])
+                continue;
+            std::string cl = to_lower_ascii(desc->claims[i]);
             for (const auto& existing : g_mods) {
                 if (!existing->enabled || !existing->loaded)
                     continue;
-                if (std::find(existing->manifest.claims.begin(), existing->manifest.claims.end(), cl) !=
-                    existing->manifest.claims.end()) {
-                    g_hook_collisions++;
-                    return SC_ERR_CONFLICT;
+                for (const auto& ecl : existing->manifest.claims) {
+                    if (to_lower_ascii(ecl) == cl) {
+                        g_hook_collisions++;
+                        return SC_ERR_CONFLICT;
+                    }
                 }
             }
             claims.push_back(std::move(cl));
         }
     }
 
+    const char* info_name = (SC_STRUCT_HAS(info, ScModInfo, name) && info->name && *info->name) ? info->name : info->id;
+    const char* info_ver =
+        (SC_STRUCT_HAS(info, ScModInfo, version) && info->version && *info->version) ? info->version : "0.0.0";
+    const char* info_author = (SC_STRUCT_HAS(info, ScModInfo, author) && info->author) ? info->author : "";
+    const char* info_desc = (SC_STRUCT_HAS(info, ScModInfo, description) && info->description) ? info->description : "";
+    const uint32_t info_kind = SC_STRUCT_HAS(info, ScModInfo, kind) ? info->kind : (uint32_t)ModKind::ModApiBridge;
+    const uint32_t info_tier = SC_STRUCT_HAS(info, ScModInfo, tier) ? info->tier : (uint32_t)ModTier::ClientOnly;
+    const uint32_t info_flags = SC_STRUCT_HAS(info, ScModInfo, flags) ? info->flags : 0u;
+    void(SC_CDECL * info_on_unload)(void) =
+        SC_STRUCT_HAS(info, ScModInfo, on_unload) ? info->on_unload : nullptr;
+
     auto rec = std::make_unique<ModRecord>();
     rec->handle = g_next_mod_handle++;
     rec->manifest.id = info->id;
-    rec->manifest.name = (info->name && *info->name) ? info->name : info->id;
-    rec->manifest.version = (info->version && *info->version) ? info->version : "0.0.0";
-    rec->manifest.author = info->author ? info->author : "";
-    rec->manifest.description = info->description ? info->description : "";
-    rec->manifest.kind = info->kind <= (uint32_t)ModKind::ExternalLoader ? (ModKind)info->kind : ModKind::ModApiBridge;
-    rec->manifest.tier = info->tier <= (uint32_t)ModTier::GameplaySync ? (ModTier)info->tier : ModTier::ClientOnly;
+    rec->manifest.name = info_name;
+    rec->manifest.version = info_ver;
+    rec->manifest.author = info_author;
+    rec->manifest.description = info_desc;
+    rec->manifest.kind = info_kind <= (uint32_t)ModKind::ExternalLoader ? (ModKind)info_kind : ModKind::ModApiBridge;
+    rec->manifest.tier = info_tier <= (uint32_t)ModTier::GameplaySync ? (ModTier)info_tier : ModTier::ClientOnly;
     rec->manifest.claims = std::move(claims);
-    if (desc && desc->struct_size >= offsetof(ScModDescriptor, dep_ids) + sizeof(desc->dep_ids) && desc->dep_ids) {
-        for (uint32_t i = 0; i < desc->dep_count; i++) {
-            if (!desc->dep_ids[i])
-                continue;
-            ModDependency dep;
-            dep.id = desc->dep_ids[i];
-            if (desc->dep_min_versions && desc->dep_min_versions[i])
-                dep.min_version = desc->dep_min_versions[i];
-            rec->manifest.dependencies.push_back(std::move(dep));
-        }
-    }
-    if (desc && desc->struct_size >= offsetof(ScModDescriptor, min_coop_version) + sizeof(desc->min_coop_version) &&
-        desc->min_coop_version)
-        rec->manifest.min_coop_version = desc->min_coop_version;
+    rec->manifest.dependencies = std::move(deps);
+    rec->manifest.min_coop_version = std::move(min_coop_ver);
 
     rec->id_hash = mod_id_hash(rec->manifest.id);
-    rec->flags = info->flags;
-    rec->on_unload = info->on_unload;
+    rec->flags = info_flags;
+    rec->on_unload = info_on_unload;
     rec->is_bridge = true;
     rec->enabled = true;
     rec->loaded = true;
     rec->toggleable = false;
     rec->path_hint = "ModAPI Bridge";
     rec->content_hash64 =
-        (desc && desc->struct_size >= offsetof(ScModDescriptor, content_hash64) + sizeof(desc->content_hash64) &&
-         desc->content_hash64 != 0)
+        (desc && SC_STRUCT_HAS(desc, ScModDescriptor, content_hash64) && desc->content_hash64 != 0)
             ? desc->content_hash64
             : fnv1a_64_str(rec->manifest.id + "@" + rec->manifest.version);
     rec->load_order_index = ++g_load_seq;
@@ -1272,17 +1737,27 @@ int32_t SC_CDECL api_register_mod(const ScModInfo* info, const ScModDescriptor* 
     g_mods.push_back(std::move(rec));
     *out_handle = h;
     if (g_H && g_M)
-        g_H->log(g_M, SK_INFO, "modsdk: bridge mod registered '%s' v%s", info->id,
-                 info->version ? info->version : "0.0.0");
+        g_H->log(g_M, SK_INFO, "modsdk: bridge mod registered '%s' v%s", info->id, info_ver);
     return SC_OK;
 }
 
-void cleanup_mod_resources_locked(ScModHandle owner, std::vector<std::pair<ScDestroyFn, void*>>& destroyers)
+struct DroppedCallbacks {
+    std::vector<std::shared_ptr<CallbackBox<ScNetRecvFn>>> channels;
+    std::vector<std::shared_ptr<CallbackBox<ScSyncKvFn>>> kv_subs;
+    std::vector<std::shared_ptr<CallbackBox<ScExtStateFn>>> ext_subs;
+    std::vector<std::shared_ptr<CallbackBox<ScHotkeyFn>>> hotkeys;
+    std::vector<std::shared_ptr<CallbackBox<ScOptionChangedFn>>> options;
+    std::vector<std::shared_ptr<CallbackBox<ScDiagContextFn>>> diags;
+};
+
+void cleanup_mod_resources_locked(ScModHandle owner, DroppedCallbacks& dropped)
 {
     for (auto it = g_channels.begin(); it != g_channels.end();) {
         if (it->owner == owner) {
-            if (it->destroy)
-                destroyers.push_back({it->destroy, it->user});
+            if (it->cb) {
+                it->cb->removed.store(true, std::memory_order_release);
+                dropped.channels.push_back(std::move(it->cb));
+            }
             it = g_channels.erase(it);
         } else {
             ++it;
@@ -1290,8 +1765,10 @@ void cleanup_mod_resources_locked(ScModHandle owner, std::vector<std::pair<ScDes
     }
     for (auto it = g_kv_subs.begin(); it != g_kv_subs.end();) {
         if (it->owner == owner) {
-            if (it->destroy)
-                destroyers.push_back({it->destroy, it->user});
+            if (it->cb) {
+                it->cb->removed.store(true, std::memory_order_release);
+                dropped.kv_subs.push_back(std::move(it->cb));
+            }
             it = g_kv_subs.erase(it);
         } else {
             ++it;
@@ -1299,8 +1776,10 @@ void cleanup_mod_resources_locked(ScModHandle owner, std::vector<std::pair<ScDes
     }
     for (auto it = g_ext_subs.begin(); it != g_ext_subs.end();) {
         if (it->owner == owner) {
-            if (it->destroy)
-                destroyers.push_back({it->destroy, it->user});
+            if (it->cb) {
+                it->cb->removed.store(true, std::memory_order_release);
+                dropped.ext_subs.push_back(std::move(it->cb));
+            }
             it = g_ext_subs.erase(it);
         } else {
             ++it;
@@ -1308,27 +1787,26 @@ void cleanup_mod_resources_locked(ScModHandle owner, std::vector<std::pair<ScDes
     }
     for (auto it = g_hotkeys.begin(); it != g_hotkeys.end();) {
         if (it->owner == owner) {
-            if (it->destroy)
-                destroyers.push_back({it->destroy, it->user});
+            if (it->cb) {
+                it->cb->removed.store(true, std::memory_order_release);
+                dropped.hotkeys.push_back(std::move(it->cb));
+            }
             it = g_hotkeys.erase(it);
         } else {
             ++it;
         }
     }
+    g_hotkey_count.store((uint32_t)g_hotkeys.size(), std::memory_order_release);
     if (ModRecord* rec = find_mod_by_handle_locked(owner)) {
         for (auto& o : rec->options) {
-            if (o.destroy) {
-                destroyers.push_back({o.destroy, o.user});
-                o.destroy = nullptr;
-                o.user = nullptr;
-                o.on_change = nullptr;
+            if (o.cb) {
+                o.cb->removed.store(true, std::memory_order_release);
+                dropped.options.push_back(std::move(o.cb));
             }
         }
-        if (rec->diag_destroy) {
-            destroyers.push_back({rec->diag_destroy, rec->diag_user});
-            rec->diag_destroy = nullptr;
-            rec->diag_user = nullptr;
-            rec->diag_fn = nullptr;
+        if (rec->diag_cb) {
+            rec->diag_cb->removed.store(true, std::memory_order_release);
+            dropped.diags.push_back(std::move(rec->diag_cb));
         }
         rec->inhibit_autosave = false;
         rec->inhibit_reason.clear();
@@ -1342,11 +1820,12 @@ int32_t SC_CDECL api_unregister_mod(ScModHandle self)
         return SC_ERR_INVALID_ARG;
     cancel_tasks_for_mod(self);
     modsdk_hooks::clear_mod(self);
-    std::vector<std::pair<ScDestroyFn, void*>> destroyers;
+    restore_props_for_mod(self);
+    DroppedCallbacks dropped;
     bool found = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        cleanup_mod_resources_locked(self, destroyers);
+        cleanup_mod_resources_locked(self, dropped);
         for (auto it = g_mods.begin(); it != g_mods.end(); ++it) {
             if ((*it)->handle == self) {
                 found = true;
@@ -1360,8 +1839,7 @@ int32_t SC_CDECL api_unregister_mod(ScModHandle self)
             }
         }
     }
-    for (auto& [d, u] : destroyers)
-        d(u);
+    // `dropped` releases outside g_mu so destroy(user) never runs under lock.
     return found ? SC_OK : SC_ERR_NOT_FOUND;
 }
 
@@ -1373,7 +1851,7 @@ uint32_t SC_CDECL api_get_mod_count(void)
 
 void fill_query_info(const ModRecord& rec, ScModQueryInfo* out)
 {
-    uint32_t sz = out->struct_size;
+    uint32_t sz = std::min<uint32_t>(out->struct_size, (uint32_t)sizeof(*out));
     memset(out, 0, sizeof(*out));
     out->struct_size = sz;
     out->kind = (uint32_t)rec.manifest.kind;
@@ -1417,10 +1895,13 @@ int32_t SC_CDECL api_peer_mod_status(uint32_t peer_id, const char* mod_id, ScPee
 {
     if (!mod_id || !out_info || out_info->struct_size < sizeof(ScPeerModInfo))
         return SC_ERR_INVALID_ARG;
-    uint32_t sz = out_info->struct_size;
+    uint32_t sz = std::min<uint32_t>(out_info->struct_size, (uint32_t)sizeof(*out_info));
     memset(out_info, 0, sizeof(*out_info));
     out_info->struct_size = sz;
     out_info->peer_id = peer_id;
+
+    const bool peer_is_host_from_guest =
+        g_ctx.sess && g_ctx.sess->connected() && g_ctx.sess->role() != net::Role::Host && peer_id == 0u;
 
     std::lock_guard<std::mutex> lk(g_mu);
     auto it = g_peer_reports.find((uint8_t)peer_id);
@@ -1431,9 +1912,19 @@ int32_t SC_CDECL api_peer_mod_status(uint32_t peer_id, const char* mod_id, ScPee
     for (const auto& d : it->second.entries) {
         if (d.id == mod_id) {
             out_info->peer_tier = (uint32_t)d.tier;
-            out_info->peer_hash64 = d.peer_hash64;
-            copy_str_trunc(out_info->peer_version, sizeof(out_info->peer_version), d.peer_version);
-            switch (d.status) {
+            // On a Guest querying Host (peer 0), g_peer_reports[0] was computed as diff(host, local),
+            // so Host's own version/hash live in host_* and Missing/Extra are inverted relative to local.
+            out_info->peer_hash64 = peer_is_host_from_guest ? d.host_hash64 : d.peer_hash64;
+            copy_str_trunc(out_info->peer_version, sizeof(out_info->peer_version),
+                           peer_is_host_from_guest ? d.host_version : d.peer_version);
+            PeerModStatus eff = d.status;
+            if (peer_is_host_from_guest) {
+                if (eff == PeerModStatus::Missing)
+                    eff = PeerModStatus::Extra;
+                else if (eff == PeerModStatus::Extra)
+                    eff = PeerModStatus::Missing;
+            }
+            switch (eff) {
             case PeerModStatus::Matched:         out_info->state = SC_PEER_MOD_MATCHED; break;
             case PeerModStatus::Missing:         out_info->state = SC_PEER_MOD_MISSING; break;
             case PeerModStatus::Extra:           out_info->state = SC_PEER_MOD_EXTRA; break;
@@ -1454,7 +1945,7 @@ int32_t SC_CDECL api_get_session_info(ScSessionInfo* out_info)
 {
     if (!out_info || out_info->struct_size < sizeof(ScSessionInfo))
         return SC_ERR_INVALID_ARG;
-    uint32_t sz = out_info->struct_size;
+    uint32_t sz = std::min<uint32_t>(out_info->struct_size, (uint32_t)sizeof(*out_info));
     memset(out_info, 0, sizeof(*out_info));
     out_info->struct_size = sz;
 
@@ -1497,7 +1988,7 @@ int32_t SC_CDECL api_get_peer_info(uint32_t index, ScPeerInfo* out_info)
 {
     if (!out_info || out_info->struct_size < sizeof(ScPeerInfo))
         return SC_ERR_INVALID_ARG;
-    uint32_t sz = out_info->struct_size;
+    uint32_t sz = std::min<uint32_t>(out_info->struct_size, (uint32_t)sizeof(*out_info));
     memset(out_info, 0, sizeof(*out_info));
     out_info->struct_size = sz;
 
@@ -1533,12 +2024,24 @@ int32_t SC_CDECL api_get_peer_info(uint32_t index, ScPeerInfo* out_info)
     } else {
         int rtt = g_ctx.sess->rtt_of(p.id);
         out_info->rtt_ms = rtt > 0 ? (uint32_t)rtt : 0u;
+        if (g_ctx.peer_live_state) {
+            PeerLiveState ls = g_ctx.peer_live_state(p.id);
+            if (ls.has_state) {
+                out_info->raw_mode_id = ls.raw_mode_id;
+                out_info->stage = (uint32_t)stage_from_mode(ls.raw_mode_id);
+                out_info->place_id = ls.place_id;
+            }
+        }
         bool has_m = false;
         net::ModHandshakeDigest dm{};
         if (g_ctx.sess->role() == net::Role::Host)
             g_ctx.sess->peer_mods(p.id, has_m, dm);
         else if (p.id == 0)
             g_ctx.sess->host_mods(has_m, dm);
+        if (!has_m) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            has_m = g_peer_manifests.count(p.id) > 0;
+        }
         out_info->has_mod_cap = has_m ? 1u : 0u;
     }
     copy_str_trunc(out_info->name, sizeof(out_info->name), p.name);
@@ -1637,49 +2140,55 @@ int32_t SC_CDECL api_net_register_channel(ScModHandle self, const char* channel_
 
 int32_t SC_CDECL api_net_unregister_channel(ScModHandle self, ScChannelId channel)
 {
-    ScDestroyFn d = nullptr;
-    void* u = nullptr;
+    std::shared_ptr<CallbackBox<ScNetRecvFn>> dropped;
     bool found = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (auto it = g_channels.begin(); it != g_channels.end(); ++it) {
             if (it->owner == self && it->id == channel) {
-                d = it->destroy;
-                u = it->user;
+                if (it->cb) {
+                    it->cb->removed.store(true, std::memory_order_release);
+                    dropped = std::move(it->cb);
+                }
                 g_channels.erase(it);
                 found = true;
                 break;
             }
         }
     }
-    if (d)
-        d(u);
     return found ? SC_OK : SC_ERR_NOT_FOUND;
 }
 
 int32_t SC_CDECL api_net_set_handler(ScModHandle self, ScChannelId channel, ScNetRecvFn fn, void* user,
                                      ScDestroyFn destroy)
 {
-    ScDestroyFn old_d = nullptr;
-    void* old_u = nullptr;
+    std::shared_ptr<CallbackBox<ScNetRecvFn>> old_cb;
+    std::shared_ptr<CallbackBox<ScNetRecvFn>> new_cb;
+    if (fn)
+        new_cb = std::make_shared<CallbackBox<ScNetRecvFn>>(fn, user, destroy);
     bool found = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (auto& ch : g_channels) {
             if (ch.owner == self && ch.id == channel) {
-                old_d = ch.destroy;
-                old_u = ch.user;
-                ch.handler = fn;
-                ch.user = fn ? user : nullptr;
-                ch.destroy = fn ? destroy : nullptr;
+                if (ch.cb) {
+                    ch.cb->removed.store(true, std::memory_order_release);
+                    old_cb = std::move(ch.cb);
+                }
+                ch.cb = std::move(new_cb);
                 found = true;
                 break;
             }
         }
     }
-    if (old_d)
-        old_d(old_u);
-    return found ? SC_OK : SC_ERR_NOT_FOUND;
+    if (!found) {
+        if (new_cb)
+            new_cb->destroy = nullptr; // caller retains ownership on error return
+        return SC_ERR_NOT_FOUND;
+    }
+    if (!fn && destroy)
+        destroy(user); // P2-8: never silently leak destroy when clearing handler with fn == nullptr
+    return SC_OK;
 }
 
 int32_t send_mod_net_impl(ScModHandle self, ScChannelId channel, uint8_t route_flag, uint8_t target_peer,
@@ -1714,6 +2223,15 @@ int32_t send_mod_net_impl(ScModHandle self, ScChannelId channel, uint8_t route_f
     const bool is_host = g_ctx.sess->role() == net::Role::Host;
     if ((ch_flags & SC_NET_CH_HOST_ONLY_SEND) && !is_host)
         return SC_ERR_PERMISSION;
+
+    // P0-2: Enforce channel SC_NET_CH_RELIABLE / SC_NET_CH_UNRELIABLE flags against send_flags.
+    const bool explicit_mode = (ch_flags & (SC_NET_CH_RELIABLE | SC_NET_CH_UNRELIABLE)) != 0;
+    const bool allow_rel = explicit_mode ? ((ch_flags & SC_NET_CH_RELIABLE) != 0) : true;
+    const bool allow_unrel = explicit_mode ? ((ch_flags & SC_NET_CH_UNRELIABLE) != 0) : false;
+    if (unreliable && !allow_unrel)
+        return SC_ERR_INVALID_ARG;
+    if (!unreliable && !allow_rel)
+        return SC_ERR_INVALID_ARG;
 
     wire::mods::ModNetPacket pkt;
     pkt.mod_id_hash = mod_hash;
@@ -1795,25 +2313,24 @@ int32_t SC_CDECL api_sync_kv_set(ScModHandle self, const char* key, const void* 
         const auto* b = static_cast<const uint8_t*>(data);
         bytes.assign(b, b + len);
     }
-    struct Notify {
-        ScSyncKvFn fn;
-        void* user;
-    };
-    std::vector<Notify> subs;
+    std::vector<std::shared_ptr<CallbackBox<ScSyncKvFn>>> subs;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         ModRecord* mod = find_mod_by_handle_locked(self);
         if (!mod)
             return SC_ERR_NOT_FOUND;
         mod_hash = mod->id_hash;
-        auto& entry = g_sync_kv[mod_hash][key];
+        auto& kv_map = g_sync_kv[mod_hash];
+        if (kv_map.find(key) == kv_map.end() && kv_map.size() >= kMaxSyncKvPerMod)
+            return SC_ERR_LIMIT_REACHED;
+        auto& entry = kv_map[key];
         entry.data = bytes;
         entry.seq++;
         seq = entry.seq;
         for (const auto& s : g_kv_subs) {
-            if (s.mod_id_hash == mod_hash && s.fn &&
+            if (s.mod_id_hash == mod_hash && s.cb && s.cb->fn &&
                 (s.prefix.empty() || std::string_view(key).rfind(s.prefix, 0) == 0))
-                subs.push_back({s.fn, s.user});
+                subs.push_back(s.cb);
         }
     }
     if (g_ctx.sess && g_ctx.sess->connected() && g_ctx.sess->role() == net::Role::Host) {
@@ -1829,8 +2346,10 @@ int32_t SC_CDECL api_sync_kv_set(ScModHandle self, const char* key, const void* 
             g_ctx.sess->broadcast_reliable(net::MSG_MOD_SYNC, w);
         }
     }
-    for (auto& n : subs)
-        n.fn(n.user, key, bytes.empty() ? nullptr : bytes.data(), (uint32_t)bytes.size(), seq);
+    for (const auto& cb : subs) {
+        if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+            cb->fn(cb->user, key, bytes.empty() ? nullptr : bytes.data(), (uint32_t)bytes.size(), seq);
+    }
     return SC_OK;
 }
 
@@ -1872,9 +2391,7 @@ int32_t SC_CDECL api_sync_kv_subscribe(ScModHandle self, const char* key_prefix,
     s.owner = self;
     s.mod_id_hash = mod->id_hash;
     s.prefix = key_prefix ? key_prefix : "";
-    s.fn = fn;
-    s.user = user;
-    s.destroy = destroy;
+    s.cb = std::make_shared<CallbackBox<ScSyncKvFn>>(fn, user, destroy);
     *out_sub = s.handle;
     g_kv_subs.push_back(std::move(s));
     return SC_OK;
@@ -1882,23 +2399,22 @@ int32_t SC_CDECL api_sync_kv_subscribe(ScModHandle self, const char* key_prefix,
 
 int32_t SC_CDECL api_sync_kv_unsubscribe(ScSubHandle sub)
 {
-    ScDestroyFn d = nullptr;
-    void* u = nullptr;
+    std::shared_ptr<CallbackBox<ScSyncKvFn>> dropped;
     bool found = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (auto it = g_kv_subs.begin(); it != g_kv_subs.end(); ++it) {
             if (it->handle == sub) {
-                d = it->destroy;
-                u = it->user;
+                if (it->cb) {
+                    it->cb->removed.store(true, std::memory_order_release);
+                    dropped = std::move(it->cb);
+                }
                 g_kv_subs.erase(it);
                 found = true;
                 break;
             }
         }
     }
-    if (d)
-        d(u);
     return found ? SC_OK : SC_ERR_NOT_FOUND;
 }
 
@@ -1973,22 +2489,24 @@ int32_t SC_CDECL api_entity_set_ext_state(ScModHandle self, uint32_t net_id, con
         const auto* b = static_cast<const uint8_t*>(data);
         bytes.assign(b, b + len);
     }
-    struct Notify {
-        ScExtStateFn fn;
-        void* user;
-    };
-    std::vector<Notify> subs;
+    std::vector<std::shared_ptr<CallbackBox<ScExtStateFn>>> subs;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         ModRecord* mod = find_mod_by_handle_locked(self);
         if (!mod)
             return SC_ERR_NOT_FOUND;
         mod_hash = mod->id_hash;
-        g_entity_ext[mod_hash][net_id][key] = bytes;
+        auto& ent_map = g_entity_ext[mod_hash];
+        if (ent_map.find(net_id) == ent_map.end() && ent_map.size() >= kMaxExtEntitiesPerMod)
+            return SC_ERR_LIMIT_REACHED;
+        auto& key_map = ent_map[net_id];
+        if (key_map.find(key) == key_map.end() && key_map.size() >= kMaxExtKeysPerEntity)
+            return SC_ERR_LIMIT_REACHED;
+        key_map[key] = bytes;
         for (const auto& s : g_ext_subs) {
-            if (s.mod_id_hash == mod_hash && s.fn &&
+            if (s.mod_id_hash == mod_hash && s.cb && s.cb->fn &&
                 (s.prefix.empty() || std::string_view(key).rfind(s.prefix, 0) == 0))
-                subs.push_back({s.fn, s.user});
+                subs.push_back(s.cb);
         }
     }
     if (g_ctx.sess && g_ctx.sess->connected() && g_ctx.sess->role() == net::Role::Host) {
@@ -2004,8 +2522,10 @@ int32_t SC_CDECL api_entity_set_ext_state(ScModHandle self, uint32_t net_id, con
             g_ctx.sess->broadcast_reliable(net::MSG_MOD_SYNC, w);
         }
     }
-    for (auto& n : subs)
-        n.fn(n.user, net_id, key, bytes.empty() ? nullptr : bytes.data(), (uint32_t)bytes.size());
+    for (const auto& cb : subs) {
+        if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+            cb->fn(cb->user, net_id, key, bytes.empty() ? nullptr : bytes.data(), (uint32_t)bytes.size());
+    }
     return SC_OK;
 }
 
@@ -2051,9 +2571,7 @@ int32_t SC_CDECL api_entity_subscribe_ext_state(ScModHandle self, const char* ke
     s.owner = self;
     s.mod_id_hash = mod->id_hash;
     s.prefix = key_prefix ? key_prefix : "";
-    s.fn = fn;
-    s.user = user;
-    s.destroy = destroy;
+    s.cb = std::make_shared<CallbackBox<ScExtStateFn>>(fn, user, destroy);
     *out_sub = s.handle;
     g_ext_subs.push_back(std::move(s));
     return SC_OK;
@@ -2061,23 +2579,22 @@ int32_t SC_CDECL api_entity_subscribe_ext_state(ScModHandle self, const char* ke
 
 int32_t SC_CDECL api_entity_unsubscribe_ext_state(ScSubHandle sub)
 {
-    ScDestroyFn d = nullptr;
-    void* u = nullptr;
+    std::shared_ptr<CallbackBox<ScExtStateFn>> dropped;
     bool found = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (auto it = g_ext_subs.begin(); it != g_ext_subs.end(); ++it) {
             if (it->handle == sub) {
-                d = it->destroy;
-                u = it->user;
+                if (it->cb) {
+                    it->cb->removed.store(true, std::memory_order_release);
+                    dropped = std::move(it->cb);
+                }
                 g_ext_subs.erase(it);
                 found = true;
                 break;
             }
         }
     }
-    if (d)
-        d(u);
     return found ? SC_OK : SC_ERR_NOT_FOUND;
 }
 
@@ -2086,6 +2603,11 @@ int32_t SC_CDECL api_limit_guard_request(ScModHandle self, ScLimitKind kind, uin
 {
     if (self == SC_MOD_HANDLE_INVALID || (uint32_t)kind >= (uint32_t)SC_LIMIT_COUNT)
         return SC_ERR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!find_mod_by_handle_locked(self))
+            return SC_ERR_NOT_FOUND;
+    }
     uint32_t eff = modsdk_hooks::limit_request(self, kind, requested_cap);
     if (out_effective_cap)
         *out_effective_cap = eff;
@@ -2099,6 +2621,13 @@ int32_t SC_CDECL api_limit_guard_request(ScModHandle self, ScLimitKind kind, uin
 ScHookHandle SC_CDECL api_hook_add(ScModHandle self, ScHookId hook_id, int32_t priority, ScHookFn fn, void* user,
                                    ScDestroyFn destroy)
 {
+    if (self == SC_MOD_HANDLE_INVALID)
+        return SC_HOOK_HANDLE_INVALID;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!find_mod_by_handle_locked(self))
+            return SC_HOOK_HANDLE_INVALID;
+    }
     return modsdk_hooks::add(self, hook_id, priority, fn, user, destroy);
 }
 
@@ -2263,73 +2792,114 @@ int32_t SC_CDECL api_store_get_player(ScModHandle self, const char* player_key, 
     return SC_OK;
 }
 
-std::string mod_ini_section(ScModHandle self, const char* section)
+std::wstring mod_config_ini_path(ScModHandle self, bool create_dir, std::wstring& out_dir)
 {
+    out_dir.clear();
     std::string id;
+    std::wstring dir_w;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (ModRecord* m = find_mod_by_handle_locked(self))
+        if (ModRecord* m = find_mod_by_handle_locked(self)) {
             id = m->manifest.id;
+            dir_w = m->dir_w;
+        }
     }
     if (id.empty())
         return {};
-    std::string sec = "mod." + id;
-    if (section && *section && strcmp(section, "general") != 0)
-        sec += "." + std::string(section);
-    return sec;
+    if (dir_w.empty()) {
+        std::wstring root = g_H && g_H->mods_dir ? widen_utf8(g_H->mods_dir()) : std::wstring();
+        if (root.empty())
+            return {};
+        std::wstring cm = root + L"\\coop_mods";
+        if (create_dir)
+            CreateDirectoryW(cm.c_str(), nullptr);
+        dir_w = cm + L"\\" + widen_utf8(id);
+    }
+    if (create_dir)
+        CreateDirectoryW(dir_w.c_str(), nullptr);
+    out_dir = dir_w;
+    return dir_w + L"\\config.ini";
+}
+
+bool normalize_ini_section_and_key(const char* section, const char* key, std::wstring& out_sec, std::wstring& out_key)
+{
+    if (!key || !*key || !is_valid_ini_token(key))
+        return false;
+    std::string_view sec_sv = (section && *section) ? std::string_view(section) : std::string_view("general");
+    if (!is_valid_ini_token(sec_sv))
+        return false;
+    out_sec = widen_utf8(sec_sv);
+    out_key = widen_utf8(key);
+    return !out_sec.empty() && !out_key.empty();
+}
+
+std::wstring sanitize_ini_value(const char* val)
+{
+    if (!val)
+        return {};
+    std::string clean;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(val); *p && clean.size() < 511u; ++p) {
+        if (*p == '\r' || *p == '\n')
+            continue;
+        clean.push_back((char)*p);
+    }
+    return widen_utf8(clean);
 }
 
 int32_t SC_CDECL api_config_get_int(ScModHandle self, const char* section, const char* key, int32_t def_val)
 {
-    if (!g_H || !g_M || !key || !*key)
+    std::wstring sec_w, key_w, dir_w;
+    if (!normalize_ini_section_and_key(section, key, sec_w, key_w))
         return def_val;
-    std::string sec = mod_ini_section(self, section);
-    if (sec.empty())
+    std::wstring ini = mod_config_ini_path(self, false, dir_w);
+    if (ini.empty())
         return def_val;
-    return g_H->config_int(g_M, sec.c_str(), key, def_val);
+    return (int32_t)GetPrivateProfileIntW(sec_w.c_str(), key_w.c_str(), (INT)def_val, ini.c_str());
 }
 
 int32_t SC_CDECL api_config_set_int(ScModHandle self, const char* section, const char* key, int32_t val)
 {
-    if (!g_H || !g_M || !sk_host_has(g_H, config_set_str) || !key || !*key)
-        return SC_ERR_UNSUPPORTED;
-    std::string sec = mod_ini_section(self, section);
-    if (sec.empty())
+    std::wstring sec_w, key_w, dir_w;
+    if (!normalize_ini_section_and_key(section, key, sec_w, key_w))
+        return SC_ERR_INVALID_ARG;
+    std::wstring ini = mod_config_ini_path(self, true, dir_w);
+    if (ini.empty())
         return SC_ERR_NOT_FOUND;
-    char buf[32];
-    snprintf(buf, sizeof buf, "%d", (int)val);
-    return g_H->config_set_str(g_M, sec.c_str(), key, buf) == 0 ? SC_OK : SC_ERR_INTERNAL;
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%d", (int)val);
+    return WritePrivateProfileStringW(sec_w.c_str(), key_w.c_str(), buf, ini.c_str()) ? SC_OK : SC_ERR_INTERNAL;
 }
 
 int32_t SC_CDECL api_config_get_str(ScModHandle self, const char* section, const char* key, const char* def_val,
                                     char* out_buf, uint32_t buf_cap)
 {
-    if (!key || !*key)
+    std::wstring sec_w, key_w, dir_w;
+    if (!normalize_ini_section_and_key(section, key, sec_w, key_w))
         return SC_ERR_INVALID_ARG;
     const char* def = def_val ? def_val : "";
-    if (!g_H || !g_M) {
-        if (out_buf && buf_cap > 0)
-            copy_str_trunc(out_buf, buf_cap, def);
-        return (int32_t)strlen(def);
-    }
-    std::string sec = mod_ini_section(self, section);
-    if (sec.empty())
+    std::wstring ini = mod_config_ini_path(self, false, dir_w);
+    if (ini.empty())
         return SC_ERR_NOT_FOUND;
-    char tmp[512] = {};
-    g_H->config_str(g_M, sec.c_str(), key, def, tmp, sizeof tmp);
+    std::wstring def_w = widen_utf8(def);
+    wchar_t tmp[512] = {};
+    GetPrivateProfileStringW(sec_w.c_str(), key_w.c_str(), def_w.c_str(), tmp, (DWORD)std::size(tmp), ini.c_str());
+    std::string utf8_val = narrow_utf8(tmp);
     if (out_buf && buf_cap > 0)
-        copy_str_trunc(out_buf, buf_cap, tmp);
-    return (int32_t)strlen(tmp);
+        copy_str_trunc(out_buf, buf_cap, utf8_val);
+    return (int32_t)utf8_val.size();
 }
 
 int32_t SC_CDECL api_config_set_str(ScModHandle self, const char* section, const char* key, const char* val)
 {
-    if (!g_H || !g_M || !sk_host_has(g_H, config_set_str) || !key || !*key)
-        return SC_ERR_UNSUPPORTED;
-    std::string sec = mod_ini_section(self, section);
-    if (sec.empty())
+    std::wstring sec_w, key_w, dir_w;
+    if (!normalize_ini_section_and_key(section, key, sec_w, key_w))
+        return SC_ERR_INVALID_ARG;
+    std::wstring ini = mod_config_ini_path(self, true, dir_w);
+    if (ini.empty())
         return SC_ERR_NOT_FOUND;
-    return g_H->config_set_str(g_M, sec.c_str(), key, val ? val : "") == 0 ? SC_OK : SC_ERR_INTERNAL;
+    std::wstring val_w = sanitize_ini_value(val);
+    return WritePrivateProfileStringW(sec_w.c_str(), key_w.c_str(), val_w.c_str(), ini.c_str()) ? SC_OK
+                                                                                                 : SC_ERR_INTERNAL;
 }
 
 int32_t SC_CDECL api_autosave_inhibit(ScModHandle self, uint8_t inhibit, const char* reason)
@@ -2347,36 +2917,25 @@ int32_t SC_CDECL api_autosave_inhibit(ScModHandle self, uint8_t inhibit, const c
 
 int32_t SC_CDECL api_dbpf_gameplay_hash(uint64_t* out_gameplay_hash, uint64_t* out_asset_hash)
 {
-    std::lock_guard<std::mutex> lk(g_mu);
-    uint64_t gp = 0xCBF29CE484222325ull;
-    uint64_t as = 0xCBF29CE484222325ull;
-    bool has_gp = false, has_as = false;
-    for (const auto& p : g_packages) {
-        if (p.info.is_stock || !p.info.enabled)
-            continue;
-        if (p.info.gameplay_hash64 != 0) {
-            has_gp = true;
-            gp = fnv1a_64(reinterpret_cast<const uint8_t*>(&p.info.gameplay_hash64), 8, gp);
+    std::vector<std::pair<uint64_t, uint64_t>> pkg_hashes;
+    std::vector<PropAuditEntry> audits;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        pkg_hashes.reserve(g_packages.size());
+        for (const auto& p : g_packages) {
+            if (p.info.is_stock || !p.info.enabled)
+                continue;
+            pkg_hashes.emplace_back(p.info.gameplay_hash64, p.info.asset_hash64);
         }
-        if (p.info.asset_hash64 != 0) {
-            has_as = true;
-            as = fnv1a_64(reinterpret_cast<const uint8_t*>(&p.info.asset_hash64), 8, as);
-        }
+        audits = g_upe_audits;
     }
-    if (!g_upe_audits.empty()) {
-        has_gp = true;
-        for (const auto& a : g_upe_audits) {
-            gp = fnv1a_64(reinterpret_cast<const uint8_t*>(&a.group), 4, gp);
-            gp = fnv1a_64(reinterpret_cast<const uint8_t*>(&a.instance), 4, gp);
-            gp = fnv1a_64(reinterpret_cast<const uint8_t*>(&a.prop_id), 4, gp);
-            if (!a.value_bytes.empty())
-                gp = fnv1a_64(a.value_bytes.data(), a.value_bytes.size(), gp);
-        }
-    }
+    uint64_t gp = 0ull;
+    uint64_t as = 0ull;
+    combine_package_and_upe_hashes(pkg_hashes, audits, gp, as);
     if (out_gameplay_hash)
-        *out_gameplay_hash = has_gp ? gp : 0ull;
+        *out_gameplay_hash = gp;
     if (out_asset_hash)
-        *out_asset_hash = has_as ? as : 0ull;
+        *out_asset_hash = as;
     return SC_OK;
 }
 
@@ -2393,7 +2952,7 @@ int32_t SC_CDECL api_dbpf_package_info(uint32_t index, ScPackageInfo* out_info)
     std::lock_guard<std::mutex> lk(g_mu);
     if (index >= g_packages.size())
         return SC_ERR_NOT_FOUND;
-    uint32_t sz = out_info->struct_size;
+    uint32_t sz = std::min<uint32_t>(out_info->struct_size, (uint32_t)sizeof(*out_info));
     *out_info = g_packages[index].info;
     out_info->struct_size = sz;
     return SC_OK;
@@ -2401,8 +2960,13 @@ int32_t SC_CDECL api_dbpf_package_info(uint32_t index, ScPackageInfo* out_info)
 
 int32_t SC_CDECL api_part_register_fallback_hint(ScModHandle self, const ScPartFallbackHint* hint)
 {
-    if (!hint || hint->struct_size < sizeof(ScPartFallbackHint))
+    if (self == SC_MOD_HANDLE_INVALID || !hint || hint->struct_size < sizeof(ScPartFallbackHint))
         return SC_ERR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!find_mod_by_handle_locked(self))
+            return SC_ERR_NOT_FOUND;
+    }
     return modsdk_hooks::part_hint_add(self, *hint) ? SC_OK : SC_ERR_INVALID_ARG;
 }
 
@@ -2438,11 +3002,18 @@ int32_t SC_CDECL api_prop_get_u32(const ScResourceKey* prop_key, uint32_t prop_i
 {
     if (!prop_key || !out_val)
         return SC_ERR_INVALID_ARG;
-    std::lock_guard<std::mutex> lk(g_mu);
-    auto it = g_prop_u32_overrides.find({*prop_key, prop_id});
-    if (it == g_prop_u32_overrides.end())
+    if (!a_PropGetUInt32)
+        return SC_ERR_UNSUPPORTED;
+    void* pl = nullptr;
+    int32_t rc = open_spore_prop_list(*prop_key, pl);
+    if (rc != SC_OK)
+        return rc;
+    uint32_t val = 0;
+    bool ok = skg::cdecl_call<bool>(a_PropGetUInt32, pl, prop_id, &val);
+    release_spore_prop_list(pl);
+    if (!ok)
         return SC_ERR_NOT_FOUND;
-    *out_val = it->second;
+    *out_val = val;
     return SC_OK;
 }
 
@@ -2450,10 +3021,41 @@ int32_t SC_CDECL api_prop_set_u32(ScModHandle self, const ScResourceKey* prop_ke
 {
     if (!prop_key)
         return SC_ERR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!find_mod_by_handle_locked(self))
+            return SC_ERR_NOT_FOUND;
+    }
+    void* pl = nullptr;
+    int32_t rc = open_spore_prop_list(*prop_key, pl);
+    if (rc != SC_OK)
+        return rc;
+
+    bool existed_local = false;
+    uint16_t orig_type = 0;
+    uint32_t orig_bits = 0;
+    if (probe_local_prop(pl, prop_id, existed_local, orig_type, orig_bits) && existed_local &&
+        orig_type != kPropTypeUInt32) {
+        release_spore_prop_list(pl);
+        return SC_ERR_INVALID_ARG; // Refuse to overwrite a non-uint32 property (e.g. string/array)
+    }
+
+    SporeInlineProperty prop{};
+    prop.data[0] = val;
+    prop.flags = 0;
+    prop.type = kPropTypeUInt32;
+    skg::vcall<void>(pl, 0x14 / 4, prop_id, (const void*)&prop); // PropertyList::SetProperty
+    release_spore_prop_list(pl);
+
     std::lock_guard<std::mutex> lk(g_mu);
-    if (!find_mod_by_handle_locked(self))
-        return SC_ERR_NOT_FOUND;
-    g_prop_u32_overrides[{*prop_key, prop_id}] = val;
+    auto& saved = g_prop_saved[{*prop_key, prop_id}];
+    if (saved.owners.empty()) {
+        saved.existed_locally = existed_local;
+        saved.orig_type = orig_type;
+        saved.orig_bits = orig_bits;
+    }
+    if (std::find(saved.owners.begin(), saved.owners.end(), self) == saved.owners.end())
+        saved.owners.push_back(self);
     std::vector<uint8_t> vb(4);
     memcpy(vb.data(), &val, 4);
     upsert_upe_audit_locked(prop_key->group, prop_key->instance, prop_id, std::move(vb));
@@ -2464,11 +3066,18 @@ int32_t SC_CDECL api_prop_get_f32(const ScResourceKey* prop_key, uint32_t prop_i
 {
     if (!prop_key || !out_val)
         return SC_ERR_INVALID_ARG;
-    std::lock_guard<std::mutex> lk(g_mu);
-    auto it = g_prop_f32_overrides.find({*prop_key, prop_id});
-    if (it == g_prop_f32_overrides.end())
+    if (!a_PropGetFloat)
+        return SC_ERR_UNSUPPORTED;
+    void* pl = nullptr;
+    int32_t rc = open_spore_prop_list(*prop_key, pl);
+    if (rc != SC_OK)
+        return rc;
+    float val = 0.0f;
+    bool ok = skg::cdecl_call<bool>(a_PropGetFloat, pl, prop_id, &val);
+    release_spore_prop_list(pl);
+    if (!ok)
         return SC_ERR_NOT_FOUND;
-    *out_val = it->second;
+    *out_val = val;
     return SC_OK;
 }
 
@@ -2476,10 +3085,43 @@ int32_t SC_CDECL api_prop_set_f32(ScModHandle self, const ScResourceKey* prop_ke
 {
     if (!prop_key)
         return SC_ERR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!find_mod_by_handle_locked(self))
+            return SC_ERR_NOT_FOUND;
+    }
+    void* pl = nullptr;
+    int32_t rc = open_spore_prop_list(*prop_key, pl);
+    if (rc != SC_OK)
+        return rc;
+
+    bool existed_local = false;
+    uint16_t orig_type = 0;
+    uint32_t orig_bits = 0;
+    if (probe_local_prop(pl, prop_id, existed_local, orig_type, orig_bits) && existed_local &&
+        orig_type != kPropTypeFloat) {
+        release_spore_prop_list(pl);
+        return SC_ERR_INVALID_ARG; // Refuse to overwrite a non-float property (e.g. string/array)
+    }
+
+    uint32_t bits = 0;
+    memcpy(&bits, &val, 4);
+    SporeInlineProperty prop{};
+    prop.data[0] = bits;
+    prop.flags = 0;
+    prop.type = kPropTypeFloat;
+    skg::vcall<void>(pl, 0x14 / 4, prop_id, (const void*)&prop); // PropertyList::SetProperty
+    release_spore_prop_list(pl);
+
     std::lock_guard<std::mutex> lk(g_mu);
-    if (!find_mod_by_handle_locked(self))
-        return SC_ERR_NOT_FOUND;
-    g_prop_f32_overrides[{*prop_key, prop_id}] = val;
+    auto& saved = g_prop_saved[{*prop_key, prop_id}];
+    if (saved.owners.empty()) {
+        saved.existed_locally = existed_local;
+        saved.orig_type = orig_type;
+        saved.orig_bits = orig_bits;
+    }
+    if (std::find(saved.owners.begin(), saved.owners.end(), self) == saved.owners.end())
+        saved.owners.push_back(self);
     std::vector<uint8_t> vb(4);
     memcpy(vb.data(), &val, 4);
     upsert_upe_audit_locked(prop_key->group, prop_key->instance, prop_id, std::move(vb));
@@ -2550,32 +3192,44 @@ int32_t SC_CDECL api_ui_register_option(ScModHandle self, const ScModOptionDef* 
 {
     if (!def || def->struct_size < sizeof(ScModOptionDef) || !def->key || !*def->key || !def->label || !*def->label)
         return SC_ERR_INVALID_ARG;
+    if (!is_valid_option_key(def->key))
+        return SC_ERR_INVALID_ARG;
     if (def->kind > (uint32_t)SC_OPT_INT_RANGE)
         return SC_ERR_INVALID_ARG;
 
-    ScDestroyFn old_d = nullptr;
-    void* old_u = nullptr;
+    ModOptionDecl decl;
+    decl.key = def->key;
+    decl.label = def->label;
+    decl.tooltip = def->tooltip ? def->tooltip : "";
+    decl.kind = (ModOptionKind)def->kind;
+    decl.default_val = def->default_val;
+    decl.min_val = def->min_val;
+    decl.max_val = def->max_val;
+    decl.host_synced = def->host_synced != 0;
+    if (decl.kind == ModOptionKind::Choice) {
+        if (def->choice_count < 1u || !def->choice_labels)
+            return SC_ERR_INVALID_ARG;
+        for (uint32_t i = 0; i < def->choice_count && i < 32u; i++) {
+            if (def->choice_labels[i] && *def->choice_labels[i])
+                decl.choices.emplace_back(def->choice_labels[i]);
+        }
+        if (decl.choices.empty())
+            return SC_ERR_INVALID_ARG;
+    }
+    decl.default_val = clamp_option_value(decl, decl.default_val);
+
+    std::shared_ptr<CallbackBox<ScOptionChangedFn>> old_cb;
+    std::shared_ptr<CallbackBox<ScOptionChangedFn>> new_cb;
+    if (on_change)
+        new_cb = std::make_shared<CallbackBox<ScOptionChangedFn>>(on_change, user, destroy);
     {
         std::lock_guard<std::mutex> lk(g_mu);
         ModRecord* mod = find_mod_by_handle_locked(self);
-        if (!mod)
+        if (!mod) {
+            if (new_cb)
+                new_cb->destroy = nullptr; // caller retains ownership on error return
             return SC_ERR_NOT_FOUND;
-
-        ModOptionDecl decl;
-        decl.key = def->key;
-        decl.label = def->label;
-        decl.kind = (ModOptionKind)def->kind;
-        decl.default_val = def->default_val;
-        decl.min_val = def->min_val;
-        decl.max_val = def->max_val;
-        decl.host_synced = def->host_synced != 0;
-        if (decl.kind == ModOptionKind::Choice && def->choice_labels) {
-            for (uint32_t i = 0; i < def->choice_count && i < 32u; i++) {
-                if (def->choice_labels[i])
-                    decl.choices.emplace_back(def->choice_labels[i]);
-            }
         }
-        decl.default_val = clamp_option_value(decl, decl.default_val);
 
         OptionRuntime* target = nullptr;
         for (auto& o : mod->options) {
@@ -2585,33 +3239,31 @@ int32_t SC_CDECL api_ui_register_option(ScModHandle self, const ScModOptionDef* 
             }
         }
         if (target) {
-            old_d = target->destroy;
-            old_u = target->user;
+            if (target->cb) {
+                target->cb->removed.store(true, std::memory_order_release);
+                old_cb = std::move(target->cb);
+            }
             int32_t prev_val = target->value;
+            target->tooltip = decl.tooltip;
             target->decl = std::move(decl);
-            target->tooltip = def->tooltip ? def->tooltip : "";
             target->value = clamp_option_value(target->decl, prev_val);
-            target->on_change = on_change;
-            target->user = on_change ? user : nullptr;
-            target->destroy = on_change ? destroy : nullptr;
+            target->cb = std::move(new_cb);
         } else {
             OptionRuntime rt;
+            rt.tooltip = decl.tooltip;
             rt.decl = std::move(decl);
-            rt.tooltip = def->tooltip ? def->tooltip : "";
             std::string sec = "mod." + mod->manifest.id;
             std::string k = "opt." + rt.decl.key;
             int32_t v = g_H && g_M ? g_H->config_int(g_M, sec.c_str(), k.c_str(), rt.decl.default_val)
                                    : rt.decl.default_val;
             rt.value = clamp_option_value(rt.decl, v);
-            rt.on_change = on_change;
-            rt.user = on_change ? user : nullptr;
-            rt.destroy = on_change ? destroy : nullptr;
+            rt.cb = std::move(new_cb);
             mod->options.push_back(std::move(rt));
         }
         mod->flags |= SC_MOD_FLAG_HAS_OPTIONS;
     }
-    if (old_d)
-        old_d(old_u);
+    if (!on_change && destroy)
+        destroy(user); // P2-8: never leak destroy when on_change == nullptr
     return SC_OK;
 }
 
@@ -2637,13 +3289,22 @@ int32_t SC_CDECL api_ui_set_option_int(ScModHandle self, const char* key, int32_
     if (!key || !*key)
         return SC_ERR_INVALID_ARG;
     std::string id;
+    bool has_key = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         ModRecord* mod = find_mod_by_handle_locked(self);
         if (!mod)
             return SC_ERR_NOT_FOUND;
         id = mod->manifest.id;
+        for (const auto& o : mod->options) {
+            if (o.decl.key == key) {
+                has_key = true;
+                break;
+            }
+        }
     }
+    if (!has_key)
+        return SC_ERR_NOT_FOUND;
     std::string err;
     return ui_set_option(id, key, val, err) ? SC_OK : SC_ERR_PERMISSION;
 }
@@ -2710,33 +3371,32 @@ int32_t SC_CDECL api_input_register_hotkey(ScModHandle self, const char* action_
     hk.action_id = action_id;
     hk.vk_code = vk_code;
     hk.mod_mask = mod_mask;
-    hk.fn = fn;
-    hk.user = user;
-    hk.destroy = destroy;
+    hk.cb = std::make_shared<CallbackBox<ScHotkeyFn>>(fn, user, destroy);
     *out_handle = hk.handle;
     g_hotkeys.push_back(std::move(hk));
+    g_hotkey_count.store((uint32_t)g_hotkeys.size(), std::memory_order_release);
     return SC_OK;
 }
 
 int32_t SC_CDECL api_input_unregister_hotkey(ScHotkeyHandle handle)
 {
-    ScDestroyFn d = nullptr;
-    void* u = nullptr;
+    std::shared_ptr<CallbackBox<ScHotkeyFn>> dropped;
     bool found = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (auto it = g_hotkeys.begin(); it != g_hotkeys.end(); ++it) {
             if (it->handle == handle) {
-                d = it->destroy;
-                u = it->user;
+                if (it->cb) {
+                    it->cb->removed.store(true, std::memory_order_release);
+                    dropped = std::move(it->cb);
+                }
                 g_hotkeys.erase(it);
+                g_hotkey_count.store((uint32_t)g_hotkeys.size(), std::memory_order_release);
                 found = true;
                 break;
             }
         }
     }
-    if (d)
-        d(u);
     return found ? SC_OK : SC_ERR_NOT_FOUND;
 }
 
@@ -2760,6 +3420,10 @@ int32_t SC_CDECL api_i18n_register_string(ScModHandle self, const char* lang_cod
 
 const char* SC_CDECL api_i18n_tr(ScModHandle self, const char* key, const char* fallback_en)
 {
+    // P0-3: Copy resolved translation into a thread_local ring of 8 strings so subsequent i18n map
+    // mutations, mod unloads, or multi-argument calls like fn(tr(a), tr(b)) never dangle or alias.
+    thread_local std::string tls_ring[8];
+    thread_local uint32_t tls_idx = 0u;
     const char* fb = fallback_en ? fallback_en : (key ? key : "");
     if (!key || !*key)
         return fb;
@@ -2769,12 +3433,18 @@ const char* SC_CDECL api_i18n_tr(ScModHandle self, const char* key, const char* 
         return fb;
     const char* cur = i18n::lang_code(i18n::lang());
     if (auto lit = mod->i18n_strings.find(cur); lit != mod->i18n_strings.end()) {
-        if (auto kit = lit->second.find(key); kit != lit->second.end())
-            return kit->second.c_str();
+        if (auto kit = lit->second.find(key); kit != lit->second.end()) {
+            std::string& slot = tls_ring[(tls_idx++) & 7u];
+            slot = kit->second;
+            return slot.c_str();
+        }
     }
     if (auto enit = mod->i18n_strings.find("en"); enit != mod->i18n_strings.end()) {
-        if (auto kit = enit->second.find(key); kit != enit->second.end())
-            return kit->second.c_str();
+        if (auto kit = enit->second.find(key); kit != enit->second.end()) {
+            std::string& slot = tls_ring[(tls_idx++) & 7u];
+            slot = kit->second;
+            return slot.c_str();
+        }
     }
     return fb;
 }
@@ -2783,11 +3453,18 @@ const char* SC_CDECL api_i18n_tr(ScModHandle self, const char* key, const char* 
 
 int32_t SC_CDECL api_run_outside_frame(ScModHandle self, ScTaskFn fn, ScDestroyFn destroy, void* user)
 {
+    if (self == SC_MOD_HANDLE_INVALID)
+        return SC_ERR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!find_mod_by_handle_locked(self))
+            return SC_ERR_NOT_FOUND;
+    }
     if (!g_H || !sk_can_run_outside_frame(g_H))
         return SC_ERR_UNSUPPORTED;
     if (!fn && !destroy)
         return SC_OK;
-    auto* box = new ModTaskBox{self, fn, destroy, user, false};
+    auto* box = new ModTaskBox{self, fn, destroy, user, false, false, false};
     {
         std::lock_guard<std::mutex> lk(g_tasks_mu);
         g_pending_tasks.push_back(box);
@@ -2805,11 +3482,18 @@ int32_t SC_CDECL api_run_outside_frame(ScModHandle self, ScTaskFn fn, ScDestroyF
 
 int32_t SC_CDECL api_run_on_main(ScModHandle self, ScTaskFn fn, ScDestroyFn destroy, void* user)
 {
+    if (self == SC_MOD_HANDLE_INVALID)
+        return SC_ERR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!find_mod_by_handle_locked(self))
+            return SC_ERR_NOT_FOUND;
+    }
     if (!g_H || !g_H->run_on_main)
         return SC_ERR_UNSUPPORTED;
     if (!fn && !destroy)
         return SC_OK;
-    auto* box = new ModTaskBox{self, fn, destroy, user, false};
+    auto* box = new ModTaskBox{self, fn, destroy, user, false, false, false};
     {
         std::lock_guard<std::mutex> lk(g_tasks_mu);
         g_pending_tasks.push_back(box);
@@ -2860,23 +3544,30 @@ void SC_CDECL api_log(ScModHandle self, uint32_t level, const char* fmt, ...)
 
 int32_t SC_CDECL api_diag_set_context(ScModHandle self, ScDiagContextFn fn, void* user, ScDestroyFn destroy)
 {
-    ScDestroyFn old_d = nullptr;
-    void* old_u = nullptr;
+    std::shared_ptr<CallbackBox<ScDiagContextFn>> old_cb;
+    std::shared_ptr<CallbackBox<ScDiagContextFn>> new_cb;
+    if (fn)
+        new_cb = std::make_shared<CallbackBox<ScDiagContextFn>>(fn, user, destroy);
     bool found = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (ModRecord* mod = find_mod_by_handle_locked(self)) {
-            old_d = mod->diag_destroy;
-            old_u = mod->diag_user;
-            mod->diag_fn = fn;
-            mod->diag_user = fn ? user : nullptr;
-            mod->diag_destroy = fn ? destroy : nullptr;
+            if (mod->diag_cb) {
+                mod->diag_cb->removed.store(true, std::memory_order_release);
+                old_cb = std::move(mod->diag_cb);
+            }
+            mod->diag_cb = std::move(new_cb);
             found = true;
         }
     }
-    if (old_d)
-        old_d(old_u);
-    return found ? SC_OK : SC_ERR_NOT_FOUND;
+    if (!found) {
+        if (new_cb)
+            new_cb->destroy = nullptr; // caller retains ownership on error return
+        return SC_ERR_NOT_FOUND;
+    }
+    if (!fn && destroy)
+        destroy(user); // P2-8: never leak destroy when clearing diag context with fn == nullptr
+    return SC_OK;
 }
 
 int32_t SC_CDECL api_get_memory_status(ScMemoryStatus* out_status)
@@ -2884,7 +3575,7 @@ int32_t SC_CDECL api_get_memory_status(ScMemoryStatus* out_status)
     if (!out_status || out_status->struct_size < sizeof(ScMemoryStatus))
         return SC_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(g_mu);
-    uint32_t sz = out_status->struct_size;
+    uint32_t sz = std::min<uint32_t>(out_status->struct_size, (uint32_t)sizeof(*out_status));
     *out_status = g_mem_status;
     out_status->struct_size = sz;
     return SC_OK;
@@ -3105,8 +3796,15 @@ void scan_packages_in_dir(const std::wstring& dir, ScPackageSource src, const st
         rec->manifest.description = "DBPF package (" + std::to_string(rcnt) + " records)";
         rec->id_hash = mod_id_hash(id);
         rec->is_package_entry = true;
+        rec->is_managed_pkg = in_sdk_dir;
         rec->enabled = true;
-        rec->loaded = true;
+        if (in_sdk_dir) {
+            rec->pkg_files_w.push_back(full);
+            rec->loaded = g_mounted_mod_dbs.count(to_lower_w(full)) > 0;
+        } else {
+            // Packages in Data/, DataEP1/, and AppData\Spore are already mounted by Spore natively.
+            rec->loaded = true;
+        }
         rec->toggleable = false;
         rec->path_hint = path_prefix + fname;
         rec->content_hash64 = sum.gameplay_hash ? sum.gameplay_hash : (sum.asset_hash ? sum.asset_hash : sum.cosmetic_hash);
@@ -3323,14 +4021,16 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
 
                 uint64_t content_h = 0;
                 uint64_t asset_h = 0;
-                if (!mf.entry.empty() && is_safe_rel_path(mf.entry)) {
+                std::vector<std::wstring> pkg_paths_w;
+                if (!mf.entry.empty() && is_safe_rel_path(mf.entry, ".dll")) {
                     std::wstring ep = sub_dir + L"\\" + widen_utf8(mf.entry);
                     content_h = hash_file_stream_fnv64(ep);
                 }
                 for (const auto& pkg_rel : mf.packages) {
-                    if (!is_safe_rel_path(pkg_rel))
+                    if (!is_safe_rel_path(pkg_rel, ".package"))
                         continue;
                     std::wstring pp = sub_dir + L"\\" + widen_utf8(pkg_rel);
+                    pkg_paths_w.push_back(pp);
                     size_t sl = pkg_rel.find_last_of("/\\");
                     declared_pkg_lower.insert(to_lower_ascii(sl == std::string::npos ? pkg_rel : pkg_rel.substr(sl + 1)));
                     PackageHashSummary sum{};
@@ -3353,7 +4053,7 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
                         pr.info.gameplay_hash64 = sum.gameplay_hash;
                         pr.info.asset_hash64 = sum.asset_hash;
                         pr.info.is_stock = 0u;
-                        pr.info.enabled = 1u;
+                        pr.info.enabled = g_disabled_ids.count(mf.id) == 0 ? 1u : 0u;
                         copy_str_trunc(pr.info.filename, sizeof(pr.info.filename), pkg_rel);
                         std::lock_guard<std::mutex> lk(g_mu);
                         g_packages.push_back(std::move(pr));
@@ -3364,21 +4064,36 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
 
                 std::lock_guard<std::mutex> lk(g_mu);
                 if (ModRecord* existing = find_mod_by_id_locked(mf.id)) {
-                    // Already loaded (on rescan): refresh hash/options without reloading DLL.
+                    // Already loaded (on rescan): refresh hash/package list without reloading DLL.
                     existing->content_hash64 = content_h;
                     existing->asset_hash64 = asset_h;
+                    existing->pkg_files_w = std::move(pkg_paths_w);
                     continue;
                 }
                 auto rec = std::make_unique<ModRecord>();
                 rec->manifest = std::move(mf);
                 rec->id_hash = mod_id_hash(rec->manifest.id);
                 rec->dir_w = sub_dir;
-                if (!rec->manifest.entry.empty() && is_safe_rel_path(rec->manifest.entry))
+                if (!rec->manifest.entry.empty() && is_safe_rel_path(rec->manifest.entry, ".dll"))
                     rec->src_dll_w = sub_dir + L"\\" + widen_utf8(rec->manifest.entry);
+                rec->pkg_files_w = std::move(pkg_paths_w);
                 rec->path_hint = "mods\\coop_mods\\" + folder_name;
                 rec->from_disk = true;
+                rec->is_managed_pkg = (rec->manifest.kind == ModKind::Package);
                 rec->enabled = g_disabled_ids.count(rec->manifest.id) == 0;
-                rec->loaded = (rec->manifest.kind == ModKind::Package && rec->enabled);
+                // Managed .package mods become `loaded = true` only once actually mounted into Spore DBPF.
+                if (rec->manifest.kind == ModKind::Package && rec->enabled && !rec->pkg_files_w.empty()) {
+                    bool all_mounted = true;
+                    for (const auto& pf : rec->pkg_files_w) {
+                        if (!g_mounted_mod_dbs.count(to_lower_w(pf))) {
+                            all_mounted = false;
+                            break;
+                        }
+                    }
+                    rec->loaded = all_mounted;
+                } else {
+                    rec->loaded = false;
+                }
                 rec->toggleable = true;
                 rec->content_hash64 = content_h;
                 rec->asset_hash64 = asset_h;
@@ -3406,11 +4121,16 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
     // 4. Detect external loaders, ModInfo.xml, Ribosome, ModAPI, and crash hazards (RTSSHooks.dll).
     scan_external_loaders_and_hazards(bin_dir, cm_dir);
 
-    // 5. Resolve deterministic load order & claims conflicts over enabled managed mods.
+    // 5. Clear prior resolved dependency/claims conflicts (preserving real load/JSON/hazard errors)
+    //    so repeated Rescans never duplicate conflict text, then resolve deterministic load order.
     std::vector<ModManifest> to_resolve;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (const auto& m : g_mods) {
+        for (auto& m : g_mods) {
+            if (!m->is_hazard && m->manifest.id.rfind("err.", 0) != 0) {
+                m->has_conflict = m->load_failed;
+                m->conflict_reason = m->load_failed ? m->load_error : std::string();
+            }
             if ((m->from_disk || m->is_bridge) && m->enabled)
                 to_resolve.push_back(m->manifest);
         }
@@ -3430,8 +4150,42 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
         }
     }
 
-    if (!allow_load_dlls)
+    // 5b. Mount enabled managed .package mods via Spore DBPF (only outside Present; defers automatically
+    //     to the first tick() outside Present() if IResourceManager is not initialized yet).
+    if (allow_load_dlls) {
+        if (!sk_inside_frame(g_H) && get_resource_manager() != nullptr) {
+            mount_pending_managed_packages();
+        } else {
+            bool has_unmounted = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                for (const auto& m : g_mods) {
+                    if (!m->enabled || m->has_conflict || m->pkg_files_w.empty())
+                        continue;
+                    for (const auto& pf : m->pkg_files_w) {
+                        if (!g_mounted_mod_dbs.count(to_lower_w(pf))) {
+                            has_unmounted = true;
+                            break;
+                        }
+                    }
+                    if (has_unmounted)
+                        break;
+                }
+            }
+            if (has_unmounted)
+                g_pending_pkg_mount.store(true, std::memory_order_release);
+        }
+    }
+
+    if (!allow_load_dlls) {
+        // Mid-session rescans never LoadLibraryW live; mark enabled-but-unloaded disk mods as restart-required.
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& m : g_mods) {
+            if (m->from_disk && !m->has_conflict && m->enabled != m->loaded)
+                m->restart_needed = true;
+        }
         return;
+    }
 
     // 6. Shadow-copy and LoadLibraryW each enabled SDK DLL in resolved topological order.
     std::wstring sdir = shadow_dir_w();
@@ -3450,8 +4204,10 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
             if (rec->manifest.kind != ModKind::SdkDll && rec->manifest.kind != ModKind::Hybrid)
                 continue;
             if (rec->src_dll_w.empty() || GetFileAttributesW(rec->src_dll_w.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                rec->load_failed = true;
+                rec->load_error = "Entry DLL not found: " + rec->manifest.entry;
                 rec->has_conflict = true;
-                rec->conflict_reason = "Entry DLL not found: " + rec->manifest.entry;
+                rec->conflict_reason = rec->load_error;
                 continue;
             }
             src_dll = rec->src_dll_w;
@@ -3467,8 +4223,10 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
             DWORD err = GetLastError();
             std::lock_guard<std::mutex> lk(g_mu);
             if (ModRecord* rec = find_mod_by_handle_locked(handle)) {
+                rec->load_failed = true;
+                rec->load_error = "Shadow copy failed (err " + std::to_string(err) + ")";
                 rec->has_conflict = true;
-                rec->conflict_reason = "Shadow copy failed (err " + std::to_string(err) + ")";
+                rec->conflict_reason = rec->load_error;
                 rec->handle = SC_MOD_HANDLE_INVALID;
             }
             modsdk_hooks::clear_mod(handle);
@@ -3481,8 +4239,10 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
             DeleteFileW(shadow_path.c_str());
             std::lock_guard<std::mutex> lk(g_mu);
             if (ModRecord* rec = find_mod_by_handle_locked(handle)) {
+                rec->load_failed = true;
+                rec->load_error = "LoadLibraryW failed (err " + std::to_string(err) + ")";
                 rec->has_conflict = true;
-                rec->conflict_reason = "LoadLibraryW failed (err " + std::to_string(err) + ")";
+                rec->conflict_reason = rec->load_error;
                 rec->handle = SC_MOD_HANDLE_INVALID;
             }
             modsdk_hooks::clear_mod(handle);
@@ -3496,8 +4256,10 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
             DeleteFileW(shadow_path.c_str());
             std::lock_guard<std::mutex> lk(g_mu);
             if (ModRecord* rec = find_mod_by_handle_locked(handle)) {
+                rec->load_failed = true;
+                rec->load_error = "Missing export sporecoop_mod_main";
                 rec->has_conflict = true;
-                rec->conflict_reason = "Missing export sporecoop_mod_main";
+                rec->conflict_reason = rec->load_error;
                 rec->handle = SC_MOD_HANDLE_INVALID;
             }
             modsdk_hooks::clear_mod(handle);
@@ -3519,36 +4281,48 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
 
         // Call entry outside g_mu so the mod can freely register hooks, channels, and options.
         const ScModInfo* info = main_fn(&g_api, handle);
-        if (!info || info->abi_version == 0 || info->abi_version > SC_MOD_ABI_VERSION) {
+        if (!info || !SC_STRUCT_HAS(info, ScModInfo, id) || info->abi_version == 0 ||
+            info->abi_version > SC_MOD_ABI_VERSION) {
             cancel_tasks_for_mod(handle);
             modsdk_hooks::clear_mod(handle);
-            std::vector<std::pair<ScDestroyFn, void*>> destroyers;
+            restore_props_for_mod(handle);
+            DroppedCallbacks dropped;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
-                cleanup_mod_resources_locked(handle, destroyers);
+                cleanup_mod_resources_locked(handle, dropped);
                 if (ModRecord* rec = find_mod_by_handle_locked(handle)) {
                     rec->module = nullptr;
                     rec->shadow_dll_w.clear();
                     rec->img_base = 0;
                     rec->img_size = 0;
+                    rec->load_failed = true;
+                    rec->load_error = "sporecoop_mod_main failed or incompatible ABI";
                     rec->has_conflict = true;
-                    rec->conflict_reason = "sporecoop_mod_main failed or incompatible ABI";
+                    rec->conflict_reason = rec->load_error;
                     rec->handle = SC_MOD_HANDLE_INVALID;
                 }
             }
-            for (auto& [d, u] : destroyers)
-                d(u);
-            FreeLibrary(hmod);
-            DeleteFileW(shadow_path.c_str());
+            // Drop callbacks before checking can_unload / FreeLibrary.
+            dropped = {};
+            auto can_fn = reinterpret_cast<ScModCanUnloadFn>(
+                reinterpret_cast<void*>(GetProcAddress(hmod, SC_MOD_CAN_UNLOAD_SYMBOL)));
+            if (!can_fn || can_fn() != 0) {
+                FreeLibrary(hmod);
+                DeleteFileW(shadow_path.c_str());
+            }
             continue;
         }
 
         {
             std::lock_guard<std::mutex> lk(g_mu);
             if (ModRecord* rec = find_mod_by_handle_locked(handle)) {
-                rec->on_unload = info->on_unload;
-                rec->flags |= info->flags;
+                rec->on_unload = SC_STRUCT_HAS(info, ScModInfo, on_unload) ? info->on_unload : nullptr;
+                if (SC_STRUCT_HAS(info, ScModInfo, flags))
+                    rec->flags |= info->flags;
                 rec->loaded = true;
+                rec->restart_needed = false;
+                rec->load_failed = false;
+                rec->load_error.clear();
                 rec->load_order_index = ++g_load_seq;
                 if (g_H && g_M)
                     g_H->log(g_M, SK_INFO, "modsdk: loaded SDK mod '%s' v%s (gen %d, hash %s)",
@@ -3728,7 +4502,17 @@ void deliver_local_mod_net(const wire::mods::ModNetPacket& pkt)
 {
     // Built-in diagnostic RPC channel for `coop.mods test_rpc <msg>`
     if (pkt.mod_id_hash == mod_id_hash(kDiagRpcModId) && pkt.channel_id == kDiagRpcChannelId) {
-        std::string txt(pkt.payload.begin(), pkt.payload.end());
+        if (pkt.payload.size() > kDiagRpcMaxPayload) {
+            static uint32_t diag_drops = 0;
+            if (++diag_drops <= 5 || diag_drops % 50 == 0) {
+                if (g_H && g_M)
+                    g_H->log(g_M, SK_WARN, "modsdk: dropped oversized test_rpc payload (%zu B > %zu B) from peer %u",
+                             pkt.payload.size(), kDiagRpcMaxPayload, pkt.sender_peer);
+            }
+            return;
+        }
+        std::string raw(pkt.payload.begin(), pkt.payload.end());
+        std::string txt = utf8::clean_text(raw, kDiagRpcMaxPayload);
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g_diag_rpc_recv++;
@@ -3738,7 +4522,7 @@ void deliver_local_mod_net(const wire::mods::ModNetPacket& pkt)
             g_H->log(g_M, SK_INFO, "modsdk: test_rpc recv from peer %u opcode=%u msg='%s'", pkt.sender_peer,
                      pkt.opcode, txt.c_str());
         if (pkt.opcode == 1u && g_ctx.sess && g_ctx.sess->connected()) {
-            // Reply with opcode 2 (pong)
+            // Reply with opcode 2 (pong), capped cleanly <= kDiagRpcMaxPayload.
             wire::mods::ModNetPacket rep;
             rep.mod_id_hash = pkt.mod_id_hash;
             rep.channel_id = pkt.channel_id;
@@ -3747,6 +4531,8 @@ void deliver_local_mod_net(const wire::mods::ModNetPacket& pkt)
             rep.target_peer = pkt.sender_peer;
             rep.sender_peer = g_ctx.sess->my_id();
             std::string ack = "pong:" + txt;
+            if (ack.size() > kDiagRpcMaxPayload)
+                ack.resize(kDiagRpcMaxPayload);
             rep.payload.assign(ack.begin(), ack.end());
             net::Writer w;
             rep.write(w);
@@ -3758,22 +4544,23 @@ void deliver_local_mod_net(const wire::mods::ModNetPacket& pkt)
         return;
     }
 
-    ScNetRecvFn fn = nullptr;
-    void* user = nullptr;
+    std::shared_ptr<CallbackBox<ScNetRecvFn>> cb;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (const auto& ch : g_channels) {
             if (ch.mod_id_hash == pkt.mod_id_hash && ch.id == pkt.channel_id) {
-                fn = ch.handler;
-                user = ch.user;
+                // P0-2: Enforce SC_NET_CH_HOST_ONLY_SEND locally on receivers too (prevents relayed bypass).
+                if ((ch.flags & SC_NET_CH_HOST_ONLY_SEND) && pkt.sender_peer != SC_PEER_HOST)
+                    return;
+                cb = ch.cb;
                 break;
             }
         }
     }
-    if (fn) {
+    if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire)) {
         uint32_t sflags = (pkt.flags & wire::mods::NF_RELIABLE) ? SC_NET_SEND_RELIABLE : SC_NET_SEND_UNRELIABLE;
-        fn(user, pkt.sender_peer, pkt.channel_id, pkt.opcode, pkt.payload.empty() ? nullptr : pkt.payload.data(),
-           (uint32_t)pkt.payload.size(), sflags);
+        cb->fn(cb->user, pkt.sender_peer, pkt.channel_id, pkt.opcode, pkt.payload.empty() ? nullptr : pkt.payload.data(),
+               (uint32_t)pkt.payload.size(), sflags);
     }
 }
 
@@ -3947,17 +4734,38 @@ extern "C" SC_MOD_EXPORT const ScModApi* SC_CDECL sporecoop_get_api(uint32_t min
 
 // ---------------------------------------------------------------- Public Host Runtime API
 
+void sync_session_authority()
+{
+    if (g_ctx.sess && g_ctx.sess->connected()) {
+        const uint32_t role = (g_ctx.sess->role() == net::Role::Host) ? SC_ROLE_HOST : SC_ROLE_GUEST;
+        modsdk_hooks::set_session_authority(role, static_cast<uint32_t>(g_ctx.sess->my_id()));
+    } else {
+        modsdk_hooks::set_session_authority(SC_ROLE_SOLO, SC_PEER_INVALID);
+    }
+}
+
 void init(const SkHost* host, SkMod* mod, Ctx ctx)
 {
     (void)g_store_reg;
     g_H = host;
     g_M = mod;
     g_ctx = std::move(ctx);
+    if (g_H && g_H->sym) {
+        a_RmPtr = g_H->sym("Resource::ResourceManager_ptr");
+        a_OpNew = g_H->sym("Memory::operator_new_named");
+        a_DbCtor = g_H->sym("Resource::DatabasePackedFile::ctor");
+        a_PropMgrGet = g_H->sym("App::IPropManager::Get");
+        a_GetPropList = g_H->sym("App::cPropManager::GetPropertyList");
+        a_PropGetUInt32 = g_H->sym("App::Property::GetUInt32");
+        a_PropGetFloat = g_H->sym("App::Property::GetFloat");
+    }
     {
         std::lock_guard<std::mutex> lk(g_mu);
         load_ini_prefs_locked();
         g_host_policy = g_policy;
     }
+    sync_session_authority();
+    modsdk_hooks::set_entity_despawn_cb(on_entity_despawn_cb);
     poll_memory_status_now();
     g_mem_last_poll = g_H ? g_H->time_seconds() : 0.0;
 
@@ -3988,6 +4796,19 @@ void tick(double now, float dt)
     if (!g_initialized.load(std::memory_order_acquire))
         return;
 
+    // 0. Keep low-level hook session authority synced and schedule deferred .package mounts outside Present().
+    sync_session_authority();
+    if (g_pending_pkg_mount.load(std::memory_order_acquire) && get_resource_manager() != nullptr) {
+        if (sk_inside_frame(g_H)) {
+            if (g_H && sk_can_run_outside_frame(g_H) &&
+                !g_pkg_mount_queued.exchange(true, std::memory_order_acq_rel)) {
+                g_H->run_outside_frame(mount_pending_packages_task, nullptr);
+            }
+        } else {
+            mount_pending_managed_packages();
+        }
+    }
+
     // 1. Throttled 32-bit virtual memory & 4GB/LAA status refresh (~5 s).
     if (now - g_mem_last_poll >= kMemPollIntervalSec) {
         g_mem_last_poll = now;
@@ -3995,35 +4816,41 @@ void tick(double now, float dt)
     }
 
     // 2. Keep store cache hydrated whenever a world store opens.
-    if (store::serial() != g_last_store_serial) {
+    {
+        const uint32_t cur_ser = store::serial();
         std::lock_guard<std::mutex> lk(g_mu);
-        hydrate_store_from_disk_locked();
+        if (cur_ser != g_last_store_serial)
+            hydrate_store_from_disk_locked();
     }
 
     // 3. Fire SC_HOOK_SESSION_START once when entering a connected session.
     const bool in_sess = g_ctx.sess && g_ctx.sess->connected();
-    if (in_sess && !g_session_started) {
-        g_session_started = true;
-        if (modsdk_hooks::has_hooks(SC_HOOK_SESSION_START)) {
-            ScEvSessionStart ev{};
-            ev.struct_size = sizeof(ev);
-            ev.role = g_ctx.sess->role() == net::Role::Host ? SC_ROLE_HOST : SC_ROLE_GUEST;
-            ev.local_peer_id = g_ctx.sess->my_id();
-            ev.peer_count = (uint32_t)g_ctx.sess->players().size();
-            ev.is_rivals = (g_ctx.is_rivals && g_ctx.is_rivals()) ? 1u : 0u;
-            modsdk_hooks::dispatch(SC_HOOK_SESSION_START, &ev);
+    bool fire_session_start = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (in_sess && !g_session_started) {
+            g_session_started = true;
+            fire_session_start = true;
         }
+        if (in_sess)
+            g_session_tick++;
     }
-    if (in_sess)
-        g_session_tick++;
+    if (fire_session_start && modsdk_hooks::has_hooks(SC_HOOK_SESSION_START)) {
+        ScEvSessionStart ev{};
+        ev.struct_size = sizeof(ev);
+        ev.role = g_ctx.sess->role() == net::Role::Host ? SC_ROLE_HOST : SC_ROLE_GUEST;
+        ev.local_peer_id = g_ctx.sess->my_id();
+        ev.peer_count = (uint32_t)g_ctx.sess->players().size();
+        ev.is_rivals = (g_ctx.is_rivals && g_ctx.is_rivals()) ? 1u : 0u;
+        modsdk_hooks::dispatch(SC_HOOK_SESSION_START, &ev);
+    }
 
     // 4. Poll registered mod hotkeys (only when game window focused & UI/chat input not blocked).
-    if (!g_hotkeys.empty()) {
+    if (g_hotkey_count.load(std::memory_order_acquire) != 0u) {
         HWND gw = g_H ? reinterpret_cast<HWND>(g_H->game_window()) : nullptr;
         bool allowed = (!gw || GetForegroundWindow() == gw) && !(g_ctx.input_blocked && g_ctx.input_blocked());
         struct Fire {
-            ScHotkeyFn fn;
-            void* user;
+            std::shared_ptr<CallbackBox<ScHotkeyFn>> cb;
             std::string action_id;
         };
         std::vector<Fire> fires;
@@ -4038,14 +4865,16 @@ void tick(double now, float dt)
                     bool mods_ok = (((hk.mod_mask & SC_KEYMOD_SHIFT) != 0) == shift) &&
                                    (((hk.mod_mask & SC_KEYMOD_CTRL) != 0) == ctrl) &&
                                    (((hk.mod_mask & SC_KEYMOD_ALT) != 0) == alt);
-                    if (mods_ok && !hk.was_down && hk.fn)
-                        fires.push_back({hk.fn, hk.user, hk.action_id});
+                    if (mods_ok && !hk.was_down && hk.cb && hk.cb->fn)
+                        fires.push_back({hk.cb, hk.action_id});
                 }
                 hk.was_down = down;
             }
         }
-        for (const auto& f : fires)
-            f.fn(f.user, f.action_id.c_str());
+        for (const auto& f : fires) {
+            if (f.cb && f.cb->fn && !f.cb->removed.load(std::memory_order_acquire))
+                f.cb->fn(f.cb->user, f.action_id.c_str());
+        }
     }
 
     // 5. Fast-path dispatch SC_HOOK_TICK and SC_HOOK_WORLD_TICK.
@@ -4142,37 +4971,107 @@ void shutdown()
               [](const UnloadItem& a, const UnloadItem& b) { return a.load_order > b.load_order; });
 
     for (const auto& it : items) {
+        // P0-4: Query sporecoop_mod_can_unload BEFORE on_unload() (so C++ ModBase::can_unload()
+        // is still readable before detach/reset) AND again after on_unload().
+        ScModCanUnloadFn can_fn = nullptr;
+        bool allow_free = true;
+        if (it.module) {
+            can_fn = reinterpret_cast<ScModCanUnloadFn>(
+                reinterpret_cast<void*>(GetProcAddress(it.module, SC_MOD_CAN_UNLOAD_SYMBOL)));
+            if (can_fn && can_fn() == 0)
+                allow_free = false;
+        }
+
         cancel_tasks_for_mod(it.handle);
         modsdk_hooks::clear_mod(it.handle);
-        std::vector<std::pair<ScDestroyFn, void*>> destroyers;
+        restore_props_for_mod(it.handle);
         {
+            DroppedCallbacks dropped;
             std::lock_guard<std::mutex> lk(g_mu);
-            cleanup_mod_resources_locked(it.handle, destroyers);
+            cleanup_mod_resources_locked(it.handle, dropped);
         }
-        for (auto& [d, u] : destroyers)
-            d(u);
         if (it.on_unload)
             it.on_unload();
+        if (allow_free && can_fn && can_fn() == 0)
+            allow_free = false;
+
         // Clean anything created or re-registered during on_unload().
         cancel_tasks_for_mod(it.handle);
         modsdk_hooks::clear_mod(it.handle);
-        destroyers.clear();
+        restore_props_for_mod(it.handle);
         {
+            DroppedCallbacks dropped;
             std::lock_guard<std::mutex> lk(g_mu);
-            cleanup_mod_resources_locked(it.handle, destroyers);
+            cleanup_mod_resources_locked(it.handle, dropped);
         }
-        for (auto& [d, u] : destroyers)
-            d(u);
         if (it.module) {
-            FreeLibrary(it.module);
-            if (!it.shadow_path.empty())
-                DeleteFileW(it.shadow_path.c_str());
+            if (allow_free) {
+                FreeLibrary(it.module);
+                if (!it.shadow_path.empty())
+                    DeleteFileW(it.shadow_path.c_str());
+            } else if (g_H && g_M) {
+                g_H->log(g_M, SK_INFO,
+                         "modsdk: skipping FreeLibrary for '%s' (sporecoop_mod_can_unload returned 0)",
+                         it.id.c_str());
+            }
         }
     }
 
-    modsdk_hooks::clear_all();
+    // Safely unregister any managed .package DBs from IResourceManager (never destroy in-flight DBs).
+    std::vector<void*> dbs_to_unreg;
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto& [_, db] : g_mounted_mod_dbs)
+            if (db)
+                dbs_to_unreg.push_back(db);
+        g_mounted_mod_dbs.clear();
+    }
+    if (!dbs_to_unreg.empty()) {
+        if (void* rm = get_resource_manager()) {
+            ModRmListLock lock(rm);
+            for (void* db : dbs_to_unreg)
+                skg::vcall<bool>(rm, 0x50 / 4, false, db, 0);
+        }
+    }
+
+    g_pending_pkg_mount.store(false, std::memory_order_release);
+    g_pkg_mount_queued.store(false, std::memory_order_release);
+    g_hotkey_count.store(0u, std::memory_order_release);
+    modsdk_hooks::clear_all();
+    {
+        DroppedCallbacks dropped;
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& ch : g_channels)
+            if (ch.cb) {
+                ch.cb->removed.store(true, std::memory_order_release);
+                dropped.channels.push_back(std::move(ch.cb));
+            }
+        for (auto& s : g_kv_subs)
+            if (s.cb) {
+                s.cb->removed.store(true, std::memory_order_release);
+                dropped.kv_subs.push_back(std::move(s.cb));
+            }
+        for (auto& s : g_ext_subs)
+            if (s.cb) {
+                s.cb->removed.store(true, std::memory_order_release);
+                dropped.ext_subs.push_back(std::move(s.cb));
+            }
+        for (auto& hk : g_hotkeys)
+            if (hk.cb) {
+                hk.cb->removed.store(true, std::memory_order_release);
+                dropped.hotkeys.push_back(std::move(hk.cb));
+            }
+        for (auto& m : g_mods) {
+            for (auto& o : m->options)
+                if (o.cb) {
+                    o.cb->removed.store(true, std::memory_order_release);
+                    dropped.options.push_back(std::move(o.cb));
+                }
+            if (m->diag_cb) {
+                m->diag_cb->removed.store(true, std::memory_order_release);
+                dropped.diags.push_back(std::move(m->diag_cb));
+            }
+        }
         g_mods.clear();
         g_packages.clear();
         g_channels.clear();
@@ -4181,12 +5080,13 @@ void shutdown()
         g_hotkeys.clear();
         g_peer_manifests.clear();
         g_peer_reports.clear();
+        g_net_limiter.clear();
+        g_manifest_limiter.clear();
         g_sync_kv.clear();
         g_entity_ext.clear();
         g_world_store_cache.clear();
         g_player_store_cache.clear();
-        g_prop_u32_overrides.clear();
-        g_prop_f32_overrides.clear();
+        g_prop_saved.clear();
         g_upe_audits.clear();
     }
 }
@@ -4241,6 +5141,7 @@ void on_peer_connected(uint8_t peer_id)
 {
     if (!g_initialized.load(std::memory_order_acquire) || !g_ctx.sess || !g_ctx.sess->connected())
         return;
+    sync_session_authority();
     send_manifest_to_peer(peer_id, wire::mods::MF_NONE, 0u, "");
     if (g_ctx.sess->role() == net::Role::Host && peer_id != 0)
         push_host_sync_state_to_peer(peer_id);
@@ -4250,14 +5151,29 @@ void on_mod_manifest(uint8_t from, net::Reader& r)
 {
     if (!g_initialized.load(std::memory_order_acquire) || !g_ctx.sess)
         return;
+    const double now = g_H ? g_H->time_seconds() : 0.0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_manifest_limiter.allow(from, now)) {
+            static uint32_t mf_drops = 0;
+            if (++mf_drops <= 5 || mf_drops % 50 == 0) {
+                if (g_H && g_M)
+                    g_H->log(g_M, SK_WARN, "modsdk: rate-limited MSG_MOD_MANIFEST from peer %u (%u drops)", from,
+                             mf_drops);
+            }
+            return;
+        }
+    }
     wire::mods::ModManifestMsg msg;
     if (!msg.read(r))
         return;
 
     const bool is_host = g_ctx.sess->role() == net::Role::Host;
     ModMatchReport report;
+    MismatchPolicy cur_policy = MismatchPolicy::Warn;
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        cur_policy = g_policy;
         g_peer_manifests[from] = msg.entries;
         auto local = build_local_manifest_entries_locked();
         if (is_host) {
@@ -4276,7 +5192,7 @@ void on_mod_manifest(uint8_t from, net::Reader& r)
                  msg.entries.size(), report.summary.c_str());
 
     if (is_host) {
-        if (!report.allow_join && g_policy == MismatchPolicy::Strict) {
+        if (!report.allow_join && cur_policy == MismatchPolicy::Strict) {
             std::string kick_msg = "Mod mismatch (strict host policy): " + report.summary;
             if (g_ctx.feed_kind)
                 g_ctx.feed_kind(pname + " kicked: " + report.summary, "leave");
@@ -4321,12 +5237,32 @@ void on_mod_net(uint8_t from, net::Reader& r)
     const bool is_host = g_ctx.sess->role() == net::Role::Host;
     if (is_host) {
         pkt.sender_peer = from; // Authoritative sender stamping
+        const bool is_diag = (pkt.mod_id_hash == mod_id_hash(kDiagRpcModId) && pkt.channel_id == kDiagRpcChannelId);
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            for (const auto& ch : g_channels) {
-                if (ch.mod_id_hash == pkt.mod_id_hash && ch.id == pkt.channel_id &&
-                    (ch.flags & SC_NET_CH_HOST_ONLY_SEND))
+            // P0-1: Reject Host relay/delivery for unknown mod_id_hash not loaded/registered on Host
+            // (except built-in kDiagRpcModId) to prevent N-1 broadcast amplification.
+            if (!is_diag) {
+                bool known_active = false;
+                if (ModRecord* mod = find_mod_by_hash_locked(pkt.mod_id_hash))
+                    known_active = (mod->enabled && mod->loaded);
+                for (const auto& ch : g_channels) {
+                    if (ch.mod_id_hash == pkt.mod_id_hash) {
+                        known_active = true;
+                        if (ch.id == pkt.channel_id && (ch.flags & SC_NET_CH_HOST_ONLY_SEND))
+                            return;
+                    }
+                }
+                if (!known_active) {
+                    static uint32_t unk_drops = 0;
+                    if (++unk_drops <= 5 || unk_drops % 100 == 0) {
+                        if (g_H && g_M)
+                            g_H->log(g_M, SK_WARN,
+                                     "modsdk: rejected MSG_MOD_NET from peer %u for unknown/unloaded mod 0x%08X", from,
+                                     pkt.mod_id_hash);
+                    }
                     return;
+                }
             }
         }
         const uint8_t route = pkt.flags & wire::mods::NF_ROUTE_MASK;
@@ -4374,35 +5310,35 @@ void on_mod_sync(uint8_t from, net::Reader& r)
     if (msg.subkind == wire::mods::SYNC_OPTION) {
         if (msg.key.rfind("kv:", 0) == 0) {
             std::string real_key = msg.key.substr(3);
-            struct Notify {
-                ScSyncKvFn fn;
-                void* user;
-            };
-            std::vector<Notify> subs;
+            std::vector<std::shared_ptr<CallbackBox<ScSyncKvFn>>> subs;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
-                auto& ent = g_sync_kv[msg.mod_id_hash][real_key];
+                auto& kv_map = g_sync_kv[msg.mod_id_hash];
+                if (kv_map.find(real_key) == kv_map.end() && kv_map.size() >= kMaxSyncKvPerMod)
+                    return;
+                auto& ent = kv_map[real_key];
                 if (msg.seq != 0 && ent.seq != 0 && msg.seq < ent.seq)
                     return;
                 ent.data = msg.value;
                 ent.seq = msg.seq;
                 for (const auto& s : g_kv_subs) {
-                    if (s.mod_id_hash == msg.mod_id_hash && s.fn &&
+                    if (s.mod_id_hash == msg.mod_id_hash && s.cb && s.cb->fn &&
                         (s.prefix.empty() || std::string_view(real_key).rfind(s.prefix, 0) == 0))
-                        subs.push_back({s.fn, s.user});
+                        subs.push_back(s.cb);
                 }
             }
-            for (auto& n : subs)
-                n.fn(n.user, real_key.c_str(), msg.value.empty() ? nullptr : msg.value.data(),
-                     (uint32_t)msg.value.size(), msg.seq);
+            for (const auto& cb : subs) {
+                if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+                    cb->fn(cb->user, real_key.c_str(), msg.value.empty() ? nullptr : msg.value.data(),
+                           (uint32_t)msg.value.size(), msg.seq);
+            }
             return;
         }
         if (msg.value.size() < 4)
             return;
         int32_t val = 0;
         memcpy(&val, msg.value.data(), 4);
-        ScOptionChangedFn cb = nullptr;
-        void* user = nullptr;
+        std::shared_ptr<CallbackBox<ScOptionChangedFn>> cb;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             if (ModRecord* mod = find_mod_by_hash_locked(msg.mod_id_hash)) {
@@ -4410,33 +5346,36 @@ void on_mod_sync(uint8_t from, net::Reader& r)
                     if (o.decl.key == msg.key) {
                         o.value = clamp_option_value(o.decl, val);
                         val = o.value;
-                        cb = o.on_change;
-                        user = o.user;
+                        cb = o.cb;
                         break;
                     }
                 }
             }
         }
-        if (cb)
-            cb(user, msg.key.c_str(), val);
+        if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+            cb->fn(cb->user, msg.key.c_str(), val);
     } else if (msg.subkind == wire::mods::SYNC_ENTITY_EXT) {
-        struct Notify {
-            ScExtStateFn fn;
-            void* user;
-        };
-        std::vector<Notify> subs;
+        std::vector<std::shared_ptr<CallbackBox<ScExtStateFn>>> subs;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            g_entity_ext[msg.mod_id_hash][msg.target_net_id][msg.key] = msg.value;
+            auto& ent_map = g_entity_ext[msg.mod_id_hash];
+            if (ent_map.find(msg.target_net_id) == ent_map.end() && ent_map.size() >= kMaxExtEntitiesPerMod)
+                return;
+            auto& key_map = ent_map[msg.target_net_id];
+            if (key_map.find(msg.key) == key_map.end() && key_map.size() >= kMaxExtKeysPerEntity)
+                return;
+            key_map[msg.key] = msg.value;
             for (const auto& s : g_ext_subs) {
-                if (s.mod_id_hash == msg.mod_id_hash && s.fn &&
+                if (s.mod_id_hash == msg.mod_id_hash && s.cb && s.cb->fn &&
                     (s.prefix.empty() || std::string_view(msg.key).rfind(s.prefix, 0) == 0))
-                    subs.push_back({s.fn, s.user});
+                    subs.push_back(s.cb);
             }
         }
-        for (auto& n : subs)
-            n.fn(n.user, msg.target_net_id, msg.key.c_str(), msg.value.empty() ? nullptr : msg.value.data(),
-                 (uint32_t)msg.value.size());
+        for (const auto& cb : subs) {
+            if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+                cb->fn(cb->user, msg.target_net_id, msg.key.c_str(), msg.value.empty() ? nullptr : msg.value.data(),
+                       (uint32_t)msg.value.size());
+        }
     } else if (msg.subkind == wire::mods::SYNC_LIMIT_GUARD) {
         if (msg.value.size() >= 4 && msg.target_net_id < (uint32_t)SC_LIMIT_COUNT) {
             uint32_t cap = 0;
@@ -4444,9 +5383,25 @@ void on_mod_sync(uint8_t from, net::Reader& r)
             modsdk_hooks::limit_request(kRemoteSyncOwner, (ScLimitKind)msg.target_net_id, cap);
         }
     } else if (msg.subkind == wire::mods::SYNC_WORLD_STORE) {
+        if (msg.key.empty() || msg.key.size() > 128u || msg.value.size() > SC_STORE_MAX_MOD_BYTES)
+            return;
         std::lock_guard<std::mutex> lk(g_mu);
-        if (ModRecord* mod = find_mod_by_hash_locked(msg.mod_id_hash))
-            g_world_store_cache[mod->manifest.id][msg.key] = msg.value;
+        if (ModRecord* mod = find_mod_by_hash_locked(msg.mod_id_hash)) {
+            auto& kv_map = g_world_store_cache[mod->manifest.id];
+            auto prev = kv_map.find(msg.key);
+            std::vector<uint8_t> old_val;
+            bool had_old = (prev != kv_map.end());
+            if (had_old)
+                old_val = prev->second;
+            kv_map[msg.key] = msg.value;
+            std::vector<uint8_t> blob;
+            if (!encode_kv_blob(kv_map, blob)) {
+                if (had_old)
+                    kv_map[msg.key] = std::move(old_val);
+                else
+                    kv_map.erase(msg.key);
+            }
+        }
     }
 }
 
@@ -4474,35 +5429,48 @@ const char* autosave_inhibit_reason()
     return nullptr;
 }
 
-std::string hud_extra_line(uint32_t* out_argb)
+std::vector<std::pair<std::string, uint32_t>> hud_extra_lines(size_t max_lines)
 {
+    std::vector<std::pair<std::string, uint32_t>> out;
+    if (max_lines == 0)
+        return out;
     std::lock_guard<std::mutex> lk(g_mu);
     for (const auto& m : g_mods) {
         for (const auto& [slot, val] : m->hud_lines) {
             if (!val.first.empty()) {
-                if (out_argb)
-                    *out_argb = val.second;
-                return val.first;
+                out.push_back(val);
+                if (out.size() >= max_lines)
+                    return out;
             }
         }
     }
-    return {};
+    return out;
+}
+
+std::string hud_extra_line(uint32_t* out_argb)
+{
+    auto lines = hud_extra_lines(1u);
+    if (lines.empty())
+        return {};
+    if (out_argb)
+        *out_argb = lines[0].second;
+    return lines[0].first;
 }
 
 std::string diag_summary()
 {
     std::string out;
     char buf[256];
-    std::vector<std::tuple<std::string, ScDiagContextFn, void*>> custom_diags;
+    std::vector<std::pair<std::string, std::shared_ptr<CallbackBox<ScDiagContextFn>>>> custom_diags;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         auto lim = g_net_limiter.stats();
         snprintf(buf, sizeof buf,
-                 "modsdk: policy=%s mods=%zu pkgs=%zu upe_audits=%zu collisions=%u va=%u/%uMB(free=%uMB,maxblk=%uMB,laa=%u) "
-                 "net_rx=%llu/%lluB(drop=%llu) diag_rpc=%u/%u\n",
-                 mismatch_policy_name(g_policy), g_mods.size(), g_packages.size(), g_upe_audits.size(),
-                 g_hook_collisions, g_mem_status.used_va_mb, g_mem_status.total_va_mb, g_mem_status.free_va_mb,
-                 g_mem_status.largest_free_block_mb, (unsigned)g_mem_status.laa_enabled,
+                 "modsdk: policy=%s mods=%zu pkgs=%zu mounted_pkgs=%zu upe_audits=%zu collisions=%u "
+                 "va=%u/%uMB(free=%uMB,maxblk=%uMB,laa=%u) net_rx=%llu/%lluB(drop=%llu) diag_rpc=%u/%u\n",
+                 mismatch_policy_name(g_policy), g_mods.size(), g_packages.size(), g_mounted_mod_dbs.size(),
+                 g_upe_audits.size(), g_hook_collisions, g_mem_status.used_va_mb, g_mem_status.total_va_mb,
+                 g_mem_status.free_va_mb, g_mem_status.largest_free_block_mb, (unsigned)g_mem_status.laa_enabled,
                  (unsigned long long)lim.accepted_packets, (unsigned long long)lim.accepted_bytes,
                  (unsigned long long)lim.dropped_packets, g_diag_rpc_sent, g_diag_rpc_recv);
         out += buf;
@@ -4521,12 +5489,14 @@ std::string diag_summary()
                          m->conflict_reason.empty() ? "" : " reason=", m->conflict_reason.c_str());
                 out += buf;
             }
-            if (m->diag_fn)
-                custom_diags.emplace_back(m->manifest.id, m->diag_fn, m->diag_user);
+            if (m->diag_cb && m->diag_cb->fn)
+                custom_diags.emplace_back(m->manifest.id, m->diag_cb);
         }
     }
-    for (const auto& [id, fn, user] : custom_diags) {
-        const char* txt = fn(user);
+    for (const auto& [id, cb] : custom_diags) {
+        if (!cb || !cb->fn || cb->removed.load(std::memory_order_acquire))
+            continue;
+        const char* txt = cb->fn(cb->user);
         if (txt && *txt)
             out += "  [" + id + "] " + txt + "\n";
     }
@@ -4600,15 +5570,24 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
 
         // Peer matrix
         bool any_peer_mismatch = false;
-        if (in_sess && !m->is_external_info && m->enabled && m->loaded) {
+        if (in_sess && !m->is_external_info) {
             uint8_t my_id = g_ctx.sess->my_id();
             for (const auto& p : players) {
                 if (p.id == my_id)
                     continue;
+                const bool peer_is_host_from_guest = (!is_host && p.id == 0u);
+                // On Host or for active local mods, show every connected peer; for locally disabled/unloaded
+                // mods on Guest, still check whether Host requires this mod!
+                if (!m->enabled || !m->loaded) {
+                    if (!peer_is_host_from_guest)
+                        continue;
+                }
                 ModPeerEntry pe;
                 pe.peer_name = p.name;
                 auto rit = g_peer_reports.find(p.id);
                 if (rit == g_peer_reports.end()) {
+                    if (!m->enabled || !m->loaded)
+                        continue;
                     pe.status_code = kPeerPending;
                     pe.detail = p.name + ": Pending";
                 } else {
@@ -4616,7 +5595,16 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                     for (const auto& d : rit->second.entries) {
                         if (d.id == e.id) {
                             found_d = true;
-                            switch (d.status) {
+                            PeerModStatus eff = d.status;
+                            const std::string& remote_ver = peer_is_host_from_guest ? d.host_version : d.peer_version;
+                            if (peer_is_host_from_guest) {
+                                // g_peer_reports[0] = diff(host, local): invert Missing <-> Extra when describing Host.
+                                if (eff == PeerModStatus::Missing)
+                                    eff = PeerModStatus::Extra;
+                                else if (eff == PeerModStatus::Extra)
+                                    eff = PeerModStatus::Missing;
+                            }
+                            switch (eff) {
                             case PeerModStatus::Matched:
                                 pe.status_code = kPeerOk;
                                 pe.detail = p.name + ": OK";
@@ -4626,24 +5614,30 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                                 pe.detail = p.name + ": Client-Only";
                                 break;
                             case PeerModStatus::Missing:
-                                pe.status_code = (m->manifest.tier == ModTier::GameplaySync) ? kPeerMissing : kPeerOptional;
+                                pe.status_code =
+                                    (m->manifest.tier == ModTier::GameplaySync) ? kPeerMissing : kPeerOptional;
                                 pe.detail = p.name + ": Missing";
                                 if (m->manifest.tier == ModTier::GameplaySync)
                                     any_peer_mismatch = true;
                                 break;
                             case PeerModStatus::Extra:
-                                pe.status_code = (m->manifest.tier == ModTier::GameplaySync) ? kPeerMismatch : kPeerOptional;
-                                pe.detail = p.name + ": Extra";
+                                pe.status_code =
+                                    (m->manifest.tier == ModTier::GameplaySync) ? kPeerMismatch : kPeerOptional;
+                                pe.version_note = remote_ver.empty() ? std::string() : ("v" + remote_ver);
+                                pe.detail = p.name + (peer_is_host_from_guest ? ": Required" : ": Extra") +
+                                            (pe.version_note.empty() ? "" : (" " + pe.version_note));
                                 if (m->manifest.tier == ModTier::GameplaySync)
                                     any_peer_mismatch = true;
                                 break;
                             case PeerModStatus::VersionMismatch:
                                 pe.status_code = kPeerMismatch;
-                                pe.detail = p.name + ": v" + d.peer_version;
+                                pe.version_note = remote_ver.empty() ? std::string() : ("v" + remote_ver);
+                                pe.detail = p.name + ": " + (pe.version_note.empty() ? "Version mismatch" : pe.version_note);
                                 any_peer_mismatch = true;
                                 break;
                             case PeerModStatus::HashMismatch:
                                 pe.status_code = kPeerMismatch;
+                                pe.version_note = "hash";
                                 pe.detail = p.name + ": Hash mismatch";
                                 any_peer_mismatch = true;
                                 break;
@@ -4652,6 +5646,8 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                         }
                     }
                     if (!found_d) {
+                        if (!m->enabled || !m->loaded)
+                            continue;
                         pe.status_code = m->manifest.tier == ModTier::ClientOnly ? kPeerOptional : kPeerOk;
                         pe.detail = p.name + (m->manifest.tier == ModTier::ClientOnly ? ": Client-Only" : ": OK");
                     }
@@ -4669,10 +5665,10 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
             e.status = ModRowStatus::Conflict;
         else if (m->restart_needed)
             e.status = ModRowStatus::RestartRequired;
-        else if (!m->enabled)
-            e.status = ModRowStatus::Disabled;
         else if (any_peer_mismatch)
             e.status = ModRowStatus::Mismatch;
+        else if (!m->enabled)
+            e.status = ModRowStatus::Disabled;
         else if (m->manifest.tier == ModTier::ClientOnly)
             e.status = ModRowStatus::ClientOnly;
         else
@@ -4683,6 +5679,7 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
             ModUiOption uo;
             uo.key = o.decl.key;
             uo.label = o.decl.label;
+            uo.tooltip = o.tooltip;
             uo.kind = (int)o.decl.kind;
             uo.value = o.value;
             uo.min_val = o.decl.min_val;
@@ -4694,6 +5691,54 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
         }
 
         snap.entries.push_back(std::move(e));
+    }
+
+    // P1-3: On Guest, synthesize missing-from-local Host mods into ui_snapshot() as ModRowStatus::Mismatch
+    // (non-toggleable) so Guests immediately see every Host mod they need to install.
+    if (in_sess && !is_host) {
+        auto hrit = g_peer_reports.find(0u);
+        if (hrit != g_peer_reports.end()) {
+            std::string host_name = "Host";
+            for (const auto& p : players) {
+                if (p.id == 0u && !p.name.empty()) {
+                    host_name = p.name;
+                    break;
+                }
+            }
+            for (const auto& d : hrit->second.entries) {
+                if (d.status != PeerModStatus::Missing)
+                    continue;
+                if (find_mod_by_id_locked(d.id) != nullptr)
+                    continue; // Already represented above (e.g. locally disabled)
+                ModUiEntry e;
+                e.id = d.id;
+                e.name = d.id;
+                e.version = d.host_version;
+                if (d.kind == ModKind::Package)
+                    e.kind = kModKindPackage;
+                else if (d.kind == ModKind::ExternalLoader)
+                    e.kind = kModKindExternal;
+                else
+                    e.kind = kModKindSdk;
+                e.tier = (int)d.tier;
+                e.status = ModRowStatus::Mismatch;
+                e.enabled = false;
+                e.toggleable = false;
+                e.restart_needed = false;
+                e.hash_short = hash64_short(d.host_hash64);
+                e.path_hint = "Host mod (not installed locally)";
+                e.conflict_reason = (d.tier == ModTier::GameplaySync)
+                                        ? "Required by host (missing locally)"
+                                        : "Installed on host (missing locally)";
+                ModPeerEntry pe;
+                pe.peer_name = host_name;
+                pe.status_code = kPeerMissing;
+                pe.version_note = d.host_version.empty() ? std::string() : ("v" + d.host_version);
+                pe.detail = host_name + ": Missing" + (pe.version_note.empty() ? "" : (" " + pe.version_note));
+                e.peers.push_back(std::move(pe));
+                snap.entries.push_back(std::move(e));
+            }
+        }
     }
 
     recompute_snapshot_counts(snap);
@@ -4756,8 +5801,7 @@ bool ui_set_option(const std::string& id, const std::string& key, int value, std
     const bool in_sess = g_ctx.sess && g_ctx.sess->connected();
     const bool is_host = in_sess && g_ctx.sess->role() == net::Role::Host;
 
-    ScOptionChangedFn cb = nullptr;
-    void* user = nullptr;
+    std::shared_ptr<CallbackBox<ScOptionChangedFn>> cb;
     bool host_synced = false;
     uint32_t mod_hash = 0;
     int32_t clamped = value;
@@ -4787,8 +5831,7 @@ bool ui_set_option(const std::string& id, const std::string& key, int value, std
         opt->value = clamped;
         host_synced = opt->decl.host_synced;
         mod_hash = mod->id_hash;
-        cb = opt->on_change;
-        user = opt->user;
+        cb = opt->cb;
         if (g_H && g_M && sk_host_has(g_H, config_set_str)) {
             std::string sec = "mod." + mod->manifest.id;
             std::string k = "opt." + opt->decl.key;
@@ -4797,8 +5840,8 @@ bool ui_set_option(const std::string& id, const std::string& key, int value, std
             g_H->config_set_str(g_M, sec.c_str(), k.c_str(), b);
         }
     }
-    if (cb)
-        cb(user, key.c_str(), clamped);
+    if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+        cb->fn(cb->user, key.c_str(), clamped);
     if (host_synced && is_host)
         broadcast_option_sync(mod_hash, key, clamped);
     return true;
@@ -4808,9 +5851,11 @@ void ui_rescan()
 {
     if (!g_initialized.load(std::memory_order_acquire))
         return;
-    scan_and_load_disk_mods(true);
+    const bool in_sess = g_ctx.sess && g_ctx.sess->connected();
+    // P1-7: Never LoadLibraryW DLLs live mid-session; only allow loading newly discovered mods pre-session.
+    scan_and_load_disk_mods(!in_sess);
     poll_memory_status_now();
-    if (g_ctx.sess && g_ctx.sess->connected()) {
+    if (in_sess) {
         if (g_ctx.sess->role() == net::Role::Host) {
             for (const auto& p : g_ctx.sess->players())
                 if (p.id != 0)

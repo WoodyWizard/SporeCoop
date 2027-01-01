@@ -490,6 +490,11 @@ static void SK_THISCALL h_EditorReturn(void* game, int param)
 static int SK_THISCALL h_CivMsg(void* listener, uint32_t msg, void* data)
 {
     if (msg == kMsgEditorResult) {
+        if (R(data, 0x48)) {
+            modes::note_editor_result(F<uint32_t>(data, 0x14), F<uint32_t>(data, 0x18),
+                                      F<uint32_t>(data, 0x1C), F<uint32_t>(data, 0x20),
+                                      F<uint8_t>(data, 0x44) != 0);
+        }
         coop_core::civ_arrival_result(data);     // WP-X1 (BUG-1276): our own arrival editors' results (their own tag, BUG-1329)
         coop_core::civ_ship_editor_result(data); // BUG-1531: our own spaceship editor result (kOwnShipTag)
     }

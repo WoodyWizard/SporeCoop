@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "model_paint.h"
 #include "modsdk_types.h"
 #include "net/compat.h"
 #include "net/connection.h"
@@ -1112,11 +1113,196 @@ static void test_rate_limiter_and_store_feature()
         CHECK(!lim.bucket_stats(1, m1, bs) && !lim.bucket_stats(1, m2, bs));
         CHECK(lim.bucket_stats(2, m1, bs));
 
-        // Bucket table stays bounded at kMaxBuckets under spoofed mod_id_hash flood.
+        // P0-1: Per-peer aggregate byte & packet budget blocks mod_id_hash spray!
         lim.clear();
-        for (uint32_t h = 1; h <= ModNetLimiter::kMaxBuckets + 64; h++)
+        int spray_byte_ok = 0;
+        for (uint32_t h = 1; h <= 20; h++)
+            spray_byte_ok += lim.allow(7, h, 65536, 50.0) ? 1 : 0;
+        CHECK(spray_byte_ok == 8); // 8 * 64 KiB = 512 KiB per-peer burst ceiling
+
+        int spray_pkt_ok = 0;
+        for (uint32_t h = 100; h < 450; h++)
+            spray_pkt_ok += lim.allow(8, h, 16, 60.0) ? 1 : 0;
+        CHECK(spray_pkt_ok == 300); // 300 pkt/s per-peer aggregate packet burst ceiling
+
+        // P0-1: Per-peer bucket quota (kMaxBucketsPerPeer) prevents one peer from evicting honest peers!
+        lim.clear();
+        CHECK(lim.allow(2, 0xCAFEu, 32, 1.0)); // Honest peer 2 bucket
+        for (uint32_t h = 1; h <= ModNetLimiter::kMaxBucketsPerPeer + 64; h++)
             CHECK(lim.allow(1, h, 32, (double)h));
+        CHECK(lim.peer_bucket_count(1) == ModNetLimiter::kMaxBucketsPerPeer);
+        CHECK(lim.peer_bucket_count(2) == 1u);
+        CHECK(lim.bucket_stats(2, 0xCAFEu, bs) && bs.accepted_packets == 1);
+
+        // Multi-peer total bucket cap still stays bounded at kMaxBuckets.
+        lim.clear();
+        for (uint8_t peer = 1; peer <= 5; peer++) {
+            for (uint32_t h = 1; h <= 250; h++)
+                CHECK(lim.allow(peer, h, 32, (double)h));
+        }
         CHECK(lim.stats().active_buckets == ModNetLimiter::kMaxBuckets);
+
+        // P0-1: ModManifestLimiter (2/5s, burst 4) + forget_peer.
+        ModManifestLimiter mlim;
+        CHECK(mlim.allow(1, 10.0));
+        CHECK(mlim.allow(1, 10.0));
+        CHECK(mlim.allow(1, 10.0));
+        CHECK(mlim.allow(1, 10.0));
+        CHECK(!mlim.allow(1, 10.0)); // 5th blocked
+        CHECK(mlim.allow(2, 10.0));  // peer 2 unaffected
+        CHECK(mlim.allow(1, 12.6));  // 1 token refilled after > 2.5 s
+        CHECK(!mlim.allow(1, 12.6));
+        mlim.forget_peer(1);
+        CHECK(mlim.allow(1, 12.6));
+    }
+}
+
+static void test_p0_p1_hardening_and_bem_strip()
+{
+    using namespace modsdk;
+
+    // P1-6: TgiHashAccumulator bit-for-bit parity with hash_tgi_records + order-independent UPE hashing.
+    {
+        std::vector<dbpf::Record> recs = {
+            {{0x11111111u, tgi::kTypeProp, 0x02AE0C7Eu}, {1, 2, 3, 4}},            // GameplayCritical (.prop)
+            {{0x22222222u, tgi::kTypeProp, tgi::kGroupCreatureParts}, {5, 6}},     // AssetPart (creature part .prop)
+            {{0x33333333u, tgi::kTypeRw4, 0x00000000u}, {9, 8, 7}},                // CosmeticClientOnly (.rw4)
+        };
+        const PackageHashSummary ref = hash_tgi_records(recs);
+
+        TgiHashAccumulator acc;
+        // Feed in canonical sorted (type, group, instance) order matching hash_tgi_records.
+        std::vector<dbpf::Record> sorted_recs = recs;
+        std::sort(sorted_recs.begin(), sorted_recs.end(), [](const dbpf::Record& a, const dbpf::Record& b) {
+            if (a.key.type != b.key.type) return a.key.type < b.key.type;
+            if (a.key.group != b.key.group) return a.key.group < b.key.group;
+            return a.key.instance < b.key.instance;
+        });
+        for (const auto& r : sorted_recs)
+            acc.add_record(r.key.type, r.key.group, r.key.instance, r.data.data(), r.data.size());
+        const PackageHashSummary streamed = acc.finish();
+        CHECK(streamed.gameplay_hash == ref.gameplay_hash);
+        CHECK(streamed.asset_hash == ref.asset_hash);
+        CHECK(streamed.cosmetic_hash == ref.cosmetic_hash);
+        CHECK(streamed.gameplay_records == ref.gameplay_records);
+        CHECK(streamed.asset_records == ref.asset_records);
+        CHECK(streamed.cosmetic_records == ref.cosmetic_records);
+
+        std::vector<std::pair<uint64_t, uint64_t>> pkgs_a = {{0x2222u, 0x2000u}, {0x1111u, 0x1000u}};
+        std::vector<std::pair<uint64_t, uint64_t>> pkgs_b = {{0x1111u, 0x1000u}, {0x2222u, 0x2000u}};
+        std::vector<PropAuditEntry> upe_a = {
+            {0x02AE0C7Eu, 2u, 0xAAu, {1, 2, 3, 4}},
+            {0x02AE0C7Eu, 1u, 0xBBu, {5, 6, 7, 8}},
+            {tgi::kGroupSkinPaints, 3u, 0xCCu, {9, 9}}, // cosmetic UPE: must NOT alter gameplay or asset hash!
+        };
+        std::vector<PropAuditEntry> upe_b = {
+            {0x02AE0C7Eu, 1u, 0xBBu, {5, 6, 7, 8}},
+            {0x02AE0C7Eu, 2u, 0xAAu, {1, 2, 3, 4}},
+        };
+        std::vector<PropAuditEntry> upe_c = upe_b;
+        upe_c.push_back({tgi::kGroupCreatureParts, 4u, 0xDDu, {7, 7}}); // asset UPE: alters asset hash only
+        uint64_t gp1 = 0, as1 = 0, gp2 = 0, as2 = 0, gp3 = 0, as3 = 0;
+        combine_package_and_upe_hashes(pkgs_a, upe_a, gp1, as1);
+        combine_package_and_upe_hashes(pkgs_b, upe_b, gp2, as2);
+        combine_package_and_upe_hashes(pkgs_b, upe_c, gp3, as3);
+        CHECK(gp1 != 0u && gp1 == gp2 && as1 == as2);
+        CHECK(gp3 == gp1 && as3 != as1);
+    }
+
+    // P1-7 & P2-5: Option key, INI token, reserved sporecoop.* mod IDs, safe path, and option tooltip parsing.
+    {
+        CHECK(is_valid_option_key("bonus_dna"));
+        CHECK(is_valid_option_key("hud.line-1"));
+        CHECK(!is_valid_option_key(""));
+        CHECK(!is_valid_option_key("kv:secret"));
+        CHECK(!is_valid_option_key("KV:secret"));
+        CHECK(!is_valid_option_key("BadKey"));
+        CHECK(!is_valid_option_key("bad key"));
+
+        CHECK(is_valid_ini_token("my_section.1-a"));
+        CHECK(!is_valid_ini_token(""));
+        CHECK(!is_valid_ini_token("sec]\n[evil"));
+        CHECK(!is_valid_ini_token("a=b"));
+        CHECK(!is_valid_ini_token("has space"));
+
+        CHECK(is_valid_mod_id("example.hello_coop"));
+        CHECK(!is_valid_mod_id("sporecoop"));
+        CHECK(!is_valid_mod_id("sporecoop.diag"));
+        CHECK(!is_valid_mod_id("sporecoop.limits"));
+        CHECK(!is_valid_mod_id("sporecoop.custom"));
+
+        ModManifest m{};
+        std::string err;
+        CHECK(!parse_mod_json(R"({"id":"a.b","name":"A","version":"1.0.0","kind":"sdk_dll","tier":"client_only","entry":"bad.exe"})", m, &err));
+        CHECK(!parse_mod_json(R"({"id":"a.b","name":"A","version":"1.0.0","kind":"sdk_dll","tier":"client_only","entry":"dir/"})", m, &err));
+        CHECK(!parse_mod_json(R"({"id":"a.b","name":"A","version":"1.0.0","kind":"sdk_dll","tier":"client_only","entry":"dir\\"})", m, &err));
+        CHECK(!parse_mod_json(R"({"id":"a.b","name":"A","version":"1.0.0","kind":"sdk_dll","tier":"client_only","entry":"a/../b.dll"})", m, &err));
+        CHECK(!parse_mod_json(R"({"id":"a.b","name":"A","version":"1.0.0","kind":"package","tier":"asset_compat","packages":["bad.txt"]})", m, &err));
+        CHECK(!parse_mod_json(R"({"id":"a.b","name":"A","version":"1.0.0","kind":"package","tier":"asset_compat","packages":["dir/"]})", m, &err));
+        CHECK(!parse_mod_json(R"({"id":"a.b","name":"A","version":"1.0.0","kind":"package","tier":"asset_compat","packages":["ok.package"],"options":[{"key":"kv:bad","label":"X","kind":"toggle"}]})", m, &err));
+
+        CHECK(parse_mod_json(
+            R"({"id":"a.b","name":"A","version":"1.0.0","kind":"sdk_dll","tier":"client_only","entry":"sub/mod.dll"})",
+            m, &err));
+        CHECK(parse_mod_json(
+            R"({"id":"a.b","name":"A","version":"1.0.0","kind":"package","tier":"asset_compat","packages":["ok.package"],"options":[{"key":"opt_one","label":"Opt","kind":"toggle","tooltip":"Helpful tip"}]})",
+            m, &err));
+        CHECK(m.options.size() == 1u && m.options[0].tooltip == "Helpful tip");
+    }
+
+    // P0-9: model_paint::strip_bem_blocks leaf stripping, ancestor/root protection, and index remapping.
+    {
+        auto make_bem = []() {
+            model_paint::BemModel bem;
+            bem.version = 5;
+            bem.block_count = 4;
+            bem.unk = 0;
+            bem.blocks.assign(4u * model_paint::kBemBlockBytes, 0u);
+            auto set_blk = [&](uint32_t idx, uint32_t grp, uint32_t id, uint32_t parent, uint32_t sym) {
+                uint8_t* p = bem.blocks.data() + (size_t)idx * model_paint::kBemBlockBytes;
+                model_paint::put_u32_le(p + 0, grp);
+                model_paint::put_u32_le(p + 4, id);
+                model_paint::put_u32_le(p + 8, parent);
+                model_paint::put_u32_le(p + 12, sym);
+            };
+            set_blk(0, 0x40626000u, 0x100u, 0xFFFFFFFFu, 0xFFFFFFFFu); // root
+            set_blk(1, 0x40626000u, 0x200u, 0u, 2u);                   // left limb (parent 0, sym 2)
+            set_blk(2, 0x40626000u, 0x300u, 0u, 1u);                   // right limb (leaf, sym 1)
+            set_blk(3, 0x40626000u, 0x400u, 1u, 0xFFFFFFFFu);          // claw attached to block 1
+            return bem;
+        };
+
+        // Case 1: omit leaf block 2 -> stripped cleanly; block 1 sym cleared, block 3 parent stays 1.
+        auto bem1 = make_bem();
+        std::vector<uint8_t> mask1 = {0, 0, 1, 0};
+        CHECK(model_paint::strip_bem_blocks(bem1, mask1) == 1u);
+        CHECK(bem1.block_count == 3u);
+        CHECK(mask1[2] == 1u);
+        CHECK(model_paint::read_u32_le(bem1.blocks.data() + 1 * model_paint::kBemBlockBytes + 12) == 0xFFFFFFFFu);
+        CHECK(model_paint::read_u32_le(bem1.blocks.data() + 2 * model_paint::kBemBlockBytes + 4) == 0x400u);
+        CHECK(model_paint::read_u32_le(bem1.blocks.data() + 2 * model_paint::kBemBlockBytes + 8) == 1u);
+
+        // Case 2: omit root (0) and ancestor (1) of kept child (3) -> both protected (mask cleared).
+        auto bem2 = make_bem();
+        std::vector<uint8_t> mask2 = {1, 1, 0, 0};
+        CHECK(model_paint::strip_bem_blocks(bem2, mask2) == 0u);
+        CHECK(bem2.block_count == 4u && mask2[0] == 0u && mask2[1] == 0u);
+
+        // Case 3: omit both parent (1) and child (3) -> both stripped; block 2 shifts to index 1.
+        auto bem3 = make_bem();
+        std::vector<uint8_t> mask3 = {0, 1, 0, 1};
+        CHECK(model_paint::strip_bem_blocks(bem3, mask3) == 2u);
+        CHECK(bem3.block_count == 2u && mask3[1] == 1u && mask3[3] == 1u);
+        CHECK(model_paint::read_u32_le(bem3.blocks.data() + 1 * model_paint::kBemBlockBytes + 4) == 0x300u);
+        CHECK(model_paint::read_u32_le(bem3.blocks.data() + 1 * model_paint::kBemBlockBytes + 8) == 0u);
+        CHECK(model_paint::read_u32_le(bem3.blocks.data() + 1 * model_paint::kBemBlockBytes + 12) == 0xFFFFFFFFu);
+
+        // Encode -> decode round-trip succeeds cleanly.
+        std::vector<uint8_t> raw;
+        model_paint::BemModel decoded;
+        CHECK(model_paint::encode_bem(bem3, raw));
+        CHECK(model_paint::decode_bem(raw, decoded));
+        CHECK(decoded.block_count == 2u);
     }
 }
 
@@ -1129,6 +1315,7 @@ int main()
     test_classifier_and_dbpf_hashing();
     test_mod_diff_and_clipboard();
     test_rate_limiter_and_store_feature();
+    test_p0_p1_hardening_and_bem_strip();
     printf("modsdk_core_tests: %s\n", g_fail ? "FAIL" : "OK");
     return g_fail ? 1 : 0;
 }

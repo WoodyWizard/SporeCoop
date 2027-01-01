@@ -40,9 +40,9 @@ bool has_path_traversal(std::string_view path)
 {
     if (path.empty())
         return false;
-    if (path.front() == '/' || path.front() == '\\')
+    if (path.front() == '/' || path.front() == '\\' || path.back() == '/' || path.back() == '\\')
         return true;
-    if (path.size() >= 2 && std::isalpha((unsigned char)path[0]) && path[1] == ':')
+    if (path.find(':') != std::string_view::npos)
         return true;
     size_t i = 0;
     while (i < path.size()) {
@@ -50,7 +50,7 @@ bool has_path_traversal(std::string_view path)
         if (j == std::string_view::npos)
             j = path.size();
         std::string_view seg = path.substr(i, j - i);
-        if (seg == "..")
+        if (seg.empty() || seg == "." || seg == "..")
             return true;
         i = j + 1;
     }
@@ -779,6 +779,8 @@ bool is_valid_mod_id(std::string_view id)
     // Matches ^[a-z0-9][a-z0-9._-]{1,35}$ (total 2..36 chars so "mod." + id <= 40 chars).
     if (id.size() < 2 || id.size() > 36)
         return false;
+    if (id == "sporecoop" || id.rfind("sporecoop.", 0) == 0)
+        return false; // Reserved internal namespace (sporecoop.diag, sporecoop.limits, ...)
     auto is_alnum_lower = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
     if (!is_alnum_lower(id.front()))
         return false;
@@ -787,6 +789,36 @@ bool is_valid_mod_id(std::string_view id)
         if (!is_alnum_lower(c) && c != '.' && c != '_' && c != '-')
             return false;
         if (c == '.' && i + 1 < id.size() && id[i + 1] == '.')
+            return false;
+    }
+    return true;
+}
+
+bool is_valid_option_key(std::string_view key)
+{
+    // Matches ^[a-z0-9][a-z0-9._-]{0,47}$ (forbids "kv:" wire prefix and special chars).
+    if (key.empty() || key.size() > 48)
+        return false;
+    if (key.rfind("kv:", 0) == 0)
+        return false;
+    auto is_alnum_lower = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+    if (!is_alnum_lower(key.front()))
+        return false;
+    for (char c : key) {
+        if (!is_alnum_lower(c) && c != '.' && c != '_' && c != '-')
+            return false;
+    }
+    return true;
+}
+
+bool is_valid_ini_token(std::string_view token)
+{
+    if (token.empty() || token.size() > 64)
+        return false;
+    for (char c : token) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                  c == '_' || c == '-';
+        if (!ok)
             return false;
     }
     return true;
@@ -974,14 +1006,22 @@ bool parse_mod_json(std::string_view json_text, ModManifest& out, std::string* e
     if (const JsonVal* v = root.find("entry")) {
         if (v->type != JsonVal::Type::String)
             return fail("'entry' must be a string");
-        if (has_path_traversal(v->sval))
-            return fail("'entry' contains unsafe path traversal");
+        if (!v->sval.empty()) {
+            if (has_path_traversal(v->sval))
+                return fail("'entry' contains unsafe path traversal");
+            if (!ends_with_ci(v->sval, ".dll"))
+                return fail("'entry' must end with '.dll'");
+        }
         out.entry = v->sval;
     }
 
     if (const JsonVal* v = root.find("packages")) {
         if (!read_string_array(*v, out.packages, true, local_err, "packages"))
             return fail(local_err);
+        for (const auto& pkg : out.packages) {
+            if (!ends_with_ci(pkg, ".package"))
+                return fail("packages entry '" + pkg + "' must end with '.package'");
+        }
     }
 
     if (const JsonVal* v = root.find("min_coop_version")) {
@@ -1106,6 +1146,8 @@ bool parse_mod_json(std::string_view json_text, ModManifest& out, std::string* e
             const JsonVal* ok = elem.find("key");
             if (!ok || ok->type != JsonVal::Type::String || ok->sval.empty())
                 return fail("option missing non-empty string 'key'");
+            if (!is_valid_option_key(ok->sval))
+                return fail("invalid option key '" + ok->sval + "' (must match ^[a-z0-9][a-z0-9._-]{0,47}$)");
             opt.key = ok->sval;
             if (!seen_keys.insert(opt.key).second)
                 return fail("duplicate option key '" + opt.key + "'");
@@ -1115,6 +1157,11 @@ bool parse_mod_json(std::string_view json_text, ModManifest& out, std::string* e
                 opt.label = ol->sval;
             } else {
                 opt.label = opt.key;
+            }
+            if (const JsonVal* ot = elem.find("tooltip")) {
+                if (ot->type != JsonVal::Type::String)
+                    return fail("option 'tooltip' must be a string");
+                opt.tooltip = ot->sval;
             }
             if (const JsonVal* okind = elem.find("kind")) {
                 if (okind->type == JsonVal::Type::String) {
@@ -1799,10 +1846,106 @@ static void fold_upe_audits(PackageHashSummary& out, uint64_t& gh, uint64_t& ah,
     }
 }
 
+namespace {
+constexpr uint64_t kSeedGameplay = 0xCBF29CE484222325ull ^ 0x47414D45504C4159ull;
+constexpr uint64_t kSeedAsset = 0xCBF29CE484222325ull ^ 0x4153534554504152ull;
+constexpr uint64_t kSeedCosmetic = 0xCBF29CE484222325ull ^ 0x434F534D45544943ull;
+} // namespace
+
+TgiHashAccumulator::TgiHashAccumulator() : gh_(kSeedGameplay), ah_(kSeedAsset), ch_(kSeedCosmetic) {}
+
+void TgiHashAccumulator::add_record(uint32_t type, uint32_t group, uint32_t instance, const uint8_t* data, size_t len)
+{
+    TgiCategory cat = classify_tgi(type, group, instance);
+    uint64_t* target = &ch_;
+    if (cat == TgiCategory::GameplayCritical) {
+        target = &gh_;
+        has_g_ = true;
+        gameplay_records_++;
+    } else if (cat == TgiCategory::AssetPart) {
+        target = &ah_;
+        has_a_ = true;
+        asset_records_++;
+    } else {
+        has_c_ = true;
+        cosmetic_records_++;
+    }
+    const uint8_t tag = (uint8_t)'R';
+    *target = fnv1a_64(&tag, 1, *target);
+    fnv1a_64_u32(*target, type);
+    fnv1a_64_u32(*target, group);
+    fnv1a_64_u32(*target, instance);
+    fnv1a_64_bytes(*target, data, len);
+}
+
+void TgiHashAccumulator::add_upe_audits(const std::vector<PropAuditEntry>& upe_audits)
+{
+    PackageHashSummary tmp{};
+    fold_upe_audits(tmp, gh_, ah_, ch_, upe_audits, has_g_, has_a_, has_c_);
+    upe_audit_entries_ += tmp.upe_audit_entries;
+}
+
+PackageHashSummary TgiHashAccumulator::finish() const
+{
+    PackageHashSummary out;
+    out.gameplay_records = gameplay_records_;
+    out.asset_records = asset_records_;
+    out.cosmetic_records = cosmetic_records_;
+    out.upe_audit_entries = upe_audit_entries_;
+    out.gameplay_hash = has_g_ ? gh_ : 0;
+    out.asset_hash = has_a_ ? ah_ : 0;
+    out.cosmetic_hash = has_c_ ? ch_ : 0;
+    if (has_g_)
+        out.inferred_tier = ModTier::GameplaySync;
+    else if (has_a_)
+        out.inferred_tier = ModTier::AssetCompat;
+    else
+        out.inferred_tier = ModTier::ClientOnly;
+    return out;
+}
+
+void combine_package_and_upe_hashes(const std::vector<std::pair<uint64_t, uint64_t>>& pkg_gp_asset_hashes,
+                                    const std::vector<PropAuditEntry>& upe_audits, uint64_t& out_gameplay_hash,
+                                    uint64_t& out_asset_hash)
+{
+    std::vector<uint64_t> gp_hashes;
+    std::vector<uint64_t> as_hashes;
+    gp_hashes.reserve(pkg_gp_asset_hashes.size());
+    as_hashes.reserve(pkg_gp_asset_hashes.size());
+    for (const auto& [gh, ah] : pkg_gp_asset_hashes) {
+        if (gh != 0)
+            gp_hashes.push_back(gh);
+        if (ah != 0)
+            as_hashes.push_back(ah);
+    }
+    std::sort(gp_hashes.begin(), gp_hashes.end());
+    std::sort(as_hashes.begin(), as_hashes.end());
+
+    uint64_t gp = kSeedGameplay;
+    uint64_t as = kSeedAsset;
+    bool has_gp = false;
+    bool has_as = false;
+    for (uint64_t h : gp_hashes) {
+        has_gp = true;
+        fnv1a_64_u64(gp, h);
+    }
+    for (uint64_t h : as_hashes) {
+        has_as = true;
+        fnv1a_64_u64(as, h);
+    }
+
+    uint64_t ch_unused = kSeedCosmetic;
+    bool has_c_unused = false;
+    PackageHashSummary tmp{};
+    fold_upe_audits(tmp, gp, as, ch_unused, upe_audits, has_gp, has_as, has_c_unused);
+
+    out_gameplay_hash = has_gp ? gp : 0ull;
+    out_asset_hash = has_as ? as : 0ull;
+}
+
 PackageHashSummary hash_tgi_records(const std::vector<dbpf::Record>& records,
                                     const std::vector<PropAuditEntry>& upe_audits)
 {
-    PackageHashSummary out;
     std::vector<const dbpf::Record*> sorted;
     sorted.reserve(records.size());
     for (const auto& r : records)
@@ -1812,48 +1955,11 @@ PackageHashSummary hash_tgi_records(const std::vector<dbpf::Record>& records,
                std::tie(b->key.type, b->key.group, b->key.instance);
     });
 
-    constexpr uint64_t kSeedGameplay = 0xCBF29CE484222325ull ^ 0x47414D45504C4159ull;
-    constexpr uint64_t kSeedAsset = 0xCBF29CE484222325ull ^ 0x4153534554504152ull;
-    constexpr uint64_t kSeedCosmetic = 0xCBF29CE484222325ull ^ 0x434F534D45544943ull;
-
-    uint64_t gh = kSeedGameplay, ah = kSeedAsset, ch = kSeedCosmetic;
-    bool has_g = false, has_a = false, has_c = false;
-
-    for (const dbpf::Record* r : sorted) {
-        TgiCategory cat = classify_tgi(r->key.type, r->key.group, r->key.instance);
-        uint64_t* target = &ch;
-        if (cat == TgiCategory::GameplayCritical) {
-            target = &gh;
-            has_g = true;
-            out.gameplay_records++;
-        } else if (cat == TgiCategory::AssetPart) {
-            target = &ah;
-            has_a = true;
-            out.asset_records++;
-        } else {
-            has_c = true;
-            out.cosmetic_records++;
-        }
-        const uint8_t tag = (uint8_t)'R';
-        *target = fnv1a_64(&tag, 1, *target);
-        fnv1a_64_u32(*target, r->key.type);
-        fnv1a_64_u32(*target, r->key.group);
-        fnv1a_64_u32(*target, r->key.instance);
-        fnv1a_64_bytes(*target, r->data.data(), r->data.size());
-    }
-
-    fold_upe_audits(out, gh, ah, ch, upe_audits, has_g, has_a, has_c);
-
-    out.gameplay_hash = has_g ? gh : 0;
-    out.asset_hash = has_a ? ah : 0;
-    out.cosmetic_hash = has_c ? ch : 0;
-    if (has_g)
-        out.inferred_tier = ModTier::GameplaySync;
-    else if (has_a)
-        out.inferred_tier = ModTier::AssetCompat;
-    else
-        out.inferred_tier = ModTier::ClientOnly;
-    return out;
+    TgiHashAccumulator acc;
+    for (const dbpf::Record* r : sorted)
+        acc.add_record(r->key.type, r->key.group, r->key.instance, r->data.data(), r->data.size());
+    acc.add_upe_audits(upe_audits);
+    return acc.finish();
 }
 
 bool hash_dbpf_package(const std::vector<uint8_t>& package_bytes, PackageHashSummary& out,
@@ -2144,12 +2250,42 @@ std::string format_modlist_clipboard(const std::vector<wire::mods::ModManifestEn
 
 // ---------------------------------------------------------------- Per-Mod + Per-Peer Rate Limiter
 
-ModNetLimiter::ModNetLimiter(double bytes_per_sec, double burst_bytes, double packets_per_sec, double packet_burst)
+ModNetLimiter::ModNetLimiter(double bytes_per_sec, double burst_bytes, double packets_per_sec, double packet_burst,
+                             double peer_bytes_per_sec, double peer_burst_bytes, double peer_packets_per_sec,
+                             double peer_packet_burst)
     : bytes_per_sec_(std::max(0.0, bytes_per_sec)),
       burst_bytes_(std::max(0.0, burst_bytes)),
       packets_per_sec_(std::max(0.0, packets_per_sec)),
-      packet_burst_(std::max(0.0, packet_burst))
+      packet_burst_(std::max(0.0, packet_burst)),
+      peer_bytes_per_sec_(std::max(bytes_per_sec_, std::max(0.0, peer_bytes_per_sec))),
+      peer_burst_bytes_(std::max(burst_bytes_, std::max(0.0, peer_burst_bytes))),
+      peer_packets_per_sec_(std::max(packets_per_sec_, std::max(0.0, peer_packets_per_sec))),
+      peer_packet_burst_(std::max(packet_burst_, std::max(0.0, peer_packet_burst)))
 {
+}
+
+size_t ModNetLimiter::peer_bucket_count(uint8_t peer_id) const
+{
+    size_t count = 0;
+    for (const auto& [k, _] : buckets_)
+        if (k.peer_id == peer_id)
+            count++;
+    return count;
+}
+
+void ModNetLimiter::evict_oldest_for_peer(uint8_t peer_id)
+{
+    size_t count = 0;
+    auto oldest = buckets_.end();
+    for (auto it = buckets_.begin(); it != buckets_.end(); ++it) {
+        if (it->first.peer_id != peer_id)
+            continue;
+        count++;
+        if (oldest == buckets_.end() || it->second.last_refill_sec < oldest->second.last_refill_sec)
+            oldest = it;
+    }
+    if (count >= kMaxBucketsPerPeer && oldest != buckets_.end())
+        buckets_.erase(oldest);
 }
 
 void ModNetLimiter::evict_oldest_if_full()
@@ -2169,9 +2305,40 @@ bool ModNetLimiter::allow(uint8_t peer_id, uint32_t mod_id_hash, size_t packet_b
 {
     if (!std::isfinite(now_sec))
         now_sec = 0.0;
+
+    // 1. Mandatory per-peer aggregate cap checked BEFORE per-(peer, mod) bucket lookup/allocation
+    //    so spraying random mod_id_hash values cannot bypass rate limiting or evict honest peers.
+    auto pit = peer_buckets_.find(peer_id);
+    if (pit == peer_buckets_.end()) {
+        Bucket fresh;
+        fresh.byte_tokens = peer_burst_bytes_;
+        fresh.pkt_tokens = peer_packet_burst_;
+        fresh.last_refill_sec = now_sec;
+        fresh.initialized = true;
+        pit = peer_buckets_.emplace(peer_id, fresh).first;
+    }
+    Bucket& pb = pit->second;
+    if (now_sec > pb.last_refill_sec) {
+        double dt = now_sec - pb.last_refill_sec;
+        pb.byte_tokens = std::min(peer_burst_bytes_, pb.byte_tokens + dt * peer_bytes_per_sec_);
+        pb.pkt_tokens = std::min(peer_packet_burst_, pb.pkt_tokens + dt * peer_packets_per_sec_);
+        pb.last_refill_sec = now_sec;
+    }
+
+    const double need_bytes = (double)packet_bytes;
+    if (need_bytes > peer_burst_bytes_ || pb.byte_tokens + 1e-9 < need_bytes || pb.pkt_tokens + 1e-9 < 1.0) {
+        pb.dropped_packets++;
+        pb.dropped_bytes += packet_bytes;
+        total_dropped_packets_++;
+        total_dropped_bytes_ += packet_bytes;
+        return false;
+    }
+
+    // 2. Per-(peer, mod) bucket with strict per-peer bucket quota (kMaxBucketsPerPeer).
     BucketKey key{peer_id, mod_id_hash};
     auto it = buckets_.find(key);
     if (it == buckets_.end()) {
+        evict_oldest_for_peer(peer_id);
         evict_oldest_if_full();
         Bucket fresh;
         fresh.byte_tokens = burst_bytes_;
@@ -2188,7 +2355,6 @@ bool ModNetLimiter::allow(uint8_t peer_id, uint32_t mod_id_hash, size_t packet_b
         b.last_refill_sec = now_sec;
     }
 
-    const double need_bytes = (double)packet_bytes;
     if (need_bytes > burst_bytes_ || b.byte_tokens + 1e-9 < need_bytes || b.pkt_tokens + 1e-9 < 1.0) {
         b.dropped_packets++;
         b.dropped_bytes += packet_bytes;
@@ -2196,6 +2362,11 @@ bool ModNetLimiter::allow(uint8_t peer_id, uint32_t mod_id_hash, size_t packet_b
         total_dropped_bytes_ += packet_bytes;
         return false;
     }
+
+    pb.byte_tokens = std::max(0.0, pb.byte_tokens - need_bytes);
+    pb.pkt_tokens = std::max(0.0, pb.pkt_tokens - 1.0);
+    pb.accepted_packets++;
+    pb.accepted_bytes += packet_bytes;
 
     b.byte_tokens = std::max(0.0, b.byte_tokens - need_bytes);
     b.pkt_tokens = std::max(0.0, b.pkt_tokens - 1.0);
@@ -2208,6 +2379,7 @@ bool ModNetLimiter::allow(uint8_t peer_id, uint32_t mod_id_hash, size_t packet_b
 
 void ModNetLimiter::forget_peer(uint8_t peer_id)
 {
+    peer_buckets_.erase(peer_id);
     for (auto it = buckets_.begin(); it != buckets_.end();) {
         if (it->first.peer_id == peer_id)
             it = buckets_.erase(it);
@@ -2228,6 +2400,7 @@ void ModNetLimiter::forget_mod(uint32_t mod_id_hash)
 
 void ModNetLimiter::clear()
 {
+    peer_buckets_.clear();
     buckets_.clear();
     total_accepted_packets_ = 0;
     total_accepted_bytes_ = 0;
@@ -2250,5 +2423,36 @@ bool ModNetLimiter::bucket_stats(uint8_t peer_id, uint32_t mod_id_hash, Stats& o
            it->second.dropped_bytes, 1};
     return true;
 }
+
+// ---------------------------------------------------------------- Per-Peer Manifest Rate Limiter
+
+ModManifestLimiter::ModManifestLimiter(double packets_per_sec, double burst)
+    : packets_per_sec_(std::max(0.0, packets_per_sec)), burst_(std::max(0.0, burst))
+{
+}
+
+bool ModManifestLimiter::allow(uint8_t peer_id, double now_sec)
+{
+    if (!std::isfinite(now_sec))
+        now_sec = 0.0;
+    auto it = peers_.find(peer_id);
+    if (it == peers_.end()) {
+        it = peers_.emplace(peer_id, PeerBucket{burst_, now_sec}).first;
+    }
+    PeerBucket& b = it->second;
+    if (now_sec > b.last_refill_sec) {
+        double dt = now_sec - b.last_refill_sec;
+        b.tokens = std::min(burst_, b.tokens + dt * packets_per_sec_);
+        b.last_refill_sec = now_sec;
+    }
+    if (b.tokens + 1e-9 < 1.0)
+        return false;
+    b.tokens = std::max(0.0, b.tokens - 1.0);
+    return true;
+}
+
+void ModManifestLimiter::forget_peer(uint8_t peer_id) { peers_.erase(peer_id); }
+
+void ModManifestLimiter::clear() { peers_.clear(); }
 
 } // namespace modsdk

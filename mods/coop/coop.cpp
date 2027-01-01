@@ -37,6 +37,7 @@
 #include "i18n.h"
 #include "modes.h"
 #include "modsdk.h"
+#include "modsdk_hooks.h"
 #include "stage_epoch.h"
 #include "world_id.h"
 #include "world_name.h"
@@ -2334,13 +2335,7 @@ void on_overlay(void*, int, void* dev)
                    (covered_by_ui_or_cine && g_local) || in_editor;
     if (hud.title.empty() || (covered && g_status_block_fix)) {
         hud.visible = false;
-        if (hud.footer.size() < hud_dock::kMaxFooterLines) {
-        uint32_t mcol = 0xFF8CE8B8u;
-        if (std::string mline = modsdk::hud_extra_line(&mcol); !mline.empty())
-            hud.footer.push_back({std::move(mline), mcol});
-    }
-
-    notify::set_hud(hud);
+        notify::set_hud(hud);
         g_diag_ui.status_block = {0, 0, 0, 0};
         pfind::set_status_rect(0, 0, 0, 0);
         notify::set_top_min(0);
@@ -2419,9 +2414,11 @@ void on_overlay(void*, int, void* dev)
     }
 
     if (hud.footer.size() < hud_dock::kMaxFooterLines) {
-        uint32_t mcol = 0xFF8CE8B8u;
-        if (std::string mline = modsdk::hud_extra_line(&mcol); !mline.empty())
-            hud.footer.push_back({std::move(mline), mcol});
+        const size_t avail = hud_dock::kMaxFooterLines - hud.footer.size();
+        for (auto& [mline, mcol] : modsdk::hud_extra_lines(avail)) {
+            if (!mline.empty() && hud.footer.size() < hud_dock::kMaxFooterLines)
+                hud.footer.push_back({std::move(mline), mcol});
+        }
     }
 
     notify::set_hud(hud);
@@ -3169,8 +3166,12 @@ void init_ui()
     a.say = [](const std::string& t) {
         if (support::chat_command(t)) // "/bug <text>" (docs/REPORTING.md#reporting-support)
             return;
-        if (g_sess.connected())
-            g_sess.send_chat(t);
+        if (g_sess.connected()) {
+            std::string msg = t;
+            if (!dispatch_outbound_chat_hook(msg))
+                return;
+            g_sess.send_chat(msg);
+        }
     };
     a.chat_state = []() -> const ChatState* { return &g_chat; };
     a.lan_games = [] {
@@ -4340,6 +4341,22 @@ extern "C" SK_EXPORT const SkModInfo* sporekit_mod_main(const SkHost* host, SkMo
                 return npc::proxy((uint16_t)nid);
             return npc::host_npc((uint16_t)nid);
         };
+        mc.peer_live_state = [](uint8_t pid) -> modsdk::PeerLiveState {
+            modsdk::PeerLiveState out{};
+            auto it = g_remotes.find(pid);
+            if (it != g_remotes.end() && !it->second.buf.empty()) {
+                const auto& ls = it->second.buf.latest();
+                out.raw_mode_id = ls.mode;
+                out.place_id = ls.world;
+                out.has_state = true;
+            }
+            return out;
+        };
+        mc.is_autosave_active = [] { return world::current_save_is_autosave(); };
+        modsdk_hooks::set_net_id_lookup([](void* raw) -> uint32_t {
+            uint16_t nid = npc::id_of(raw);
+            return nid != 0xFFFFu ? static_cast<uint32_t>(nid) : 0xFFFFFFFFu;
+        });
         modsdk::init(H, M, std::move(mc));
         autosave::set_inhibit_probe(modsdk::autosave_inhibited, modsdk::autosave_inhibit_reason);
     }

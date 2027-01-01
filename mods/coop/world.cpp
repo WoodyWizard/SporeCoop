@@ -50,6 +50,7 @@
 #include "sui.h"
 #include "fixes.h"
 #include "creations.h"
+#include "modsdk_hooks.h"
 #include "savestrip.h"
 #include "spacecoop.h"
 #include "store.h"
@@ -1008,6 +1009,27 @@ static uint8_t SK_THISCALL h_ProcessLine(void* self, const char* line)
 {
     if (!game::on_main())
         return o_ProcessLine(self, line);
+    if (line && modsdk_hooks::has_hooks(SC_HOOK_CHEAT_COMMAND)) {
+        const char* p = line;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+            ++p;
+        const char* cmd_start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ';')
+            ++p;
+        std::string cmd(cmd_start, static_cast<size_t>(p - cmd_start));
+        while (*p == ' ' || *p == '\t')
+            ++p;
+        std::string args(p);
+        ScEvCheatCommand ev{};
+        ev.struct_size = sizeof(ev);
+        ev.peer_id = modsdk_hooks::event_peer_id_now();
+        ev.is_host = modsdk_hooks::is_host_now() ? 1u : 0u;
+        ev.is_remote = 0u;
+        ev.command = cmd.c_str();
+        ev.args = args.c_str();
+        if (modsdk_hooks::dispatch(SC_HOOK_CHEAT_COMMAND, &ev) == SC_HOOK_BLOCK)
+            return 0;
+    }
     if (g_fix_guest_cheat_guard && g_cheat_is_guest && cheat_blocked_for_guest(line)) {
         g_cheats_blocked++;
         if (H)
@@ -4259,6 +4281,11 @@ static int c_worldfix(void*, int argc, const char* const* argv, SkOut* out)
     for (auto& x : sw)
         H->out_printf(out, "%s %d\n", x.name, *x.on ? 1 : 0);
     return 0;
+}
+
+bool current_save_is_autosave()
+{
+    return g_save_req_tracker.active_req != 0;
 }
 
 } // namespace world

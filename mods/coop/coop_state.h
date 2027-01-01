@@ -640,6 +640,7 @@ void set_role(uint8_t role);
 void setup_callbacks();
 void share_failed(uint8_t peer, uint32_t tag, bool planet_missing);
 void share_wait_tick();
+bool dispatch_outbound_chat_hook(std::string& text);
 
 } // namespace coop_core
 using namespace coop_core;

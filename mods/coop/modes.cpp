@@ -1466,7 +1466,7 @@ static void __cdecl h_SimUpdate(float dt)
         uint8_t* g = cell_game();
         ev.cell_count = (g && skg::readable(g + 0x542C, 4)) ? *(uint32_t*)(g + 0x542C) : 0u;
         ev.dt_seconds = dt;
-        ev.is_host = 1u;
+        ev.is_host = modsdk_hooks::is_host_now() ? 1u : 0u;
         ev.held = 0u;
         modsdk_hooks::dispatch(SC_HOOK_CELL_STEP, &ev);
     }
@@ -2338,46 +2338,96 @@ static uint32_t modsdk_stage_of(uint32_t m) noexcept
     }
 }
 
+static bool g_ed_res_seen = false;
+static uint32_t g_ed_res_model_type = 0u;
+static ScResourceKey g_ed_res_key{};
+static uint8_t g_ed_res_saved = 0u;
+
+void note_editor_result(uint32_t model_type, uint32_t inst, uint32_t type, uint32_t grp, bool cancelled)
+{
+    g_ed_res_seen = true;
+    g_ed_res_model_type = model_type;
+    g_ed_res_key = {inst, type, grp};
+    g_ed_res_saved = cancelled ? 0u : 1u;
+}
+
 void world_name_tick()
 {
     static std::string seen;
     static bool s_in_editor = false;
     static uint32_t s_prev_stage = SC_STAGE_NONE;
     static uint32_t s_editor_id = 0u;
+    static ScResourceKey s_entry_key{};
+    static ScResourceKey s_last_key{};
     const uint32_t cur_mode = game::mode_id();
     const bool is_editor_now = (cur_mode == kEdit || cur_mode == kEditor);
-    if (!s_in_editor && is_editor_now) {
-        s_in_editor = true;
-        s_editor_id = cur_mode;
+    auto sample_editor = [&](uint32_t& out_ed_id, ScResourceKey& out_key) {
         if (uintptr_t ep = S("Editors::cEditor::ptr"); ep && skg::readable((const void*)ep, 4)) {
             void* ed = *(void**)ep;
-            if (ed && skg::readable(ed, 0x30)) {
-                void* em = skg::field<void*>(ed, 0x28);
+            if (ed && skg::readable(ed, 0x1D0)) {
+                // Verified EP1 cEditor + 0x98 = mpEditorModel (+0x58 = modelType), + 0x1CC = mpEditorRequest (+0x10..+0x18 = key).
+                void* em = skg::field<void*>(ed, 0x98);
                 if (em && skg::readable(em, 0x5C)) {
                     const uint32_t mt = skg::field<uint32_t>(em, 0x58);
                     if (mt != 0u)
-                        s_editor_id = mt;
+                        out_ed_id = mt;
+                }
+                void* req = skg::field<void*>(ed, 0x1CC);
+                if (req && skg::readable(req, 0x1C)) {
+                    ScResourceKey rk{skg::field<uint32_t>(req, 0x10),
+                                     skg::field<uint32_t>(req, 0x14),
+                                     skg::field<uint32_t>(req, 0x18)};
+                    if (rk.instance != 0u)
+                        out_key = rk;
                 }
             }
         }
+    };
+    if (!s_in_editor && is_editor_now) {
+        s_in_editor = true;
+        s_editor_id = cur_mode;
+        s_entry_key = {};
+        s_last_key = {};
+        g_ed_res_seen = false;
+        g_ed_res_model_type = 0u;
+        g_ed_res_key = {};
+        g_ed_res_saved = 0u;
+        sample_editor(s_editor_id, s_entry_key);
+        s_last_key = s_entry_key;
         if (modsdk_hooks::has_hooks(SC_HOOK_EDITOR_ENTER)) {
             ScEvEditorEnter ev{};
             ev.struct_size = static_cast<uint32_t>(sizeof(ev));
             ev.editor_id = s_editor_id;
             ev.stage = s_prev_stage;
-            ev.is_host = 1u;
+            ev.is_host = modsdk_hooks::is_host_now() ? 1u : 0u;
             modsdk_hooks::dispatch(SC_HOOK_EDITOR_ENTER, &ev);
         }
+    } else if (s_in_editor && is_editor_now) {
+        sample_editor(s_editor_id, s_last_key);
     } else if (s_in_editor && !is_editor_now) {
         s_in_editor = false;
         if (modsdk_hooks::has_hooks(SC_HOOK_EDITOR_EXIT)) {
             ScEvEditorExit ev{};
             ev.struct_size = static_cast<uint32_t>(sizeof(ev));
-            ev.editor_id = s_editor_id;
-            ev.saved = 0u;
+            ev.editor_id = (g_ed_res_seen && g_ed_res_model_type != 0u) ? g_ed_res_model_type : s_editor_id;
+            if (g_ed_res_seen) {
+                ev.saved = g_ed_res_saved;
+                ev.creation_key = g_ed_res_key;
+            } else {
+                const bool key_changed =
+                    s_last_key.instance != 0u &&
+                    (s_last_key.instance != s_entry_key.instance ||
+                     s_last_key.type != s_entry_key.type ||
+                     s_last_key.group != s_entry_key.group);
+                ev.saved = key_changed ? 1u : 0u;
+                ev.creation_key = s_last_key;
+            }
             modsdk_hooks::dispatch(SC_HOOK_EDITOR_EXIT, &ev);
         }
         s_editor_id = 0u;
+        s_entry_key = {};
+        s_last_key = {};
+        g_ed_res_seen = false;
     }
     if (!is_editor_now && cur_mode != 0u && cur_mode != kLoad)
         s_prev_stage = modsdk_stage_of(cur_mode);

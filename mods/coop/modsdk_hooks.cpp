@@ -62,6 +62,11 @@ std::atomic<uint32_t> g_part_hint_count{0u};
 
 namespace {
 
+std::atomic<uint32_t> g_session_role{SC_ROLE_SOLO};
+std::atomic<uint32_t> g_local_peer_id{SC_PEER_INVALID};
+std::atomic<NetIdLookupFn> g_net_id_lookup{nullptr};
+std::atomic<EntityDespawnFn> g_entity_despawn_cb{nullptr};
+
 struct Listener {
     ScHookHandle      handle = SC_HOOK_HANDLE_INVALID;
     ScModHandle       owner = SC_MOD_HANDLE_INVALID;
@@ -178,7 +183,7 @@ bool key_matches_hint(const ScResourceKey& query, const ScResourceKey& pattern) 
 ScHookHandle add(ScModHandle owner, ScHookId id, int32_t priority,
                  ScHookFn fn, void* user, ScDestroyFn destroy)
 {
-    if (!valid_hook_id(id) || !fn)
+    if (owner == SC_MOD_HANDLE_INVALID || !valid_hook_id(id) || !fn)
         return SC_HOOK_HANDLE_INVALID;
 
     auto node = std::make_shared<Listener>();
@@ -286,6 +291,10 @@ void clear_all()
         r.part_hints.clear();
         g_part_hint_count.store(0u, std::memory_order_release);
     }
+    g_session_role.store(SC_ROLE_SOLO, std::memory_order_release);
+    g_local_peer_id.store(SC_PEER_INVALID, std::memory_order_release);
+    g_net_id_lookup.store(nullptr, std::memory_order_release);
+    g_entity_despawn_cb.store(nullptr, std::memory_order_release);
     // `dropped` releases outside the mutex.
 }
 
@@ -486,6 +495,64 @@ void clear_mod(ScModHandle owner)
     limit_clear_for_mod(owner);
     part_hint_clear_for_mod(owner);
     clear_mod_id(owner);
+}
+
+// =========================================================================
+// Atomic Session Authority, Net-ID Lookup & Entity Despawn Bridge
+// =========================================================================
+
+void set_session_authority(uint32_t role, uint32_t local_peer_id) noexcept
+{
+    g_session_role.store(role, std::memory_order_release);
+    g_local_peer_id.store(local_peer_id, std::memory_order_release);
+}
+
+uint32_t session_role_now() noexcept
+{
+    return g_session_role.load(std::memory_order_acquire);
+}
+
+bool is_host_now() noexcept
+{
+    return g_session_role.load(std::memory_order_acquire) == SC_ROLE_HOST;
+}
+
+uint32_t local_peer_id_now() noexcept
+{
+    return g_local_peer_id.load(std::memory_order_acquire);
+}
+
+uint32_t event_peer_id_now() noexcept
+{
+    const uint32_t pid = g_local_peer_id.load(std::memory_order_acquire);
+    return pid == SC_PEER_INVALID ? 0u : pid;
+}
+
+void set_net_id_lookup(NetIdLookupFn fn) noexcept
+{
+    g_net_id_lookup.store(fn, std::memory_order_release);
+}
+
+uint32_t net_id_of(void* raw_obj) noexcept
+{
+    if (!raw_obj)
+        return 0xFFFFFFFFu;
+    NetIdLookupFn fn = g_net_id_lookup.load(std::memory_order_acquire);
+    return fn ? fn(raw_obj) : 0xFFFFFFFFu;
+}
+
+void set_entity_despawn_cb(EntityDespawnFn fn) noexcept
+{
+    g_entity_despawn_cb.store(fn, std::memory_order_release);
+}
+
+void notify_entity_despawn(uint32_t net_id) noexcept
+{
+    if (net_id == 0xFFFFFFFFu)
+        return;
+    EntityDespawnFn fn = g_entity_despawn_cb.load(std::memory_order_acquire);
+    if (fn)
+        fn(net_id);
 }
 
 } // namespace modsdk_hooks

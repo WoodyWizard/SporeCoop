@@ -230,7 +230,7 @@ MSG(81, RIVALS_FACTION, R, Any,  Module,    RivalsFaction, Both, npc,       "u8 
 MSG(82, ADV_EDITOR,   RU, Any,   Module,    AdvEditor,   Both,   creature,  "u8 kind (wire/adv_editor.h): shared Adventure Editor (hello/snapshot, op req/applied/reject, per-marker renewable leases, 10 Hz live drag preview, per-player Undo/Redo; WP-AE, BUG-0863)")
 MSG(83, MOD_MANIFEST, R,  Any,   Session,   ModManifest, Both,   mods,      "peer mod inventory, handshake digest, mismatch policy, and diff/ack status (net/wire/mods.h)")
 MSG(84, MOD_NET,      RU, Any,   Session,   ModNet,      Both,   mods,      "multiplexed custom mod transport envelope with mod_id_hash, channel_id, opcode, routing flags, and bounded payload (net/wire/mods.h)")
-MSG(85, MOD_SYNC,     R,  Any,   Session,   ModSync,     Both,   mods,      "mod synchronized state updates: OptionSync, EntityExtState, LimitGuardSync, WorldStoreDelta (net/wire/mods.h)")
+MSG(85, MOD_SYNC,     R,  Host,  Session,   ModSync,     Both,   mods,      "mod synchronized state updates: OptionSync, EntityExtState, LimitGuardSync, WorldStoreDelta (net/wire/mods.h)")
 
 #undef MSG
 #undef FAMILY

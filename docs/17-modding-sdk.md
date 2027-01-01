@@ -286,6 +286,12 @@ Pure DBPF `.package` packs (part packs, paint packs, tuning overhauls, graphics 
 **zero C++ code**. Place your `.package` file(s) and a `mod.json` inside
 `SporebinEP1/mods/coop_mods/<id>/`:
 
+Enabled managed `.package` archives are mounted live into Spore's `Resource::IResourceManager`
+via `Resource::DatabasePackedFile` at priority `> 1000` (above stock `Data/` and `DataEP1/`
+archives, deduplicated per canonical path, and automatically deferred outside `Present()` if
+`IResourceManager` is not initialized during early startup). Unmounted or failed archives surface
+as explicit load warnings in the F9 Mods inspector.
+
 ```json
 {
   "id": "community.bot-parts",
@@ -458,8 +464,10 @@ future fields with `SC_SDK_HAS(api, field)`.
   `SC_PART_HINT_ABILITY_BEARING`, `SC_PART_HINT_OMIT_ON_FALLBACK`) consumed by `creations.cpp`.
 * `prop_override_audit_add(self, prop_key, prop_id, value_hash, affects_gameplay)`: report runtime
   post-init `App::PropertyList` mutations (such as UPE #19 patches) into the lobby gameplay digest.
-* `prop_get_u32`, `prop_set_u32`, `prop_get_f32`, `prop_set_f32`: safe in-memory `.prop` reads and
-  reverted-on-unload writes.
+* `prop_get_u32`, `prop_set_u32`, `prop_get_f32`, `prop_set_f32`: safe in-memory
+  `App::IPropManager` / `App::PropertyList` reads and reverted-on-unload writes (returning
+  `SC_ERR_NOT_FOUND` / `SC_ERR_UNSUPPORTED` honestly when `IPropManager` or the requested
+  property list is unavailable; successful writes automatically record a gameplay UPE audit entry).
 
 ### Domain 8: UI, HUD, Options, Overlay, Hotkeys and i18n
 * `ui_notify(self, kind, utf8_text)`, `ui_chat_post(self, utf8_text, broadcast)`,
@@ -521,48 +529,48 @@ attribution.
 | | `SC_HOOK_CELL_DAMAGE` | `ScEvCellDamage` | Mutable `damage`, blockable |
 | | `SC_HOOK_CELL_PART_UNLOCK` | `ScEvCellPartUnlock` | Custom Cell part unlocks |
 | **Creature** | `SC_HOOK_CREATURE_DAMAGE` | `ScEvCreatureDamage` | Mutable `damage`, blockable |
-| | `SC_HOOK_CREATURE_DNA_GAIN` | `ScEvCreatureDnaGain` | Mutable `amount`, blockable |
-| | `SC_HOOK_CREATURE_ABILITY_USE` | `ScEvCreatureAbilityUse` | Mutable cooldown/energy, blockable |
+| | `SC_HOOK_CREATURE_DNA_GAIN` | `ScEvCreatureDnaGain` | Positive DNA gains (`delta > 0`), mutable `amount`, blockable |
+| | `SC_HOOK_CREATURE_ABILITY_USE` | `ScEvCreatureAbilityUse` | Blockable (cooldown/energy read-only/advisory) |
 | | `SC_HOOK_CREATURE_SOCIAL_RESULT` | `ScEvCreatureSocialResult` | Mutable `dna_reward` |
 | | `SC_HOOK_CREATURE_PART_UNLOCK` | `ScEvCreaturePartUnlock` | Bone pile / Alpha / mod unlocks |
-| | `SC_HOOK_CREATURE_KO_REVIVE` | `ScEvCreatureKoRevive` | Mutable `downed_timer_sec` |
+| | `SC_HOOK_CREATURE_KO_REVIVE` | `ScEvCreatureKoRevive` | Mutable `downed_timer_sec` (`[1, 300]` s), blockable |
 | | `SC_HOOK_NPC_LIFECYCLE` | `ScEvNpcLifecycle` | Spawn, death, despawn, pickup, drop |
 | **Tribe** | `SC_HOOK_TRIBE_COMMAND` | `ScEvTribeCommand` | Order interception, blockable |
 | | `SC_HOOK_TRIBE_BUILDING` | `ScEvTribeBuilding` | Place/destroy/upgrade, blockable |
 | | `SC_HOOK_TRIBE_STANCE` | `ScEvTribeStance` | Mutable `new_stance`, blockable |
 | | `SC_HOOK_TRIBE_FOOD_DELTA` | `ScEvTribeFoodDelta` | Mutable `delta`, blockable |
-| | `SC_HOOK_TRIBE_GRADUATE` | `ScEvTribeGraduate` | Outcome card observation |
+| | `SC_HOOK_TRIBE_GRADUATE` | `ScEvTribeGraduate` | Outcome card observation, blockable before cinematic end |
 | **Civ** | `SC_HOOK_CIV_CITY_EVENT` | `ScEvCivCityEvent` | Capture, buy, convert, found, building |
 | | `SC_HOOK_CIV_SUPERWEAPON` | `ScEvCivSuperweapon` | Superweapon launch, blockable |
 | | `SC_HOOK_CIV_WALLET_DELTA` | `ScEvCivWalletDelta` | Mutable `delta`, blockable |
 | | `SC_HOOK_CIV_DESIGN` | `ScEvCivDesign` | City/vehicle design assignment |
-| | `SC_HOOK_CIV_VEHICLE_SPAWN` | `ScEvCivVehicleSpawn` | Mutable `allow_out_of_bounds`, blockable |
+| | `SC_HOOK_CIV_VEHICLE_SPAWN` | `ScEvCivVehicleSpawn` | Mutable `allow_out_of_bounds`, blockable before spend suppression |
 | **Space** | `SC_HOOK_SPACE_STAR_ENTER` | `ScEvSpaceStarEnter` | Star/planet entry and planet count |
-| | `SC_HOOK_SPACE_TOOL_USE` | `ScEvSpaceToolUse` | Mutable energy/cooldown/ammo, blockable |
-| | `SC_HOOK_SPACE_TERRAFORM` | `ScEvSpaceTerraform` | Mutable temp/atmo deltas, blockable |
-| | `SC_HOOK_SPACE_COLONY` | `ScEvSpaceColony` | Mutable `allow_t0_colony`, blockable |
+| | `SC_HOOK_SPACE_TOOL_USE` | `ScEvSpaceToolUse` | Blockable (energy/cooldown/ammo read-only/advisory) |
+| | `SC_HOOK_SPACE_TERRAFORM` | `ScEvSpaceTerraform` | Mutable temp/atmo deltas, T-score read, water blockable |
+| | `SC_HOOK_SPACE_COLONY` | `ScEvSpaceColony` | Blockable (`allow_t0_colony` advisory) |
 | | `SC_HOOK_SPACE_DIPLOMACY` | `ScEvSpaceDiplomacy` | Mutable `relation_delta`, blockable |
-| | `SC_HOOK_SPACE_TRADE` | `ScEvSpaceTrade` | 32-bit `resource_id`, mutable `unit_price` |
-| | `SC_HOOK_SPACE_BADGE` | `ScEvSpaceBadge` | Mutable `is_joker_lock` suppression |
+| | `SC_HOOK_SPACE_TRADE` | `ScEvSpaceTrade` | 32-bit `resource_id`, mutable `unit_price`, blockable |
+| | `SC_HOOK_SPACE_BADGE` | `ScEvSpaceBadge` | Mutable `is_joker_lock` suppression, blockable |
 | **GA** | `SC_HOOK_ADV_ACT_CHANGE` | `ScEvAdvActChange` | Act transitions |
-| | `SC_HOOK_ADV_STATE` | `ScEvAdvState` | Intro / playing / won / lost / editing |
-| | `SC_HOOK_ADV_GOAL` | `ScEvAdvGoal` | Mutable `progress` / `completed` |
-| | `SC_HOOK_ADV_CHECKPOINT` | `ScEvAdvCheckpoint` | Save/restore Act checkpoints |
-| | `SC_HOOK_ADV_REWARD` | `ScEvAdvReward` | Mutable `captain_points` |
-| | `SC_HOOK_ADV_EDITOR_OP` | `ScEvAdvEditorOp` | Mutable `scale`, prop count, text length |
+| | `SC_HOOK_ADV_STATE` | `ScEvAdvState` | Intro / playing / won / lost / editing, blockable |
+| | `SC_HOOK_ADV_GOAL` | `ScEvAdvGoal` | Mutable `progress` / `completed`, blockable |
+| | `SC_HOOK_ADV_CHECKPOINT` | `ScEvAdvCheckpoint` | Mutable `act_index` on restore, blockable |
+| | `SC_HOOK_ADV_REWARD` | `ScEvAdvReward` | Read-only/advisory observation on win |
+| | `SC_HOOK_ADV_EDITOR_OP` | `ScEvAdvEditorOp` | Mutable `scale`, prop count, text length, blockable |
 | **Editors & Parts** | `SC_HOOK_EDITOR_ENTER` | `ScEvEditorEnter` | Editor session entry |
-| | `SC_HOOK_EDITOR_EXIT` | `ScEvEditorExit` | Editor exit + saved `creation_key` |
+| | `SC_HOOK_EDITOR_EXIT` | `ScEvEditorExit` | Editor exit + `saved` flag & `creation_key` |
 | | `SC_HOOK_CREATION_BAKE` | `ScEvCreationBake` | Skin/mesh bake metadata |
 | | `SC_HOOK_CREATION_SERIALIZE` | `ScEvCreationSerialize` | Extended paint/scale/force-save transfer |
-| | `SC_HOOK_PART_SUBSTITUTE` | `ScEvPartSubstitute` | Mutable `replacement_part` / `omit_part` |
+| | `SC_HOOK_PART_SUBSTITUTE` | `ScEvPartSubstitute` | Mutable `replacement_part` (validated) / `omit_part` (strips leaf blocks) |
 | | `SC_HOOK_VALIDATION_POLICY` | `ScEvValidationPolicy` | Mutable `allow` (Force Save / complexity) |
-| **System** | `SC_HOOK_DAMAGE_GENERIC` | `ScEvDamageGeneric` | Cross-stage damage filter |
-| | `SC_HOOK_RESOURCE_REGISTER` | `ScEvResourceRegister` | Custom 32-bit spices / minerals / goods |
-| | `SC_HOOK_TRANSACTION` | `ScEvTransaction` | Cross-stage ledger (`int64_t delta`) |
-| | `SC_HOOK_DIPLOMACY_DELTA` | `ScEvDiplomacyDelta` | Cross-stage faction relationship delta |
+| **System** | `SC_HOOK_DAMAGE_GENERIC` | `ScEvDamageGeneric` | Cross-stage damage filter, mutable `damage`, blockable |
+| | `SC_HOOK_RESOURCE_REGISTER` | `ScEvResourceRegister` | Custom 32-bit spices / minerals / goods, mutable `base_value` |
+| | `SC_HOOK_TRANSACTION` | `ScEvTransaction` | Cross-stage ledger (`int64_t delta`), mutable, blockable |
+| | `SC_HOOK_DIPLOMACY_DELTA` | `ScEvDiplomacyDelta` | Cross-stage faction relationship delta, mutable, blockable |
 | | `SC_HOOK_STAGE_VOTE` | `ScEvStageVote` | Stage vote / evolve offer observation |
-| | `SC_HOOK_CHEAT_COMMAND` | `ScEvCheatCommand` | Host-gate or mirror cheat commands |
-| | `SC_HOOK_CHAT_MESSAGE` | `ScEvChatMessage` | Observe or block chat messages |
+| | `SC_HOOK_CHEAT_COMMAND` | `ScEvCheatCommand` | Inspect or block console cheat commands (`SC_HOOK_BLOCK`) |
+| | `SC_HOOK_CHAT_MESSAGE` | `ScEvChatMessage` | Observe, mutate `text`, or block outbound/inbound chat |
 | | `SC_HOOK_SAVE_STRIP_OBJ` | `ScEvSaveStripObj` | Strip mod-spawned ephemeral entities from `.spo` |
 | | `SC_HOOK_SAVE_STRIP_KEY` | `ScEvSaveStripKey` | Rewrite ephemeral resource keys during save |
 
@@ -600,9 +608,12 @@ attribution.
   inventories over Family 11 (`mods`): `MSG_MOD_MANIFEST (83)`, `MSG_MOD_NET (84)`, and
   `MSG_MOD_SYNC (85)`.
 * **Payload and rate ceilings:** `MSG_MOD_NET` caps reliable payloads at **65,535 bytes** and
-  unreliable datagrams at **1,140 bytes**. The host enforces a per-mod, per-peer token bucket
-  (**64 KiB/s sustained**, **128 KiB burst**, **120 packets/s**) so a misbehaving mod can never
-  starve core SporeCoop gameplay packets (`SC_ERR_RATE_LIMITED`).
+  unreliable datagrams at **1,140 bytes**. The host enforces both a per-peer aggregate token bucket
+  (**256 KiB/s sustained**, **512 KiB burst**, **300 packets/s**, max **256** active mod buckets
+  per peer) and a per-(peer, mod) token bucket (**64 KiB/s sustained**, **128 KiB burst**, **120
+  packets/s**), drops relays for unknown `mod_id_hash`, and rate-limits `MSG_MOD_MANIFEST` (2/5 s,
+  burst 4) so a misbehaving mod or peer can never starve core SporeCoop gameplay packets
+  (`SC_ERR_RATE_LIMITED`).
 
 ### 4. Persistence (`mod.<id>`) and `savestrip`
 * **Out-of-slot persistence:** `store_put_world` and `store_put_player` write to

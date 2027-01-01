@@ -643,8 +643,8 @@ typedef struct ScEvCreatureAbilityUse {
     uint32_t       ability_level;
     uint32_t       actor_net_id;
     uint32_t       target_net_id;
-    float          cooldown_sec; /* Mutable */
-    float          energy_cost;  /* Mutable */
+    float          cooldown_sec; /* Read-only / advisory (Spore computes cooldown in cCreatureAbility) */
+    float          energy_cost;  /* Read-only / advisory (Spore computes energy in cCreatureAbility) */
     uint8_t        is_host;
     uint8_t        _pad[3];
     ScEntityHandle actor;
@@ -801,7 +801,7 @@ typedef struct ScEvCivVehicleSpawn {
     uint32_t       owner_id;
     uint32_t       vehicle_kind; /* 0=land, 1=sea, 2=air, 3=harvester */
     ScVec3         pos;
-    uint8_t        allow_out_of_bounds; /* Mutable: set 1 for mods like Civ-Insanity */
+    uint8_t        allow_out_of_bounds; /* Mutable: set 1 to bypass local Civ AI/rivals spawn gate (mods like Civ-Insanity) */
     uint8_t        is_host;
     uint8_t        _pad[2];
     ScEntityHandle vehicle;
@@ -826,9 +826,9 @@ typedef struct ScEvSpaceToolUse {
     uint32_t      planet_id;
     ScResourceKey tool_key;
     ScVec3        target_pos;
-    float         energy_cost;   /* Mutable */
-    float         cooldown_sec;  /* Mutable */
-    int32_t       ammo_consumed; /* Mutable */
+    float         energy_cost;   /* Read-only / advisory (Spore computes energy in cToolStrategy) */
+    float         cooldown_sec;  /* Read-only / advisory (Spore computes cooldown in cToolStrategy) */
+    int32_t       ammo_consumed; /* Read-only / advisory (Spore consumes ammo in cToolStrategy) */
     uint8_t       is_host;
     uint8_t       _pad[3];
 } ScEvSpaceToolUse;
@@ -838,8 +838,8 @@ typedef struct ScEvSpaceTerraform {
     uint32_t peer_id;
     uint32_t star_id;
     uint32_t planet_id;
-    float    temp_delta;  /* Mutable */
-    float    atmo_delta;  /* Mutable */
+    float    temp_delta;  /* Mutable on temperature changes (0 when atmo/water delta) */
+    float    atmo_delta;  /* Mutable on atmosphere changes (0 when temp/water delta; water is blockable via SC_HOOK_BLOCK) */
     int32_t  old_tscore;
     int32_t  new_tscore;
     uint8_t  is_host;
@@ -856,7 +856,7 @@ typedef struct ScEvSpaceColony {
     uint32_t empire_id;
     uint32_t colony_count;
     ScVec3   pos;
-    uint8_t  allow_t0_colony; /* Mutable: set 1 for Grox Archetype mods */
+    uint8_t  allow_t0_colony; /* Advisory: set 1 on SC_HOOK_MODIFIED for colony mods; blockable via SC_HOOK_BLOCK */
     uint8_t  is_host;
     uint8_t  _pad[2];
     uint32_t _pad1;
@@ -943,7 +943,7 @@ typedef struct ScEvAdvCheckpoint {
 typedef struct ScEvAdvReward {
     uint32_t      struct_size;
     uint32_t      peer_id;
-    int32_t       captain_points; /* Mutable (e.g. Always100AdventurePoints sets 100) */
+    int32_t       captain_points; /* Read-only / advisory (observed at adventure win; engine awards points internally) */
     ScResourceKey adventure_key;
     uint8_t       is_host;
     uint8_t       _pad[3];
@@ -1041,7 +1041,7 @@ typedef struct ScEvResourceRegister {
     uint32_t      resource_id;    /* 32-bit spice/resource ID */
     uint32_t      category;       /* 0=spice, 1=mineral, 2=trade_good, 3=currency */
     int32_t       base_value;     /* Mutable */
-    int32_t       max_stack;      /* Mutable */
+    int32_t       max_stack;      /* Read-only (vanilla cargo hold stack size 99) */
     ScResourceKey icon_key;
     const char*   name;           /* Borrowed UTF-8 name */
 } ScEvResourceRegister;

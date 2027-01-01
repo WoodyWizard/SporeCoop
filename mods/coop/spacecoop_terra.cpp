@@ -149,6 +149,14 @@ static bool dispatch_space_terra(int which, float& d)
     ev.atmo_delta = (which == 0) ? d : 0.f;
     ev.old_tscore = 0;
     ev.new_tscore = 0;
+    if (void* rec = active_planet_record(); rec && skg::readable(rec, 0xBC) && a_TScore) {
+        const float atmo = F<float>(rec, 0xB0);
+        const float temp = F<float>(rec, 0xB4);
+        ev.old_tscore = cdecl_call<int>(a_TScore, atmo, temp);
+        const float na = (which == 0) ? std::clamp(atmo + d, 0.f, 1.f) : atmo;
+        const float nt = (which == 2) ? std::clamp(temp + d, 0.f, 1.f) : temp;
+        ev.new_tscore = cdecl_call<int>(a_TScore, na, nt);
+    }
     ev.is_host = spaceext::is_host() ? 1u : 0u;
     const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_SPACE_TERRAFORM, &ev);
     if (rc == SC_HOOK_BLOCK)

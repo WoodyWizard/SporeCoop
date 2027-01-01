@@ -2621,19 +2621,7 @@ static uintptr_t g_ai_spawn_ret[6];
 static void* SK_THISCALL h_SpawnVehicle(void* city, int purpose, int loco, uint32_t k0, uint32_t k1, uint32_t k2, int space)
 {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
-    bool riv_guest = is_host() && (civ_rivals::is_guest_city(city) || civ_rivals::is_reserved_city(city));
-    if (!g_applying && (guest_holds() || riv_guest)) { // (BUG-1478, BUG-1549 R2, BUG-1581)
-        if (guest_holds())
-            g_local_spawns[ret - H->image_base() + 0x400000]++;
-        if (g_fix_aispawn || riv_guest)
-            for (uintptr_t a : g_ai_spawn_ret)
-                if (a && a == ret) {
-                    g_n.ai_spawns_blocked++;
-                    return nullptr;
-                }
-    }
-    if (!g_applying && is_guest() && civ_rivals::active())
-        civ_rivals::suppress_local_spend();
+    bool allow_oob = false;
     if (game::mode_id() == modes::kCiv && modsdk_hooks::has_hooks(SC_HOOK_CIV_VEHICLE_SPAWN)) {
         ScEvCivVehicleSpawn ev{};
         ev.struct_size = static_cast<uint32_t>(sizeof(ev));
@@ -2646,9 +2634,25 @@ static void* SK_THISCALL h_SpawnVehicle(void* city, int purpose, int loco, uint3
             ev.pos = {cp.x, cp.y, cp.z};
         ev.allow_out_of_bounds = 0u;
         ev.is_host = is_host() ? 1u : 0u;
-        if (modsdk_hooks::dispatch(SC_HOOK_CIV_VEHICLE_SPAWN, &ev) == SC_HOOK_BLOCK)
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CIV_VEHICLE_SPAWN, &ev);
+        if (rc == SC_HOOK_BLOCK)
             return nullptr;
+        if (rc == SC_HOOK_MODIFIED && ev.allow_out_of_bounds != 0u)
+            allow_oob = true;
     }
+    bool riv_guest = is_host() && (civ_rivals::is_guest_city(city) || civ_rivals::is_reserved_city(city));
+    if (!allow_oob && !g_applying && (guest_holds() || riv_guest)) { // (BUG-1478, BUG-1549 R2, BUG-1581)
+        if (guest_holds())
+            g_local_spawns[ret - H->image_base() + 0x400000]++;
+        if (g_fix_aispawn || riv_guest)
+            for (uintptr_t a : g_ai_spawn_ret)
+                if (a && a == ret) {
+                    g_n.ai_spawns_blocked++;
+                    return nullptr;
+                }
+    }
+    if (!g_applying && is_guest() && civ_rivals::active())
+        civ_rivals::suppress_local_spend();
     void* v = o_SpawnVehicle(city, purpose, loco, k0, k1, k2, space);
     if (v && !g_applying && is_host() && civ_rivals::active())
         civ_rivals::note_vehicle_spawned(city);

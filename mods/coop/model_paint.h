@@ -633,6 +633,73 @@ inline bool effects_read(const std::vector<uint8_t>& m, uint32_t eff[3], size_t 
     return true;
 }
 
+// Safely strip leaf blocks flagged in `omit_mask` from a decoded BEM model while preserving
+// hierarchy integrity:
+//   - Never removes a block that still has a surviving child block (`mParentIndex == i`),
+//     never removes block 0, and never reduces `bem.block_count` to 0.
+//   - Remaps `mParentIndex` (+0x08) and `mSymmetricIndex` (+0x0C) for all surviving blocks
+//     (clearing `mSymmetricIndex` to 0xFFFFFFFF if its symmetric partner was stripped).
+//   - Clears `omit_mask[i]` to 0 for any block that could NOT be stripped (caller may fall
+//     back to substituting it instead). Returns the number of blocks removed.
+inline uint32_t strip_bem_blocks(BemModel& bem, std::vector<uint8_t>& omit_mask)
+{
+    const uint32_t n = bem.block_count;
+    if (n <= 1u || bem.blocks.size() != (size_t)n * kBemBlockBytes || omit_mask.size() != n) {
+        std::fill(omit_mask.begin(), omit_mask.end(), 0u);
+        return 0u;
+    }
+
+    // Protect block 0 and any block that is an ancestor of a kept block (fixed-point propagation).
+    omit_mask[0] = 0u;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t i = 0; i < n; i++) {
+            if (omit_mask[i])
+                continue;
+            const size_t off = (size_t)i * kBemBlockBytes;
+            const uint32_t parent = read_u32_le(bem.blocks.data() + off + 8);
+            if (parent < n && omit_mask[parent]) {
+                omit_mask[parent] = 0u;
+                changed = true;
+            }
+        }
+    }
+
+    std::vector<uint32_t> remap(n, 0xFFFFFFFFu);
+    uint32_t kept = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!omit_mask[i])
+            remap[i] = kept++;
+    }
+    if (kept == n || kept == 0u) {
+        std::fill(omit_mask.begin(), omit_mask.end(), 0u);
+        return 0u;
+    }
+
+    std::vector<uint8_t> new_blocks((size_t)kept * kBemBlockBytes, 0u);
+    for (uint32_t i = 0; i < n; i++) {
+        if (omit_mask[i])
+            continue;
+        const uint32_t ni = remap[i];
+        uint8_t* dst = new_blocks.data() + (size_t)ni * kBemBlockBytes;
+        const uint8_t* src = bem.blocks.data() + (size_t)i * kBemBlockBytes;
+        std::memcpy(dst, src, kBemBlockBytes);
+
+        const uint32_t old_parent = read_u32_le(dst + 8);
+        if (old_parent < n)
+            put_u32_le(dst + 8, remap[old_parent]);
+
+        const uint32_t old_sym = read_u32_le(dst + 12);
+        if (old_sym < n)
+            put_u32_le(dst + 12, remap[old_sym]);
+    }
+
+    bem.blocks = std::move(new_blocks);
+    bem.block_count = kept;
+    return n - kept;
+}
+
 // the reader the mod uses: with runs_fix the decoded one, else the strict one (every layer patchable)
 inline bool effects(const std::vector<uint8_t>& m, uint32_t eff[3], size_t at[3], size_t len[3], bool patch[3],
                     bool runs_fix, bool run_guard = true)

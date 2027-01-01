@@ -517,6 +517,12 @@ static int32_t native_first_class_id(void* data)
     return *(int32_t*)b;
 }
 
+static size_t ga_marker_cap()
+{
+    return std::max<size_t>(wire::adv_editor::kMaxMarkers,
+                            static_cast<size_t>(modsdk_hooks::limit_effective(SC_LIMIT_GA_PROPS)));
+}
+
 static std::unordered_set<int32_t> native_class_ids(void* data)
 {
     std::unordered_set<int32_t> ids;
@@ -527,7 +533,7 @@ static std::unordered_set<int32_t> native_class_ids(void* data)
     uint8_t* e = skg::field<uint8_t*>(res, kResClassesEndOff);
     if (!b || !e || e <= b)
         return ids;
-    size_t count = std::min<size_t>((size_t)(e - b) / kClassEntryStride, wire::adv_editor::kMaxMarkers);
+    size_t count = std::min<size_t>((size_t)(e - b) / kClassEntryStride, ga_marker_cap());
     for (size_t i = 0; i < count; i++) {
         uint8_t* ent = b + i * kClassEntryStride;
         if (!skg::readable(ent, 4))
@@ -557,7 +563,7 @@ static int32_t resolve_or_create_class(void* data, int32_t preferred_id, const w
             uint8_t* b = skg::field<uint8_t*>(res, kResClassesBeginOff);
             uint8_t* e = skg::field<uint8_t*>(res, kResClassesEndOff);
             if (b && e && e > b) {
-                size_t count = std::min<size_t>((size_t)(e - b) / kClassEntryStride, wire::adv_editor::kMaxMarkers);
+                size_t count = std::min<size_t>((size_t)(e - b) / kClassEntryStride, ga_marker_cap());
                 for (size_t i = 0; i < count; i++) {
                     uint8_t* ent = b + i * kClassEntryStride;
                     if (!skg::readable(ent, kClassEntryBodyOff + 12))
@@ -659,7 +665,7 @@ static std::vector<NativeMarkerInfo> scan_native_markers(void* data)
     uint8_t* e = skg::field<uint8_t*>(res, kResMarkerPoolEndOff);
     if (!b || !e || e <= b)
         return out;
-    size_t nslots = std::min<size_t>((size_t)(e - b) / kMarkerSlotStride, wire::adv_editor::kMaxMarkers);
+    size_t nslots = std::min<size_t>((size_t)(e - b) / kMarkerSlotStride, ga_marker_cap());
     for (size_t i = 0; i < nslots; i++) {
         uint8_t* slot = b + i * kMarkerSlotStride;
         if (!skg::readable(slot, kMarkerSlotStride))
@@ -678,8 +684,7 @@ static std::vector<NativeMarkerInfo> scan_native_markers(void* data)
 // Growing beyond capacity reallocates the pool and dangles existing actors' +0x18 mpScenarioMarker pointers (0x00ED8A1F AV, BUG-1880).
 static size_t native_occupied_marker_slots(void* data, size_t* out_limit = nullptr)
 {
-    const size_t default_limit = std::max<size_t>(
-        wire::adv_editor::kMaxMarkers, static_cast<size_t>(modsdk_hooks::limit_effective(SC_LIMIT_GA_PROPS)));
+    const size_t default_limit = ga_marker_cap();
     if (out_limit)
         *out_limit = default_limit;
     void* res = scenario_resource(data);
@@ -710,7 +715,7 @@ static size_t native_occupied_marker_slots(void* data, size_t* out_limit = nullp
 
 static bool marker_pool_at_limit(void* data, const char* where, bool quiet = false)
 {
-    size_t limit = wire::adv_editor::kMaxMarkers;
+    size_t limit = ga_marker_cap();
     size_t occupied = native_occupied_marker_slots(data, &limit);
     if (occupied >= limit) {
         if (!quiet) {
@@ -728,7 +733,7 @@ static bool marker_pool_at_limit(void* data, const char* where, bool quiet = fal
 static void* find_native_marker_by_slot(void* data, uint32_t slot_idx)
 {
     void* res = scenario_resource(data);
-    if (!res || slot_idx >= wire::adv_editor::kMaxMarkers)
+    if (!res || slot_idx >= ga_marker_cap())
         return nullptr;
     uint8_t* b = skg::field<uint8_t*>(res, kResMarkerPoolBeginOff);
     uint8_t* e = skg::field<uint8_t*>(res, kResMarkerPoolEndOff);
@@ -1464,7 +1469,7 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
             for (const auto& info : loaded_markers) {
                 if (info.class_id < 0 || pre_classes.count(info.class_id) != 0)
                     continue;
-                if (g_host.state.markers.size() >= wire::adv_editor::kMaxMarkers)
+                if (g_host.state.markers.size() >= ga_marker_cap())
                     break;
                 wire::adv_editor::MarkerRec rec;
                 rec.uid = allocate_marker_uid(g_host.next_uid, g_host.state);
@@ -2302,6 +2307,7 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer)
     do {
         sid = next_nonzero(g_session_nonce);
     } while (sid == prev_sid);
+    g_host.max_markers = ga_marker_cap();
     g_host.start_session(dk, sid, (uint8_t)native_num_acts(data), (uint8_t)native_current_act(),
                          native_captain_key(data), recs, my_id());
     g_host.state.marker_elevations = std::move(initial_elevs);
@@ -2626,7 +2632,7 @@ static bool SK_THISCALL h_CanPlaceClass(void* data, int class_id)
             return false;
     }
     if (game::on_main() && hooks_active()) {
-        size_t limit = wire::adv_editor::kMaxMarkers;
+        size_t limit = ga_marker_cap();
         size_t occupied = native_occupied_marker_slots(data, &limit);
         if (!can_enter_marker_placement(true, class_id, occupied, limit)) {
             const bool quiet = (a_CanPlacePaletteRet != 0 && caller == a_CanPlacePaletteRet);
@@ -2640,7 +2646,7 @@ static bool SK_THISCALL h_CanPlaceClass(void* data, int class_id)
 static bool SK_THISCALL h_CanCloneObject(void* data, void* obj)
 {
     if (game::on_main() && hooks_active()) {
-        size_t limit = wire::adv_editor::kMaxMarkers;
+        size_t limit = ga_marker_cap();
         size_t occupied = native_occupied_marker_slots(data, &limit);
         if (!can_enter_marker_clone(true, occupied, limit)) {
             (void)marker_pool_at_limit(data, "CanCloneObject", false);
@@ -4330,6 +4336,9 @@ static void tick_selection_lease(void* data, double now)
 void tick(double now)
 {
     g_now = now;
+    const size_t cur_cap = ga_marker_cap();
+    g_host.max_markers = cur_cap;
+    g_guest.max_markers = cur_cap;
     if (!callguard::state().armed) {
         g_applying = false;
         g_in_create_depth = 0;
