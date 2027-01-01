@@ -142,7 +142,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 82 | `ADV_EDITOR` | RU | any | Module | AdvEditor | creature | u8 kind (wire/adv_editor.h): shared Adventure Editor (hello/snapshot, op req/applied/reject, per-marker renewable leases, 10 Hz live drag preview, per-player Undo/Redo; WP-AE, BUG-0863) |
 | 83 | `MOD_MANIFEST` | R | any | Session | ModManifest | mods | peer mod inventory, handshake digest, mismatch policy, diff/ack status, and optional v1.1 pagination up to 16 pages / 4,096 entries (net/wire/mods.h) |
 | 84 | `MOD_NET` | RU | any | Session | ModNet | mods | multiplexed custom mod transport envelope with mod_id_hash, channel_id, opcode, routing flags, and bounded payload (net/wire/mods.h) |
-| 85 | `MOD_SYNC` | R | host | Session | ModSync | mods | mod synchronized state updates: OptionSync, EntityExtState, LimitGuardSync, WorldStoreDelta, PuppetExt, ObjectOp, CreationSidecar (net/wire/mods.h) |
+| 85 | `MOD_SYNC` | RU | any | Session | ModSync | mods | mod synchronized state updates: Host-only OptionSync/EntityExtState/LimitGuardSync/WorldStoreDelta (0..3, R) and bidirectional PuppetExt (4, U 20 Hz), ObjectOp (5, R), CreationSidecar (6, R) (net/wire/mods.h) |
 | 86 | `MOD_BLOB` | R | any | Session | ModBlob | mods | content-addressed mod binary blob announce, request, 32 KiB chunks up to 8 MiB, and not-found (net/wire/mods.h) |
 
 | Family | Id | Rev | Used in | Covers |

@@ -69,6 +69,12 @@ std::atomic<EntityDespawnFn> g_entity_despawn_cb{nullptr};
 std::atomic<bool> g_d3d_overlay_active{false};
 std::atomic<CreationTransferObserverFn> g_creation_transfer_observer{nullptr};
 
+constexpr uint32_t kPuppetExtSlots = 8u;
+std::mutex g_puppet_ext_mu;
+std::array<ScPuppetExtState, kPuppetExtSlots> g_puppet_ext{};
+// Bitmask of populated peer slots (bit `peer_id` set iff slot is valid) for lock-free idle fast-path.
+std::atomic<uint32_t> g_has_puppet_ext{0u};
+
 struct Listener {
     ScHookHandle      handle = SC_HOOK_HANDLE_INVALID;
     ScModHandle       owner = SC_MOD_HANDLE_INVALID;
@@ -299,6 +305,7 @@ void clear_all()
     g_entity_despawn_cb.store(nullptr, std::memory_order_release);
     g_d3d_overlay_active.store(false, std::memory_order_release);
     g_creation_transfer_observer.store(nullptr, std::memory_order_release);
+    clear_all_peer_puppet_ext();
     // `dropped` releases outside the mutex.
 }
 
@@ -582,6 +589,63 @@ void notify_creation_transfer(uint32_t direction, uint32_t peer_id,
     CreationTransferObserverFn fn = g_creation_transfer_observer.load(std::memory_order_acquire);
     if (fn)
         fn(direction, peer_id, creation_key);
+}
+
+void set_peer_puppet_ext(uint32_t peer_id, const ScPuppetExtState& ext) noexcept
+{
+    if (peer_id >= kPuppetExtSlots)
+        return;
+
+    ScPuppetExtState normalized = ext;
+    normalized.struct_size = static_cast<uint32_t>(sizeof(ScPuppetExtState));
+    normalized.peer_id = peer_id;
+    normalized.valid = 1u;
+    normalized._pad[0] = 0u;
+    normalized._pad[1] = 0u;
+    normalized._pad[2] = 0u;
+
+    std::lock_guard<std::mutex> lk(g_puppet_ext_mu);
+    g_puppet_ext[peer_id] = normalized;
+    const uint32_t mask = g_has_puppet_ext.load(std::memory_order_relaxed);
+    g_has_puppet_ext.store(mask | (1u << peer_id), std::memory_order_release);
+}
+
+bool get_peer_puppet_ext(uint32_t peer_id, ScPuppetExtState* out_ext) noexcept
+{
+    if (!out_ext || peer_id >= kPuppetExtSlots)
+        return false;
+
+    const uint32_t mask = g_has_puppet_ext.load(std::memory_order_relaxed);
+    if ((mask & (1u << peer_id)) == 0u)
+        return false;
+
+    std::lock_guard<std::mutex> lk(g_puppet_ext_mu);
+    const ScPuppetExtState& slot = g_puppet_ext[peer_id];
+    if (!slot.valid)
+        return false;
+
+    *out_ext = slot;
+    out_ext->struct_size = static_cast<uint32_t>(sizeof(ScPuppetExtState));
+    return true;
+}
+
+void clear_peer_puppet_ext(uint32_t peer_id) noexcept
+{
+    if (peer_id >= kPuppetExtSlots)
+        return;
+
+    std::lock_guard<std::mutex> lk(g_puppet_ext_mu);
+    g_puppet_ext[peer_id] = ScPuppetExtState{};
+    const uint32_t mask = g_has_puppet_ext.load(std::memory_order_relaxed);
+    g_has_puppet_ext.store(mask & ~(1u << peer_id), std::memory_order_release);
+}
+
+void clear_all_peer_puppet_ext() noexcept
+{
+    std::lock_guard<std::mutex> lk(g_puppet_ext_mu);
+    for (auto& slot : g_puppet_ext)
+        slot = ScPuppetExtState{};
+    g_has_puppet_ext.store(0u, std::memory_order_release);
 }
 
 } // namespace modsdk_hooks

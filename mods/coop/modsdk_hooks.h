@@ -122,4 +122,13 @@ void set_creation_transfer_observer(CreationTransferObserverFn fn) noexcept;
 void notify_creation_transfer(uint32_t direction, uint32_t peer_id,
                               const ScResourceKey& creation_key) noexcept;
 
+// ---- SDK v1.1: Peer Puppet Extended State Cache (peers 0..7) ----
+// Zero-cycle, thread-safe peer puppet-ext cache with a relaxed atomic fast-path so
+// gameplay pose updates incur zero mutex contention when no puppet ext state is active.
+
+void set_peer_puppet_ext(uint32_t peer_id, const ScPuppetExtState& ext) noexcept;
+bool get_peer_puppet_ext(uint32_t peer_id, ScPuppetExtState* out_ext) noexcept;
+void clear_peer_puppet_ext(uint32_t peer_id) noexcept;
+void clear_all_peer_puppet_ext() noexcept;
+
 } // namespace modsdk_hooks

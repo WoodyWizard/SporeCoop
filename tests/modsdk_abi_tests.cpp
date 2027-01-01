@@ -1802,6 +1802,146 @@ static void test_v11_atomic_concurrency()
     modsdk_hooks::clear_all();
 }
 
+static void test_v11_peer_puppet_ext_cache()
+{
+    modsdk_hooks::clear_all();
+
+    // Idle fast-path, null out_ext, and out-of-range peer IDs must return false cleanly.
+    ScPuppetExtState out{};
+    CHECK(!modsdk_hooks::get_peer_puppet_ext(0u, nullptr));
+    CHECK(!modsdk_hooks::get_peer_puppet_ext(0u, &out));
+    CHECK(!modsdk_hooks::get_peer_puppet_ext(7u, &out));
+    CHECK(!modsdk_hooks::get_peer_puppet_ext(8u, &out));
+    CHECK(!modsdk_hooks::get_peer_puppet_ext(SC_PEER_INVALID, &out));
+
+    // Out-of-range set/clear are safe no-ops and leave all slots idle.
+    ScPuppetExtState oob{};
+    oob.custom_flags = 0xDEADBEEFu;
+    oob.seq = 1u;
+    oob.valid = 1u;
+    modsdk_hooks::set_peer_puppet_ext(8u, oob);
+    modsdk_hooks::set_peer_puppet_ext(SC_PEER_INVALID, oob);
+    modsdk_hooks::clear_peer_puppet_ext(8u);
+    modsdk_hooks::clear_peer_puppet_ext(SC_PEER_INVALID);
+    for (uint32_t p = 0u; p < 8u; ++p)
+        CHECK(!modsdk_hooks::get_peer_puppet_ext(p, &out));
+
+    // Set/get across peer slots 0..7, including boundary slots 0 and 7.
+    // Even if input struct_size/peer_id/valid are uninitialized, normalized state is returned.
+    ScPuppetExtState in0{};
+    in0.custom_flags = 0x11u;
+    in0.seq = 42u;
+    in0.ext_f[0] = 1.25f;
+    in0.ext_f[1] = -2.5f;
+    in0.ext_f[2] = 3.75f;
+    modsdk_hooks::set_peer_puppet_ext(0u, in0);
+
+    ScPuppetExtState in7{};
+    in7.struct_size = 0u;
+    in7.peer_id = 99u;
+    in7.custom_flags = 0x77u;
+    in7.seq = 700u;
+    in7.ext_f[0] = -7.0f;
+    in7.ext_f[1] = 0.5f;
+    in7.ext_f[2] = 9.0f;
+    in7.valid = 1u;
+    modsdk_hooks::set_peer_puppet_ext(7u, in7);
+
+    std::memset(&out, 0xCC, sizeof(out));
+    CHECK(modsdk_hooks::get_peer_puppet_ext(0u, &out));
+    CHECK(out.struct_size == sizeof(ScPuppetExtState));
+    CHECK(out.peer_id == 0u);
+    CHECK(out.custom_flags == 0x11u);
+    CHECK(out.seq == 42u);
+    CHECK(out.ext_f[0] == 1.25f && out.ext_f[1] == -2.5f && out.ext_f[2] == 3.75f);
+    CHECK(out.valid == 1u);
+
+    std::memset(&out, 0xCC, sizeof(out));
+    CHECK(modsdk_hooks::get_peer_puppet_ext(7u, &out));
+    CHECK(out.struct_size == sizeof(ScPuppetExtState));
+    CHECK(out.peer_id == 7u);
+    CHECK(out.custom_flags == 0x77u);
+    CHECK(out.seq == 700u);
+    CHECK(out.ext_f[0] == -7.0f && out.ext_f[1] == 0.5f && out.ext_f[2] == 9.0f);
+    CHECK(out.valid == 1u);
+
+    // Unpopulated middle slots stay false while slots 0 and 7 are populated.
+    for (uint32_t p = 1u; p < 7u; ++p)
+        CHECK(!modsdk_hooks::get_peer_puppet_ext(p, &out));
+
+    // Overwriting an existing peer updates its cached fields cleanly.
+    in0.custom_flags = 0x22u;
+    in0.seq = 43u;
+    in0.ext_f[0] = 4.5f;
+    modsdk_hooks::set_peer_puppet_ext(0u, in0);
+    CHECK(modsdk_hooks::get_peer_puppet_ext(0u, &out));
+    CHECK(out.custom_flags == 0x22u && out.seq == 43u && out.ext_f[0] == 4.5f);
+
+    // clear_peer_puppet_ext removes only the target slot.
+    modsdk_hooks::clear_peer_puppet_ext(0u);
+    CHECK(!modsdk_hooks::get_peer_puppet_ext(0u, &out));
+    CHECK(modsdk_hooks::get_peer_puppet_ext(7u, &out));
+    CHECK(out.custom_flags == 0x77u && out.seq == 700u);
+
+    // clear_all_peer_puppet_ext clears every slot.
+    modsdk_hooks::set_peer_puppet_ext(3u, in0);
+    CHECK(modsdk_hooks::get_peer_puppet_ext(3u, &out));
+    modsdk_hooks::clear_all_peer_puppet_ext();
+    for (uint32_t p = 0u; p < 8u; ++p)
+        CHECK(!modsdk_hooks::get_peer_puppet_ext(p, &out));
+
+    // modsdk_hooks::clear_all() must also clear puppet ext state.
+    modsdk_hooks::set_peer_puppet_ext(1u, in0);
+    modsdk_hooks::set_peer_puppet_ext(6u, in7);
+    CHECK(modsdk_hooks::get_peer_puppet_ext(1u, &out));
+    CHECK(modsdk_hooks::get_peer_puppet_ext(6u, &out));
+    modsdk_hooks::clear_all();
+    for (uint32_t p = 0u; p < 8u; ++p)
+        CHECK(!modsdk_hooks::get_peer_puppet_ext(p, &out));
+
+    // Concurrent read/write/clear across threads must never yield torn structs.
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad_reads{0};
+    std::thread writer([&]() {
+        for (uint32_t i = 1u; i <= 1000u; ++i) {
+            const uint32_t p = i & 7u;
+            ScPuppetExtState st{};
+            st.custom_flags = i * 3u;
+            st.seq = i;
+            st.ext_f[0] = static_cast<float>(i);
+            st.ext_f[1] = -static_cast<float>(i);
+            st.ext_f[2] = static_cast<float>(p);
+            st.valid = 1u;
+            modsdk_hooks::set_peer_puppet_ext(p, st);
+            if ((i % 17u) == 0u)
+                modsdk_hooks::clear_peer_puppet_ext((p + 3u) & 7u);
+            if ((i % 97u) == 0u)
+                modsdk_hooks::clear_all_peer_puppet_ext();
+        }
+        stop.store(true, std::memory_order_release);
+    });
+    std::thread reader([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            for (uint32_t p = 0u; p <= 8u; ++p) {
+                ScPuppetExtState snap{};
+                if (modsdk_hooks::get_peer_puppet_ext(p, &snap)) {
+                    if (p >= 8u || snap.struct_size != sizeof(ScPuppetExtState) || snap.peer_id != p ||
+                        snap.valid != 1u || snap.custom_flags != snap.seq * 3u ||
+                        snap.ext_f[0] != static_cast<float>(snap.seq) ||
+                        snap.ext_f[1] != -static_cast<float>(snap.seq) ||
+                        snap.ext_f[2] != static_cast<float>(p)) {
+                        bad_reads.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    });
+    writer.join();
+    reader.join();
+    CHECK(bad_reads.load(std::memory_order_relaxed) == 0);
+    modsdk_hooks::clear_all();
+}
+
 int main()
 {
     test_sdk_has_forward_compat();
@@ -1814,6 +1954,7 @@ int main()
     test_v11_hooks_d3d_and_creation_observer();
     test_v11_cpp_wrappers_and_raii();
     test_v11_atomic_concurrency();
+    test_v11_peer_puppet_ext_cache();
     printf("modsdk_abi_tests: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;
 }

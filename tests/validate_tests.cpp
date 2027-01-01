@@ -1653,7 +1653,7 @@ static void test_manifest()
           msg_dir(84) == MsgDir::Any && host_world::msg_class(84) == host_world::MsgClass::Session &&
           dispatch_route(84, true) == Route::ModNet && dispatch_route(84, false) == Route::ModNet);
     CHECK(MSG_MOD_SYNC == 85 && std::string(msg_info(85).name) == "MOD_SYNC" && msg_info(85).family == Family::mods &&
-          msg_dir(85) == MsgDir::Host && host_world::msg_class(85) == host_world::MsgClass::Session &&
+          msg_dir(85) == MsgDir::Any && host_world::msg_class(85) == host_world::MsgClass::Session &&
           dispatch_route(85, true) == Route::ModSync && dispatch_route(85, false) == Route::ModSync);
     CHECK(MSG_MOD_BLOB == 86 && std::string(msg_info(86).name) == "MOD_BLOB" && msg_info(86).family == Family::mods &&
           msg_dir(86) == MsgDir::Any && host_world::msg_class(86) == host_world::MsgClass::Session &&
@@ -1714,7 +1714,7 @@ static void test_manifest()
     CHECK(bad == 0);
     // the direction gate: exactly the types only the host sends (the sender inventory of the B3 review), off: none
     const std::set<int> host_only = {2, 3, 4, 5, 9, 13, 14, 15, 16, 17, 19, 20, 22, 23, 25, 29, 31, 33, 37, 39, 40, 42, 43, 47,
-                                     50, 56, 59, 62, 64, 66, 69, 71, 85};
+                                     50, 56, 59, 62, 64, 66, 69, 71};
     for (int t = 0; t < 256; t++) {
         CHECK(dir_gate_drops((uint8_t)t) == (host_only.count(t) == 1));
         CHECK(!dir_gate_drops((uint8_t)t, false));
