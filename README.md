@@ -30,7 +30,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-0817">What's new</a> ·
+  <a href="#whats-new-in-0818">What's new</a> ·
   <a href="#two-ways-to-play-together-vs-rivals">Together vs Rivals</a> ·
   <a href="#every-stage-together-and-as-rivals">Every stage</a> ·
   <a href="#features-and-quality-of-life">Features</a> ·
@@ -74,17 +74,24 @@
 
 ---
 
-## What's new in 0.8.17
+## What's new in 0.8.18
 
-The **0.8 line** brings the **Cosmic Glass F9 UI**, **Visual Creations & Models Gallery**, full **Rivals mode** across
-all five stages, **co-op Galactic Adventures** with a **Shared Adventure Editor**, independent per-player evolution,
-native Windows performance optimizations, and 5-language UI. The latest releases (**`v0.8.10` through `v0.8.17`**)
-eliminate unwanted global multiplayer pauses (`core.no_mp_pause`), cut `coop.dll` binary size by **58.3%**
-(`29.98 MB -> 12.49 MB`), lower send latency by a full frame, disable the localhost devkit console by default for normal
-players, and resolve **690+ verified bugs** across retail-binary cross-audits, full 1,270-test Wine lab sweeps, and
-multi-hour co-op playthroughs (`BUG-1983` - `BUG-2262`).
+The **0.8 line** brings the **Cosmic Glass F9 UI**, **Unified Cosmic Glass HUD & Notifications**, **Visual Creations &
+Models Gallery**, full **Rivals mode** across all five stages, **co-op Galactic Adventures** with a **Shared Adventure
+Editor**, independent per-player evolution, native Windows performance optimizations, and 5-language UI. The latest
+releases (**`v0.8.10` through `v0.8.18`**) eliminate unwanted global multiplayer pauses (`core.no_mp_pause`), cut
+`coop.dll` binary size by **58.3%** (`29.98 MB -> 12.49 MB`), lower send latency by a full frame, disable the localhost
+devkit console by default for normal players, and resolve **690+ verified bugs** across retail-binary cross-audits, full
+1,270-test Wine lab sweeps, and multi-hour co-op playthroughs (`BUG-1983` - `BUG-2262`).
 
-### Latest highlights (`0.8.10` - `0.8.17`)
+### Latest highlights (`0.8.10` - `0.8.18`)
+- **💎 Unified Cosmic Glass HUD & Slim Coalesced Notifications (`0.8.18`):** replaced the old top-right black debug box
+  and oversized `560x58` notification banners with one sleek, translucent `400 px` **Cosmic Glass** dock synced to
+  **Menu glass opacity** (`Light` / `Medium` / `Deep`). Removed debug counters, ports, and solo `Pack: alone` noise
+  from normal play (`400x56 px` solo pill), added glowing player color dots + local-player gold highlight + untruncated
+  5-language stage tags, slimmed notifications to `36/52/68 px` with non-stretching micro-icons and smooth fades, and
+  added in-place category coalescing (`DNA`, shared resources, host pause/editor status, autosaves, part unlocks, tips)
+  plus priority-preserving 4-card stacking so routine events never flood the screen.
 - **✨ Cosmic Glass F9 UI, Visual Creations Gallery, Display Settings & 16 Playthrough Fixes (`0.8.17`):** redesigned the
   F9 overlay into a responsive ~90% viewport translucent **Cosmic Glass** interface with a 3D thumbnail **Creations**
   gallery (`Cells`, `Creatures`, `Spaceships`, `Civ Models`, `Outfits & Captains` with search and sub-filters), 5-tab
@@ -377,7 +384,7 @@ SporeCoop runs Galactic Adventures (`SporebinEP1\SporeApp.exe`).
 | **EA app / Origin / Disc / GOG 2016** | ❌ | ❌ |
 
 GOG and Steam players play together seamlessly; every player should install the same SporeCoop release (`0.8.6` through
-`0.8.17` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
+`0.8.18` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
 normally, co-op stays off). Build hashes and full test matrix:
 [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-details).
 
@@ -418,7 +425,7 @@ normally, co-op stays off). Build hashes and full test matrix:
 **Example: two friends over the internet**
 
 ```text
-Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.17 version.
+Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.18 version.
 Alice: Co-op -> "Alice" -> Host a game -> picks "All rivals" (or "All together") -> Host -> loads her planet.
        The lobby shows: Friends connect to: 100.64.12.7:47810
 Bob:   Co-op -> "Bob" -> Join a game -> enters 100.64.12.7 -> Join.
@@ -450,7 +457,7 @@ Yes. Every player needs their own copy of Spore + Galactic Adventures (GOG or St
 <details>
 <summary><b>Why is my FPS low or capped at 30/60?</b></summary>
 
-Make sure every player is updated to the latest **`v0.8.17`** release (press **F9 -> Update**), which includes the
+Make sure every player is updated to the latest **`v0.8.18`** release (press **F9 -> Update**), which includes the
 native Windows Host & Guest CPU/FPS optimizations (`ReadRegionCache` + O(1) simulation caches) and 1-frame lower send
 latency. Then open **F9 -> Settings -> Display -> Frame rate cap** and pick a fixed limit such as **`60`**, **`120`**,
 or **`144 fps`** instead of **`Auto`** so SporeKit replaces Spore's coarse stock 16 ms frame limiter with a
@@ -512,7 +519,7 @@ per-connection SHA-256 challenge, and downloads updates exclusively from this re
 
 ## Status and roadmap
 
-**Current release: `v0.8.17`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
+**Current release: `v0.8.18`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
 2-4 player co-op **and** Rivals mode across Cell, Creature, Tribe, Civilization, Space, and Galactic Adventures (plus
 the Shared Adventure Editor), with 100% 5-language UI coverage (1,500+ strings), zero-pause multiplayer, Rivals
 Fog-of-War privacy, and native Windows performance optimizations.

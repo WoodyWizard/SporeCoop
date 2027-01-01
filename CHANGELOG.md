@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.8.18] - 2026-12-31
+
+**Unified Cosmic Glass HUD + Slim Coalesced Notifications** polish release. Replaces the legacy top-right debug status block and bulky notification banners with one cohesive, unobtrusive right-side Cosmic Glass dock, drastically reducing on-screen clutter while keeping every important multiplayer cue crisp and legible. Fully wire-compatible with `0.8.6` through `0.8.17`.
+
+### Changed & Improved
+- **Unified Cosmic Glass Top-Right HUD & Notification Dock**:
+  - Replaced the raw black D3D9 top-right status block with a native translucent 9-slice **Cosmic Glass** card (`hud_dock_host.png` / `hud_dock_guest.png`, `hud_dot.png`) matching the F9 UI and respecting the user's **Menu glass opacity** (`Light` / `Medium` / `Deep`) setting.
+  - Removed noisy gameplay clutter from the HUD: dropped raw port numbers, dropped `joint hits / rescues / hits` debug counters from normal play (still available in `coop.team`), and hid `Pack: alone | rescue no partner` when playing solo (`1/4` collapses to a compact `400x56 px` pill with a subtle `F9` hint).
+  - Added glowing per-player co-op color dots, warm champagne-gold local-player highlighting, dynamic name/stage width allocation (so `, other world` and localized editor names stay untruncated across all 5 languages), and compact 5-language HUD headers (`EN` / `RU` / `HU` / `ES` / `ZH`).
+- **Slimmer, Calmer, Coalesced Notifications**:
+  - Redesigned all 7 notification kinds as 9-slice Cosmic Glass strips with crisp non-stretching `20x20` frosted micro-icons (`toast_icon_*.png`), slimmer `400 px` width (down from `560 px`), tighter `36/52/68 px` adaptive heights (down from `58/78 px`), and aligned typography docked directly `4 px` beneath the HUD card (or anchored cleanly at `y = 58` when HUD is off).
+  - Added 5-language in-place category coalescing (`dna`, `resource`, `host_busy`, `autosave`, `parts`, `combat_tip`, `own_progress`) so rapid routine events update one card in place instead of piling 4-5 banners on screen, lowered `kMaxVisible` from `5` to `4`, shortened routine lifetimes (`3.8-5.0 s`), added smooth fade/slide animations, and prioritized keeping active `danger` / `vote` / `social_prompt` alerts visible under bursts.
+
+### Fixed
+- **Viewport Downscale Re-Centering & HUD Overlay Lifecycle**:
+  - Reconciled UTFWin root `real_area()` against backbuffer `screen_size()` in both `coop_ui` (`place_window`) and `notify`, keeping F9, the HUD card, and notifications cleanly inside the viewport after `Renderer_SetVideoMode` resolution changes (`BUG-0113`).
+  - Hid the HUD immediately on `coop.overlay off`, pause menus, Spore Guide, and History even when `g_local == nullptr`, propagated F9 open state immediately to toast cover (eliminating the 200 ms pop-over window), and snapped toasts downward cleanly whenever the HUD expands.
+
 ## [0.8.17] - 2026-12-31
 
 Major **Cosmic Glass F9 UI Redesign**, **Visual Creations & Models Gallery**, and **Real-Playthrough Polish** release featuring a responsive translucent fullscreen co-op overlay, visual thumbnail picker for creatures/cells/ships/buildings/vehicles/outfits, expanded Display/Performance/Network settings, and **16 verified bug fixes (`BUG-2247` through `BUG-2262`)** from a full audio+video co-op playthrough audit. Fully wire-compatible with `0.8.6` through `0.8.16`.
