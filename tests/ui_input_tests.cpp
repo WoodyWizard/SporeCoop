@@ -1399,12 +1399,22 @@ static void test_mods_tab_i18n_and_locked_click_integration()
     static constexpr const char* kModsKeys[] = {
         "Mods",
         "Mods (%d)",
+        "Mods (%d!)",
         "CO-OP: MODS",
         "Co-op SDK",
         "Packages",
         "External",
         "Issues",
+        "Issues (%d)",
+        "Search:",
+        "Search mods...",
+        "Active",
         "Synced",
+        "Pending",
+        "OK",
+        "Missing",
+        "Extra",
+        "Hash mismatch",
         "Disabled",
         "Client-Only",
         "Restart req.",
@@ -1412,6 +1422,17 @@ static void test_mods_tab_i18n_and_locked_click_integration()
         "Conflict",
         "Error",
         "Info",
+        "Options",
+        "Details",
+        "< List",
+        "Host",
+        "Local",
+        "Range:",
+        "Choices:",
+        "Controlled by the host",
+        "by",
+        "Peers: ",
+        "Hash: ",
         "Policy: Warn",
         "Policy: Strict",
         "Policy: Allow",
@@ -1423,11 +1444,19 @@ static void test_mods_tab_i18n_and_locked_click_integration()
         "NO 4GB PATCH!",
         "LOW RAM",
         "CRITICAL RAM!",
-        "No mods installed yet - place SDK mods in mods/coop_mods/ or add .package mods",
+        "32-bit Virtual Memory",
+        "Used: %d / %d MB | Free: %d MB",
+        "Largest block: %d MB",
+        "Install the 4GB (LAA) patch to prevent crashes with mods.",
+        "No mods installed yet",
+        "Place SDK mods in mods/coop_mods/ or add .package files",
         "No mods match the current filter or search",
         "Mod Inspector",
         "Select a mod to view details",
-        "Place native SDK mods or .package packs in mods/coop_mods/ and click Rescan.",
+        "Select a mod to inspect sync & options",
+        "Co-op SDK: native DLLs with synced options & RPC",
+        "Packages: .package content packs hashed for peers",
+        "External: detected loaders (read-only info)",
         "Peer Sync Status",
         "Mod Options",
         "No configurable options",
@@ -1450,6 +1479,10 @@ static void test_mods_tab_i18n_and_locked_click_integration()
         "Rescan mods/coop_mods/ and Spore Data folders for installed mods",
         "Copy the installed mod list to your clipboard to share with friends",
         "Open the SporeCoop mods folder (mods/coop_mods/)",
+        "Open inspector & options for the selected mod",
+        "Return to the mod list",
+        "Previous options page",
+        "Next options page",
         "Mods folder: SporebinEP1\\mods\\coop_mods",
     };
 
@@ -1465,10 +1498,18 @@ static void test_mods_tab_i18n_and_locked_click_integration()
             CHECK(s.find("\xE2\x80\x94") == std::string::npos); // zero U+2014 em dashes
         }
     }
-    // Verify printf specifier parity for "Mods (%d)" and actual non-English localization.
+    // Verify RU policy & 4GB spacing fixes (Visual P1-6 + P2-4)
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Policy: Warn")) == "Проверка: Предупр.");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Policy: Strict")) == "Проверка: Строгая");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Policy: Allow")) == "Проверка: Свободн.");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "4GB OK")) == "4 ГБ ОК");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "NO 4GB PATCH!")) == "НЕТ ПАТЧА 4 ГБ!");
+
+    // Verify printf specifier parity and actual non-English localization.
     for (i18n::Lang l : kLangs) {
-        std::string fmt = i18n::tr_lang(l, "Mods (%d)");
-        CHECK(fmt.find("%d") != std::string::npos);
+        CHECK(std::string(i18n::tr_lang(l, "Mods (%d)")).find("%d") != std::string::npos);
+        CHECK(std::string(i18n::tr_lang(l, "Mods (%d!)")).find("%d") != std::string::npos);
+        CHECK(std::string(i18n::tr_lang(l, "Issues (%d)")).find("%d") != std::string::npos);
         if (l != i18n::Lang::En) {
             CHECK(std::string(i18n::tr_lang(l, "Packages")) != "Packages");
             CHECK(std::string(i18n::tr_lang(l, "Issues")) != "Issues");
@@ -1476,6 +1517,7 @@ static void test_mods_tab_i18n_and_locked_click_integration()
             CHECK(std::string(i18n::tr_lang(l, "Rescan")) != "Rescan");
             CHECK(std::string(i18n::tr_lang(l, "Folder")) != "Folder");
             CHECK(std::string(i18n::tr_lang(l, "Peer Sync Status")) != "Peer Sync Status");
+            CHECK(std::string(i18n::tr_lang(l, "Missing")) != "Missing");
         }
     }
 
@@ -1499,9 +1541,11 @@ static void test_mods_tab_i18n_and_locked_click_integration()
         for (i18n::Lang l : kLangs) {
             const int hdr_pad = (l == i18n::Lang::En) ? 52 : 56;
             const int body_pad = (l == i18n::Lang::En) ? 50 : 52;
-            char mods_b[64], set_b[64];
+            char mods_b[64], mods_alert_b[64], set_b[64], issues_b[64];
             std::snprintf(mods_b, sizeof mods_b, i18n::tr_lang(l, "Mods (%d)"), 9);
+            std::snprintf(mods_alert_b, sizeof mods_alert_b, i18n::tr_lang(l, "Mods (%d!)"), 1);
             std::snprintf(set_b, sizeof set_b, i18n::tr_lang(l, "Settings (%d)"), 12);
+            std::snprintf(issues_b, sizeof issues_b, i18n::tr_lang(l, "Issues (%d)"), 1);
 
             std::array<std::string, kHeaderTabCount> hcaps = {
                 i18n::tr_lang(l, "Lobby"),
@@ -1513,6 +1557,9 @@ static void test_mods_tab_i18n_and_locked_click_integration()
             };
             auto hfit = verify_header_tabs_fit(sh, hcaps, hdr_pad, {true, true, true, true, true, true}, true);
             CHECK(hfit.ok);
+            hcaps[2] = mods_alert_b;
+            auto hfit_alert = verify_header_tabs_fit(sh, hcaps, hdr_pad, {true, true, true, true, true, true}, true);
+            CHECK(hfit_alert.ok);
             // Pre-session Connect screen 1-tab Mods entry fits with subtitle visible even at 800x600.
             auto cfit = verify_header_tabs_fit(sh, hcaps, hdr_pad, {false, false, true, false, false, false}, true);
             CHECK(cfit.ok && cfit.subtitle_visible);
@@ -1522,11 +1569,11 @@ static void test_mods_tab_i18n_and_locked_click_integration()
                 i18n::tr_lang(l, "Co-op SDK"),
                 i18n::tr_lang(l, "Packages"),
                 i18n::tr_lang(l, "External"),
-                i18n::tr_lang(l, "Issues"),
+                issues_b,
             };
             ModsButtonCaptions caps;
             caps.back = pick_widest({i18n::tr_lang(l, "< Back"), i18n::tr_lang(l, "< Lobby")});
-            caps.title = i18n::tr_lang(l, "Mods");
+            caps.search_lbl = i18n::tr_lang(l, "Search:");
             caps.row_action = pick_widest({i18n::tr_lang(l, "On"), i18n::tr_lang(l, "Off"),
                                            i18n::tr_lang(l, "Info"), i18n::tr_lang(l, "Disabled")});
             caps.policy = pick_widest({i18n::tr_lang(l, "Policy: Warn"), i18n::tr_lang(l, "Policy: Strict"),
@@ -1536,9 +1583,18 @@ static void test_mods_tab_i18n_and_locked_click_integration()
             caps.folder = i18n::tr_lang(l, "Folder");
             caps.prev = "<";
             caps.next = ">";
-            caps.opt_action = i18n::tr_lang(l, "Change");
+            caps.opt_action = "< 0 / 50 >";
+            caps.options = pick_widest({i18n::tr_lang(l, "Options"), i18n::tr_lang(l, "Details"),
+                                        i18n::tr_lang(l, "< List")});
 
             const ModsLayout lo = compute_mods_layout(sh, filters, body_pad, caps);
+            if (res.first == 1280 && res.second == 720)
+                CHECK(lo.two_col);
+            if (res.first == 800 && res.second == 600) {
+                CHECK(!lo.two_col);
+                CHECK(rect_inside(lo.compact_opts_btn, lo.detail_card));
+                CHECK(button_fits_caption(lo.compact_opts_btn, caps.options, kButtonPad));
+            }
             CHECK(rect_inside(lo.back_btn, sh.body) && button_fits_caption(lo.back_btn, caps.back, kButtonPad));
             for (int i = 0; i < kFilterCount; ++i)
                 CHECK(rect_inside(lo.filter_pills[i], sh.body) &&
@@ -1550,6 +1606,11 @@ static void test_mods_tab_i18n_and_locked_click_integration()
             CHECK(button_fits_caption(lo.copy_btn, caps.copy, kButtonPad));
             CHECK(button_fits_caption(lo.folder_btn, caps.folder, kButtonPad));
             CHECK(button_fits_caption(lo.rows[0].action_btn, caps.row_action, kButtonPad));
+            CHECK(lo.rows[0].action_btn.h() <= 28.01f);
+            // Visual P0-4: empty subtitle fits on a single line in all 5 locales without breaking ".package"
+            const std::string empty_sub =
+                i18n::tr_lang(l, "Place SDK mods in mods/coop_mods/ or add .package files");
+            CHECK(tooltip_wrap::measure(empty_sub) <= lo.empty_sub.w() + 0.01f);
             std::string mem_warn = format_mem_health(
                 make_mem_health(1638, 2048, 410, 180, false), i18n::tr_lang(l, "RAM"), i18n::tr_lang(l, "GB"),
                 i18n::tr_lang(l, "4GB OK"), i18n::tr_lang(l, "NO 4GB PATCH!"), i18n::tr_lang(l, "LOW RAM"),

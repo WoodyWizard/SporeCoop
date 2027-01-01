@@ -31,6 +31,7 @@ inline constexpr int kFilterCount = 5;
 inline constexpr int kHeaderTabCount = 6;
 inline constexpr int kMaxDetailPeers = 4;
 inline constexpr int kMaxDetailOpts = 4;
+inline constexpr int kMaxDescLines = 4;
 
 // Semantic kind / tier / policy / peer / option constants (kept as int constants for low-friction ABI/UI wiring).
 inline constexpr int kModKindSdk = 0;
@@ -247,7 +248,7 @@ struct ModRowRects {
 
 struct ModsButtonCaptions {
     std::string back = "< Back";
-    std::string title = "Mods";
+    std::string search_lbl = "Search:";
     std::string row_action = "Disabled";
     std::string policy = "Policy: Warn";
     std::string rescan = "Rescan";
@@ -256,37 +257,51 @@ struct ModsButtonCaptions {
     std::string prev = "<";
     std::string next = ">";
     std::string opt_action = "Change";
+    std::string options = "Options";
 };
 
 struct ModsLayout {
     bool two_col = true;
     bool compact = false;
+    bool compact_inspector = false;
     bool toolbar_two_rows = false;
     bool footer_split = false;
     int row_count = kMinRows;
+    int detail_desc_count = kMaxDescLines;
+    int detail_peer_count = kMaxDetailPeers;
 
     Rect card;
     Rect list_area;
 
     // Toolbar controls
     Rect back_btn;
-    Rect title_lbl;
+    Rect search_lbl;
     Rect search_box;
     std::array<Rect, kFilterCount> filter_pills{};
+
+    // Empty list 2-line centered rects (inside list_area)
+    Rect empty_title;
+    Rect empty_sub;
 
     // Paged list rows (valid for i in [0, row_count))
     std::array<ModRowRects, kMaxRows> rows{};
 
-    // Detail / Inspector card (right panel in wide mode; 2-line bottom strip in compact mode)
+    // Detail / Inspector card (right panel in wide mode; bottom strip or full compact inspector in narrow mode)
     Rect detail_card;
     Rect detail_title;
     Rect detail_meta;
-    Rect detail_desc;
+    std::array<Rect, kMaxDescLines> detail_desc_lines{};
+    Rect detail_meta_sub;
     Rect detail_peers_hdr;
     std::array<Rect, kMaxDetailPeers> detail_peers{};
+    Rect detail_opts_div;
     Rect detail_opts_hdr;
+    Rect detail_opt_prev;
+    Rect detail_opt_page;
+    Rect detail_opt_next;
     std::array<Rect, kMaxDetailOpts> detail_opt_lbl{};
     std::array<Rect, kMaxDetailOpts> detail_opt_btn{};
+    Rect compact_opts_btn;
 
     // Bottom footer bar
     Rect mem_lbl;
@@ -299,14 +314,28 @@ struct ModsLayout {
     Rect next_btn;
 };
 
+// Right-align a fitted label rect flush against slot.x2 (never exceeding slot bounds).
+inline Rect align_right_label_rect(const Rect& slot, const std::string& label_text)
+{
+    const float w = std::min(slot.w(), text_width(label_text));
+    return {std::max(slot.x1, slot.x2 - w), slot.y1, slot.x2, slot.y2};
+}
+
 inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
                                       const std::array<std::string, kFilterCount>& filter_labels,
                                       int lang_pad = 52,
-                                      const ModsButtonCaptions& caps = {})
+                                      const ModsButtonCaptions& caps = {},
+                                      int peer_rows = kMaxDetailPeers,
+                                      int desc_lines = kMaxDescLines,
+                                      bool has_meta_sub = true,
+                                      bool compact_inspector = false)
 {
     ModsLayout lo;
-    lo.two_col = sh.two_col;
+    // Visual P0-2: give 1280x720 (body ~1116x515) full two-column Inspector + Options without
+    // altering global ui_layout::ShellMetrics::two_col for Lobby/Creations/Settings.
+    lo.two_col = (sh.body.w() >= 900.f && sh.body.h() >= 450.f);
     lo.compact = sh.compact;
+    lo.compact_inspector = !lo.two_col && compact_inspector;
     lo.card = sh.body;
 
     const float pad_x = sh.compact ? 14.f : 18.f;
@@ -333,46 +362,47 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
     for (int i = 0; i < kFilterCount; ++i)
         pills_total_w += pill_w[i];
 
-    // 2. Toolbar row(s): back_btn, title_lbl, search_box, filter_pills[5]
+    // 2. Toolbar row(s): back_btn, search_lbl ("Search:"), search_box, filter_pills[5]
     const float back_w = std::max(104.f, std::ceil(caption_width(caps.back) + btn_pad));
-    const float title_w = std::max(64.f, std::min(150.f, std::ceil(text_width(caps.title))));
+    const float search_lbl_w = std::max(54.f, std::min(120.f, std::ceil(caption_width(caps.search_lbl) + 20.f)));
     const float min_search_1row = 148.f;
-    const float need_1row = back_w + 8.f + title_w + 8.f + min_search_1row + 12.f + pills_total_w;
-    lo.toolbar_two_rows = (!sh.two_col) || (need_1row > iw);
+    const float need_1row = back_w + 10.f + search_lbl_w + 6.f + min_search_1row + 12.f + pills_total_w;
+    // Visual P2-5: split toolbar only when 1 row truly overflows iw (1280x720 stays crisp 1-row).
+    lo.toolbar_two_rows = (need_1row > iw);
 
     float toolbar_bottom = iy1;
     if (!lo.toolbar_two_rows) {
-        const float tb_h = 32.f;
+        const float tb_h = sh.compact ? 30.f : 32.f;
         lo.back_btn = {ix1, iy1, ix1 + back_w, iy1 + tb_h};
-        lo.title_lbl = {lo.back_btn.x2 + 8.f, iy1 + 3.f, lo.back_btn.x2 + 8.f + title_w, iy1 + tb_h - 3.f};
+        lo.search_lbl = {lo.back_btn.x2 + 10.f, iy1 + 3.f, lo.back_btn.x2 + 10.f + search_lbl_w, iy1 + tb_h - 3.f};
 
         float px = ix2;
         for (int i = kFilterCount - 1; i >= 0; --i) {
             px -= pill_w[i];
-            lo.filter_pills[i] = {px, iy1 + 2.f, px + pill_w[i], iy1 + tb_h - 2.f};
+            lo.filter_pills[i] = {px, iy1 + 1.f, px + pill_w[i], iy1 + tb_h - 1.f};
             px -= pill_gap;
         }
-        const float sx1 = lo.title_lbl.x2 + 8.f;
+        const float sx1 = lo.search_lbl.x2 + 6.f;
         const float sx2_max = lo.filter_pills[0].x1 - 12.f;
         const float sw = std::min(240.f, std::max(60.f, sx2_max - sx1));
-        lo.search_box = {sx1, iy1 + 2.f, sx1 + sw, iy1 + tb_h - 2.f};
+        lo.search_box = {sx1, iy1 + 1.f, sx1 + sw, iy1 + tb_h - 1.f};
         toolbar_bottom = iy1 + tb_h;
     } else {
         const float tb_h = 28.f;
         const float tb_gap = 6.f;
         lo.back_btn = {ix1, iy1, ix1 + back_w, iy1 + tb_h};
-        lo.title_lbl = {lo.back_btn.x2 + 8.f, iy1 + 2.f, lo.back_btn.x2 + 8.f + title_w, iy1 + tb_h - 2.f};
 
-        const float avail_search = std::max(80.f, ix2 - (lo.title_lbl.x2 + 10.f));
-        const float sw = std::min(260.f, avail_search);
+        const float avail_search = std::max(80.f, ix2 - (lo.back_btn.x2 + 10.f + search_lbl_w + 6.f));
+        const float sw = std::min(240.f, avail_search);
         lo.search_box = {ix2 - sw, iy1 + 1.f, ix2, iy1 + tb_h - 1.f};
+        lo.search_lbl = {lo.search_box.x1 - 6.f - search_lbl_w, iy1 + 2.f, lo.search_box.x1 - 6.f, iy1 + tb_h - 2.f};
 
+        // Visual P2-5: left-align row 2 filter pills on narrow screens (800x600) cleanly under Back.
         const float y2 = iy1 + tb_h + tb_gap;
-        float px = ix2;
-        for (int i = kFilterCount - 1; i >= 0; --i) {
-            px -= pill_w[i];
+        float px = ix1;
+        for (int i = 0; i < kFilterCount; ++i) {
             lo.filter_pills[i] = {px, y2, px + pill_w[i], y2 + tb_h};
-            px -= pill_gap;
+            px += pill_w[i] + pill_gap;
         }
         toolbar_bottom = y2 + tb_h;
     }
@@ -450,19 +480,54 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
         footer_top = my1;
     }
 
-    // 4. Content area split: Wide (~58% list + 12px gap + ~42% inspector) vs Compact (full-width list + 2-line detail bar)
+    // 4. Content area split: Wide (~58% list + 12px gap + ~42% inspector) vs Compact (list + detail strip or inspector)
     const float gap_v = sh.compact ? 6.f : 10.f;
     const float content_top = toolbar_bottom + gap_v;
     const float content_bot = footer_top - gap_v;
 
-    if (sh.two_col) {
+    const int eff_peers = std::clamp(peer_rows, 1, kMaxDetailPeers);
+    const int eff_desc = std::clamp(desc_lines, 1, kMaxDescLines);
+    lo.detail_peer_count = eff_peers;
+    lo.detail_desc_count = eff_desc;
+
+    auto layout_opt_header_and_rows = [&](float dx1, float dx2, float dy, float dy_max, bool spacious) {
+        const float opt_hdr_h = spacious ? 24.f : 22.f;
+        const float opt_pbtn_w = 36.f;
+        const float opt_plbl_w = 42.f;
+        lo.detail_opt_next = {dx2 - opt_pbtn_w, dy, dx2, dy + opt_hdr_h};
+        lo.detail_opt_page = {lo.detail_opt_next.x1 - 4.f - opt_plbl_w, dy + 2.f,
+                              lo.detail_opt_next.x1 - 4.f, dy + opt_hdr_h - 2.f};
+        lo.detail_opt_prev = {lo.detail_opt_page.x1 - 4.f - opt_pbtn_w, dy,
+                              lo.detail_opt_page.x1 - 4.f, dy + opt_hdr_h};
+        lo.detail_opts_hdr = {dx1, dy + (spacious ? 2.f : 1.f),
+                              std::max(dx1 + 60.f, lo.detail_opt_prev.x1 - 6.f),
+                              dy + opt_hdr_h - (spacious ? 2.f : 1.f)};
+        dy += opt_hdr_h + (spacious ? 6.f : 4.f);
+
+        const float rem_h = std::max(1.f, dy_max - dy);
+        const float opt_gap = spacious ? 8.f : 4.f;
+        // Visual P1-1: clamp option button height to <= 28 px (native toggle_on_n.png height) so knobs stay round.
+        const float opt_h = std::clamp(std::floor((rem_h - opt_gap * (float)(kMaxDetailOpts - 1)) /
+                                                  (float)kMaxDetailOpts),
+                                       20.f, 28.f);
+        const float opt_btn_min = std::ceil(caption_width(caps.opt_action) + kButtonPad);
+        const float opt_btn_pref = std::max(106.f, std::ceil(caption_width(caps.opt_action) + btn_pad));
+        const float opt_btn_w = std::max(opt_btn_min, std::min(std::floor((dx2 - dx1) * 0.46f), opt_btn_pref));
+        for (int k = 0; k < kMaxDetailOpts; ++k) {
+            const float oy = dy + (float)k * (opt_h + opt_gap);
+            lo.detail_opt_btn[k] = {dx2 - opt_btn_w, oy, dx2, oy + opt_h};
+            lo.detail_opt_lbl[k] = {dx1 + 6.f, oy + 2.f, lo.detail_opt_btn[k].x1 - 10.f, oy + opt_h - 2.f};
+        }
+    };
+
+    if (lo.two_col) {
         const float col_gap = 12.f;
         const float left_w = std::floor((iw - col_gap) * 0.58f);
         lo.list_area = {ix1, content_top, ix1 + left_w, content_bot};
         lo.detail_card = {lo.list_area.x2 + col_gap, content_top, ix2, content_bot};
 
-        // Right inspector panel internals (adapt spacing cleanly between 960x640 and 4K)
-        const bool spacious = lo.detail_card.h() >= 440.f;
+        // Right inspector panel internals (cleanly adapts between 1280x720 ~399px and 1440x1080 ~580px)
+        const bool spacious = lo.detail_card.h() >= 470.f;
         const float dpad_x = spacious ? 14.f : 10.f;
         const float dpad_y = spacious ? 12.f : 8.f;
         const float dx1 = lo.detail_card.x1 + dpad_x;
@@ -472,56 +537,110 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
 
         const float ttl_h = spacious ? 24.f : 20.f;
         const float meta_h = spacious ? 20.f : 16.f;
-        const float desc_h = spacious ? 64.f : 36.f;
+        const float dline_h = spacious ? 20.f : 16.f;
+        const float dline_gap = spacious ? 2.f : 1.f;
+        const float msub_h = spacious ? 18.f : 16.f;
         const float hdr_h = spacious ? 20.f : 16.f;
         const float peer_h = spacious ? 22.f : 16.f;
         const float peer_gap = spacious ? 4.f : 2.f;
-        const float sec_gap = spacious ? 8.f : 4.f;
 
         lo.detail_title = {dx1, dy, dx2, dy + ttl_h};
-        dy += ttl_h + (spacious ? 4.f : 3.f);
+        dy += ttl_h + (spacious ? 4.f : 2.f);
 
         lo.detail_meta = {dx1, dy, dx2, dy + meta_h};
-        dy += meta_h + (spacious ? 4.f : 3.f);
+        dy += meta_h + (spacious ? 5.f : 2.f);
 
-        lo.detail_desc = {dx1, dy, dx2, dy + desc_h};
-        dy += desc_h + sec_gap;
+        // Visual P0-3 + P2-7: top-anchored single-line description labels (zero centering, zero jump).
+        for (int li = 0; li < eff_desc; ++li) {
+            lo.detail_desc_lines[li] = {dx1, dy, dx2, dy + dline_h};
+            dy += dline_h + (li + 1 < eff_desc ? dline_gap : 0.f);
+        }
+        if (has_meta_sub) {
+            dy += spacious ? 4.f : 2.f;
+            lo.detail_meta_sub = {dx1, dy, dx2, dy + msub_h};
+            dy += msub_h;
+        }
+        dy += spacious ? 10.f : 5.f;
 
         lo.detail_peers_hdr = {dx1, dy, dx2, dy + hdr_h};
         dy += hdr_h + (spacious ? 4.f : 2.f);
 
-        for (int p = 0; p < kMaxDetailPeers; ++p) {
+        // Visual P2-2: dynamic peer section height from actual peer rows (1..4), eliminating dead 89px chasm.
+        for (int p = 0; p < eff_peers; ++p) {
             lo.detail_peers[p] = {dx1 + 6.f, dy, dx2, dy + peer_h};
-            dy += peer_h + peer_gap;
+            dy += peer_h + (p + 1 < eff_peers ? peer_gap : 0.f);
         }
-        dy += sec_gap - peer_gap;
 
-        lo.detail_opts_hdr = {dx1, dy, dx2, dy + hdr_h};
-        dy += hdr_h + (spacious ? 4.f : 2.f);
+        const float div_top = dy + (spacious ? 5.f : 3.f);
+        lo.detail_opts_div = {dx1, div_top, dx2, div_top + 2.f};
+        dy += spacious ? 12.f : 8.f;
 
-        const float rem_h = std::max(1.f, dy_max - dy);
-        const float opt_gap = spacious ? 6.f : 3.f;
-        const float opt_h = std::clamp(std::floor((rem_h - opt_gap * (float)(kMaxDetailOpts - 1)) /
-                                                  (float)kMaxDetailOpts),
-                                       20.f, 30.f);
-        const float opt_btn_min = std::ceil(caption_width(caps.opt_action) + kButtonPad);
-        const float opt_btn_w = std::min(std::max(opt_btn_min, std::floor((dx2 - dx1) * 0.46f)),
-                                         std::max(106.f, std::ceil(caption_width(caps.opt_action) + btn_pad)));
-        for (int k = 0; k < kMaxDetailOpts; ++k) {
-            const float oy = dy + (float)k * (opt_h + opt_gap);
-            lo.detail_opt_btn[k] = {dx2 - opt_btn_w, oy, dx2, oy + opt_h};
-            lo.detail_opt_lbl[k] = {dx1 + 6.f, oy + 2.f, lo.detail_opt_btn[k].x1 - 10.f, oy + opt_h - 2.f};
-        }
-    } else {
-        // Compact mode: full-width paged list + compact 2-line bottom detail bar
-        const float compact_detail_h = 46.f;
+        layout_opt_header_and_rows(dx1, dx2, dy, dy_max, spacious);
+    } else if (!lo.compact_inspector) {
+        // Compact list mode (800x600 / 960x640 / 1024x768): full-width list + 56px 2-line detail bar + Options button
+        const float compact_detail_h = 56.f;
         lo.detail_card = {ix1, content_bot - compact_detail_h, ix2, content_bot};
-        lo.detail_title = {ix1 + 10.f, lo.detail_card.y1 + 4.f, ix2 - 10.f, lo.detail_card.y1 + 22.f};
-        lo.detail_meta = {ix1 + 10.f, lo.detail_card.y1 + 24.f, ix2 - 10.f, lo.detail_card.y2 - 4.f};
+        const float ob_w = std::max(104.f, std::ceil(caption_width(caps.options) + btn_pad));
+        const float ob_h = 28.f;
+        const float ob_y = std::floor(lo.detail_card.y1 + (compact_detail_h - ob_h) * 0.5f);
+        lo.compact_opts_btn = {ix2 - 10.f - ob_w, ob_y, ix2 - 10.f, ob_y + ob_h};
+        const float text_x2 = std::max(ix1 + 120.f, lo.compact_opts_btn.x1 - 10.f);
+        lo.detail_title = {ix1 + 10.f, lo.detail_card.y1 + 6.f, text_x2, lo.detail_card.y1 + 26.f};
+        lo.detail_meta = {ix1 + 10.f, lo.detail_card.y1 + 30.f, text_x2, lo.detail_card.y1 + 50.f};
         lo.list_area = {ix1, content_top, ix2, lo.detail_card.y1 - 6.f};
+    } else {
+        // Compact inspector/options subview (800x600): expands detail_card over full content area so options are reachable
+        lo.detail_card = {ix1, content_top, ix2, content_bot};
+        lo.list_area = lo.detail_card;
+        const float dpad_x = 12.f;
+        const float dpad_y = 8.f;
+        const float dx1 = lo.detail_card.x1 + dpad_x;
+        const float dx2 = lo.detail_card.x2 - dpad_x;
+        const float dy_max = lo.detail_card.y2 - dpad_y;
+        float dy = lo.detail_card.y1 + dpad_y;
+
+        const float ob_w = std::max(104.f, std::ceil(caption_width(caps.options) + btn_pad));
+        lo.compact_opts_btn = {dx2 - ob_w, dy, dx2, dy + 28.f};
+        lo.detail_title = {dx1, dy + 2.f, std::max(dx1 + 100.f, lo.compact_opts_btn.x1 - 10.f), dy + 26.f};
+        dy += 30.f;
+
+        lo.detail_meta = {dx1, dy, dx2, dy + 18.f};
+        dy += 20.f;
+
+        const int comp_desc = std::min(eff_desc, 2);
+        lo.detail_desc_count = comp_desc;
+        for (int li = 0; li < comp_desc; ++li) {
+            lo.detail_desc_lines[li] = {dx1, dy, dx2, dy + 17.f};
+            dy += 17.f + (li + 1 < comp_desc ? 2.f : 0.f);
+        }
+        if (has_meta_sub) {
+            dy += 3.f;
+            lo.detail_meta_sub = {dx1, dy, dx2, dy + 16.f};
+            dy += 16.f;
+        }
+        dy += 4.f;
+
+        lo.detail_peer_count = 1;
+        lo.detail_peers[0] = {dx1, dy, dx2, dy + 18.f};
+        dy += 22.f;
+
+        lo.detail_opts_div = {dx1, dy, dx2, dy + 2.f};
+        dy += 6.f;
+
+        layout_opt_header_and_rows(dx1, dx2, dy, dy_max, /*spacious=*/false);
     }
 
-    // 5. Paged list rows (5..9 dynamically from available height)
+    // 5. Empty state 2-line centered rects inside list_area (Visual P0-4)
+    {
+        const float em_h = 24.f + 6.f + 22.f;
+        const float ey1 = lo.list_area.y1 + std::max(10.f, std::floor((lo.list_area.h() - em_h) * 0.44f));
+        const float ex1 = lo.list_area.x1 + 12.f;
+        const float ex2 = lo.list_area.x2 - 12.f;
+        lo.empty_title = {ex1, ey1, ex2, std::min(lo.list_area.y2 - 26.f, ey1 + 24.f)};
+        lo.empty_sub = {ex1, lo.empty_title.y2 + 6.f, ex2, std::min(lo.list_area.y2 - 4.f, lo.empty_title.y2 + 28.f)};
+    }
+
+    // 6. Paged list rows (5..9 dynamically from available height)
     const float list_h = std::max(1.f, lo.list_area.h());
     const float min_pitch = 38.f;
     const float max_pitch = 56.f;
@@ -536,14 +655,19 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
 
     const float act_min_w = std::ceil(caption_width(caps.row_action) + kButtonPad);
     const float act_w = std::max(std::max(106.f, act_min_w), std::ceil(caption_width(caps.row_action) + btn_pad));
+    // Visual P1-1: center toggle pill vertically at native <= 28px height so circular knob never stretches.
+    const float act_h = std::min(28.f, std::max(22.f, row_h - 6.f));
     const float badge_w = rw >= 600.f ? 148.f : 132.f;
 
     for (int i = 0; i < lo.row_count; ++i) {
         const float y = lo.list_area.y1 + (float)i * pitch;
+        const float act_y1 = std::floor(y + (row_h - act_h) * 0.5f);
         ModRowRects& rr = lo.rows[i];
         rr.row_bg = {rx1, y, rx2, y + row_h};
-        rr.action_btn = {rx2 - rpad - act_w, y + 3.f, rx2 - rpad, y + row_h - 3.f};
-        rr.badge_lbl = {rr.action_btn.x1 - 8.f - badge_w, y + 4.f, rr.action_btn.x1 - 8.f, y + row_h - 4.f};
+        rr.action_btn = {rx2 - rpad - act_w, act_y1, rx2 - rpad, act_y1 + act_h};
+        // Visual P1-7: right-aligned badge slot anchored 8px inside row_click_r.x2 (action_btn.x1 - 4px).
+        const float badge_x2 = rr.action_btn.x1 - 12.f;
+        rr.badge_lbl = {badge_x2 - badge_w, y + 4.f, badge_x2, y + row_h - 4.f};
         rr.name_lbl = {rx1 + rpad, y + 4.f, rr.badge_lbl.x1 - 8.f, y + row_h - 4.f};
     }
 
@@ -1052,6 +1176,7 @@ inline std::string format_mem_health(const MemHealthUi& mem,
 struct BadgeLabels {
     std::string active = "Active";
     std::string synced = "Synced";
+    std::string pending = "Pending";
     std::string disabled = "Disabled";
     std::string client_only = "Client-Only";
     std::string restart_req = "Restart req.";
@@ -1061,15 +1186,59 @@ struct BadgeLabels {
     std::string external = "External";
 };
 
+struct PeerLabels {
+    std::string ok = "OK";
+    std::string optional = "Client-Only";
+    std::string missing = "Missing";
+    std::string extra = "Extra";
+    std::string mismatch = "Mismatch";
+    std::string hash_mismatch = "Hash mismatch";
+    std::string pending = "Pending";
+    std::string unknown = "Unknown";
+};
+
+struct TooltipLabels {
+    std::string by = "by";
+    std::string conflict = "Conflict: ";
+    std::string peers = "Peers: ";
+    std::string hash = "Hash: ";
+    std::string tier_client = "Client-Only";
+    std::string tier_optional = "Optional";
+    std::string tier_required = "Required";
+};
+
 struct BadgeInfo {
     std::string text;
     SemanticColor color = SemanticColor::Dim;
 };
 
-inline SemanticColor format_badge_color(const ModUiEntry& entry)
+inline bool all_peers_ok(const ModUiEntry& entry)
+{
+    if (entry.peers.empty())
+        return false;
+    for (const auto& p : entry.peers) {
+        if (p.status_code != kPeerOk)
+            return false;
+    }
+    return true;
+}
+
+inline bool any_peer_pending(const ModUiEntry& entry)
+{
+    for (const auto& p : entry.peers) {
+        if (p.status_code == kPeerPending)
+            return true;
+    }
+    return false;
+}
+
+inline SemanticColor format_badge_color(const ModUiEntry& entry, bool in_session = false)
 {
     switch (entry.status) {
-    case ModRowStatus::Active:          return SemanticColor::Green;
+    case ModRowStatus::Active:
+        if (in_session && !all_peers_ok(entry) && any_peer_pending(entry))
+            return SemanticColor::Blue;
+        return SemanticColor::Green;
     case ModRowStatus::Disabled:        return SemanticColor::Dim;
     case ModRowStatus::ClientOnly:      return SemanticColor::Gold;
     case ModRowStatus::RestartRequired: return SemanticColor::Amber;
@@ -1081,11 +1250,18 @@ inline SemanticColor format_badge_color(const ModUiEntry& entry)
     }
 }
 
-inline std::string format_badge_text(const ModUiEntry& entry, const BadgeLabels& labels = {})
+// Visual P1-4: show "Synced" ONLY when in_session && !entry.peers.empty() && every peer is kPeerOk;
+// otherwise show "Pending" (if any peer is kPeerPending) or "Active".
+inline std::string format_badge_text(const ModUiEntry& entry, bool in_session = false,
+                                     const BadgeLabels& labels = {})
 {
     switch (entry.status) {
     case ModRowStatus::Active:
-        return entry.tier == kTierRequired ? labels.synced : labels.active;
+        if (in_session && all_peers_ok(entry))
+            return entry.tier == kTierRequired ? labels.synced : labels.active;
+        if (in_session && any_peer_pending(entry))
+            return labels.pending;
+        return labels.active;
     case ModRowStatus::Disabled:        return labels.disabled;
     case ModRowStatus::ClientOnly:      return labels.client_only;
     case ModRowStatus::RestartRequired: return labels.restart_req;
@@ -1097,9 +1273,20 @@ inline std::string format_badge_text(const ModUiEntry& entry, const BadgeLabels&
     }
 }
 
-inline BadgeInfo format_badge(const ModUiEntry& entry, const BadgeLabels& labels = {})
+inline std::string format_badge_text(const ModUiEntry& entry, const BadgeLabels& labels)
 {
-    return {format_badge_text(entry, labels), format_badge_color(entry)};
+    return format_badge_text(entry, false, labels);
+}
+
+inline BadgeInfo format_badge(const ModUiEntry& entry, bool in_session = false,
+                              const BadgeLabels& labels = {})
+{
+    return {format_badge_text(entry, in_session, labels), format_badge_color(entry, in_session)};
+}
+
+inline BadgeInfo format_badge(const ModUiEntry& entry, const BadgeLabels& labels)
+{
+    return format_badge(entry, false, labels);
 }
 
 inline SemanticColor peer_status_color(int status_code)
@@ -1114,6 +1301,94 @@ inline SemanticColor peer_status_color(int status_code)
     }
 }
 
+// Visual P1-3: semantic color for compact detail bar status line (never dim grey on mismatch/missing!).
+inline SemanticColor compact_detail_meta_color(const ModUiEntry& entry)
+{
+    if (!entry.conflict_reason.empty() || entry.status == ModRowStatus::Mismatch ||
+        entry.status == ModRowStatus::Conflict || entry.status == ModRowStatus::Error)
+        return SemanticColor::Red;
+    for (const auto& p : entry.peers) {
+        if (p.status_code == kPeerMissing || p.status_code == kPeerMismatch)
+            return SemanticColor::Red;
+    }
+    if (entry.status == ModRowStatus::RestartRequired)
+        return SemanticColor::Amber;
+    if (!entry.peers.empty()) {
+        if (all_peers_ok(entry))
+            return SemanticColor::Green;
+        if (any_peer_pending(entry))
+            return SemanticColor::Blue;
+        for (const auto& p : entry.peers) {
+            if (p.status_code == kPeerOptional)
+                return SemanticColor::Gold;
+        }
+    }
+    if (entry.tier == kTierOptional)
+        return SemanticColor::Gold;
+    return SemanticColor::Dim;
+}
+
+// Visual P1-6: localized peer formatting from status_code + version_note (with legacy detail fallback).
+inline std::string format_peer_entry(const ModPeerEntry& peer, const PeerLabels& labels)
+{
+    auto detail_suffix = [&]() -> std::string {
+        const size_t col = peer.detail.find(": ");
+        if (col != std::string::npos)
+            return peer.detail.substr(col + 2);
+        return peer.detail;
+    };
+    const std::string& note = peer.version_note;
+    const std::string suf = detail_suffix();
+
+    std::string status_str;
+    switch (peer.status_code) {
+    case kPeerOk:
+        status_str = labels.ok;
+        break;
+    case kPeerPending:
+        status_str = labels.pending;
+        break;
+    case kPeerOptional:
+        if (note == "missing" || suf == "Missing" || suf.rfind("Missing ", 0) == 0)
+            status_str = labels.missing;
+        else if (note == "extra" || suf == "Extra")
+            status_str = labels.extra;
+        else
+            status_str = labels.optional;
+        break;
+    case kPeerMissing:
+        status_str = labels.missing;
+        if (!note.empty() && note != "missing") {
+            status_str += " ";
+            status_str += note;
+        } else if (suf.rfind("Missing ", 0) == 0 && suf.size() > 8) {
+            status_str += " ";
+            status_str += suf.substr(8);
+        }
+        break;
+    case kPeerMismatch:
+        if (note == "hash" || suf.find("Hash mismatch") != std::string::npos) {
+            status_str = labels.hash_mismatch;
+        } else if (note == "extra" || suf == "Extra") {
+            status_str = labels.extra;
+        } else if (!note.empty()) {
+            status_str = labels.mismatch + " (" + note + ")";
+        } else if (suf.size() > 1 && suf[0] == 'v' && std::isdigit((unsigned char)suf[1])) {
+            status_str = labels.mismatch + " (" + suf + ")";
+        } else {
+            status_str = labels.mismatch;
+        }
+        break;
+    default:
+        status_str = labels.unknown;
+        break;
+    }
+
+    if (peer.peer_name.empty())
+        return status_str;
+    return peer.peer_name + ": " + status_str;
+}
+
 inline std::string format_peer_entry(const ModPeerEntry& peer)
 {
     if (!peer.detail.empty()) {
@@ -1121,18 +1396,7 @@ inline std::string format_peer_entry(const ModPeerEntry& peer)
             return peer.peer_name + ": " + peer.detail;
         return peer.detail;
     }
-    const char* status_str = "Unknown";
-    switch (peer.status_code) {
-    case kPeerOk:       status_str = "OK"; break;
-    case kPeerOptional: status_str = "Optional"; break;
-    case kPeerMissing:  status_str = "Missing"; break;
-    case kPeerMismatch: status_str = "Mismatch"; break;
-    case kPeerPending:  status_str = "Pending"; break;
-    default: break;
-    }
-    if (peer.peer_name.empty())
-        return status_str;
-    return peer.peer_name + ": " + status_str;
+    return format_peer_entry(peer, PeerLabels{});
 }
 
 inline std::string format_option_value(const ModUiOption& opt,
@@ -1148,10 +1412,11 @@ inline std::string format_option_value(const ModUiOption& opt,
     }
     const int lo = std::min(opt.min_val, opt.max_val);
     const int hi = std::max(opt.min_val, opt.max_val);
-    return std::to_string(std::clamp(opt.value, lo, hi));
+    // Visual P1-9: make integer stepper affordance and upper limit unmistakable.
+    return "< " + std::to_string(std::clamp(opt.value, lo, hi)) + " / " + std::to_string(hi) + " >";
 }
 
-inline std::string format_copy_modlist(const ModsSnapshot& snap)
+inline std::string format_copy_modlist(const ModsSnapshot& snap, const BadgeLabels& labels = {})
 {
     std::string out = "SporeCoop Mod List (" + format_mem_health(snap.mem) + ")\n";
     for (const auto& e : snap.entries) {
@@ -1162,7 +1427,7 @@ inline std::string format_copy_modlist(const ModsSnapshot& snap)
             out += e.version;
         }
         out += " [";
-        out += format_badge_text(e);
+        out += format_badge_text(e, snap.in_session, labels);
         if (!e.hash_short.empty()) {
             out += ", ";
             out += e.hash_short;
@@ -1228,8 +1493,15 @@ inline std::vector<RowInput> build_row_identity_input(
 inline std::vector<std::string> format_mod_tooltip_lines(const ModUiEntry& entry,
                                                          float max_px = 360.f,
                                                          int max_lines = 8,
-                                                         bool* truncated = nullptr)
+                                                         bool* truncated = nullptr,
+                                                         bool in_session = false,
+                                                         const BadgeLabels& badge_labels = {},
+                                                         const TooltipLabels& tip_labels = {},
+                                                         const PeerLabels& peer_labels = {})
 {
+    const std::string& tier_lbl = entry.tier == kTierRequired   ? tip_labels.tier_required
+                                  : entry.tier == kTierOptional ? tip_labels.tier_optional
+                                                                : tip_labels.tier_client;
     std::string raw;
     raw += entry.name.empty() ? entry.id : entry.name;
     if (!entry.version.empty()) {
@@ -1237,23 +1509,31 @@ inline std::vector<std::string> format_mod_tooltip_lines(const ModUiEntry& entry
         raw += entry.version;
     }
     if (!entry.author.empty()) {
-        raw += " by ";
+        raw += " ";
+        raw += tip_labels.by;
+        raw += " ";
         raw += entry.author;
     }
     raw += " [";
-    raw += format_badge_text(entry);
+    raw += format_badge_text(entry, in_session, badge_labels);
+    if (!tier_lbl.empty() && tier_lbl != format_badge_text(entry, in_session, badge_labels)) {
+        raw += " | ";
+        raw += tier_lbl;
+    }
     raw += "]";
 
     if (!entry.conflict_reason.empty()) {
-        raw += "\nConflict: ";
+        raw += "\n";
+        raw += tip_labels.conflict;
         raw += entry.conflict_reason;
     }
     if (!entry.peers.empty()) {
-        raw += "\nPeers: ";
+        raw += "\n";
+        raw += tip_labels.peers;
         for (size_t i = 0; i < entry.peers.size(); ++i) {
             if (i > 0)
                 raw += ", ";
-            raw += format_peer_entry(entry.peers[i]);
+            raw += format_peer_entry(entry.peers[i], peer_labels);
         }
     }
     if (!entry.description.empty()) {
@@ -1263,7 +1543,7 @@ inline std::vector<std::string> format_mod_tooltip_lines(const ModUiEntry& entry
     if (!entry.hash_short.empty() || !entry.path_hint.empty()) {
         raw += "\n";
         if (!entry.hash_short.empty()) {
-            raw += "Hash: ";
+            raw += tip_labels.hash;
             raw += entry.hash_short;
         }
         if (!entry.path_hint.empty()) {
@@ -1278,9 +1558,14 @@ inline std::vector<std::string> format_mod_tooltip_lines(const ModUiEntry& entry
 inline std::string format_mod_tooltip(const ModUiEntry& entry,
                                       float max_px = 360.f,
                                       int max_lines = 8,
-                                      bool* truncated = nullptr)
+                                      bool* truncated = nullptr,
+                                      bool in_session = false,
+                                      const BadgeLabels& badge_labels = {},
+                                      const TooltipLabels& tip_labels = {},
+                                      const PeerLabels& peer_labels = {})
 {
-    const auto lines = format_mod_tooltip_lines(entry, max_px, max_lines, truncated);
+    const auto lines = format_mod_tooltip_lines(entry, max_px, max_lines, truncated, in_session,
+                                                badge_labels, tip_labels, peer_labels);
     std::string joined;
     for (size_t i = 0; i < lines.size(); ++i) {
         if (i > 0)
