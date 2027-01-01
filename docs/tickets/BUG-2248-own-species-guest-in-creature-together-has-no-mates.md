@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: both
 versions: 0.8.16
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-creature
 commits: 5ccea9ea
 tests: tests/creature_rivals_tests.cpp, tests/npc_tests.cpp, make test
@@ -38,3 +38,4 @@ In Creature Together mode, an own-species Guest cannot find or spawn mates at it
 ## History
 - 2026-12-31: opened from YouTube playthrough audit (`yZVymRQZivs`, W2-27).
 - 2026-12-31: fixed in `5ccea9ea` on `fix-0817-creature`.
+- 2026-12-31: released in 0.8.17.

@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: both
 versions: 0.8.16
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-cell
 commits: 2c7ed96a
 tests: tests/cell_tests.cpp
@@ -40,3 +40,4 @@ Two Cell visual polish issues were identified in the playthrough audit (W1A-23 a
 ## History
 - 2026-12-31: opened from playthrough audit (W1A-23, W1A-36).
 - 2026-12-31: fixed in `2c7ed96a` on branch `fix-0817-cell`.
+- 2026-12-31: released in 0.8.17.

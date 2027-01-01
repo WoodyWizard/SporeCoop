@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: host,guest
 versions: 0.8.16 (7119e63c)
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-ui-vote
 commits: 562a27cc
 tests: make test, tests/ui_input_tests.cpp
@@ -43,3 +43,4 @@ During the YouTube co-op playthrough audit (`yZVymRQZivs`, item W1A-16), an off-
 ## History
 - 2026-12-31: opened from YouTube playthrough audit (`yZVymRQZivs`, W1A-16).
 - 2026-12-31: fixed in `562a27cc` on branch `fix-0817-ui-vote`.
+- 2026-12-31: released in 0.8.17.

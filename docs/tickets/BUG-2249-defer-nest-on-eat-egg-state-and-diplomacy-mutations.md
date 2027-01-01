@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: both
 versions: 0.8.16
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-creature
 commits: 0595e510
 tests: tests/npc_tests.cpp, make test
@@ -36,3 +36,4 @@ Network messages are drained during `on_frame -> update_receive -> nest::on_mess
 ## History
 - 2026-12-31: opened from YouTube playthrough audit (`yZVymRQZivs`, W3-53).
 - 2026-12-31: fixed in `0595e510` on `fix-0817-creature`.
+- 2026-12-31: released in 0.8.17.

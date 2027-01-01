@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: both
 versions: 0.8.16
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-cell
 commits: 50410560
 tests: tests/cell_tests.cpp, tests/core_tests.cpp, tests/validate_tests.cpp
@@ -41,3 +41,4 @@ Two Cell shared-food UX and accuracy issues were observed during the playthrough
 ## History
 - 2026-12-31: opened from playthrough audit (W1A-21, W1A-14).
 - 2026-12-31: fixed in `50410560` on branch `fix-0817-cell`.
+- 2026-12-31: released in 0.8.17.

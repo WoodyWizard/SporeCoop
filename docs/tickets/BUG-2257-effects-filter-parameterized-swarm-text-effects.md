@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: both
 versions: 0.8.16 (c292c598)
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-effects-world
 commits: 37f67fee
 tests: tests/core_tests.cpp
@@ -39,3 +39,4 @@ no-fail-run: observed live in YouTube playthrough audit yZVymRQZivs (W3-05); uni
 ## History
 - 2026-12-31: Opened from YouTube playthrough audit (`yZVymRQZivs`, W3-05).
 - 2026-12-31: Fixed in `37f67fee` on `fix-0817-effects-world`.
+- 2026-12-31: released in 0.8.17.

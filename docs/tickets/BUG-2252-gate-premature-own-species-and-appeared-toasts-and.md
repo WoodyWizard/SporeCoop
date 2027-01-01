@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: both
 versions: 0.8.16
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-creature
 commits: 0af3cdb8
 tests: tests/core_tests.cpp, make test
@@ -43,3 +43,4 @@ Three presentation bugs appeared during Creature stage joins, reconnects, and cu
 ## History
 - 2026-12-31: opened from YouTube playthrough audit (`yZVymRQZivs`, W2-20, W2-40, W2-12, W1B2-05).
 - 2026-12-31: fixed in `0af3cdb8` on `fix-0817-creature`.
+- 2026-12-31: released in 0.8.17.

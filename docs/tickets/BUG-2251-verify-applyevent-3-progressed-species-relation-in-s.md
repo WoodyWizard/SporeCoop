@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: host
 versions: 0.8.16
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-creature
 commits: 03e8b906
 tests: tests/social_tests.cpp, make test
@@ -40,3 +40,4 @@ Verified against `SporeApp.exe` (GOG 2024 EP1 `dc04aee5`): `cRelationshipManager
 ## History
 - 2026-12-31: opened from YouTube playthrough audit (`yZVymRQZivs`, W1B2-10/11).
 - 2026-12-31: fixed in `03e8b906` on `fix-0817-creature`.
+- 2026-12-31: released in 0.8.17.

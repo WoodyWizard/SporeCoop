@@ -30,7 +30,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-0816">What's new</a> ·
+  <a href="#whats-new-in-0817">What's new</a> ·
   <a href="#two-ways-to-play-together-vs-rivals">Together vs Rivals</a> ·
   <a href="#every-stage-together-and-as-rivals">Every stage</a> ·
   <a href="#features-and-quality-of-life">Features</a> ·
@@ -74,16 +74,26 @@
 
 ---
 
-## What's new in 0.8.16
+## What's new in 0.8.17
 
-The **0.8 line** brings full **Rivals mode** across all five stages, **co-op Galactic Adventures** with a **Shared
-Adventure Editor**, independent per-player evolution, native Windows performance optimizations, and 5-language UI. The
-latest releases (**`v0.8.10` through `v0.8.16`**) eliminate unwanted global multiplayer pauses (`core.no_mp_pause`),
-cut `coop.dll` binary size by **58.3%** (`29.98 MB -> 12.49 MB`), lower send latency by a full frame, disable the
-localhost devkit console by default for normal players, and resolve **675+ verified bugs** across retail-binary
-cross-audits, full 1,270-test Wine lab sweeps, and multi-hour co-op playthroughs (`BUG-1983` - `BUG-2246`).
+The **0.8 line** brings the **Cosmic Glass F9 UI**, **Visual Creations & Models Gallery**, full **Rivals mode** across
+all five stages, **co-op Galactic Adventures** with a **Shared Adventure Editor**, independent per-player evolution,
+native Windows performance optimizations, and 5-language UI. The latest releases (**`v0.8.10` through `v0.8.17`**)
+eliminate unwanted global multiplayer pauses (`core.no_mp_pause`), cut `coop.dll` binary size by **58.3%**
+(`29.98 MB -> 12.49 MB`), lower send latency by a full frame, disable the localhost devkit console by default for normal
+players, and resolve **690+ verified bugs** across retail-binary cross-audits, full 1,270-test Wine lab sweeps, and
+multi-hour co-op playthroughs (`BUG-1983` - `BUG-2262`).
 
-### Latest highlights (`0.8.10` - `0.8.16`)
+### Latest highlights (`0.8.10` - `0.8.17`)
+- **✨ Cosmic Glass F9 UI, Visual Creations Gallery, Display Settings & 16 Playthrough Fixes (`0.8.17`):** redesigned the
+  F9 overlay into a responsive ~90% viewport translucent **Cosmic Glass** interface with a 3D thumbnail **Creations**
+  gallery (`Cells`, `Creatures`, `Spaceships`, `Civ Models`, `Outfits & Captains` with search and sub-filters), 5-tab
+  Settings adding live **VSync**, **Background mode (Alt-Tab)**, **Menu glass opacity**, **Menu animations**, **Toast
+  notifications**, and **HUD status overlay**, plus **16 verified fixes (`BUG-2247` - `BUG-2262`)** from a full
+  audio+video co-op playthrough: native silent co-op saves (`0x0689C9B9`, eliminating `"game saved"` popups), Creature
+  egg-hatch migration softlock & mate-nest fixes, zero `"1234"` Swarm text effects over partner puppets, Cell spawn
+  invulnerability & mating PvP protection, single-play Creature KO collapse pose, quiet `Cell -> Creature` landfall
+  transitions, strict 1:1 nametag vs edge-arrow exclusion, and F9 modal/History yield + RU/5-language polish.
 - **🧱 Full-Codebase Hardening, 115 Verified Fixes & Architecture Cleanup (`0.8.16`):** resolved **115 verified
   tickets (`BUG-2132` - `BUG-2246`)** across every stage, persistence, lifecycle, UI, installer/updater, and SporeKit
   task scheduling, verified by a **1,270 / 1,270 live Wine `nightly` sweep** (0 crashes, 0 caught faults) plus full
@@ -255,21 +265,28 @@ Full Rivals specification: **[docs/11-rivals.md](docs/11-rivals.md)**.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/media/ui_lobby.jpg" alt="The co-op lobby in the galaxy menu: Alice hosts, Bob has joined, each with a colour"></td>
-    <td width="50%"><img src="docs/media/ui_ingame.jpg" alt="The co-op window in game (F9): players, colours, chat, Settings and the report buttons"></td>
+    <td width="50%"><img src="docs/media/ui_lobby.jpg" alt="Cosmic Glass F9 Lobby in the galaxy menu: players, colours, chat, creation spotlight, and navigation tabs"></td>
+    <td width="50%"><img src="docs/media/ui_creations.jpg" alt="Visual Creations & Models Gallery: 3D thumbnail grid with categories, search, and one-click selection"></td>
   </tr>
   <tr>
-    <td><b>Galaxy menu lobby:</b> players and colours, shareable host address, mode presets, and <b>Settings</b>.</td>
-    <td><b>In-game window (F9):</b> players, coloured chat, your creation picker, Rivals/Space tabs, and reports.</td>
+    <td><b>Cosmic Glass Lobby:</b> responsive translucent overlay with players, colours, creation spotlight, chat, and tabs.</td>
+    <td><b>Visual Creations Gallery:</b> browse and pick Creatures, Cells, Spaceships, Civ vehicles/buildings, and Outfits by 3D thumbnail.</td>
+  </tr>
+  <tr>
+    <td><img src="docs/media/ui_ingame.jpg" alt="In-game Cosmic Glass F9 overlay over live gameplay: players, chat, Space/Rivals tabs, and quick actions"></td>
+    <td><img src="docs/media/ui_settings.jpg" alt="Categorized Settings page: Display & UI, Glass opacity, Frame rate cap, VSync, Background CPU, Streamer mode"></td>
+  </tr>
+  <tr>
+    <td><b>In-game F9 overlay:</b> translucent glass over live 3D gameplay with players, chat, and stage controls.</td>
+    <td><b>Session &amp; Display settings:</b> categorized tabs for gameplay rules, glass opacity, frame rate cap, VSync, and Streamer mode.</td>
   </tr>
   <tr>
     <td><img src="docs/media/partner_arrow.jpg" alt="Creature stage: a blue arrow at the left edge of the screen points to Bob, 38 m away"></td>
-    <td><img src="docs/media/ui_settings.jpg" alt="The Settings page: partner arrows, minimap, name tags, friendly fire, Cell settings"></td>
+    <td><img src="docs/media/partner_minimap.jpg" alt="The Creature stage minimap: Bob's blue mark next to Alice" width="70%"></td>
   </tr>
   <tr>
-    <td><b>Off-screen indicator &amp; minimap:</b> colour-coded edge arrow with distance and live minimap marker.
-      <img src="docs/media/partner_minimap.jpg" alt="The Creature stage minimap: Bob's blue mark next to Alice" width="44%" align="right"></td>
-    <td><b>Session &amp; Display settings:</b> configure rules before start; <i>live</i> settings update mid-game, and multi-option rows open a dropdown menu.</td>
+    <td><b>Off-screen indicator:</b> colour-coded edge arrow with distance when partners are outside your view.</td>
+    <td><b>Live minimap marker:</b> partner blips tracked in real time in their lobby colour.</td>
   </tr>
 </table>
 
@@ -360,7 +377,7 @@ SporeCoop runs Galactic Adventures (`SporebinEP1\SporeApp.exe`).
 | **EA app / Origin / Disc / GOG 2016** | ❌ | ❌ |
 
 GOG and Steam players play together seamlessly; every player should install the same SporeCoop release (`0.8.6` through
-`0.8.16` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
+`0.8.17` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
 normally, co-op stays off). Build hashes and full test matrix:
 [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-details).
 
@@ -401,7 +418,7 @@ normally, co-op stays off). Build hashes and full test matrix:
 **Example: two friends over the internet**
 
 ```text
-Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.16 version.
+Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.17 version.
 Alice: Co-op -> "Alice" -> Host a game -> picks "All rivals" (or "All together") -> Host -> loads her planet.
        The lobby shows: Friends connect to: 100.64.12.7:47810
 Bob:   Co-op -> "Bob" -> Join a game -> enters 100.64.12.7 -> Join.
@@ -433,7 +450,7 @@ Yes. Every player needs their own copy of Spore + Galactic Adventures (GOG or St
 <details>
 <summary><b>Why is my FPS low or capped at 30/60?</b></summary>
 
-Make sure every player is updated to the latest **`v0.8.16`** release (press **F9 -> Update**), which includes the
+Make sure every player is updated to the latest **`v0.8.17`** release (press **F9 -> Update**), which includes the
 native Windows Host & Guest CPU/FPS optimizations (`ReadRegionCache` + O(1) simulation caches) and 1-frame lower send
 latency. Then open **F9 -> Settings -> Display -> Frame rate cap** and pick a fixed limit such as **`60`**, **`120`**,
 or **`144 fps`** instead of **`Auto`** so SporeKit replaces Spore's coarse stock 16 ms frame limiter with a
@@ -495,7 +512,7 @@ per-connection SHA-256 challenge, and downloads updates exclusively from this re
 
 ## Status and roadmap
 
-**Current release: `v0.8.16`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
+**Current release: `v0.8.17`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
 2-4 player co-op **and** Rivals mode across Cell, Creature, Tribe, Civilization, Space, and Galactic Adventures (plus
 the Shared Adventure Editor), with 100% 5-language UI coverage (1,500+ strings), zero-pause multiplayer, Rivals
 Fog-of-War privacy, and native Windows performance optimizations.

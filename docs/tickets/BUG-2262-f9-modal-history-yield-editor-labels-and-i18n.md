@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: host,guest
 versions: 0.8.16 (7119e63c)
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-ui-vote
 commits: b36c40d8
 tests: make test, tests/ui_input_tests.cpp, tests/i18n_golden_tests.cpp
@@ -49,3 +49,4 @@ During the YouTube co-op playthrough audit (`yZVymRQZivs`, items W1B1-16, W1B1-1
 ## History
 - 2026-12-31: opened from YouTube playthrough audit (`yZVymRQZivs`, W1B1-16, W1B1-14, W1A-07, W1B1-13, W1B2-07/12, W2-05, W2-08, W3-50).
 - 2026-12-31: fixed in `b36c40d8` on branch `fix-0817-ui-vote`.
+- 2026-12-31: released in 0.8.17.

@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+## [0.8.17] - 2026-12-31
+
+Major **Cosmic Glass F9 UI Redesign**, **Visual Creations & Models Gallery**, and **Real-Playthrough Polish** release featuring a responsive translucent fullscreen co-op overlay, visual thumbnail picker for creatures/cells/ships/buildings/vehicles/outfits, expanded Display/Performance/Network settings, and **16 verified bug fixes (`BUG-2247` through `BUG-2262`)** from a full audio+video co-op playthrough audit. Fully wire-compatible with `0.8.6` through `0.8.16`.
+
+### Added
+- **Cosmic Glass F9 Fullscreen Overlay**:
+  - Redesigned the F9 co-op window into a responsive ~90% viewport translucent **Cosmic Glass** overlay with 9-slice procedural assets (`data/ui/*.png`), dark translucent backdrop scrim, glass cards, pill navigation tabs (`Lobby`, `Creations`, `Settings`, plus `Rivals` / `Space` when active), animated fade-in, rounded player color swatches, and clean English/Russian/Hungarian/Spanish/Chinese layout.
+  - Added mouse-wheel scrolling via SporeKit (`SK_EV_WHEEL`) and live spotlight thumbnail preview of your active creation inside the Lobby.
+- **Visual Creations & Models Gallery**:
+  - Replaced text-only arrow cycling with a dedicated **Creations** tab featuring a 3D thumbnail grid (`Creatures`, `Cells`, `Spaceships`, `Civ & Buildings`, `Outfits`), live search box, sub-category filter (`Land / Sea / Air / Hall / House / Factory / Entertainment`), pagination, gold active-selection frame, and tier-lock indicators with tooltips.
+  - Added one-click selection across all 5 categories, keeping quick `<` / `>` arrows and full backward compatibility.
+- **Expanded Display, Performance & Network Settings**:
+  - Reorganized Settings into 5 category tabs (`All`, `Gameplay`, `Stages`, `Display & UI`, `Network & Library`).
+  - Added new local client controls: **VSync** (`Auto` / `On` / `Off`, live D3D9 presentation control via SporeKit), **Background mode (Alt-Tab)** (`On` / `Off`), **Menu glass opacity** (`Low` / `Medium` / `High`), **Menu animations** (`On` / `Off`), **Toast notifications** (`On` / `Off`), **HUD status overlay** (`On` / `Off`), alongside **Frame rate cap**, **Borderless window**, **Third-person FOV**, **Hide IP (streamer mode)**, and **Language**.
+
+### Fixed
+- **Silent Co-op Saves & Exit Modal Safety (`BUG-2259`)**:
+  - Routed co-op world-share and autosave writes through Spore's native silent save path (`0x0689C9B9` via `IMessageManager::MessageSend` outside `Present()`) so automatic saves no longer pause gameplay or pop up the `"The game on planet X is saved."` modal dialog (`world.silent_save`), and hardened `via_menu_tick` against stuck exit modals.
+- **Creature Stage, Nest Migration, Social & Puppets (`BUG-2247`, `BUG-2248`, `BUG-2249`, `BUG-2250`, `BUG-2251`, `BUG-2252`, `BUG-2258`)**:
+  - Prevented Guests from getting permanently stuck unhatched inside an egg when the Host migrates nests while the Guest is in the Creature Editor: gated `o_JoinNestHerd` during egg/cinematic states, paused `g_pending_migrate` TTL in editors/eggs/cinematics, and added an orphaned-egg recovery watchdog (`BUG-2247`).
+  - Extended Creature Together mate-nest eligibility (`h_NestHerdFor`) to own-species Guests during pending migrations and suppressed misleading cross-species mate-call hearts on the Host (`BUG-2248`).
+  - Deferred `nest::on_eat` egg state and diplomacy mutations out of D3D9 `Present()` onto `sk_post_outside_frame` (`BUG-2249`).
+  - Protected all non-hostile herdmates in a socializing herd from switching `mpAvatar` aggro onto a non-attacking partner puppet during Host social performances (`BUG-2250`).
+  - Verified that `social::apply_success` actually advanced species relation/progress after `ApplyEvent(3)` and guarded hostile relations (`rel == 2 || rel == 5`) (`BUG-2251`).
+  - Gated premature `"plays its own species"` and `"appeared in the world"` notices while a Guest is still loading, in a cinematic, or unhatched, and visually hid partner Creature puppets during local Creature cinematics without despawning them (`BUG-2252`).
+  - Fixed downed Creature KO collapse loops (play collapse animation `0xF14FAA46` once and hold native lying pose `0x05807346`), added explicit `"no partner"` rescue readiness when alone, aligned rescue range (`15 m`) with `teamplay`, and counted Guest KO revives in `teamplay` counters (`BUG-2258`).
+- **Cell Stage Combat, Respawn, Editor Food & Motion (`BUG-2253`, `BUG-2254`, `BUG-2255`, `BUG-2256`)**:
+  - Blocked Galaxy Menu (`Stage::None`) War diplomacy from leaking into Cell Together mode and protected Cell mating cutscenes from networked PvP and combat hooks (`BUG-2253`).
+  - Added 3.0-second Cell spawn invulnerability on vanilla respawn and `join_after_load` teleport, enforced `kInvuln` across Cell combat hooks (`chunk`, `h_Break`, `h_Swallow`, `h_Zap`, `h_ExecInter`), and added predator-safe 8-angle spawn selection (`BUG-2254`).
+  - Buffered Guest Cell food during the 1-2 second Host Cell Editor entry window so meals are no longer dropped as `"refused away"`, and displayed actual DNA deltas (`+N DNA`) instead of raw food counts in meal toasts (`BUG-2255`).
+  - Preserved `vel`, `prev_pos`, and motion state on Cell puppets for smooth flagella/cilia animation and exported `cellsync::screen_faded_or_transitioning()` to hide HUD overlays during Cell fade transitions (`BUG-2256`).
+- **Effects, Votes, HUD & F9 UI Polish (`BUG-2257`, `BUG-2260`, `BUG-2261`, `BUG-2262`)**:
+  - Filtered all 9 binary-verified parameterized Swarm `cEffectText` effects on both TX and RX (`effects.cpp`, `mirror_fx.cpp`), eliminating floating green `"1234"` placeholder text over partner puppets (`BUG-2257`).
+  - Quieted `Cell -> Creature` landfall arrival waits (no redundant second vote prompt or forced F9 popup), localized stage names in vote headers, split initiator vs non-initiator notices, and dismissed stale vote toasts immediately when a vote ends or drops (`BUG-2260`).
+  - Enforced strict 1:1 mutual exclusion between world-space player nametags and off-screen edge arrows so a player never shows both labels simultaneously (`BUG-2261`).
+  - Yielded auto-opened F9 behind native Spore confirm/save modals (`0x06318E78`), closed F9 on fullscreen History open, renamed the Rivals header to `"Stage Modes"`, displayed stage-specific editor labels (`Cell Editor`, `Creature Editor`, etc.), immediately uncovered queued DNA toasts upon exiting an editor, and polished Russian and 5-language UI phrasing (`BUG-2262`).
+
 ## [0.8.16] - 2026-12-30
 
 Comprehensive reliability, persistence, lifecycle, UI, and architecture hardening release resolving **115 verified tickets (`BUG-2132` through `BUG-2246`)**, verified by a full **1,270 / 1,270 live Wine `nightly` sweep** (0 crashes, 0 caught faults), full ASan/UBSan/TSan host tests, and libFuzzer protocol runs. Fully wire-compatible with `0.8.6` through `0.8.15`.

@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: both
 versions: 0.8.16
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-cell
 commits: fc943fab
 tests: tests/cell_tests.cpp
@@ -41,3 +41,4 @@ Players in Cell stage (especially Guests hatching after vanilla `RebuildLevel` r
 ## History
 - 2026-12-31: opened from playthrough audit (W1A-27).
 - 2026-12-31: fixed in `fc943fab` on branch `fix-0817-cell`.
+- 2026-12-31: released in 0.8.17.

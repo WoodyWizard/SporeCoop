@@ -8,7 +8,7 @@ reported: 2026-12-31
 source: YouTube playthrough audit (yZVymRQZivs)
 role: both
 versions: 0.8.16
-fixed_in: unreleased
+fixed_in: 0.8.17
 branch: fix-0817-cell
 commits: 9cd23be9
 tests: tests/cell_tests.cpp, tests/rivals_tests.cpp, tests/rivals_equivalence_tests.cpp
@@ -41,3 +41,4 @@ Two related Cell diplomacy and combat protection bugs were observed during the p
 ## History
 - 2026-12-31: opened from playthrough audit (W1A-08, W1A-31).
 - 2026-12-31: fixed in `9cd23be9` on branch `fix-0817-cell`.
+- 2026-12-31: released in 0.8.17.
