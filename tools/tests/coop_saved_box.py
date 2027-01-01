@@ -265,9 +265,18 @@ def main():
     h, g = start('creature')
     ck = Checks()
     try:
+        # Tests specifically exercise legacy kSaveMsg + world.cpp box_task (BUG-2259 makes default save_game silent).
+        h.call('coop.fix world.silent_save off')
+        if a.case == 'question':
+            h.call('coop.fix world.share_not_paused off')
         {'question': case_question, 'cursor': case_cursor, 'video': case_video, 'twice': case_twice,
          'player': case_player}[a.case](ck, h)
     finally:
+        try:
+            h.call('coop.fix world.silent_save on')
+            h.call('coop.fix world.share_not_paused on')
+        except OSError:
+            pass
         close_all(h)
     ck(mode(h) == 'Creature', f'the host is in its game at the end ({mode(h)})')
     ck.faults(host=h, guest=g)

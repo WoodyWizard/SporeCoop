@@ -34,7 +34,7 @@ During the YouTube co-op playthrough audit (`yZVymRQZivs`, items W1B1-16, W1B1-1
 
 ## Fix
 - Added `COOP_FIX("ui.modal_yield", "BUG-2262", g_modal_yield_fix, ...)` in `mods/coop/coop_ui.cpp` and pure logic helpers (`modal_window_is_interactive`, `should_yield_to_native_modal`, `HistoryYieldState`, `is_editor_stage_mode`, `hud_mode_label_key`) in `mods/coop/coop_ui.h`:
-  - Auto-opened F9 (`vote_auto`) hides `D.root` and tooltips while an interactive native modal is visible, restoring cleanly when the modal closes while keeping manual F9 usable for modal chat tests.
+  - Auto-opened F9 (`vote_auto`) hides `D.root` and tooltips while an interactive native Spore confirm/message modal (`0x06318E78`, e.g. `"is saved."` / `"Do you want to save?"`) is visible, restoring cleanly when the modal closes while keeping stage-end/brain-upgrade celebration modals from hiding evolution votes and keeping manual F9 usable for modal chat tests.
   - When `g_history_up` transitions `false -> true` in `coop.cpp::menu_check_task()`, `coop_ui::on_history_visible(true)` closes F9 cleanly (still allowing explicit F9 reopen while History remains visible).
 - Renamed `"Rivals Stage Modes"` -> `"Stage Modes"` in `mods/coop/coop_ui.cpp` (Rivals page only; unaffected in golden shots).
 - Tracked per-player `last_stage_mode` (`g_last_stage_mode` and `g_remote_last_stage_mode` registered with `PLAYER_STATE` and `SESSION_STATE`) in `mods/coop/coop.cpp` and updated HUD and F9 Lobby player rows to display `Cell Editor`, `Creature Editor`, `Tribe Editor`, `Civ Editor`, `Space Editor`, or `Adventure Editor` (fallback `Editor`).

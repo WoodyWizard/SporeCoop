@@ -1289,13 +1289,38 @@ static bool modal_tree_is_interactive(Win w, int depth, int& budget)
     return false;
 }
 
+constexpr uint32_t kNativeConfirmBoxId = 0x06318E78u; // Spore native OK / Yes-No confirm box ("is saved.", "Do you want to save?")
+
+static bool modal_tree_has_confirm_box(Win w, int depth, int& budget)
+{
+    if (!w || w == D.root || depth >= 16 || budget <= 0 || !gamefixes::modal_alive(w))
+        return false;
+    budget--;
+    const uint32_t fl = sui::flags(w);
+    if ((fl & sui::kFlagVisible) == 0)
+        return false;
+    if (sui::control_id(w) == kNativeConfirmBoxId) {
+        int inner = 64;
+        return modal_tree_is_interactive(w, 0, inner);
+    }
+    for (Win c : sui::children(w)) {
+        if (budget <= 0)
+            break;
+        if (modal_tree_has_confirm_box(c, depth + 1, budget))
+            return true;
+    }
+    return false;
+}
+
 static bool interactive_native_modal_up()
 {
     Win modal = (Win)game_modal();
     if (!modal)
         return false;
     int budget = 128;
-    return modal_tree_is_interactive(modal, 0, budget);
+    // Narrow yield to native OK/Yes-No confirm boxes (0x06318E78, e.g. "is saved." / "Do you want to save?")
+    // so stage-complete / brain-upgrade celebration modals never hide an auto-opened stage-end vote (stage_end_vote).
+    return modal_tree_has_confirm_box(modal, 0, budget);
 }
 
 // Verified EP1 cWindowManager vtable 0x01440868 slot 0x48 (0x00957D10): IWindow* GetFocus(int context) ret 4.

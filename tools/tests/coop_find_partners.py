@@ -274,7 +274,8 @@ def creature(ck, host, guest, stage):
         n4 = arrow_pixels(shot(guest, f'find_{stage}_rivals.png'), r4 or r, sw, host_rgb)
         host.call('coop.settings set all.partner_arrows on')
         guest.call('coop.find rivals 0')
-        ck(r4 and r4['drawn'] == '0' and n4 == 0, f'no arrow in Rivals mode when toggled off ({n4} pixels)')
+        # BUG-1692: in Rivals mode non-allied partners are excluded from find_targets() (r4 is None) as well as not drawn.
+        ck((r4 is None or r4['drawn'] == '0') and n4 == 0, f'no arrow in Rivals mode when toggled off ({n4} pixels)')
     # 5. the minimap: the partner at its real position on the other game, in its colour
     time.sleep(1.5)
     gb, hb = blips(guest), blips(host)
