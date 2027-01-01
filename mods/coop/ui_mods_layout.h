@@ -526,29 +526,45 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
         lo.list_area = {ix1, content_top, ix1 + left_w, content_bot};
         lo.detail_card = {lo.list_area.x2 + col_gap, content_top, ix2, content_bot};
 
-        // Right inspector panel internals (cleanly adapts between 1280x720 ~399px and 1440x1080 ~580px)
+        // Right inspector panel internals (cleanly adapts between 1280x720 ~363..399px and 1440x1080 ~580px).
+        // Visual V2-P0-1: non-spacious line heights stay >= 19px (21px pitch) to clear Spore's 18px glyphs
+        // whenever card height permits, falling back to 18px/19px pitch only on extreme 4-peer 2-row stress cases.
         const bool spacious = lo.detail_card.h() >= 470.f;
-        const float dpad_x = spacious ? 14.f : 10.f;
+        const float dpad_x = spacious ? 14.f : 8.f;
         const float dpad_y = spacious ? 12.f : 8.f;
         const float dx1 = lo.detail_card.x1 + dpad_x;
         const float dx2 = lo.detail_card.x2 - dpad_x;
         const float dy_max = lo.detail_card.y2 - dpad_y;
         float dy = lo.detail_card.y1 + dpad_y;
 
-        const float ttl_h = spacious ? 24.f : 20.f;
-        const float meta_h = spacious ? 20.f : 16.f;
-        const float dline_h = spacious ? 20.f : 16.f;
-        const float dline_gap = spacious ? 2.f : 1.f;
-        const float msub_h = spacious ? 18.f : 16.f;
-        const float hdr_h = spacious ? 20.f : 16.f;
-        const float peer_h = spacious ? 22.f : 16.f;
-        const float peer_gap = spacious ? 4.f : 2.f;
+        // Minimum options block height (header 22 + gap 4 + 3x20 buttons + 2x4 gaps = 94px)
+        const float opt_min_h = 94.f;
+        const float avail_upper = (dy_max - dy) - opt_min_h;
+        // Comfortable non-spacious upper height at 21px line pitch (clears 18px font with 3px gap)
+        const float comfy_upper = 24.f + 22.f + (float)eff_desc * 19.f + (float)std::max(0, eff_desc - 1) * 2.f +
+                                  (has_meta_sub ? 22.f : 0.f) + 6.f + 22.f + (float)eff_peers * 19.f +
+                                  (float)std::max(0, eff_peers - 1) * 2.f + 10.f;
+        const bool tight_nonspacious = !spacious && (comfy_upper > avail_upper);
+
+        const float ttl_h = spacious ? 24.f : (tight_nonspacious ? 20.f : 22.f);
+        const float ttl_gap = spacious ? 4.f : 2.f;
+        const float meta_h = spacious ? 20.f : (tight_nonspacious ? 18.f : 19.f);
+        const float meta_gap = spacious ? 5.f : (tight_nonspacious ? 2.f : 3.f);
+        const float dline_h = spacious ? 20.f : (tight_nonspacious ? 18.f : 19.f);
+        const float dline_gap = spacious ? 2.f : (tight_nonspacious ? 1.f : 2.f);
+        const float msub_h = spacious ? 18.f : (tight_nonspacious ? 18.f : 19.f);
+        const float msub_gap = spacious ? 4.f : (tight_nonspacious ? 2.f : 3.f);
+        const float sec_gap = spacious ? 10.f : (tight_nonspacious ? 4.f : 6.f);
+        const float hdr_h = spacious ? 20.f : (tight_nonspacious ? 18.f : 19.f);
+        const float hdr_gap = spacious ? 4.f : (tight_nonspacious ? 2.f : 3.f);
+        const float peer_h = spacious ? 22.f : (tight_nonspacious ? 18.f : 19.f);
+        const float peer_gap = spacious ? 4.f : (tight_nonspacious ? 1.f : 2.f);
 
         lo.detail_title = {dx1, dy, dx2, dy + ttl_h};
-        dy += ttl_h + (spacious ? 4.f : 2.f);
+        dy += ttl_h + ttl_gap;
 
         lo.detail_meta = {dx1, dy, dx2, dy + meta_h};
-        dy += meta_h + (spacious ? 5.f : 2.f);
+        dy += meta_h + meta_gap;
 
         // Visual P0-3 + P2-7: top-anchored single-line description labels (zero centering, zero jump).
         for (int li = 0; li < eff_desc; ++li) {
@@ -556,14 +572,14 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
             dy += dline_h + (li + 1 < eff_desc ? dline_gap : 0.f);
         }
         if (has_meta_sub) {
-            dy += spacious ? 4.f : 2.f;
+            dy += msub_gap;
             lo.detail_meta_sub = {dx1, dy, dx2, dy + msub_h};
             dy += msub_h;
         }
-        dy += spacious ? 10.f : 5.f;
+        dy += sec_gap;
 
         lo.detail_peers_hdr = {dx1, dy, dx2, dy + hdr_h};
-        dy += hdr_h + (spacious ? 4.f : 2.f);
+        dy += hdr_h + hdr_gap;
 
         // Visual P2-2: dynamic peer section height from actual peer rows (1..4), eliminating dead 89px chasm.
         for (int p = 0; p < eff_peers; ++p) {
@@ -571,9 +587,9 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
             dy += peer_h + (p + 1 < eff_peers ? peer_gap : 0.f);
         }
 
-        const float div_top = dy + (spacious ? 5.f : 3.f);
+        const float div_top = dy + (spacious ? 5.f : (tight_nonspacious ? 3.f : 5.f));
         lo.detail_opts_div = {dx1, div_top, dx2, div_top + 2.f};
-        dy += spacious ? 12.f : 8.f;
+        dy += spacious ? 12.f : (tight_nonspacious ? 7.f : 10.f);
 
         layout_opt_header_and_rows(dx1, dx2, dy, dy_max, spacious);
     } else if (!lo.compact_inspector) {
@@ -589,7 +605,8 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
         lo.detail_meta = {ix1 + 10.f, lo.detail_card.y1 + 30.f, text_x2, lo.detail_card.y1 + 50.f};
         lo.list_area = {ix1, content_top, ix2, lo.detail_card.y1 - 6.f};
     } else {
-        // Compact inspector/options subview (800x600): expands detail_card over full content area so options are reachable
+        // Compact inspector/options subview (800x600): expands detail_card over full content area so options are reachable.
+        // Visual V2-P1-3: 3 description lines at 19px height + 2px gap fit comfortably inside 800x600 with 28px spare.
         lo.detail_card = {ix1, content_top, ix2, content_bot};
         lo.list_area = lo.detail_card;
         const float dpad_x = 12.f;
@@ -604,25 +621,25 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
         lo.detail_title = {dx1, dy + 2.f, std::max(dx1 + 100.f, lo.compact_opts_btn.x1 - 10.f), dy + 26.f};
         dy += 30.f;
 
-        lo.detail_meta = {dx1, dy, dx2, dy + 18.f};
-        dy += 20.f;
+        lo.detail_meta = {dx1, dy, dx2, dy + 19.f};
+        dy += 21.f;
 
-        const int comp_desc = std::min(eff_desc, 2);
+        const int comp_desc = std::min(eff_desc, 3);
         lo.detail_desc_count = comp_desc;
         for (int li = 0; li < comp_desc; ++li) {
-            lo.detail_desc_lines[li] = {dx1, dy, dx2, dy + 17.f};
-            dy += 17.f + (li + 1 < comp_desc ? 2.f : 0.f);
+            lo.detail_desc_lines[li] = {dx1, dy, dx2, dy + 19.f};
+            dy += 19.f + (li + 1 < comp_desc ? 2.f : 0.f);
         }
         if (has_meta_sub) {
             dy += 3.f;
-            lo.detail_meta_sub = {dx1, dy, dx2, dy + 16.f};
-            dy += 16.f;
+            lo.detail_meta_sub = {dx1, dy, dx2, dy + 18.f};
+            dy += 18.f;
         }
         dy += 4.f;
 
         lo.detail_peer_count = 1;
-        lo.detail_peers[0] = {dx1, dy, dx2, dy + 18.f};
-        dy += 22.f;
+        lo.detail_peers[0] = {dx1, dy, dx2, dy + 19.f};
+        dy += 23.f;
 
         lo.detail_opts_div = {dx1, dy, dx2, dy + 2.f};
         dy += 6.f;

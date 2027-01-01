@@ -66,30 +66,23 @@ public:
     {
         register_translations();
 
-        // 1. Register F9 Mods tab options and bind live change listeners.
-        const std::string lbl_toast = tr("Ping Toast");
-        const std::string tip_toast = tr("Show a toast when ping/pong RPC arrives.");
-        sc::OptionBuilder::toggle("ping_toast", lbl_toast.c_str(), true)
-            .tooltip(tip_toast.c_str())
+        // 1. Register F9 Mods tab options using canonical English keys (modsdk dynamically resolves
+        // registered i18n strings on live language switches) and bind live change listeners.
+        sc::OptionBuilder::toggle("ping_toast", "Ping Toast", true)
+            .tooltip("Show a toast when ping/pong RPC arrives.")
             .register_with(bridge(), [this](std::string_view, int32_t v) {
                 ping_toast_ = (v != 0);
             });
 
-        const std::string lbl_banner = tr("Banner Style");
-        const std::string ch_compact = tr("Compact");
-        const std::string ch_detail = tr("Detailed");
-        const std::string tip_banner = tr("Format for the Hello Co-op HUD status line.");
-        sc::OptionBuilder::choice("banner_style", lbl_banner.c_str(), {ch_compact.c_str(), ch_detail.c_str()}, 0)
-            .tooltip(tip_banner.c_str())
+        sc::OptionBuilder::choice("banner_style", "Banner Style", {"Compact", "Detailed"}, 0)
+            .tooltip("Format for the Hello Co-op HUD status line.")
             .register_with(bridge(), [this](std::string_view, int32_t v) {
                 banner_style_ = v;
                 refresh_hud();
             });
 
-        const std::string lbl_dna = tr("Bonus DNA");
-        const std::string tip_dna = tr("Host-synced bonus DNA added on Creature stage DNA gains.");
-        sc::OptionBuilder::int_range("bonus_dna", lbl_dna.c_str(), 0, 50, 0)
-            .tooltip(tip_dna.c_str())
+        sc::OptionBuilder::int_range("bonus_dna", "Bonus DNA", 0, 50, 0)
+            .tooltip("Host-synced bonus DNA added on Creature stage DNA gains.")
             .host_synced(true)
             .register_with(bridge(), [this](std::string_view, int32_t v) {
                 bonus_dna_ = v;
@@ -158,15 +151,23 @@ private:
         auto ru = [&](const char* k, const char* v) {
             api->i18n_register_string(bridge().self(), "ru", k, v);
         };
+        ru("Example native SporeCoop SDK mod demonstrating F9 options, reliable RPC, stage and DNA hooks, HUD lines, and world-scoped persistence.",
+           "Пример нативного SDK-мода SporeCoop: опции F9, надёжный RPC, хуки этапов и ДНК, HUD и сохранение по мирам.");
         ru("Ping Toast", "Тост Ping");
         ru("Show a toast when ping/pong RPC arrives.", "Показывать уведомление при получении ping/pong RPC.");
+        ru("Show a notification toast when a ping or pong RPC arrives on the hello channel.",
+           "Показывать уведомление при получении ping/pong RPC по каналу hello.");
         ru("Banner Style", "Стиль HUD");
         ru("Compact", "Краткий");
         ru("Detailed", "Подробный");
         ru("Format for the Hello Co-op HUD status line.", "Формат строки статуса Hello Co-op в HUD.");
+        ru("Choose how the Hello Co-op HUD status line is formatted.",
+           "Выбор формата строки статуса Hello Co-op в HUD.");
         ru("Bonus DNA", "Бонус ДНК");
         ru("Host-synced bonus DNA added on Creature stage DNA gains.",
            "Бонус ДНК на этапе Существа (синхронизируется хостом).");
+        ru("Host-authoritative bonus DNA added to Creature stage DNA gains.",
+           "Бонус ДНК от хоста при получении ДНК на этапе Существа.");
     }
 
     void sync_options_from_host()

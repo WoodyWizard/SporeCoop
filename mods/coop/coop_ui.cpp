@@ -300,6 +300,23 @@ static float fit_width(const std::string& t)
     return w;
 }
 
+// Visual V2-P1-2: trim a left-aligned label so fit_width(s) <= box_w, preserving fit()'s 30 px centering
+// margin so clamped labels never jut left past sibling lines on the same vertical axis.
+static std::string trim_left_label(std::string s, float box_w)
+{
+    if (fit_width(s) <= box_w)
+        return s;
+    while (!s.empty()) {
+        size_t n = s.size() - 1;
+        while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
+            n--;
+        s.resize(n);
+        if (fit_width(s + "...") <= box_w)
+            break;
+    }
+    return s + "...";
+}
+
 static void fit(Win w, const Cache& c)
 {
     Rect r = c.box;
@@ -5993,7 +6010,7 @@ static void refresh_mods()
 
     // Build description lines & dedicated [hash | path] subline before Pass 2 so inspector height fits snugly.
     const bool show_inspector = lo.two_col || (!lo.two_col && g_mods_compact_opts && sel != nullptr);
-    const int max_desc_avail = lo.two_col ? mods_layout::kMaxDescLines : 2;
+    const int max_desc_avail = lo.two_col ? mods_layout::kMaxDescLines : 3;
     const float est_desc_w = std::max(140.f, lo.detail_card.w() - (lo.two_col ? 28.f : 24.f) - 34.f);
     std::vector<std::string> desc_wrapped;
     std::string meta_sub_str;
@@ -6017,21 +6034,22 @@ static void refresh_mods()
             desc_wrapped = tooltip_wrap::wrap(desc, est_desc_w, max_desc_avail);
 
         if (!sel->hash_short.empty() || !sel->path_hint.empty()) {
-            meta_sub_str = "[";
+            std::string ph = sel->path_hint;
+            if (ph.rfind("mods\\", 0) == 0 || ph.rfind("mods/", 0) == 0)
+                ph.erase(0, 5);
             if (!sel->hash_short.empty())
                 meta_sub_str += sel->hash_short;
-            if (!sel->hash_short.empty() && !sel->path_hint.empty())
+            if (!sel->hash_short.empty() && !ph.empty())
                 meta_sub_str += " | ";
-            if (!sel->path_hint.empty())
-                meta_sub_str += sel->path_hint;
-            meta_sub_str += "]";
+            if (!ph.empty())
+                meta_sub_str += ph;
         }
     } else if (lo.two_col) {
-        // Visual P2-6: concise 3-tier overview in the empty inspector (no duplicate path instructions).
+        // Visual P2-6 + V2-P1-2: concise 3-tier overview that fits inside both 1280x720 and 1440x1080 without clamping.
         desc_wrapped = {
-            T("Co-op SDK: native DLLs with synced options & RPC"),
-            T("Packages: .package content packs hashed for peers"),
-            T("External: detected loaders (read-only info)"),
+            T("Co-op SDK: native DLLs (options & RPC)"),
+            T("Packages: .package files hashed for peers"),
+            T("External: detected loaders (read-only)"),
         };
     }
 
@@ -6334,16 +6352,14 @@ static void refresh_mods()
             std::string ttl = sel->name.empty() ? sel->id : sel->name;
             if (!sel->version.empty())
                 ttl += " v" + sel->version;
-            if (fit_width(ttl) > lo.detail_title.w())
-                ttl = cut_caption("", ttl, lo.detail_title.w() + 48.f);
+            ttl = trim_left_label(std::move(ttl), lo.detail_title.w());
             text(D.mods_detail_title, ttl);
             color(D.mods_detail_title, kGold);
 
             std::string meta = std::string(kind_label(sel->kind)) + " | " + tier_label(sel->tier);
             if (!sel->author.empty())
                 meta += " | " + sel->author;
-            if (fit_width(meta) > lo.detail_meta.w())
-                meta = cut_caption("", meta, lo.detail_meta.w() + 48.f);
+            meta = trim_left_label(std::move(meta), lo.detail_meta.w());
             text(D.mods_detail_meta, meta);
             color(D.mods_detail_meta, kCyan);
 
@@ -6355,7 +6371,8 @@ static void refresh_mods()
                 if (!have_l)
                     continue;
                 set_rect(D.mods_detail_desc_lines[li], to_sui_rect(lo.detail_desc_lines[(size_t)li]));
-                text(D.mods_detail_desc_lines[li], desc_wrapped[(size_t)li]);
+                text(D.mods_detail_desc_lines[li],
+                     trim_left_label(desc_wrapped[(size_t)li], lo.detail_desc_lines[(size_t)li].w()));
                 color(D.mods_detail_desc_lines[li], (li == 0 && !sel->conflict_reason.empty()) ? kRed : desc_col);
             }
 
@@ -6364,10 +6381,7 @@ static void refresh_mods()
                 show(D.mods_detail_meta_sub, has_meta_sub);
                 if (has_meta_sub) {
                     set_rect(D.mods_detail_meta_sub, to_sui_rect(lo.detail_meta_sub));
-                    std::string ms = meta_sub_str;
-                    if (fit_width(ms) > lo.detail_meta_sub.w())
-                        ms = cut_caption("", ms, lo.detail_meta_sub.w() + 48.f);
-                    text(D.mods_detail_meta_sub, ms);
+                    text(D.mods_detail_meta_sub, trim_left_label(meta_sub_str, lo.detail_meta_sub.w()));
                     color(D.mods_detail_meta_sub, kDim);
                 }
             }
@@ -6382,9 +6396,7 @@ static void refresh_mods()
                     set_rect(D.mods_peers[0], to_sui_rect(lo.detail_peers[0]));
                     std::string p0 = g_mods_snap.in_session ? T("Waiting for peer manifest...")
                                                             : T("Join or host a session to compare mods");
-                    if (fit_width(p0) > lo.detail_peers[0].w())
-                        p0 = cut_caption("", p0, lo.detail_peers[0].w() + 48.f);
-                    text(D.mods_peers[0], p0);
+                    text(D.mods_peers[0], trim_left_label(std::move(p0), lo.detail_peers[0].w()));
                     color(D.mods_peers[0], kDim);
                     for (int p = 1; p < mods_layout::kMaxDetailPeers; p++)
                         show(D.mods_peers[p], false);
@@ -6396,16 +6408,14 @@ static void refresh_mods()
                             continue;
                         set_rect(D.mods_peers[p], to_sui_rect(lo.detail_peers[(size_t)p]));
                         std::string ptxt = mods_layout::format_peer_entry(sel->peers[(size_t)p], peer_labels);
-                        if (fit_width(ptxt) > lo.detail_peers[(size_t)p].w())
-                            ptxt = cut_caption("", ptxt, lo.detail_peers[(size_t)p].w() + 48.f);
-                        text(D.mods_peers[p], ptxt);
+                        text(D.mods_peers[p], trim_left_label(std::move(ptxt), lo.detail_peers[(size_t)p].w()));
                         color(D.mods_peers[p],
                               mods_layout::semantic_argb(
                                   mods_layout::peer_status_color(sel->peers[(size_t)p].status_code)));
                     }
                 }
             } else {
-                // Compact inspector subview: single semantic peer summary line
+                // Compact inspector subview: single semantic peer summary line (Visual V2-P2-3: avoid double colons)
                 show(D.mods_peers_hdr, false);
                 show(D.mods_peers[0], true);
                 set_rect(D.mods_peers[0], to_sui_rect(lo.detail_peers[0]));
@@ -6415,7 +6425,7 @@ static void refresh_mods()
                     psum = g_mods_snap.in_session ? T("Waiting for peer manifest...")
                                                   : T("Join or host a session to compare mods");
                 } else {
-                    psum = std::string(T("Peers: "));
+                    psum = std::string(T("Peer Sync Status")) + " - ";
                     for (size_t pi = 0; pi < sel->peers.size(); ++pi) {
                         if (pi > 0)
                             psum += ", ";
@@ -6423,9 +6433,7 @@ static void refresh_mods()
                     }
                     pcol = mods_layout::semantic_argb(mods_layout::compact_detail_meta_color(*sel));
                 }
-                if (fit_width(psum) > lo.detail_peers[0].w())
-                    psum = cut_caption("", psum, lo.detail_peers[0].w() + 48.f);
-                text(D.mods_peers[0], psum);
+                text(D.mods_peers[0], trim_left_label(std::move(psum), lo.detail_peers[0].w()));
                 color(D.mods_peers[0], pcol);
                 for (int p = 1; p < mods_layout::kMaxDetailPeers; p++)
                     show(D.mods_peers[p], false);
@@ -6483,8 +6491,7 @@ static void refresh_mods()
                     std::string olbl = opt.label.empty() ? opt.key : opt.label;
                     if (opt.host_synced)
                         olbl += std::string(" (") + T("Host") + ")";
-                    if (fit_width(olbl) > lo.detail_opt_lbl[(size_t)k].w())
-                        olbl = cut_caption("", olbl, lo.detail_opt_lbl[(size_t)k].w() + 48.f);
+                    olbl = trim_left_label(std::move(olbl), lo.detail_opt_lbl[(size_t)k].w());
                     text(D.mods_opt_lbl[k], olbl);
                     color(D.mods_opt_lbl[k], can_edit ? (opt.host_synced ? kCyan : kWhite) : kDim);
 
@@ -6522,11 +6529,9 @@ static void refresh_mods()
                 if (!have_l)
                     continue;
                 set_rect(D.mods_detail_desc_lines[li], to_sui_rect(lo.detail_desc_lines[(size_t)li]));
-                std::string ln = desc_wrapped[(size_t)li];
-                if (fit_width(ln) > lo.detail_desc_lines[(size_t)li].w())
-                    ln = cut_caption("", ln, lo.detail_desc_lines[(size_t)li].w() + 48.f);
-                text(D.mods_detail_desc_lines[li], ln);
-                color(D.mods_detail_desc_lines[li], li < 2 ? kWhite : kDim);
+                text(D.mods_detail_desc_lines[li],
+                     trim_left_label(desc_wrapped[(size_t)li], lo.detail_desc_lines[(size_t)li].w()));
+                color(D.mods_detail_desc_lines[li], kWhite);
             }
             show(D.mods_detail_meta_sub, false);
             show_panel(D.bg_mods_opts_div, false);
@@ -6570,9 +6575,7 @@ static void refresh_mods()
             if (!sel->version.empty())
                 l1 += " v" + sel->version;
             l1 += " | " + std::string(kind_label(sel->kind)) + " | " + tier_label(sel->tier);
-            if (fit_width(l1) > lo.detail_title.w())
-                l1 = cut_caption("", l1, lo.detail_title.w() + 48.f);
-            text(D.mods_detail_title, l1);
+            text(D.mods_detail_title, trim_left_label(std::move(l1), lo.detail_title.w()));
             color(D.mods_detail_title, kGold);
 
             std::string l2;
@@ -6589,9 +6592,7 @@ static void refresh_mods()
             } else if (!sel->path_hint.empty()) {
                 l2 = sel->path_hint;
             }
-            if (fit_width(l2) > lo.detail_meta.w())
-                l2 = cut_caption("", l2, lo.detail_meta.w() + 48.f);
-            text(D.mods_detail_meta, l2);
+            text(D.mods_detail_meta, trim_left_label(std::move(l2), lo.detail_meta.w()));
             // Visual P1-3: color compact detail meta semantically (kRed on conflict/missing/mismatch, kGreen on OK)
             color(D.mods_detail_meta, mods_layout::semantic_argb(mods_layout::compact_detail_meta_color(*sel)));
         } else {
@@ -6607,19 +6608,17 @@ static void refresh_mods()
         set_rect(D.mods_mem_lbl, to_sui_rect(lo.mem_lbl));
         std::string mtxt = mods_layout::format_mem_health(
             g_mods_snap.mem, T("RAM"), T("GB"), T("4GB OK"), T("NO 4GB PATCH!"), T("LOW RAM"), T("CRITICAL RAM!"));
-        if (fit_width(mtxt) > lo.mem_lbl.w())
-            mtxt = cut_caption("", mtxt, lo.mem_lbl.w() + 48.f);
-        text(D.mods_mem_lbl, mtxt);
+        text(D.mods_mem_lbl, trim_left_label(std::move(mtxt), lo.mem_lbl.w()));
         uint32_t mcol = (!g_mods_snap.mem.laa_enabled && g_mods_snap.mem.severity == mods_layout::kMemOk)
                             ? kOrange
                             : mods_layout::semantic_argb(mods_layout::mem_severity_color(g_mods_snap.mem.severity));
         color(D.mods_mem_lbl, mcol);
 
+        // Visual V2-P1-1: Policy is a 3-way cycle button, never a toggle switch (always Blue, let enable() dim it).
         const bool can_policy = A.mod_set_policy && (!g_mods_snap.in_session || g_mods_snap.is_host);
         const std::string pol_cap = policy_btn_caption(g_mods_snap.mismatch_policy);
         set_rect(D.mods_policy_btn, to_sui_rect(lo.policy_btn));
-        ui_theme::style_button(D.mods_policy_btn,
-                               can_policy ? ui_theme::BtnStyle::Blue : ui_theme::BtnStyle::ToggleDisabled);
+        ui_theme::style_button(D.mods_policy_btn, ui_theme::BtnStyle::Blue);
         text(D.mods_policy_btn, pol_cap);
         enable(D.mods_policy_btn, can_policy);
         g_locked_click.set_binding(D.mods_policy_btn,
@@ -7410,6 +7409,7 @@ static void refresh_static_labels()
     text(D.tab_lobby, T("Lobby"));
     text(D.creations_btn, T("Creations"));
     text(D.mods_tab, T("Mods"));
+    invalidate_mods_snap();
     text(D.mods_search_lbl, T("Search:"));
     text(D.mods_search_ph, T("Search mods..."));
     text(D.mods_rescan_btn, T("Rescan"));
@@ -8018,6 +8018,8 @@ void tick()
         }
     }
     double now = H->time_seconds();
+    if (g_dialog.open && D.root && sui::visible(D.root) && in_menu())
+        sync_menu_offline_notice(true);
     tooltip_tick(now, mouse::g_fix && lb);
     shot_hide_tick(now);
     report_tick(now);

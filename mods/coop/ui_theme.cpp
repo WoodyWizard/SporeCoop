@@ -188,7 +188,7 @@ void style_button(sui::Win w, BtnStyle style)
         drw = ch.tab_off;
         idle = 0xFFB8D4F0u;
         hover = 0xFFFFFFFFu;
-        pressed = 0xFFFFDF7Au;
+        pressed = 0xFFDCEBFFu;
         dis = 0xFF6B7F98u;
         break;
     case BtnStyle::ToggleOn:

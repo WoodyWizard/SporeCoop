@@ -5542,6 +5542,19 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                                (int)g_mem_status.free_va_mb, (int)g_mem_status.largest_free_block_mb,
                                g_mem_status.laa_enabled != 0);
 
+    const std::string cur_lang = to_lower_ascii(i18n::lang_code(i18n::lang()));
+    auto tr_mod = [&](const ModRecord& rec, const std::string& key) -> std::string {
+        if (key.empty() || cur_lang.empty())
+            return key;
+        auto lit = rec.i18n_strings.find(cur_lang);
+        if (lit != rec.i18n_strings.end()) {
+            auto kit = lit->second.find(key);
+            if (kit != lit->second.end() && !kit->second.empty())
+                return kit->second;
+        }
+        return key;
+    };
+
     snap.entries.reserve(g_mods.size());
     for (const auto& m : g_mods) {
         ModUiEntry e;
@@ -5549,7 +5562,7 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
         e.name = m->manifest.name;
         e.version = m->manifest.version;
         e.author = m->manifest.author;
-        e.description = m->manifest.description;
+        e.description = tr_mod(*m, m->manifest.description);
         if (m->is_external_info || m->manifest.kind == ModKind::ExternalLoader)
             e.kind = kModKindExternal;
         else if (m->manifest.kind == ModKind::Package || m->is_package_entry)
@@ -5674,17 +5687,19 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
         else
             e.status = ModRowStatus::Active;
 
-        // Declarative options
+        // Declarative options (dynamically translated through mod's registered i18n table for live lang switching)
         for (const auto& o : m->options) {
             ModUiOption uo;
             uo.key = o.decl.key;
-            uo.label = o.decl.label;
-            uo.tooltip = o.tooltip;
+            uo.label = tr_mod(*m, o.decl.label);
+            uo.tooltip = tr_mod(*m, o.tooltip);
             uo.kind = (int)o.decl.kind;
             uo.value = o.value;
             uo.min_val = o.decl.min_val;
             uo.max_val = o.decl.max_val;
-            uo.choices = o.decl.choices;
+            uo.choices.reserve(o.decl.choices.size());
+            for (const auto& ch : o.decl.choices)
+                uo.choices.push_back(tr_mod(*m, ch));
             uo.host_synced = o.decl.host_synced;
             uo.editable = !o.decl.host_synced || !in_sess || is_host;
             e.options.push_back(std::move(uo));
@@ -5878,7 +5893,10 @@ std::string ui_copy_modlist()
                                                             (int)g_mem_status.free_va_mb,
                                                             (int)g_mem_status.largest_free_block_mb,
                                                             g_mem_status.laa_enabled != 0);
-        text += "Memory: " + coop_ui::mods_layout::format_mem_health(ui_mem) + "\n";
+        text += coop_ui::mods_layout::format_mem_health(
+                    ui_mem, i18n::tr("RAM"), i18n::tr("GB"), i18n::tr("4GB OK"), i18n::tr("NO 4GB PATCH!"),
+                    i18n::tr("LOW RAM"), i18n::tr("CRITICAL RAM!")) +
+                "\n";
     }
     std::wstring wtext = widen_utf8(text);
     if (!wtext.empty() && OpenClipboard(nullptr)) {
