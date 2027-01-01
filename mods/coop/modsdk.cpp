@@ -12,10 +12,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -37,6 +41,7 @@
 #include "modsdk.h"
 #include "modsdk_hooks.h"
 #include "modsdk_types.h"
+#include "net/compat.h"
 #include "net/dbpf.h"
 #include "net/protocol.h"
 #include "net/utf8.h"
@@ -75,6 +80,23 @@ constexpr uint16_t kPropTypeFloat = 0x000Du;
 // Verified EP1 0x41E9C0/0x41EA30/0x4280A0/0x542B80/0x93DAF0:
 // 0x10=array, 0x20=alloc, 0x04=cleanup(heap free), 0x08=deep-copy; inline scalars only use 0x00 or 0x02.
 constexpr uint16_t kPropFlagArrayOrHeapMask = 0x003Cu;
+
+// SDK v1.1 runtime bounds
+constexpr size_t kBlobMemMaxBytes = 64u * 1024u * 1024u;
+constexpr size_t kBlobMemMaxEntries = 64u;
+constexpr uint64_t kBlobDiskMaxBytes = 256ull * 1024ull * 1024ull;
+constexpr size_t kBlobDiskMaxEntries = 512u;
+constexpr size_t kMaxPendingBlobReqs = 64u;
+constexpr size_t kMaxPendingBlobReqsPerMod = 16u;
+constexpr size_t kMaxBlobTxQueueChunks = 512u;
+constexpr size_t kMaxBlobTxChunksPerPeer = 256u;
+constexpr size_t kMaxBlobTxChunksPerTickPerPeer = 8u;
+constexpr size_t kMaxBlobAdvertised = 512u;
+constexpr double kBlobStaleSec = 30.0;
+constexpr double kPuppetExtSendIntervalSec = 0.05; // 20 Hz
+constexpr double kPuppetExtKeepaliveSec = 1.0;
+constexpr const char* kWobjSnapshotSentinelId = "sporecoop.wobj";
+constexpr const char* kPuppetExtFallbackModId = "sporecoop.puppet";
 
 // ---------------------------------------------------------------- UTF-8 / Win32 Path Helpers
 
@@ -250,6 +272,126 @@ bool read_file_bytes_capped(const std::wstring& path, size_t max_bytes, std::str
     }
     CloseHandle(f);
     out.resize(got);
+    return true;
+}
+
+std::wstring canonical_path_lower(const std::wstring& path)
+{
+    if (path.empty())
+        return {};
+    wchar_t buf[MAX_PATH * 4] = {};
+    DWORD n = GetFullPathNameW(path.c_str(), (DWORD)std::size(buf), buf, nullptr);
+    if (n > 0 && n < std::size(buf))
+        return to_lower_w(std::wstring_view(buf, n));
+    return to_lower_w(path);
+}
+
+void ensure_dir_tree(const std::wstring& dir)
+{
+    if (dir.empty())
+        return;
+    size_t pos = 0;
+    if (dir.size() >= 2 && dir[1] == L':')
+        pos = 3;
+    else if (dir.size() >= 2 && (dir[0] == L'\\' || dir[0] == L'/') && (dir[1] == L'\\' || dir[1] == L'/'))
+        pos = 2;
+    while (pos <= dir.size()) {
+        size_t next = dir.find_first_of(L"\\/", pos);
+        std::wstring sub = (next == std::wstring::npos) ? dir : dir.substr(0, next);
+        if (!sub.empty())
+            CreateDirectoryW(sub.c_str(), nullptr);
+        if (next == std::wstring::npos)
+            break;
+        pos = next + 1;
+    }
+}
+
+bool write_file_atomic(const std::wstring& path, const uint8_t* data, size_t len)
+{
+    static std::atomic<uint32_t> s_tmp_seq{0u};
+    if (len > 0 && !data)
+        return false;
+    uint32_t seq = ++s_tmp_seq;
+    std::wstring tmp =
+        path + L".tmp." + std::to_wstring((unsigned long)GetCurrentProcessId()) + L"." + std::to_wstring(seq);
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    bool ok = true;
+    size_t written = 0;
+    while (written < len) {
+        DWORD chunk = (DWORD)std::min<size_t>(len - written, 65536u);
+        DWORD n = 0;
+        if (!WriteFile(h, data + written, chunk, &n, nullptr) || n != chunk) {
+            ok = false;
+            break;
+        }
+        written += n;
+    }
+    if (ok)
+        ok = FlushFileBuffers(h) != 0;
+    CloseHandle(h);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool read_file_exact_bytes(const std::wstring& path, size_t max_bytes, std::vector<uint8_t>& out, bool& out_not_found)
+{
+    out.clear();
+    out_not_found = false;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        out_not_found = (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND);
+        return false;
+    }
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || (uint64_t)sz.QuadPart > (uint64_t)max_bytes) {
+        CloseHandle(h);
+        return false;
+    }
+    const size_t total = (size_t)sz.QuadPart;
+    out.resize(total);
+    size_t got = 0;
+    bool ok = true;
+    while (got < total) {
+        DWORD want = (DWORD)std::min<size_t>(total - got, 65536u);
+        DWORD rd = 0;
+        if (!ReadFile(h, out.data() + got, want, &rd, nullptr) || rd == 0) {
+            ok = false;
+            break;
+        }
+        got += rd;
+    }
+    CloseHandle(h);
+    if (!ok || got != total) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+bool is_safe_world_file_key_win(const std::string& key)
+{
+    if (!is_safe_world_file_key(key))
+        return false;
+    if (key.back() == '.')
+        return false;
+    size_t dot = key.find('.');
+    std::string stem = to_lower_ascii(dot == std::string::npos ? std::string_view(key) : std::string_view(key).substr(0, dot));
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul")
+        return false;
+    if (stem.size() == 4 && (stem.rfind("com", 0) == 0 || stem.rfind("lpt", 0) == 0) &&
+        stem[3] >= '1' && stem[3] <= '9')
+        return false;
     return true;
 }
 
@@ -584,6 +726,145 @@ struct SyncKvEntry {
     uint32_t seq = 0;
 };
 
+// SDK v1.1 runtime structs
+struct BlobMemCache {
+    struct Entry {
+        std::vector<uint8_t> data;
+        std::list<uint64_t>::iterator lru_it;
+    };
+    std::list<uint64_t> lru; // front = MRU, back = LRU
+    std::map<uint64_t, Entry> entries;
+    size_t total_bytes = 0;
+
+    bool get(uint64_t hash, std::vector<uint8_t>& out)
+    {
+        auto it = entries.find(hash);
+        if (it == entries.end())
+            return false;
+        lru.splice(lru.begin(), lru, it->second.lru_it);
+        out = it->second.data;
+        return true;
+    }
+
+    bool has(uint64_t hash, uint32_t* out_size = nullptr)
+    {
+        auto it = entries.find(hash);
+        if (it == entries.end())
+            return false;
+        lru.splice(lru.begin(), lru, it->second.lru_it);
+        if (out_size)
+            *out_size = (uint32_t)it->second.data.size();
+        return true;
+    }
+
+    void put(uint64_t hash, std::vector<uint8_t> data)
+    {
+        if (hash == 0 || data.empty() || data.size() > SC_BLOB_MAX_BYTES)
+            return;
+        auto it = entries.find(hash);
+        if (it != entries.end()) {
+            total_bytes -= it->second.data.size();
+            it->second.data = std::move(data);
+            total_bytes += it->second.data.size();
+            lru.splice(lru.begin(), lru, it->second.lru_it);
+        } else {
+            lru.push_front(hash);
+            total_bytes += data.size();
+            entries.emplace(hash, Entry{std::move(data), lru.begin()});
+        }
+        while ((entries.size() > kBlobMemMaxEntries || total_bytes > kBlobMemMaxBytes) && entries.size() > 1u) {
+            uint64_t victim = lru.back();
+            lru.pop_back();
+            auto vit = entries.find(victim);
+            if (vit != entries.end()) {
+                total_bytes -= vit->second.data.size();
+                entries.erase(vit);
+            }
+        }
+    }
+
+    void erase(uint64_t hash)
+    {
+        auto it = entries.find(hash);
+        if (it == entries.end())
+            return;
+        total_bytes -= it->second.data.size();
+        lru.erase(it->second.lru_it);
+        entries.erase(it);
+    }
+
+    void clear()
+    {
+        lru.clear();
+        entries.clear();
+        total_bytes = 0;
+    }
+};
+
+struct PendingBlobReq {
+    uint64_t req_id = 0;
+    ScModHandle owner = SC_MOD_HANDLE_INVALID;
+    uint32_t mod_id_hash = 0;
+    uint64_t blob_hash64 = 0;
+    uint8_t requested_peer = 0;
+    uint32_t received_bytes = 0;
+    uint32_t total_bytes = 0;
+    double last_activity = 0.0;
+    std::shared_ptr<CallbackBox<ScBlobCallbackFn>> cb;
+};
+
+struct QueuedBlobChunk {
+    uint8_t wire_dest = 0;
+    wire::mods::ModBlobMsg msg;
+};
+
+struct LocalPuppetExt {
+    bool has_value = false;
+    bool dirty = false;
+    uint32_t mod_id_hash = 0;
+    uint32_t custom_flags = 0;
+    float f[3] = {0.f, 0.f, 0.f};
+    uint32_t seq = 0;
+    double last_send_sec = -100.0;
+};
+
+struct WorldObjSub {
+    uint64_t handle = SC_WOBJ_SUB_INVALID;
+    ScModHandle owner = SC_MOD_HANDLE_INVALID;
+    uint32_t mod_id_hash = 0;
+    std::shared_ptr<CallbackBox<ScWorldObjCallbackFn>> cb;
+};
+
+struct SidecarSub {
+    uint64_t handle = SC_SIDECAR_SUB_INVALID;
+    ScModHandle owner = SC_MOD_HANDLE_INVALID;
+    uint32_t mod_id_hash = 0;
+    std::shared_ptr<CallbackBox<ScCreationSidecarCallbackFn>> cb;
+};
+
+struct SidecarIndexKey {
+    uint32_t mod_id_hash = 0;
+    uint32_t creation_instance = 0;
+    uint32_t creation_group = 0;
+    bool operator<(const SidecarIndexKey& o) const
+    {
+        if (mod_id_hash != o.mod_id_hash)
+            return mod_id_hash < o.mod_id_hash;
+        if (creation_instance != o.creation_instance)
+            return creation_instance < o.creation_instance;
+        return creation_group < o.creation_group;
+    }
+};
+
+struct DiagBlobCbState {
+    uint64_t hash = 0;
+    int32_t status = -1;
+    uint32_t rx = 0;
+    uint32_t total = 0;
+    uint32_t progress_hits = 0;
+    bool done = false;
+};
+
 // ---------------------------------------------------------------- Globals
 
 const SkHost* g_H = nullptr;
@@ -632,7 +913,29 @@ std::map<uint8_t, std::vector<wire::mods::ModManifestEntry>> g_peer_manifests;
 std::map<uint8_t, ModMatchReport> g_peer_reports;
 MismatchPolicy g_host_policy = MismatchPolicy::Warn;
 ModNetLimiter g_net_limiter;
-ModManifestLimiter g_manifest_limiter;
+ManifestPageLimiter g_manifest_page_limiter;
+ManifestPageAssembler g_manifest_assembler;
+uint32_t g_local_manifest_seq = 0;
+BlobTransferLimiter g_blob_rx_limiter;
+BlobTransferLimiter g_blob_tx_limiter(480.0 * 1024.0, 512.0 * 1024.0);
+BlobTransferAssembler g_blob_assembler;
+BlobMemCache g_blob_mem_cache;
+std::vector<PendingBlobReq> g_pending_blob_reqs;
+std::deque<QueuedBlobChunk> g_blob_tx_queue;
+std::map<std::pair<uint32_t, uint64_t>, std::set<uint8_t>> g_blob_advertised;
+uint64_t g_next_blob_req_id = 1ull;
+LocalPuppetExt g_local_puppet_ext;
+std::map<uint8_t, uint32_t> g_peer_puppet_ext_seq;
+WorldObjectStore g_world_objects;
+std::vector<WorldObjSub> g_wobj_subs;
+uint64_t g_next_wobj_sub_handle = 1ull;
+CreationSidecarRegistry g_sidecars;
+std::map<SidecarIndexKey, uint32_t> g_sidecar_owners;
+std::map<std::pair<uint32_t, uint32_t>, std::set<uint32_t>> g_sidecars_by_creation;
+std::vector<SidecarSub> g_sidecar_subs;
+uint64_t g_next_sidecar_sub_handle = 1ull;
+uint32_t g_sync_auth_drops = 0u;
+DiagBlobCbState g_diag_blob_cb{};
 std::map<uint32_t, std::map<std::string, SyncKvEntry>> g_sync_kv;
 std::map<uint32_t, std::map<uint32_t, std::map<std::string, std::vector<uint8_t>>>> g_entity_ext;
 uint64_t g_session_tick = 0;
@@ -672,6 +975,292 @@ void mount_pending_managed_packages();
 void restore_props_for_mod(ScModHandle owner);
 void teardown_loaded_mod(ScModHandle handle, void(SC_CDECL *on_unload)(void), HMODULE module,
                          const std::wstring& shadow_path, const std::string& id, bool clear_record_fields);
+std::wstring mods_root_w();
+void on_creation_transfer_observer(uint32_t direction, uint32_t peer_id, const ScResourceKey& creation_key);
+
+// ---------------------------------------------------------------- SDK v1.1 Peer Version, Blob Cache & Path Helpers
+
+bool peer_supports_mods_v11(uint8_t peer_id)
+{
+    if (!g_ctx.sess || !g_ctx.sess->connected())
+        return false;
+    bool has = false;
+    std::vector<net::FamilyRev> fams;
+    if (g_ctx.sess->role() == net::Role::Host) {
+        if (!g_ctx.sess->peer_families(peer_id, has, fams))
+            return false;
+    } else {
+        if (peer_id != 0)
+            return false;
+        if (!g_ctx.sess->host_families(has, fams))
+            return false;
+    }
+    return net::compat::has_minor(fams, has, (uint8_t)net::Family::mods, 1u, 1u);
+}
+
+bool mod_sync_subkind_allowed(uint8_t subkind, bool is_host, uint8_t from)
+{
+    if (subkind > wire::mods::SYNC_MAX)
+        return false;
+    if (subkind <= wire::mods::SYNC_WORLD_STORE) {
+        // v1.0 Host-authoritative subkinds (0..3): accepted ONLY on Client from Host (peer 0).
+        return !is_host && from == 0u;
+    }
+    // v1.1 bidirectional subkinds (4..6): Client accepts only from Host (0); Host accepts only from Guests (1..3).
+    if (!is_host)
+        return from == 0u;
+    return from != 0u && from < SC_MAX_PLAYERS;
+}
+
+std::wstring blob_cache_dir_w(bool create)
+{
+    wchar_t appdata[MAX_PATH] = {};
+    std::wstring dir;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata)) && appdata[0]) {
+        dir = std::wstring(appdata) + L"\\Spore\\SporeCoop\\blob_cache";
+    } else {
+        std::wstring mr = mods_root_w();
+        if (!mr.empty())
+            dir = mr + L"\\coop_blob_cache";
+    }
+    if (create && !dir.empty())
+        ensure_dir_tree(dir);
+    return dir;
+}
+
+std::wstring blob_disk_path_w(uint64_t blob_hash64, bool create_dir)
+{
+    std::wstring dir = blob_cache_dir_w(create_dir);
+    if (dir.empty() || blob_hash64 == 0ull)
+        return {};
+    return dir + L"\\" + widen_utf8(hash64_full(blob_hash64)) + L".bin";
+}
+
+void prune_blob_disk_cache(const std::wstring& dir, uint64_t keep_hash64)
+{
+    if (dir.empty())
+        return;
+    struct DiskBlobItem {
+        std::wstring path;
+        uint64_t size = 0;
+        uint64_t mtime = 0;
+        bool keep = false;
+    };
+    const std::wstring keep_name = keep_hash64 ? to_lower_w(widen_utf8(hash64_full(keep_hash64)) + L".bin") : std::wstring();
+    std::vector<DiskBlobItem> items;
+    uint64_t total_bytes = 0;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*.bin").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        uint64_t mt = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        std::wstring name_lo = to_lower_w(fd.cFileName);
+        total_bytes += sz;
+        items.push_back({dir + L"\\" + fd.cFileName, sz, mt, !keep_name.empty() && name_lo == keep_name});
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+
+    if (items.size() <= kBlobDiskMaxEntries && total_bytes <= kBlobDiskMaxBytes)
+        return;
+    std::sort(items.begin(), items.end(), [](const DiskBlobItem& a, const DiskBlobItem& b) {
+        return a.mtime < b.mtime; // oldest first
+    });
+    size_t count = items.size();
+    for (const auto& it : items) {
+        if (count <= kBlobDiskMaxEntries && total_bytes <= kBlobDiskMaxBytes)
+            break;
+        if (it.keep)
+            continue;
+        if (DeleteFileW(it.path.c_str())) {
+            total_bytes = total_bytes >= it.size ? (total_bytes - it.size) : 0ull;
+            if (count > 0)
+                count--;
+        }
+    }
+}
+
+void blob_cache_put(uint64_t blob_hash64, const uint8_t* bytes, size_t len)
+{
+    if (blob_hash64 == 0ull || !bytes || len == 0 || len > SC_BLOB_MAX_BYTES)
+        return;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_blob_mem_cache.put(blob_hash64, std::vector<uint8_t>(bytes, bytes + len));
+    }
+    std::wstring dir = blob_cache_dir_w(true);
+    if (!dir.empty()) {
+        std::wstring path = dir + L"\\" + widen_utf8(hash64_full(blob_hash64)) + L".bin";
+        if (write_file_atomic(path, bytes, len))
+            prune_blob_disk_cache(dir, blob_hash64);
+    }
+}
+
+bool blob_cache_load(uint64_t blob_hash64, std::vector<uint8_t>& out)
+{
+    out.clear();
+    if (blob_hash64 == 0ull)
+        return false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_blob_mem_cache.get(blob_hash64, out))
+            return true;
+    }
+    std::wstring path = blob_disk_path_w(blob_hash64, false);
+    if (path.empty())
+        return false;
+    bool not_found = false;
+    if (!read_file_exact_bytes(path, SC_BLOB_MAX_BYTES, out, not_found)) {
+        if (!not_found)
+            DeleteFileW(path.c_str());
+        return false;
+    }
+    if (out.empty() || content_hash64(out.data(), out.size()) != blob_hash64) {
+        out.clear();
+        DeleteFileW(path.c_str());
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_blob_mem_cache.put(blob_hash64, out);
+    }
+    return true;
+}
+
+bool blob_cache_has(uint64_t blob_hash64, uint32_t* out_size = nullptr)
+{
+    if (blob_hash64 == 0ull)
+        return false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_blob_mem_cache.has(blob_hash64, out_size))
+            return true;
+    }
+    std::vector<uint8_t> tmp;
+    if (!blob_cache_load(blob_hash64, tmp))
+        return false;
+    if (out_size)
+        *out_size = (uint32_t)tmp.size();
+    return true;
+}
+
+std::wstring world_files_mod_dir_w(const std::string& mod_id, bool create)
+{
+    if (mod_id.empty())
+        return {};
+    uint32_t wid = g_ctx.world ? g_ctx.world() : 0u;
+    char wbuf[24];
+    snprintf(wbuf, sizeof wbuf, "world_%08x", wid);
+
+    wchar_t appdata[MAX_PATH] = {};
+    std::wstring base;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata)) && appdata[0]) {
+        base = std::wstring(appdata) + L"\\Spore\\Games-sporecoop-store";
+    } else {
+        std::wstring mr = mods_root_w();
+        if (!mr.empty())
+            base = mr + L"\\coop_store";
+    }
+    if (base.empty())
+        return {};
+    std::wstring dir = base + L"\\world_files\\" + widen_utf8(wbuf) + L"\\" + widen_utf8(mod_id);
+    if (create)
+        ensure_dir_tree(dir);
+    return dir;
+}
+
+ScWorldObjectState wobj_record_to_sc(const WorldObjectRecord& r)
+{
+    ScWorldObjectState s{};
+    s.struct_size = (uint32_t)sizeof(ScWorldObjectState);
+    s.mod_id_hash = r.mod_id_hash;
+    s.obj_id = (uint64_t)r.object_id;
+    s.type_id = r.type_id;
+    s.model_instance = r.model_instance;
+    s.model_group = r.model_group;
+    s.owner_peer = r.owner_peer;
+    s.flags = r.flags;
+    for (int i = 0; i < 3; i++)
+        s.pos[i] = r.pos[i];
+    for (int i = 0; i < 4; i++)
+        s.quat[i] = r.rot[i];
+    s.scale = r.scale;
+    s.planet_id = r.planet_id;
+    s.stage_mode = r.model_type;
+    s.custom_len = (uint32_t)r.custom_data.size();
+    return s;
+}
+
+ScCreationSidecarInfo sidecar_record_to_sc(const CreationSidecarRecord& r, uint32_t owner_peer)
+{
+    ScCreationSidecarInfo info{};
+    info.struct_size = (uint32_t)sizeof(ScCreationSidecarInfo);
+    info.mod_id_hash = r.mod_id_hash;
+    info.creation_key.instance = r.creation_instance;
+    info.creation_key.type = r.creation_type;
+    info.creation_key.group = r.creation_group;
+    info.blob_hash64 = r.blob_hash64;
+    info.owner_peer = owner_peer;
+    info.meta_len = (uint32_t)r.metadata.size();
+    return info;
+}
+
+void remove_sidecar_index_for_mod_locked(uint32_t mod_id_hash)
+{
+    for (auto it = g_sidecar_owners.begin(); it != g_sidecar_owners.end();) {
+        if (it->first.mod_id_hash == mod_id_hash) {
+            auto cit = g_sidecars_by_creation.find({it->first.creation_instance, it->first.creation_group});
+            if (cit != g_sidecars_by_creation.end()) {
+                cit->second.erase(mod_id_hash);
+                if (cit->second.empty())
+                    g_sidecars_by_creation.erase(cit);
+            }
+            it = g_sidecar_owners.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void broadcast_v11_sync_from_host(const wire::mods::ModSyncMsg& msg, int except_id, bool unreliable)
+{
+    if (!g_ctx.sess || !g_ctx.sess->connected() || g_ctx.sess->role() != net::Role::Host)
+        return;
+    if (!msg.valid_for_send())
+        return;
+    net::Writer w;
+    msg.write(w);
+    for (const auto& p : g_ctx.sess->players()) {
+        if (p.id == 0 || (int)p.id == except_id)
+            continue;
+        if (!peer_supports_mods_v11(p.id))
+            continue;
+        if (unreliable)
+            g_ctx.sess->send_unreliable_to(p.id, net::MSG_MOD_SYNC, w);
+        else
+            g_ctx.sess->send_reliable_to(p.id, net::MSG_MOD_SYNC, w);
+    }
+}
+
+void broadcast_v11_blob_from_host(const wire::mods::ModBlobMsg& msg, int except_id)
+{
+    if (!g_ctx.sess || !g_ctx.sess->connected() || g_ctx.sess->role() != net::Role::Host)
+        return;
+    if (!msg.valid_for_send())
+        return;
+    net::Writer w;
+    msg.write(w);
+    for (const auto& p : g_ctx.sess->players()) {
+        if (p.id == 0 || (int)p.id == except_id)
+            continue;
+        if (!peer_supports_mods_v11(p.id))
+            continue;
+        g_ctx.sess->send_reliable_to(p.id, net::MSG_MOD_BLOB, w);
+    }
+}
 
 // ---------------------------------------------------------------- Managed DBPF Mounting (Spore IResourceManager)
 
@@ -1053,14 +1642,37 @@ void reset_session_state()
         std::string key;
         int32_t val = 0;
     };
+    struct BlobFailNotify {
+        std::shared_ptr<CallbackBox<ScBlobCallbackFn>> cb;
+        uint64_t hash = 0;
+        uint32_t total = 0;
+    };
     std::vector<OptNotify> restored_opts;
+    std::vector<BlobFailNotify> failed_blobs;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_peer_manifests.clear();
         g_peer_reports.clear();
         g_host_policy = g_policy;
         g_net_limiter.clear();
-        g_manifest_limiter.clear();
+        g_manifest_page_limiter.clear();
+        g_manifest_assembler.clear();
+        g_blob_rx_limiter.clear();
+        g_blob_tx_limiter.clear();
+        g_blob_assembler.clear();
+        g_blob_tx_queue.clear();
+        g_blob_advertised.clear();
+        for (auto& req : g_pending_blob_reqs) {
+            if (req.cb)
+                failed_blobs.push_back({std::move(req.cb), req.blob_hash64, req.total_bytes});
+        }
+        g_pending_blob_reqs.clear();
+        g_local_puppet_ext = {};
+        g_peer_puppet_ext_seq.clear();
+        g_world_objects.clear_all();
+        g_sidecars.clear_all();
+        g_sidecar_owners.clear();
+        g_sidecars_by_creation.clear();
         g_sync_kv.clear();
         g_entity_ext.clear();
         g_session_tick = 0;
@@ -1086,33 +1698,95 @@ void reset_session_state()
             }
         }
     }
+    modsdk_hooks::clear_all_peer_puppet_ext();
     modsdk_hooks::set_session_authority(SC_ROLE_SOLO, SC_PEER_INVALID);
-    for (const auto& n : restored_opts) {
-        if (n.cb && n.cb->fn && !n.cb->removed.load(std::memory_order_acquire))
-            n.cb->fn(n.cb->user, n.key.c_str(), n.val);
+    const bool notify_live = g_initialized.load(std::memory_order_acquire);
+    if (notify_live) {
+        for (const auto& f : failed_blobs) {
+            if (f.cb && f.cb->fn && !f.cb->removed.load(std::memory_order_acquire))
+                f.cb->fn(f.cb->user, f.hash, SC_BLOB_ERROR, 0u, f.total, nullptr);
+        }
+        for (const auto& n : restored_opts) {
+            if (n.cb && n.cb->fn && !n.cb->removed.load(std::memory_order_acquire))
+                n.cb->fn(n.cb->user, n.key.c_str(), n.val);
+        }
     }
 }
 
 size_t session_state_held()
 {
     std::lock_guard<std::mutex> lk(g_mu);
-    return g_peer_manifests.size() + g_peer_reports.size() + g_sync_kv.size() + g_entity_ext.size() +
-           (g_session_started ? 1u : 0u);
+    return g_peer_manifests.size() + g_peer_reports.size() + g_manifest_assembler.pending_count() +
+           g_blob_assembler.active_count() + g_blob_tx_queue.size() + g_pending_blob_reqs.size() +
+           g_blob_advertised.size() + g_peer_puppet_ext_seq.size() + g_world_objects.total_count() +
+           g_sidecars.total_count() + g_sync_kv.size() + g_entity_ext.size() + (g_session_started ? 1u : 0u);
 }
 
 void forget_player_state(uint8_t id)
 {
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_peer_manifests.erase(id);
-    g_peer_reports.erase(id);
-    g_net_limiter.forget_peer(id);
-    g_manifest_limiter.forget_peer(id);
+    struct BlobFailNotify {
+        std::shared_ptr<CallbackBox<ScBlobCallbackFn>> cb;
+        uint64_t hash = 0;
+        uint32_t total = 0;
+    };
+    std::vector<BlobFailNotify> failed_blobs;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_peer_manifests.erase(id);
+        g_peer_reports.erase(id);
+        g_net_limiter.forget_peer(id);
+        g_manifest_page_limiter.forget_peer(id);
+        g_manifest_assembler.forget_peer(id);
+        g_blob_rx_limiter.forget_peer(id);
+        g_blob_tx_limiter.forget_peer(id);
+        g_blob_assembler.forget_peer(id);
+        g_peer_puppet_ext_seq.erase(id);
+        g_blob_tx_queue.erase(std::remove_if(g_blob_tx_queue.begin(), g_blob_tx_queue.end(),
+                                             [id](const QueuedBlobChunk& q) {
+                                                 return q.wire_dest == id || q.msg.target_peer == id;
+                                             }),
+                              g_blob_tx_queue.end());
+        for (auto it = g_blob_advertised.begin(); it != g_blob_advertised.end();) {
+            it->second.erase(id);
+            if (it->second.empty())
+                it = g_blob_advertised.erase(it);
+            else
+                ++it;
+        }
+        for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end();) {
+            if (it->requested_peer == id) {
+                if (it->cb)
+                    failed_blobs.push_back({std::move(it->cb), it->blob_hash64, it->total_bytes});
+                it = g_pending_blob_reqs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    modsdk_hooks::clear_peer_puppet_ext(id);
+    if (g_initialized.load(std::memory_order_acquire)) {
+        for (const auto& f : failed_blobs) {
+            if (f.cb && f.cb->fn && !f.cb->removed.load(std::memory_order_acquire))
+                f.cb->fn(f.cb->user, f.hash, SC_BLOB_ERROR, 0u, f.total, nullptr);
+        }
+    }
 }
 
 size_t player_state_held(uint8_t id)
 {
     std::lock_guard<std::mutex> lk(g_mu);
-    return g_peer_manifests.count(id) + g_peer_reports.count(id);
+    size_t n = g_peer_manifests.count(id) + g_peer_reports.count(id) +
+               (g_manifest_assembler.has_pending(id) ? 1u : 0u) + g_peer_puppet_ext_seq.count(id);
+    for (const auto& q : g_blob_tx_queue)
+        if (q.wire_dest == id || q.msg.target_peer == id)
+            n++;
+    for (const auto& r : g_pending_blob_reqs)
+        if (r.requested_peer == id)
+            n++;
+    for (const auto& [_, peers] : g_blob_advertised)
+        if (peers.count(id))
+            n++;
+    return n;
 }
 
 SESSION_STATE("modsdk.session", nullptr, reset_session_state, session_state_held);
@@ -1810,6 +2484,9 @@ struct DroppedCallbacks {
     std::vector<std::shared_ptr<CallbackBox<ScHotkeyFn>>> hotkeys;
     std::vector<std::shared_ptr<CallbackBox<ScOptionChangedFn>>> options;
     std::vector<std::shared_ptr<CallbackBox<ScDiagContextFn>>> diags;
+    std::vector<std::shared_ptr<CallbackBox<ScBlobCallbackFn>>> blob_reqs;
+    std::vector<std::shared_ptr<CallbackBox<ScWorldObjCallbackFn>>> wobj_subs;
+    std::vector<std::shared_ptr<CallbackBox<ScCreationSidecarCallbackFn>>> sidecar_subs;
 };
 
 void cleanup_mod_resources_locked(ScModHandle owner, DroppedCallbacks& dropped)
@@ -1858,9 +2535,45 @@ void cleanup_mod_resources_locked(ScModHandle owner, DroppedCallbacks& dropped)
             ++it;
         }
     }
+    for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end();) {
+        if (it->owner == owner) {
+            if (it->cb) {
+                it->cb->removed.store(true, std::memory_order_release);
+                dropped.blob_reqs.push_back(std::move(it->cb));
+            }
+            it = g_pending_blob_reqs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = g_wobj_subs.begin(); it != g_wobj_subs.end();) {
+        if (it->owner == owner) {
+            if (it->cb) {
+                it->cb->removed.store(true, std::memory_order_release);
+                dropped.wobj_subs.push_back(std::move(it->cb));
+            }
+            it = g_wobj_subs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = g_sidecar_subs.begin(); it != g_sidecar_subs.end();) {
+        if (it->owner == owner) {
+            if (it->cb) {
+                it->cb->removed.store(true, std::memory_order_release);
+                dropped.sidecar_subs.push_back(std::move(it->cb));
+            }
+            it = g_sidecar_subs.erase(it);
+        } else {
+            ++it;
+        }
+    }
     g_hotkey_count.store((uint32_t)g_hotkeys.size(), std::memory_order_release);
     remove_upe_audits_for_mod_locked(owner);
     if (ModRecord* rec = find_mod_by_handle_locked(owner)) {
+        g_world_objects.clear_mod(rec->id_hash);
+        g_sidecars.remove_mod(rec->id_hash);
+        remove_sidecar_index_for_mod_locked(rec->id_hash);
         for (auto& o : rec->options) {
             if (o.cb) {
                 o.cb->removed.store(true, std::memory_order_release);
@@ -3755,6 +4468,927 @@ const char* SC_CDECL api_get_coop_version(void)
     return COOP_VERSION;
 }
 
+// ---- Domain 10: SDK v1.1 (Blobs, World Files, Puppet Ext, World Objects, Sidecars & D3D9) ----
+
+int32_t SC_CDECL api_blob_publish(ScModHandle self, const uint8_t* bytes, uint32_t len, uint32_t flags,
+                                  uint64_t* out_hash64)
+{
+    if (!out_hash64 || !bytes || len == 0u)
+        return SC_ERR_INVALID_ARG;
+    if (len > SC_BLOB_MAX_BYTES)
+        return SC_ERR_TOO_LARGE;
+    uint32_t mod_hash = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        mod_hash = mod->id_hash;
+    }
+
+    const uint64_t h = content_hash64(bytes, len);
+    blob_cache_put(h, bytes, len);
+    *out_hash64 = h;
+
+    if (g_ctx.sess && g_ctx.sess->connected()) {
+        wire::mods::ModBlobMsg msg;
+        msg.subkind = wire::mods::BLOB_ANNOUNCE;
+        msg.flags = (uint8_t)((flags & wire::mods::BF_VALID_MASK) | wire::mods::BF_BROADCAST);
+        msg.sender_peer = g_ctx.sess->my_id();
+        msg.target_peer = 0u;
+        msg.mod_id_hash = mod_hash;
+        msg.blob_hash64 = h;
+        msg.total_size = len;
+        msg.chunk_index = 0u;
+        msg.chunk_count = (uint16_t)((len + wire::mods::kMaxBlobChunkBytes - 1u) / wire::mods::kMaxBlobChunkBytes);
+        if (msg.valid_for_send()) {
+            if (g_ctx.sess->role() == net::Role::Host) {
+                broadcast_v11_blob_from_host(msg, -1);
+            } else if (peer_supports_mods_v11(0u)) {
+                net::Writer w;
+                msg.write(w);
+                g_ctx.sess->send_reliable_to(0u, net::MSG_MOD_BLOB, w);
+            }
+        }
+    }
+    return SC_OK;
+}
+
+int32_t SC_CDECL api_blob_request(ScModHandle self, uint32_t peer_id, uint64_t blob_hash64,
+                                  ScBlobCallbackFn cb, void* user, ScDestroyFn destroy)
+{
+    if (!cb || blob_hash64 == 0ull)
+        return SC_ERR_INVALID_ARG;
+    if (peer_id != SC_PEER_INVALID && peer_id >= SC_MAX_PLAYERS)
+        return SC_ERR_INVALID_ARG;
+
+    uint32_t mod_hash = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        mod_hash = mod->id_hash;
+    }
+
+    // Fast path: already cached locally (memory LRU or verified disk cache).
+    // Invoke outside all locks and destroy user exactly once via CallbackBox.
+    std::vector<uint8_t> local_data;
+    if (blob_cache_load(blob_hash64, local_data)) {
+        auto box = std::make_shared<CallbackBox<ScBlobCallbackFn>>(cb, user, destroy);
+        box->fn(box->user, blob_hash64, SC_BLOB_OK, (uint32_t)local_data.size(), (uint32_t)local_data.size(),
+                local_data.empty() ? nullptr : local_data.data());
+        return SC_OK;
+    }
+
+    if (!g_ctx.sess || !g_ctx.sess->connected())
+        return SC_ERR_NOT_IN_SESSION;
+
+    const uint8_t my_id = g_ctx.sess->my_id();
+    const bool is_host = (g_ctx.sess->role() == net::Role::Host);
+    uint8_t target = (peer_id == SC_PEER_INVALID) ? 0u : (uint8_t)peer_id;
+    if (peer_id == SC_PEER_INVALID) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto ait = g_blob_advertised.find({mod_hash, blob_hash64});
+        if (ait != g_blob_advertised.end()) {
+            for (uint8_t p : ait->second) {
+                if (p != my_id) {
+                    target = p;
+                    break;
+                }
+            }
+        }
+    }
+    if (target == my_id)
+        return SC_ERR_NOT_FOUND;
+
+    const uint8_t wire_peer = is_host ? target : 0u;
+    if (!peer_supports_mods_v11(wire_peer))
+        return SC_ERR_UNSUPPORTED;
+
+    const double now = g_H ? g_H->time_seconds() : 0.0;
+    auto box = std::make_shared<CallbackBox<ScBlobCallbackFn>>(cb, user, destroy);
+    uint64_t req_id = 0ull;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_pending_blob_reqs.size() >= kMaxPendingBlobReqs) {
+            box->destroy = nullptr; // caller retains ownership on error return
+            return SC_ERR_LIMIT_REACHED;
+        }
+        size_t mod_cnt = 0;
+        for (const auto& r : g_pending_blob_reqs)
+            if (r.owner == self)
+                mod_cnt++;
+        if (mod_cnt >= kMaxPendingBlobReqsPerMod) {
+            box->destroy = nullptr;
+            return SC_ERR_LIMIT_REACHED;
+        }
+        req_id = g_next_blob_req_id++;
+        PendingBlobReq req;
+        req.req_id = req_id;
+        req.owner = self;
+        req.mod_id_hash = mod_hash;
+        req.blob_hash64 = blob_hash64;
+        req.requested_peer = target;
+        req.last_activity = now;
+        req.cb = box;
+        g_pending_blob_reqs.push_back(std::move(req));
+    }
+
+    wire::mods::ModBlobMsg msg;
+    msg.subkind = wire::mods::BLOB_REQUEST;
+    msg.flags = wire::mods::BF_NONE;
+    msg.sender_peer = my_id;
+    msg.target_peer = target;
+    msg.mod_id_hash = mod_hash;
+    msg.blob_hash64 = blob_hash64;
+    net::Writer w;
+    msg.write(w);
+    if (!g_ctx.sess->send_reliable_to(wire_peer, net::MSG_MOD_BLOB, w)) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end(); ++it) {
+            if (it->req_id == req_id) {
+                g_pending_blob_reqs.erase(it);
+                break;
+            }
+        }
+        box->destroy = nullptr; // caller retains ownership on error return
+        return SC_ERR_NOT_FOUND;
+    }
+    return SC_OK;
+}
+
+uint8_t SC_CDECL api_blob_has(ScModHandle self, uint64_t blob_hash64)
+{
+    if (blob_hash64 == 0ull)
+        return 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!find_mod_by_handle_locked(self))
+            return 0u;
+    }
+    return blob_cache_has(blob_hash64) ? 1u : 0u;
+}
+
+int32_t SC_CDECL api_blob_read(ScModHandle self, uint64_t blob_hash64, uint8_t* out_buf, uint32_t cap,
+                               uint32_t* out_len)
+{
+    if (blob_hash64 == 0ull)
+        return SC_ERR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!find_mod_by_handle_locked(self))
+            return SC_ERR_NOT_FOUND;
+    }
+    std::vector<uint8_t> data;
+    if (!blob_cache_load(blob_hash64, data))
+        return SC_ERR_NOT_FOUND;
+    if (out_len)
+        *out_len = (uint32_t)data.size();
+    if (cap < data.size())
+        return SC_ERR_BUFFER_TOO_SMALL;
+    if (!data.empty()) {
+        if (!out_buf)
+            return SC_ERR_INVALID_ARG;
+        memcpy(out_buf, data.data(), data.size());
+    }
+    return SC_OK;
+}
+
+int32_t SC_CDECL api_world_file_put(ScModHandle self, const char* key, const uint8_t* bytes, uint32_t len)
+{
+    if (!key || !*key || !is_safe_world_file_key_win(key))
+        return SC_ERR_INVALID_ARG;
+    if (len > SC_WORLD_FILE_MAX_BYTES)
+        return SC_ERR_TOO_LARGE;
+    if (len > 0u && !bytes)
+        return SC_ERR_INVALID_ARG;
+
+    std::string mod_id;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        mod_id = mod->manifest.id;
+    }
+
+    std::wstring dir = world_files_mod_dir_w(mod_id, true);
+    if (dir.empty())
+        return SC_ERR_INTERNAL;
+    const std::wstring target_name = widen_utf8(key) + L".bin";
+    const std::wstring target_lo = to_lower_w(target_name);
+
+    // Enforce per-mod per-world quota (SC_WORLD_FILE_MAX_MOD_BYTES = 32 MiB).
+    uint64_t other_bytes = 0ull;
+    WIN32_FIND_DATAW fd{};
+    HANDLE fh = FindFirstFileW((dir + L"\\*.bin").c_str(), &fd);
+    if (fh != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            if (to_lower_w(fd.cFileName) == target_lo)
+                continue;
+            other_bytes += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+    if (other_bytes + (uint64_t)len > (uint64_t)SC_WORLD_FILE_MAX_MOD_BYTES)
+        return SC_ERR_LIMIT_REACHED;
+
+    const std::wstring full = dir + L"\\" + target_name;
+    return write_file_atomic(full, bytes, len) ? SC_OK : SC_ERR_INTERNAL;
+}
+
+int32_t SC_CDECL api_world_file_get(ScModHandle self, const char* key, uint8_t* out_buf, uint32_t cap,
+                                    uint32_t* out_len)
+{
+    if (!key || !*key || !is_safe_world_file_key_win(key))
+        return SC_ERR_INVALID_ARG;
+    std::string mod_id;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        mod_id = mod->manifest.id;
+    }
+
+    std::wstring dir = world_files_mod_dir_w(mod_id, false);
+    if (dir.empty())
+        return SC_ERR_NOT_FOUND;
+    const std::wstring full = dir + L"\\" + widen_utf8(key) + L".bin";
+    std::vector<uint8_t> data;
+    bool not_found = false;
+    if (!read_file_exact_bytes(full, SC_WORLD_FILE_MAX_BYTES, data, not_found))
+        return not_found ? SC_ERR_NOT_FOUND : SC_ERR_INTERNAL;
+    if (out_len)
+        *out_len = (uint32_t)data.size();
+    if (cap < data.size())
+        return SC_ERR_BUFFER_TOO_SMALL;
+    if (!data.empty()) {
+        if (!out_buf)
+            return SC_ERR_INVALID_ARG;
+        memcpy(out_buf, data.data(), data.size());
+    }
+    return SC_OK;
+}
+
+int32_t SC_CDECL api_world_file_delete(ScModHandle self, const char* key)
+{
+    if (!key || !*key || !is_safe_world_file_key_win(key))
+        return SC_ERR_INVALID_ARG;
+    std::string mod_id;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        mod_id = mod->manifest.id;
+    }
+
+    std::wstring dir = world_files_mod_dir_w(mod_id, false);
+    if (dir.empty())
+        return SC_ERR_NOT_FOUND;
+    const std::wstring full = dir + L"\\" + widen_utf8(key) + L".bin";
+    if (GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return SC_ERR_NOT_FOUND;
+    return DeleteFileW(full.c_str()) ? SC_OK : SC_ERR_INTERNAL;
+}
+
+int32_t SC_CDECL api_puppet_set_local_ext(ScModHandle self, uint32_t custom_flags, float f0, float f1, float f2)
+{
+    if (!std::isfinite(f0) || !std::isfinite(f1) || !std::isfinite(f2))
+        return SC_ERR_INVALID_ARG;
+
+    uint32_t seq = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        g_local_puppet_ext.seq++;
+        if (g_local_puppet_ext.seq == 0u)
+            g_local_puppet_ext.seq = 1u;
+        g_local_puppet_ext.has_value = true;
+        g_local_puppet_ext.dirty = true;
+        g_local_puppet_ext.mod_id_hash = mod->id_hash;
+        g_local_puppet_ext.custom_flags = custom_flags;
+        g_local_puppet_ext.f[0] = f0;
+        g_local_puppet_ext.f[1] = f1;
+        g_local_puppet_ext.f[2] = f2;
+        seq = g_local_puppet_ext.seq;
+    }
+
+    const uint32_t local_pid =
+        (g_ctx.sess && g_ctx.sess->connected()) ? static_cast<uint32_t>(g_ctx.sess->my_id()) : 0u;
+    ScPuppetExtState st{};
+    st.struct_size = (uint32_t)sizeof(ScPuppetExtState);
+    st.peer_id = local_pid;
+    st.custom_flags = custom_flags;
+    st.seq = seq;
+    st.ext_f[0] = f0;
+    st.ext_f[1] = f1;
+    st.ext_f[2] = f2;
+    st.valid = 1u;
+    modsdk_hooks::set_peer_puppet_ext(local_pid, st);
+    return SC_OK;
+}
+
+int32_t SC_CDECL api_puppet_get_peer_ext(ScModHandle self, uint32_t peer_id, ScPuppetExtState* out_ext)
+{
+    if (!out_ext || out_ext->struct_size < sizeof(ScPuppetExtState) || peer_id >= 8u)
+        return SC_ERR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!find_mod_by_handle_locked(self))
+            return SC_ERR_NOT_FOUND;
+    }
+    const uint32_t sz = std::min<uint32_t>(out_ext->struct_size, (uint32_t)sizeof(ScPuppetExtState));
+    ScPuppetExtState tmp{};
+    if (!modsdk_hooks::get_peer_puppet_ext(peer_id, &tmp)) {
+        memset(out_ext, 0, sizeof(ScPuppetExtState));
+        out_ext->struct_size = sz;
+        out_ext->peer_id = peer_id;
+        return SC_ERR_NOT_FOUND;
+    }
+    *out_ext = tmp;
+    out_ext->struct_size = sz;
+    return SC_OK;
+}
+
+int32_t SC_CDECL api_world_obj_upsert(ScModHandle self, const ScWorldObjectState* state,
+                                      const uint8_t* custom_data, uint32_t custom_len)
+{
+    if (!state || state->struct_size < sizeof(ScWorldObjectState))
+        return SC_ERR_INVALID_ARG;
+    if (state->obj_id == 0ull || state->obj_id > 0xFFFFFFFFull)
+        return SC_ERR_INVALID_ARG;
+    if (custom_len > SC_WOBJ_MAX_CUSTOM_BYTES)
+        return SC_ERR_TOO_LARGE;
+    if (custom_len > 0u && !custom_data)
+        return SC_ERR_INVALID_ARG;
+    for (int i = 0; i < 3; i++)
+        if (!std::isfinite(state->pos[i]))
+            return SC_ERR_INVALID_ARG;
+    for (int i = 0; i < 4; i++)
+        if (!std::isfinite(state->quat[i]))
+            return SC_ERR_INVALID_ARG;
+    if (!std::isfinite(state->scale) || state->scale < 0.f)
+        return SC_ERR_INVALID_ARG;
+
+    const bool in_sess = g_ctx.sess && g_ctx.sess->connected();
+    const bool is_host = in_sess && g_ctx.sess->role() == net::Role::Host;
+    const bool is_guest = in_sess && g_ctx.sess->role() == net::Role::Client;
+
+    uint32_t mod_hash = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        mod_hash = mod->id_hash;
+    }
+
+    WorldObjectRecord rec;
+    rec.mod_id_hash = mod_hash;
+    rec.object_id = (uint32_t)state->obj_id;
+    rec.owner_peer = in_sess ? g_ctx.sess->my_id() : 0u;
+    rec.flags = (uint16_t)(state->flags & 0xFFFFu);
+    rec.planet_id = state->planet_id;
+    rec.type_id = state->type_id;
+    rec.model_instance = state->model_instance;
+    rec.model_type = state->stage_mode;
+    rec.model_group = state->model_group;
+    for (int i = 0; i < 3; i++)
+        rec.pos[i] = state->pos[i];
+    for (int i = 0; i < 4; i++)
+        rec.rot[i] = state->quat[i];
+    rec.scale = state->scale;
+    if (custom_len > 0u)
+        rec.custom_data.assign(custom_data, custom_data + custom_len);
+
+    if (is_guest) {
+        if (!peer_supports_mods_v11(0u))
+            return SC_ERR_UNSUPPORTED;
+        wire::mods::ModSyncMsg msg;
+        msg.subkind = wire::mods::SYNC_OBJECT_OP;
+        msg.mod_id_hash = mod_hash;
+        msg.target_net_id = rec.object_id;
+        msg.key = "wobj";
+        msg.value = rec.to_payload(wire::mods::OBJ_OP_SPAWN).encode();
+        if (!msg.valid_for_send())
+            return SC_ERR_INVALID_ARG;
+        net::Writer w;
+        msg.write(w);
+        return g_ctx.sess->send_reliable_to(0u, net::MSG_MOD_SYNC, w) ? SC_OK : SC_ERR_NOT_IN_SESSION;
+    }
+
+    // Host or Solo: apply authoritatively to WorldObjectStore, broadcast if Host, and notify local subscribers.
+    bool existed = false;
+    std::vector<std::shared_ptr<CallbackBox<ScWorldObjCallbackFn>>> subs;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        WorldObjectRecord prev;
+        existed = g_world_objects.get(mod_hash, rec.object_id, prev);
+        rec.revision = existed ? (prev.revision + 1u) : 1u;
+        if (!g_world_objects.upsert(rec))
+            return SC_ERR_LIMIT_REACHED;
+        for (const auto& s : g_wobj_subs) {
+            if (s.mod_id_hash == mod_hash && s.cb && s.cb->fn)
+                subs.push_back(s.cb);
+        }
+    }
+
+    if (is_host) {
+        wire::mods::ModSyncMsg msg;
+        msg.subkind = wire::mods::SYNC_OBJECT_OP;
+        msg.mod_id_hash = mod_hash;
+        msg.target_net_id = rec.object_id;
+        msg.key = "wobj";
+        msg.seq = rec.revision;
+        msg.value = rec.to_payload(existed ? wire::mods::OBJ_OP_UPDATE : wire::mods::OBJ_OP_SPAWN).encode();
+        broadcast_v11_sync_from_host(msg, -1, false);
+    }
+
+    const ScWorldObjectState sc_st = wobj_record_to_sc(rec);
+    const uint32_t ev_kind = existed ? SC_WOBJ_UPDATE : SC_WOBJ_SPAWN;
+    for (const auto& cb : subs) {
+        if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+            cb->fn(cb->user, ev_kind, &sc_st, rec.custom_data.empty() ? nullptr : rec.custom_data.data(),
+                   (uint32_t)rec.custom_data.size());
+    }
+    return SC_OK;
+}
+
+int32_t SC_CDECL api_world_obj_remove(ScModHandle self, uint64_t obj_id)
+{
+    if (obj_id == 0ull || obj_id > 0xFFFFFFFFull)
+        return SC_ERR_INVALID_ARG;
+
+    const bool in_sess = g_ctx.sess && g_ctx.sess->connected();
+    const bool is_host = in_sess && g_ctx.sess->role() == net::Role::Host;
+    const bool is_guest = in_sess && g_ctx.sess->role() == net::Role::Client;
+
+    uint32_t mod_hash = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        mod_hash = mod->id_hash;
+    }
+
+    if (is_guest) {
+        if (!peer_supports_mods_v11(0u))
+            return SC_ERR_UNSUPPORTED;
+        const uint8_t my_id = g_ctx.sess->my_id();
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            WorldObjectRecord existing;
+            if (g_world_objects.get(mod_hash, (uint32_t)obj_id, existing) && existing.owner_peer != my_id)
+                return SC_ERR_PERMISSION;
+        }
+        wire::mods::WorldObjectPayload p;
+        p.op = wire::mods::OBJ_OP_REMOVE;
+        p.owner_peer = my_id;
+        p.object_id = (uint32_t)obj_id;
+        wire::mods::ModSyncMsg msg;
+        msg.subkind = wire::mods::SYNC_OBJECT_OP;
+        msg.mod_id_hash = mod_hash;
+        msg.target_net_id = (uint32_t)obj_id;
+        msg.key = "wobj";
+        msg.value = p.encode();
+        net::Writer w;
+        msg.write(w);
+        return g_ctx.sess->send_reliable_to(0u, net::MSG_MOD_SYNC, w) ? SC_OK : SC_ERR_NOT_IN_SESSION;
+    }
+
+    WorldObjectRecord prev;
+    std::vector<std::shared_ptr<CallbackBox<ScWorldObjCallbackFn>>> subs;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_world_objects.get(mod_hash, (uint32_t)obj_id, prev))
+            return SC_ERR_NOT_FOUND;
+        g_world_objects.remove(mod_hash, (uint32_t)obj_id);
+        for (const auto& s : g_wobj_subs) {
+            if (s.mod_id_hash == mod_hash && s.cb && s.cb->fn)
+                subs.push_back(s.cb);
+        }
+    }
+
+    if (is_host) {
+        wire::mods::ModSyncMsg msg;
+        msg.subkind = wire::mods::SYNC_OBJECT_OP;
+        msg.mod_id_hash = mod_hash;
+        msg.target_net_id = prev.object_id;
+        msg.key = "wobj";
+        msg.seq = prev.revision + 1u;
+        msg.value = prev.to_payload(wire::mods::OBJ_OP_REMOVE).encode();
+        broadcast_v11_sync_from_host(msg, -1, false);
+    }
+
+    ScWorldObjectState sc_st = wobj_record_to_sc(prev);
+    sc_st.custom_len = 0u;
+    for (const auto& cb : subs) {
+        if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+            cb->fn(cb->user, SC_WOBJ_REMOVE, &sc_st, nullptr, 0u);
+    }
+    return SC_OK;
+}
+
+int32_t SC_CDECL api_world_obj_get(ScModHandle self, uint64_t obj_id, ScWorldObjectState* out_state,
+                                   uint8_t* out_custom, uint32_t custom_cap, uint32_t* out_custom_len)
+{
+    if (obj_id == 0ull || obj_id > 0xFFFFFFFFull)
+        return SC_ERR_INVALID_ARG;
+    if (out_state && out_state->struct_size < sizeof(ScWorldObjectState))
+        return SC_ERR_INVALID_ARG;
+
+    WorldObjectRecord rec;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        if (!g_world_objects.get(mod->id_hash, (uint32_t)obj_id, rec))
+            return SC_ERR_NOT_FOUND;
+    }
+
+    if (out_state) {
+        const uint32_t sz = std::min<uint32_t>(out_state->struct_size, (uint32_t)sizeof(ScWorldObjectState));
+        *out_state = wobj_record_to_sc(rec);
+        out_state->struct_size = sz;
+    }
+    if (out_custom_len)
+        *out_custom_len = (uint32_t)rec.custom_data.size();
+    if (custom_cap < rec.custom_data.size())
+        return SC_ERR_BUFFER_TOO_SMALL;
+    if (!rec.custom_data.empty()) {
+        if (!out_custom)
+            return SC_ERR_INVALID_ARG;
+        memcpy(out_custom, rec.custom_data.data(), rec.custom_data.size());
+    }
+    return SC_OK;
+}
+
+int32_t SC_CDECL api_world_obj_list(ScModHandle self, uint32_t planet_id, uint64_t* out_ids, uint32_t cap,
+                                    uint32_t* out_count)
+{
+    if (!out_count)
+        return SC_ERR_INVALID_ARG;
+    std::vector<WorldObjectRecord> recs;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        recs = (planet_id == 0u) ? g_world_objects.snapshot_all(mod->id_hash)
+                                 : g_world_objects.list_by_planet(planet_id, mod->id_hash);
+    }
+    *out_count = (uint32_t)recs.size();
+    if (cap < recs.size())
+        return SC_ERR_BUFFER_TOO_SMALL;
+    if (!recs.empty()) {
+        if (!out_ids)
+            return SC_ERR_INVALID_ARG;
+        for (size_t i = 0; i < recs.size(); i++)
+            out_ids[i] = (uint64_t)recs[i].object_id;
+    }
+    return SC_OK;
+}
+
+uint64_t SC_CDECL api_world_obj_subscribe(ScModHandle self, ScWorldObjCallbackFn cb, void* user,
+                                          ScDestroyFn destroy)
+{
+    if (!cb)
+        return SC_WOBJ_SUB_INVALID;
+    std::lock_guard<std::mutex> lk(g_mu);
+    ModRecord* mod = find_mod_by_handle_locked(self);
+    if (!mod)
+        return SC_WOBJ_SUB_INVALID;
+    WorldObjSub s;
+    s.handle = g_next_wobj_sub_handle++;
+    s.owner = self;
+    s.mod_id_hash = mod->id_hash;
+    s.cb = std::make_shared<CallbackBox<ScWorldObjCallbackFn>>(cb, user, destroy);
+    const uint64_t h = s.handle;
+    g_wobj_subs.push_back(std::move(s));
+    return h;
+}
+
+int32_t SC_CDECL api_world_obj_unsubscribe(ScModHandle self, uint64_t sub_handle)
+{
+    if (sub_handle == SC_WOBJ_SUB_INVALID)
+        return SC_ERR_INVALID_ARG;
+    std::shared_ptr<CallbackBox<ScWorldObjCallbackFn>> dropped;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto it = g_wobj_subs.begin(); it != g_wobj_subs.end(); ++it) {
+            if (it->handle == sub_handle && (self == SC_MOD_HANDLE_INVALID || it->owner == self)) {
+                if (it->cb) {
+                    it->cb->removed.store(true, std::memory_order_release);
+                    dropped = std::move(it->cb);
+                }
+                g_wobj_subs.erase(it);
+                found = true;
+                break;
+            }
+        }
+    }
+    return found ? SC_OK : SC_ERR_NOT_FOUND;
+}
+
+int32_t SC_CDECL api_creation_sidecar_set(ScModHandle self, const ScResourceKey* creation_key,
+                                          uint64_t blob_hash64, const uint8_t* meta_bytes, uint32_t meta_len)
+{
+    if (!creation_key || creation_key->instance == 0u)
+        return SC_ERR_INVALID_ARG;
+    if (meta_len > SC_SIDECAR_MAX_META_BYTES)
+        return SC_ERR_TOO_LARGE;
+    if (meta_len > 0u && !meta_bytes)
+        return SC_ERR_INVALID_ARG;
+
+    uint32_t blob_sz = 0u;
+    if (blob_hash64 != 0ull)
+        blob_cache_has(blob_hash64, &blob_sz);
+
+    const bool in_sess = g_ctx.sess && g_ctx.sess->connected();
+    const uint32_t owner_peer = in_sess ? (uint32_t)g_ctx.sess->my_id() : 0u;
+
+    CreationSidecarRecord rec;
+    std::vector<std::shared_ptr<CallbackBox<ScCreationSidecarCallbackFn>>> subs;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+
+        CreationSidecarRecord prev;
+        bool existed = g_sidecars.get(mod->id_hash, creation_key->instance, creation_key->group, prev);
+        rec.mod_id_hash = mod->id_hash;
+        rec.creation_instance = creation_key->instance;
+        rec.creation_type = creation_key->type;
+        rec.creation_group = creation_key->group;
+        rec.blob_hash64 = blob_hash64;
+        rec.blob_size = blob_sz;
+        rec.revision = existed ? (prev.revision + 1u) : 1u;
+        rec.flags = (blob_hash64 != 0ull) ? wire::mods::SIDECAR_FLAG_HAS_BLOB : wire::mods::SIDECAR_FLAG_NONE;
+        if (meta_len > 0u)
+            rec.metadata.assign(meta_bytes, meta_bytes + meta_len);
+
+        if (!g_sidecars.set(rec))
+            return SC_ERR_LIMIT_REACHED;
+        g_sidecar_owners[{rec.mod_id_hash, rec.creation_instance, rec.creation_group}] = owner_peer;
+        g_sidecars_by_creation[{rec.creation_instance, rec.creation_group}].insert(rec.mod_id_hash);
+
+        for (const auto& s : g_sidecar_subs) {
+            if (s.mod_id_hash == rec.mod_id_hash && s.cb && s.cb->fn)
+                subs.push_back(s.cb);
+        }
+    }
+
+    const ScCreationSidecarInfo info = sidecar_record_to_sc(rec, owner_peer);
+    for (const auto& cb : subs) {
+        if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+            cb->fn(cb->user, &info, rec.metadata.empty() ? nullptr : rec.metadata.data(),
+                   (uint32_t)rec.metadata.size());
+    }
+
+    if (in_sess) {
+        wire::mods::ModSyncMsg msg;
+        msg.subkind = wire::mods::SYNC_CREATION_SIDECAR;
+        msg.mod_id_hash = rec.mod_id_hash;
+        msg.target_net_id = owner_peer;
+        msg.key = "sc";
+        msg.seq = rec.revision;
+        msg.value = rec.to_payload().encode();
+        if (msg.valid_for_send()) {
+            if (g_ctx.sess->role() == net::Role::Host) {
+                broadcast_v11_sync_from_host(msg, -1, false);
+            } else if (peer_supports_mods_v11(0u)) {
+                net::Writer w;
+                msg.write(w);
+                g_ctx.sess->send_reliable_to(0u, net::MSG_MOD_SYNC, w);
+            }
+        }
+    }
+    return SC_OK;
+}
+
+int32_t SC_CDECL api_creation_sidecar_get(ScModHandle self, const ScResourceKey* creation_key,
+                                          ScCreationSidecarInfo* out_info, uint8_t* out_meta,
+                                          uint32_t meta_cap, uint32_t* out_meta_len)
+{
+    if (!creation_key || creation_key->instance == 0u)
+        return SC_ERR_INVALID_ARG;
+    if (out_info && out_info->struct_size < sizeof(ScCreationSidecarInfo))
+        return SC_ERR_INVALID_ARG;
+
+    CreationSidecarRecord rec;
+    uint32_t owner_peer = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+        if (!g_sidecars.get(mod->id_hash, creation_key->instance, creation_key->group, rec))
+            return SC_ERR_NOT_FOUND;
+        auto oit = g_sidecar_owners.find({mod->id_hash, creation_key->instance, creation_key->group});
+        if (oit != g_sidecar_owners.end())
+            owner_peer = oit->second;
+    }
+
+    if (out_info) {
+        const uint32_t sz = std::min<uint32_t>(out_info->struct_size, (uint32_t)sizeof(ScCreationSidecarInfo));
+        *out_info = sidecar_record_to_sc(rec, owner_peer);
+        out_info->struct_size = sz;
+    }
+    if (out_meta_len)
+        *out_meta_len = (uint32_t)rec.metadata.size();
+    if (meta_cap < rec.metadata.size())
+        return SC_ERR_BUFFER_TOO_SMALL;
+    if (!rec.metadata.empty()) {
+        if (!out_meta)
+            return SC_ERR_INVALID_ARG;
+        memcpy(out_meta, rec.metadata.data(), rec.metadata.size());
+    }
+    return SC_OK;
+}
+
+uint64_t SC_CDECL api_creation_sidecar_subscribe(ScModHandle self, ScCreationSidecarCallbackFn cb, void* user,
+                                                 ScDestroyFn destroy)
+{
+    if (!cb)
+        return SC_SIDECAR_SUB_INVALID;
+    std::lock_guard<std::mutex> lk(g_mu);
+    ModRecord* mod = find_mod_by_handle_locked(self);
+    if (!mod)
+        return SC_SIDECAR_SUB_INVALID;
+    SidecarSub s;
+    s.handle = g_next_sidecar_sub_handle++;
+    s.owner = self;
+    s.mod_id_hash = mod->id_hash;
+    s.cb = std::make_shared<CallbackBox<ScCreationSidecarCallbackFn>>(cb, user, destroy);
+    const uint64_t h = s.handle;
+    g_sidecar_subs.push_back(std::move(s));
+    return h;
+}
+
+int32_t SC_CDECL api_creation_sidecar_unsubscribe(ScModHandle self, uint64_t sub_handle)
+{
+    if (sub_handle == SC_SIDECAR_SUB_INVALID)
+        return SC_ERR_INVALID_ARG;
+    std::shared_ptr<CallbackBox<ScCreationSidecarCallbackFn>> dropped;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto it = g_sidecar_subs.begin(); it != g_sidecar_subs.end(); ++it) {
+            if (it->handle == sub_handle && (self == SC_MOD_HANDLE_INVALID || it->owner == self)) {
+                if (it->cb) {
+                    it->cb->removed.store(true, std::memory_order_release);
+                    dropped = std::move(it->cb);
+                }
+                g_sidecar_subs.erase(it);
+                found = true;
+                break;
+            }
+        }
+    }
+    return found ? SC_OK : SC_ERR_NOT_FOUND;
+}
+
+uint8_t SC_CDECL api_d3d_inside_overlay(void)
+{
+    return modsdk_hooks::is_d3d_inside_overlay() ? 1u : 0u;
+}
+
+void on_creation_transfer_observer(uint32_t direction, uint32_t peer_id, const ScResourceKey& creation_key)
+{
+    if (!g_initialized.load(std::memory_order_acquire) || creation_key.instance == 0u)
+        return;
+
+    struct MatchedSidecar {
+        CreationSidecarRecord rec;
+        uint32_t owner_peer = 0u;
+        std::vector<std::shared_ptr<CallbackBox<ScCreationSidecarCallbackFn>>> subs;
+    };
+    std::vector<MatchedSidecar> matched;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto collect_for_key = [&](uint32_t inst, uint32_t grp) {
+            auto cit = g_sidecars_by_creation.find({inst, grp});
+            if (cit == g_sidecars_by_creation.end())
+                return;
+            for (uint32_t mh : cit->second) {
+                CreationSidecarRecord rec;
+                if (!g_sidecars.get(mh, inst, grp, rec))
+                    continue;
+                uint32_t owner = 0u;
+                auto oit = g_sidecar_owners.find({mh, inst, grp});
+                if (oit != g_sidecar_owners.end())
+                    owner = oit->second;
+                MatchedSidecar ms;
+                ms.rec = std::move(rec);
+                ms.owner_peer = owner;
+                if (direction == 1u) {
+                    for (const auto& s : g_sidecar_subs) {
+                        if (s.mod_id_hash == mh && s.cb && s.cb->fn)
+                            ms.subs.push_back(s.cb);
+                    }
+                }
+                matched.push_back(std::move(ms));
+            }
+        };
+        if (creation_key.group != 0u) {
+            collect_for_key(creation_key.instance, creation_key.group);
+        } else {
+            for (const auto& [cg, _] : g_sidecars_by_creation) {
+                if (cg.first == creation_key.instance)
+                    collect_for_key(cg.first, cg.second);
+            }
+        }
+    }
+
+    if (matched.empty())
+        return;
+
+    if (direction == 0u) {
+        if (!g_ctx.sess || !g_ctx.sess->connected())
+            return;
+        const bool is_host = (g_ctx.sess->role() == net::Role::Host);
+        const uint8_t my_id = g_ctx.sess->my_id();
+        auto send_to_target = [&](const wire::mods::ModSyncMsg& sm, const wire::mods::ModBlobMsg* bm) {
+            net::Writer sw;
+            sm.write(sw);
+            net::Writer bw;
+            if (bm)
+                bm->write(bw);
+            if (is_host) {
+                if (peer_id == 0xFFFFFFFFu || peer_id == SC_PEER_INVALID) {
+                    for (const auto& p : g_ctx.sess->players()) {
+                        if (p.id == 0u || !peer_supports_mods_v11(p.id))
+                            continue;
+                        g_ctx.sess->send_reliable_to(p.id, net::MSG_MOD_SYNC, sw);
+                        if (bm)
+                            g_ctx.sess->send_reliable_to(p.id, net::MSG_MOD_BLOB, bw);
+                    }
+                } else if (peer_id > 0u && peer_id < SC_MAX_PLAYERS && peer_supports_mods_v11((uint8_t)peer_id)) {
+                    g_ctx.sess->send_reliable_to((uint8_t)peer_id, net::MSG_MOD_SYNC, sw);
+                    if (bm)
+                        g_ctx.sess->send_reliable_to((uint8_t)peer_id, net::MSG_MOD_BLOB, bw);
+                }
+            } else if (peer_supports_mods_v11(0u)) {
+                g_ctx.sess->send_reliable_to(0u, net::MSG_MOD_SYNC, sw);
+                if (bm)
+                    g_ctx.sess->send_reliable_to(0u, net::MSG_MOD_BLOB, bw);
+            }
+        };
+
+        for (const auto& m : matched) {
+            wire::mods::ModSyncMsg sm;
+            sm.subkind = wire::mods::SYNC_CREATION_SIDECAR;
+            sm.mod_id_hash = m.rec.mod_id_hash;
+            sm.target_net_id = m.owner_peer;
+            sm.key = "sc";
+            sm.seq = m.rec.revision;
+            sm.value = m.rec.to_payload().encode();
+            if (!sm.valid_for_send())
+                continue;
+            wire::mods::ModBlobMsg bm;
+            bool send_bm = false;
+            if (m.rec.blob_hash64 != 0ull) {
+                uint32_t bsz = 0u;
+                if (blob_cache_has(m.rec.blob_hash64, &bsz) && bsz > 0u) {
+                    bm.subkind = wire::mods::BLOB_ANNOUNCE;
+                    bm.flags = wire::mods::BF_BROADCAST;
+                    bm.sender_peer = my_id;
+                    bm.target_peer = (peer_id < SC_MAX_PLAYERS) ? (uint8_t)peer_id : 0u;
+                    bm.mod_id_hash = m.rec.mod_id_hash;
+                    bm.blob_hash64 = m.rec.blob_hash64;
+                    bm.total_size = bsz;
+                    bm.chunk_index = 0u;
+                    bm.chunk_count =
+                        (uint16_t)((bsz + wire::mods::kMaxBlobChunkBytes - 1u) / wire::mods::kMaxBlobChunkBytes);
+                    send_bm = bm.valid_for_send();
+                }
+            }
+            send_to_target(sm, send_bm ? &bm : nullptr);
+        }
+    } else if (direction == 1u) {
+        // Inbound creation received: re-notify subscribers for already-cached sidecars.
+        for (const auto& m : matched) {
+            const ScCreationSidecarInfo info = sidecar_record_to_sc(m.rec, m.owner_peer);
+            for (const auto& cb : m.subs) {
+                if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+                    cb->fn(cb->user, &info, m.rec.metadata.empty() ? nullptr : m.rec.metadata.data(),
+                           (uint32_t)m.rec.metadata.size());
+            }
+        }
+    }
+}
+
 const ScModApi g_api = {
     SC_MOD_ABI_VERSION,
     (uint32_t)sizeof(ScModApi),
@@ -3847,6 +5481,27 @@ const ScModApi g_api = {
     api_time_seconds,
     api_frame_index,
     api_get_coop_version,
+    // Domain 10 (SDK v1.1)
+    api_blob_publish,
+    api_blob_request,
+    api_blob_has,
+    api_blob_read,
+    api_world_file_put,
+    api_world_file_get,
+    api_world_file_delete,
+    api_puppet_set_local_ext,
+    api_puppet_get_peer_ext,
+    api_world_obj_upsert,
+    api_world_obj_remove,
+    api_world_obj_get,
+    api_world_obj_list,
+    api_world_obj_subscribe,
+    api_world_obj_unsubscribe,
+    api_creation_sidecar_set,
+    api_creation_sidecar_get,
+    api_creation_sidecar_subscribe,
+    api_creation_sidecar_unsubscribe,
+    api_d3d_inside_overlay,
 };
 
 // ---------------------------------------------------------------- Scanner & Managed Shadow Loader
@@ -3887,7 +5542,8 @@ void prune_stale_sdk_shadows()
 }
 
 void scan_packages_in_dir(const std::wstring& dir, ScPackageSource src, const std::string& path_prefix,
-                          bool in_sdk_dir, const std::set<std::string>& declared_pkg_lower)
+                          bool in_sdk_dir, bool in_mlibs_dir, const std::set<std::string>& declared_pkg_lower,
+                          std::set<std::wstring>& seen_pkg_paths, std::set<std::string>& seen_pkg_names)
 {
     if (dir.empty())
         return;
@@ -3903,7 +5559,12 @@ void scan_packages_in_dir(const std::wstring& dir, ScPackageSource src, const st
         if (declared_pkg_lower.count(lower_fn))
             continue;
         std::wstring full = dir + L"\\" + fd.cFileName;
-        FileClassifyResult cls = classify_file(fname, in_sdk_dir, false);
+        std::wstring canon = canonical_path_lower(full);
+        if (!seen_pkg_paths.insert(canon).second)
+            continue;
+        if (in_mlibs_dir && !seen_pkg_names.insert(lower_fn).second)
+            continue;
+        FileClassifyResult cls = classify_file(fname, in_sdk_dir, in_mlibs_dir);
         PackageRecord pr;
         pr.full_path = full;
         pr.info.struct_size = sizeof(ScPackageInfo);
@@ -3919,6 +5580,7 @@ void scan_packages_in_dir(const std::wstring& dir, ScPackageSource src, const st
             g_packages.push_back(std::move(pr));
             continue;
         }
+        seen_pkg_names.insert(lower_fn);
 
         PackageHashSummary sum{};
         uint64_t fsz = pr.info.file_size_bytes;
@@ -3948,7 +5610,9 @@ void scan_packages_in_dir(const std::wstring& dir, ScPackageSource src, const st
         rec->manifest.version = "1.0.0";
         rec->manifest.kind = ModKind::Package;
         rec->manifest.tier = eff_tier;
-        rec->manifest.description = "DBPF package (" + std::to_string(rcnt) + " records)";
+        rec->manifest.description =
+            std::string(in_mlibs_dir ? "ModAPI mLibs DBPF package (" : "DBPF package (") + std::to_string(rcnt) +
+            " records)";
         rec->id_hash = mod_id_hash(id);
         rec->is_package_entry = true;
         rec->is_managed_pkg = in_sdk_dir;
@@ -3958,7 +5622,7 @@ void scan_packages_in_dir(const std::wstring& dir, ScPackageSource src, const st
             rec->loaded = g_mounted_mod_dbs.count(to_lower_w(full)) > 0;
             rec->restart_needed = (!rec->enabled && rec->loaded);
         } else {
-            // Packages in Data/, DataEP1/, and AppData\Spore are already mounted by Spore natively.
+            // Packages in Data/, DataEP1/, mLibs/, and AppData\Spore are already mounted natively.
             rec->loaded = true;
         }
         rec->toggleable = in_sdk_dir;
@@ -4260,18 +5924,47 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
         }
     }
 
-    // 3. Scan loose .package files in mods/coop_mods/, Data/, DataEP1/, and AppData\Roaming\Spore.
+    // 3. Scan loose .package files in mods/coop_mods/, Data/, DataEP1/, mLibs/, and AppData\Roaming\Spore.
+    std::set<std::wstring> seen_pkg_paths;
+    std::set<std::string> seen_pkg_names;
     if (!cm_dir.empty())
-        scan_packages_in_dir(cm_dir, SC_PKG_SRC_MANAGED, "mods\\coop_mods\\", true, declared_pkg_lower);
+        scan_packages_in_dir(cm_dir, SC_PKG_SRC_MANAGED, "mods\\coop_mods\\", true, false, declared_pkg_lower,
+                             seen_pkg_paths, seen_pkg_names);
     if (!game_root.empty()) {
-        scan_packages_in_dir(game_root + L"\\Data", SC_PKG_SRC_DATA, "Data\\", false, declared_pkg_lower);
-        scan_packages_in_dir(game_root + L"\\DataEP1", SC_PKG_SRC_DATA_EP1, "DataEP1\\", false, declared_pkg_lower);
+        scan_packages_in_dir(game_root + L"\\Data", SC_PKG_SRC_DATA, "Data\\", false, false, declared_pkg_lower,
+                             seen_pkg_paths, seen_pkg_names);
+        scan_packages_in_dir(game_root + L"\\DataEP1", SC_PKG_SRC_DATA_EP1, "DataEP1\\", false, false,
+                             declared_pkg_lower, seen_pkg_paths, seen_pkg_names);
+    }
+    // SDK v1.1: Discover ModAPI Launcher Kit mLibs/*.package archives across SporebinEP1 and ModAPI install paths.
+    if (!bin_dir.empty())
+        scan_packages_in_dir(bin_dir + L"\\mLibs", SC_PKG_SRC_MODAPI, "SporebinEP1\\mLibs\\", false, true,
+                             declared_pkg_lower, seen_pkg_paths, seen_pkg_names);
+    if (!game_root.empty())
+        scan_packages_in_dir(game_root + L"\\mLibs", SC_PKG_SRC_MODAPI, "mLibs\\", false, true, declared_pkg_lower,
+                             seen_pkg_paths, seen_pkg_names);
+    wchar_t progdata[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, progdata)) && progdata[0]) {
+        scan_packages_in_dir(std::wstring(progdata) + L"\\Spore ModAPI Launcher Kit\\mLibs", SC_PKG_SRC_MODAPI,
+                             "ProgramData\\ModAPI\\mLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
+                             seen_pkg_names);
+    }
+    wchar_t localdata[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localdata)) && localdata[0]) {
+        scan_packages_in_dir(std::wstring(localdata) + L"\\Spore ModAPI Launcher Kit\\mLibs", SC_PKG_SRC_MODAPI,
+                             "LocalAppData\\ModAPI\\mLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
+                             seen_pkg_names);
     }
     wchar_t appdata[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata))) {
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata)) && appdata[0]) {
         std::wstring sp = std::wstring(appdata) + L"\\Spore";
-        scan_packages_in_dir(sp, SC_PKG_SRC_APPDATA, "AppData\\Spore\\", false, declared_pkg_lower);
-        scan_packages_in_dir(sp + L"\\Data", SC_PKG_SRC_APPDATA, "AppData\\Spore\\Data\\", false, declared_pkg_lower);
+        scan_packages_in_dir(sp, SC_PKG_SRC_APPDATA, "AppData\\Spore\\", false, false, declared_pkg_lower,
+                             seen_pkg_paths, seen_pkg_names);
+        scan_packages_in_dir(sp + L"\\Data", SC_PKG_SRC_APPDATA, "AppData\\Spore\\Data\\", false, false,
+                             declared_pkg_lower, seen_pkg_paths, seen_pkg_names);
+        scan_packages_in_dir(std::wstring(appdata) + L"\\Spore ModAPI Launcher Kit\\mLibs", SC_PKG_SRC_MODAPI,
+                             "AppData\\ModAPI\\mLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
+                             seen_pkg_names);
     }
 
     // 4. Detect external loaders, ModInfo.xml, Ribosome, ModAPI, and crash hazards (RTSSHooks.dll).
@@ -4510,7 +6203,7 @@ std::vector<wire::mods::ModManifestEntry> build_local_manifest_entries_locked()
                 e.channels.push_back({(uint16_t)ch.id, ch.name});
         }
         entries.push_back(std::move(e));
-        if (entries.size() >= wire::mods::kMaxManifestEntries)
+        if (entries.size() >= wire::mods::kMaxManifestTotalEntries)
             break;
     }
     return entries;
@@ -4525,6 +6218,7 @@ void send_manifest_to_peer(uint8_t peer_id, uint8_t msg_flags, uint8_t diff_stat
     msg.sender_peer = g_ctx.sess->my_id();
     msg.diff_status = diff_status;
     msg.status_text = status_text;
+    uint32_t next_seq = 0u;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         msg.mismatch_policy = (uint8_t)g_policy;
@@ -4535,10 +6229,45 @@ void send_manifest_to_peer(uint8_t peer_id, uint8_t msg_flags, uint8_t diff_stat
         msg.required_count = d.required_count;
         msg.optional_count = d.optional_count;
         msg.required_set_hash = d.required_set_hash;
+        if (msg.entries.size() > wire::mods::kMaxManifestEntries) {
+            g_local_manifest_seq++;
+            if (g_local_manifest_seq == 0u)
+                g_local_manifest_seq = 1u;
+            next_seq = g_local_manifest_seq;
+        }
     }
-    net::Writer w;
-    msg.write(w);
-    g_ctx.sess->send_reliable_to(peer_id, net::MSG_MOD_MANIFEST, w);
+
+    if (msg.entries.size() <= wire::mods::kMaxManifestEntries) {
+        // Legacy v1.0 single-page format (byte-identical to v1.0: no pagination trailer).
+        msg.page_index = 0u;
+        msg.page_count = 1u;
+        msg.total_entries = (uint32_t)msg.entries.size();
+        msg.manifest_seq = 0u;
+        net::Writer w;
+        msg.write(w);
+        g_ctx.sess->send_reliable_to(peer_id, net::MSG_MOD_MANIFEST, w);
+        return;
+    }
+
+    if (!peer_supports_mods_v11(peer_id)) {
+        // Backward compatibility for legacy mods 1.0 peers: cap at single 256-entry page.
+        msg.entries.resize(wire::mods::kMaxManifestEntries);
+        msg.page_index = 0u;
+        msg.page_count = 1u;
+        msg.total_entries = (uint32_t)msg.entries.size();
+        msg.manifest_seq = 0u;
+        net::Writer w;
+        msg.write(w);
+        g_ctx.sess->send_reliable_to(peer_id, net::MSG_MOD_MANIFEST, w);
+        return;
+    }
+
+    auto pages = ManifestPageAssembler::paginate(msg, next_seq);
+    for (const auto& page : pages) {
+        net::Writer w;
+        page.write(w);
+        g_ctx.sess->send_reliable_to(peer_id, net::MSG_MOD_MANIFEST, w);
+    }
 }
 
 void broadcast_option_sync(uint32_t mod_hash, const std::string& key, int32_t val)
@@ -4580,7 +6309,10 @@ void push_host_sync_state_to_peer(uint8_t peer_id)
 {
     if (!g_ctx.sess || !g_ctx.sess->connected() || g_ctx.sess->role() != net::Role::Host)
         return;
+    const bool peer_v11 = peer_supports_mods_v11(peer_id);
     std::vector<wire::mods::ModSyncMsg> batch;
+    std::vector<wire::mods::ModBlobMsg> blob_announces;
+    std::vector<std::pair<uint32_t, uint64_t>> sidecar_blob_refs;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (const auto& m : g_mods) {
@@ -4646,6 +6378,92 @@ void push_host_sync_state_to_peer(uint8_t peer_id)
                 batch.push_back(std::move(msg));
             }
         }
+        if (peer_v11) {
+            // Late-join custom world object snapshot + OBJ_OP_SNAPSHOT_END sentinel.
+            auto all_objs = g_world_objects.snapshot_all();
+            for (const auto& rec : all_objs) {
+                wire::mods::ModSyncMsg msg;
+                msg.subkind = wire::mods::SYNC_OBJECT_OP;
+                msg.mod_id_hash = rec.mod_id_hash;
+                msg.target_net_id = rec.object_id;
+                msg.key = "wobj";
+                msg.seq = rec.revision;
+                msg.value = rec.to_payload(wire::mods::OBJ_OP_SPAWN).encode();
+                batch.push_back(std::move(msg));
+            }
+            {
+                wire::mods::WorldObjectPayload end_p;
+                end_p.op = wire::mods::OBJ_OP_SNAPSHOT_END;
+                end_p.owner_peer = 0u;
+                end_p.object_id = 0u;
+                wire::mods::ModSyncMsg msg;
+                msg.subkind = wire::mods::SYNC_OBJECT_OP;
+                msg.mod_id_hash = mod_id_hash(kWobjSnapshotSentinelId);
+                msg.target_net_id = 0u;
+                msg.key = "wobj";
+                msg.value = end_p.encode();
+                batch.push_back(std::move(msg));
+            }
+            // Late-join creation sidecars.
+            for (const auto& [sk, owner] : g_sidecar_owners) {
+                CreationSidecarRecord rec;
+                if (!g_sidecars.get(sk.mod_id_hash, sk.creation_instance, sk.creation_group, rec))
+                    continue;
+                wire::mods::ModSyncMsg msg;
+                msg.subkind = wire::mods::SYNC_CREATION_SIDECAR;
+                msg.mod_id_hash = rec.mod_id_hash;
+                msg.target_net_id = owner;
+                msg.key = "sc";
+                msg.seq = rec.revision;
+                msg.value = rec.to_payload().encode();
+                batch.push_back(std::move(msg));
+                if (rec.blob_hash64 != 0ull)
+                    sidecar_blob_refs.emplace_back(rec.mod_id_hash, rec.blob_hash64);
+            }
+        }
+    }
+    if (peer_v11) {
+        // Late-join puppet ext states for active peers.
+        for (uint32_t pid = 0u; pid < SC_MAX_PLAYERS; pid++) {
+            if (pid == peer_id)
+                continue;
+            ScPuppetExtState ext{};
+            if (!modsdk_hooks::get_peer_puppet_ext(pid, &ext))
+                continue;
+            wire::mods::PuppetExtPayload pp;
+            pp.player_id = (uint8_t)pid;
+            pp.pose_flags = ext.custom_flags;
+            pp.extra[0] = ext.ext_f[0];
+            pp.extra[1] = ext.ext_f[1];
+            pp.extra[2] = ext.ext_f[2];
+            pp.state_id = ext.seq;
+            wire::mods::ModSyncMsg msg;
+            msg.subkind = wire::mods::SYNC_PUPPET_EXT;
+            msg.mod_id_hash = mod_id_hash(kPuppetExtFallbackModId);
+            msg.target_net_id = pid;
+            msg.key = "pext";
+            msg.seq = ext.seq;
+            msg.value = pp.encode();
+            batch.push_back(std::move(msg));
+        }
+        // Announce locally cached blobs linked to creation sidecars.
+        for (const auto& [mh, bh] : sidecar_blob_refs) {
+            uint32_t bsz = 0u;
+            if (!blob_cache_has(bh, &bsz) || bsz == 0u)
+                continue;
+            wire::mods::ModBlobMsg bm;
+            bm.subkind = wire::mods::BLOB_ANNOUNCE;
+            bm.flags = wire::mods::BF_BROADCAST;
+            bm.sender_peer = 0u;
+            bm.target_peer = peer_id;
+            bm.mod_id_hash = mh;
+            bm.blob_hash64 = bh;
+            bm.total_size = bsz;
+            bm.chunk_index = 0u;
+            bm.chunk_count = (uint16_t)((bsz + wire::mods::kMaxBlobChunkBytes - 1u) / wire::mods::kMaxBlobChunkBytes);
+            if (bm.valid_for_send())
+                blob_announces.push_back(std::move(bm));
+        }
     }
     for (const auto& m : batch) {
         if (!m.valid_for_send())
@@ -4653,6 +6471,11 @@ void push_host_sync_state_to_peer(uint8_t peer_id)
         net::Writer w;
         m.write(w);
         g_ctx.sess->send_reliable_to(peer_id, net::MSG_MOD_SYNC, w);
+    }
+    for (const auto& bm : blob_announces) {
+        net::Writer w;
+        bm.write(w);
+        g_ctx.sess->send_reliable_to(peer_id, net::MSG_MOD_BLOB, w);
     }
 }
 
@@ -5037,6 +6860,326 @@ int cmd_coop_mods(void*, int argc, const char* const* argv, SkOut* out)
             check(api_prop_get_f32(&item_key, 0x06397993u, &tmp_f) == SC_ERR_INVALID_ARG,
                   "P1-3 stock bool get_f32 rejected");
 
+            // 5. SDK v1.1: Content-addressed blobs + chunk split/reassembly + hash check + destroy-once
+            {
+                uint64_t bh = 0ull;
+                check(api_blob_publish(sh, nullptr, 0u, 0u, &bh) == SC_ERR_INVALID_ARG,
+                      "v1.1 blob_publish rejects len==0");
+                uint8_t dummy_b = 1u;
+                check(api_blob_publish(sh, &dummy_b, SC_BLOB_MAX_BYTES + 1u, 0u, &bh) == SC_ERR_TOO_LARGE,
+                      "v1.1 blob_publish rejects >8MiB");
+
+                std::vector<uint8_t> blob_in(70000u);
+                for (size_t i = 0; i < blob_in.size(); i++)
+                    blob_in[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+                check(api_blob_publish(sh, blob_in.data(), (uint32_t)blob_in.size(), 0u, &bh) == SC_OK &&
+                          bh == content_hash64(blob_in),
+                      "v1.1 blob_publish 70KiB");
+                check(api_blob_has(sh, bh) == 1u, "v1.1 blob_has cached");
+                uint32_t need_len = 0u;
+                uint8_t tiny[8] = {};
+                check(api_blob_read(sh, bh, tiny, sizeof(tiny), &need_len) == SC_ERR_BUFFER_TOO_SMALL &&
+                          need_len == blob_in.size(),
+                      "v1.1 blob_read reports BUFFER_TOO_SMALL and actual size");
+                std::vector<uint8_t> blob_out(need_len);
+                uint32_t got_len = 0u;
+                check(api_blob_read(sh, bh, blob_out.data(), (uint32_t)blob_out.size(), &got_len) == SC_OK &&
+                          got_len == blob_in.size() && blob_out == blob_in,
+                      "v1.1 blob_read round-trip matches bytes");
+
+                struct LocalBlobProbe {
+                    int ok_hits = 0;
+                    int destroyed = 0;
+                    uint32_t rx = 0u;
+                } bprobe{};
+                auto bcb = +[](void* u, uint64_t, int32_t st, uint32_t rx, uint32_t tot, const uint8_t* d) SC_CDECL {
+                    auto* p = static_cast<LocalBlobProbe*>(u);
+                    if (st == SC_BLOB_OK && rx == tot && d != nullptr) {
+                        p->ok_hits++;
+                        p->rx = rx;
+                    }
+                };
+                auto bdest = +[](void* u) SC_CDECL { static_cast<LocalBlobProbe*>(u)->destroyed++; };
+                check(api_blob_request(sh, 0u, bh, bcb, &bprobe, bdest) == SC_OK && bprobe.ok_hits == 1 &&
+                          bprobe.rx == blob_in.size() && bprobe.destroyed == 1,
+                      "v1.1 blob_request local cache hit invokes SC_BLOB_OK and destroy once");
+
+                // Chunk split + out-of-order reassembly + hash mismatch rejection
+                auto chunks = BlobTransferAssembler::split_blob(1u, 0u, mod_id_hash(sinfo.id), blob_in.data(),
+                                                                blob_in.size());
+                check(chunks.size() == 3u, "v1.1 split_blob 70KiB -> 3 chunks");
+                BlobTransferAssembler basm;
+                BlobTransferAssembler::CompletedBlob comp;
+                check(basm.push_chunk(1u, chunks[2], 1.0, &comp) == BlobTransferAssembler::Status::InProgress &&
+                          basm.push_chunk(1u, chunks[0], 1.1, &comp) == BlobTransferAssembler::Status::InProgress &&
+                          basm.push_chunk(1u, chunks[1], 1.2, &comp) == BlobTransferAssembler::Status::Complete &&
+                          comp.data == blob_in,
+                      "v1.1 BlobTransferAssembler out-of-order round-trip");
+                auto bad_chunks = chunks;
+                bad_chunks[1].payload[0] ^= 0xFFu;
+                check(basm.push_chunk(1u, bad_chunks[0], 2.0) == BlobTransferAssembler::Status::InProgress &&
+                          basm.push_chunk(1u, bad_chunks[1], 2.1) == BlobTransferAssembler::Status::InProgress &&
+                          basm.push_chunk(1u, bad_chunks[2], 2.2) == BlobTransferAssembler::Status::HashMismatch,
+                      "v1.1 BlobTransferAssembler rejects corrupted hash");
+
+                // Clean up temporary selftest blob from memory and disk cache.
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    g_blob_mem_cache.erase(bh);
+                }
+                std::wstring bp = blob_disk_path_w(bh, false);
+                if (!bp.empty())
+                    DeleteFileW(bp.c_str());
+            }
+
+            // 6. SDK v1.1: Per-world binary files + path traversal / reserved name rejection
+            {
+                std::vector<uint8_t> wf(8192u, 0x5Au);
+                for (const char* bad_k : {"", ".", "..", "../escape", "a/b", "a\\b", "C:file", "CON", "nul.bin", "bad."}) {
+                    check(api_world_file_put(sh, bad_k, wf.data(), 4u) == SC_ERR_INVALID_ARG,
+                          std::string("v1.1 world_file_put rejects unsafe key: ") + bad_k);
+                }
+                check(api_world_file_put(sh, "too_big.bin", wf.data(), SC_WORLD_FILE_MAX_BYTES + 1u) ==
+                          SC_ERR_TOO_LARGE,
+                      "v1.1 world_file_put rejects >4MiB");
+                check(api_world_file_put(sh, "selftest_v11.bin", wf.data(), (uint32_t)wf.size()) == SC_OK,
+                      "v1.1 world_file_put 8KiB");
+                uint32_t wneed = 0u;
+                uint8_t wtiny[4] = {};
+                check(api_world_file_get(sh, "selftest_v11.bin", wtiny, sizeof(wtiny), &wneed) ==
+                              SC_ERR_BUFFER_TOO_SMALL &&
+                          wneed == wf.size(),
+                      "v1.1 world_file_get reports BUFFER_TOO_SMALL");
+                std::vector<uint8_t> wout(wneed);
+                uint32_t wgot = 0u;
+                check(api_world_file_get(sh, "selftest_v11.bin", wout.data(), (uint32_t)wout.size(), &wgot) == SC_OK &&
+                          wgot == wf.size() && wout == wf,
+                      "v1.1 world_file_get exact match");
+                check(api_world_file_delete(sh, "selftest_v11.bin") == SC_OK, "v1.1 world_file_delete");
+                check(api_world_file_get(sh, "selftest_v11.bin", wout.data(), (uint32_t)wout.size(), &wgot) ==
+                          SC_ERR_NOT_FOUND,
+                      "v1.1 world_file_get absent after delete");
+            }
+
+            // 7. SDK v1.1: Puppet extended state set/get + NaN rejection
+            {
+                const float nan_v = std::numeric_limits<float>::quiet_NaN();
+                const float inf_v = std::numeric_limits<float>::infinity();
+                check(api_puppet_set_local_ext(sh, 1u, nan_v, 0.f, 0.f) == SC_ERR_INVALID_ARG,
+                      "v1.1 puppet_set_local_ext rejects NaN");
+                check(api_puppet_set_local_ext(sh, 1u, 0.f, inf_v, 0.f) == SC_ERR_INVALID_ARG,
+                      "v1.1 puppet_set_local_ext rejects Inf");
+                const uint32_t lpid =
+                    (g_ctx.sess && g_ctx.sess->connected()) ? (uint32_t)g_ctx.sess->my_id() : 0u;
+                ScPuppetExtState prev_ext{};
+                const bool had_prev = modsdk_hooks::get_peer_puppet_ext(lpid, &prev_ext);
+                check(api_puppet_set_local_ext(sh, 0x15u, 1.25f, -2.5f, 3.75f) == SC_OK,
+                      "v1.1 puppet_set_local_ext valid");
+                ScPuppetExtState pext{};
+                pext.struct_size = (uint32_t)sizeof(pext);
+                check(api_puppet_get_peer_ext(sh, lpid, &pext) == SC_OK && pext.valid == 1u &&
+                          pext.custom_flags == 0x15u && pext.ext_f[0] == 1.25f && pext.ext_f[1] == -2.5f &&
+                          pext.ext_f[2] == 3.75f,
+                      "v1.1 puppet_get_peer_ext reads back exact state");
+                if (had_prev) {
+                    modsdk_hooks::set_peer_puppet_ext(lpid, prev_ext);
+                } else {
+                    modsdk_hooks::clear_peer_puppet_ext(lpid);
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    g_local_puppet_ext = {};
+                }
+            }
+
+            // 8. SDK v1.1: World objects upsert/get/list/remove + subscriber callback & destroy-once
+            {
+                struct WobjProbe {
+                    std::vector<uint32_t> events;
+                    int destroyed = 0;
+                } wprobe{};
+                auto wcb = +[](void* u, uint32_t evk, const ScWorldObjectState*, const uint8_t*, uint32_t) SC_CDECL {
+                    static_cast<WobjProbe*>(u)->events.push_back(evk);
+                };
+                auto wdest = +[](void* u) SC_CDECL { static_cast<WobjProbe*>(u)->destroyed++; };
+                uint64_t wsub = api_world_obj_subscribe(sh, wcb, &wprobe, wdest);
+                check(wsub != SC_WOBJ_SUB_INVALID, "v1.1 world_obj_subscribe");
+
+                ScWorldObjectState wost{};
+                wost.struct_size = (uint32_t)sizeof(wost);
+                wost.obj_id = 0ull;
+                check(api_world_obj_upsert(sh, &wost, nullptr, 0u) == SC_ERR_INVALID_ARG,
+                      "v1.1 world_obj_upsert rejects obj_id==0");
+                wost.obj_id = 777ull;
+                wost.planet_id = 99u;
+                wost.stage_mode = modes::kCreature;
+                wost.scale = 1.75f;
+                wost.quat[3] = 1.0f;
+                uint8_t cdata[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+                check(api_world_obj_upsert(sh, &wost, cdata, SC_WOBJ_MAX_CUSTOM_BYTES + 1u) == SC_ERR_TOO_LARGE,
+                      "v1.1 world_obj_upsert rejects >512B custom");
+                check(api_world_obj_upsert(sh, &wost, cdata, sizeof(cdata)) == SC_OK,
+                      "v1.1 world_obj_upsert spawn");
+                wost.scale = 2.5f;
+                check(api_world_obj_upsert(sh, &wost, cdata, sizeof(cdata)) == SC_OK,
+                      "v1.1 world_obj_upsert update");
+
+                // In solo/host mode, local store applies immediately; verify get/list/remove/callbacks.
+                if (!g_ctx.sess || !g_ctx.sess->connected() || g_ctx.sess->role() == net::Role::Host) {
+                    ScWorldObjectState got_st{};
+                    got_st.struct_size = (uint32_t)sizeof(got_st);
+                    uint8_t cback[16] = {};
+                    uint32_t clen = 0u;
+                    check(api_world_obj_get(sh, 777ull, &got_st, cback, 4u, &clen) == SC_ERR_BUFFER_TOO_SMALL &&
+                              clen == sizeof(cdata),
+                          "v1.1 world_obj_get BUFFER_TOO_SMALL");
+                    check(api_world_obj_get(sh, 777ull, &got_st, cback, sizeof(cback), &clen) == SC_OK &&
+                              got_st.scale == 2.5f && got_st.stage_mode == modes::kCreature &&
+                              memcmp(cback, cdata, sizeof(cdata)) == 0,
+                          "v1.1 world_obj_get round-trip");
+                    uint64_t ids[8] = {};
+                    uint32_t cnt = 0u;
+                    check(api_world_obj_list(sh, 99u, ids, 8u, &cnt) == SC_OK && cnt == 1u && ids[0] == 777ull,
+                          "v1.1 world_obj_list by planet");
+                    check(api_world_obj_remove(sh, 777ull) == SC_OK, "v1.1 world_obj_remove");
+                    check(wprobe.events.size() == 3u && wprobe.events[0] == SC_WOBJ_SPAWN &&
+                              wprobe.events[1] == SC_WOBJ_UPDATE && wprobe.events[2] == SC_WOBJ_REMOVE,
+                          "v1.1 world_obj subscriber events SPAWN->UPDATE->REMOVE");
+                }
+                check(api_world_obj_unsubscribe(sh, wsub) == SC_OK && wprobe.destroyed == 1,
+                      "v1.1 world_obj_unsubscribe invokes destroy once");
+            }
+
+            // 9. SDK v1.1: Creation sidecar set/get + subscriber callback & destroy-once
+            {
+                struct ScProbe {
+                    int hits = 0;
+                    int destroyed = 0;
+                    uint64_t blob = 0ull;
+                } scprobe{};
+                auto sccb = +[](void* u, const ScCreationSidecarInfo* info, const uint8_t*, uint32_t len) SC_CDECL {
+                    auto* p = static_cast<ScProbe*>(u);
+                    if (info && len == 32u) {
+                        p->hits++;
+                        p->blob = info->blob_hash64;
+                    }
+                };
+                auto scdest = +[](void* u) SC_CDECL { static_cast<ScProbe*>(u)->destroyed++; };
+                uint64_t scsub = api_creation_sidecar_subscribe(sh, sccb, &scprobe, scdest);
+                check(scsub != SC_SIDECAR_SUB_INVALID, "v1.1 creation_sidecar_subscribe");
+
+                ScResourceKey bad_ck{0u, 0x2B978C46u, 0x40626200u};
+                uint8_t meta[32] = {};
+                memset(meta, 0x6Bu, sizeof(meta));
+                check(api_creation_sidecar_set(sh, &bad_ck, 0ull, meta, sizeof(meta)) == SC_ERR_INVALID_ARG,
+                      "v1.1 creation_sidecar_set rejects instance==0");
+                ScResourceKey good_ck{0x7F112233u, 0x2B978C46u, 0x40626200u};
+                check(api_creation_sidecar_set(sh, &good_ck, 0xABCD1234567890EFull, meta,
+                                               SC_SIDECAR_MAX_META_BYTES + 1u) == SC_ERR_TOO_LARGE,
+                      "v1.1 creation_sidecar_set rejects >8192B");
+                check(api_creation_sidecar_set(sh, &good_ck, 0xABCD1234567890EFull, meta, sizeof(meta)) == SC_OK,
+                      "v1.1 creation_sidecar_set valid");
+                check(scprobe.hits == 1 && scprobe.blob == 0xABCD1234567890EFull,
+                      "v1.1 creation_sidecar subscriber fired");
+                ScCreationSidecarInfo scinfo{};
+                scinfo.struct_size = (uint32_t)sizeof(scinfo);
+                uint8_t mback[32] = {};
+                uint32_t mlen = 0u;
+                check(api_creation_sidecar_get(sh, &good_ck, &scinfo, mback, 4u, &mlen) == SC_ERR_BUFFER_TOO_SMALL &&
+                          mlen == sizeof(meta),
+                      "v1.1 creation_sidecar_get BUFFER_TOO_SMALL");
+                check(api_creation_sidecar_get(sh, &good_ck, &scinfo, mback, sizeof(mback), &mlen) == SC_OK &&
+                          scinfo.blob_hash64 == 0xABCD1234567890EFull && memcmp(mback, meta, sizeof(meta)) == 0,
+                      "v1.1 creation_sidecar_get round-trip");
+                check(api_creation_sidecar_unsubscribe(sh, scsub) == SC_OK && scprobe.destroyed == 1,
+                      "v1.1 creation_sidecar_unsubscribe invokes destroy once");
+            }
+
+            // 10. SDK v1.1: mLibs classifier + multi-page manifest (>256 entries) round-trip
+            {
+                auto ml_cls = classify_file("custom_overhaul.package", false, true);
+                check(ml_cls.cls == FileClassification::CustomPackage && !ml_cls.is_stock,
+                      "v1.1 mLibs .package classifier");
+                wire::mods::ModManifestMsg big;
+                big.sender_peer = 1u;
+                for (uint32_t i = 0; i < 600u; i++) {
+                    wire::mods::ModManifestEntry e;
+                    e.id = "mlib.pkg_" + std::to_string(i);
+                    e.version = "1.0.0";
+                    e.kind = (uint8_t)ModKind::Package;
+                    e.tier = (uint8_t)ModTier::AssetCompat;
+                    e.content_hash64 = 0x1000ull + i;
+                    big.entries.push_back(std::move(e));
+                }
+                auto pages = ManifestPageAssembler::paginate(big, 9u);
+                check(pages.size() == 3u, "v1.1 paginate 600 entries -> 3 pages");
+                ManifestPageAssembler pasm;
+                ManifestPageAssembler::CompletedManifest done;
+                for (size_t i = 0; i < pages.size(); i++) {
+                    net::Writer pw;
+                    pages[i].write(pw);
+                    net::Reader pr(pw.data.data(), pw.size());
+                    wire::mods::ModManifestMsg dec;
+                    check(dec.read(pr), "v1.1 decode manifest page");
+                    auto st = pasm.push_page(1u, dec, &done);
+                    check(i + 1 < pages.size() ? st == ManifestPageAssembler::Status::InProgress
+                                               : st == ManifestPageAssembler::Status::Complete,
+                          "v1.1 ManifestPageAssembler reassembly status");
+                }
+                check(done.entries.size() == 600u && done.entries[599].id == "mlib.pkg_599",
+                      "v1.1 multi-page manifest 600-entry round-trip");
+            }
+
+            // 11. SDK v1.1: d3d_inside_overlay() returns 0 outside overlay and tracks atomic bridge
+            {
+                check(api_d3d_inside_overlay() == 0u, "v1.1 d3d_inside_overlay() == 0 outside overlay");
+                modsdk_hooks::set_d3d_inside_overlay(true);
+                check(api_d3d_inside_overlay() == 1u, "v1.1 d3d_inside_overlay() reflects true");
+                modsdk_hooks::set_d3d_inside_overlay(false);
+                check(api_d3d_inside_overlay() == 0u, "v1.1 d3d_inside_overlay() restored to 0");
+            }
+
+            // 12. SDK v1.1: Strict MSG_MOD_SYNC per-subkind authority & guest-spoof rejection (subkinds 0..3)
+            {
+                for (uint8_t sk = 0u; sk <= wire::mods::SYNC_WORLD_STORE; sk++) {
+                    check(!mod_sync_subkind_allowed(sk, true, 1u), "v1.1 host rejects guest subkind 0..3");
+                    check(!mod_sync_subkind_allowed(sk, false, 1u), "v1.1 client rejects non-host subkind 0..3");
+                    check(mod_sync_subkind_allowed(sk, false, 0u), "v1.1 client accepts host subkind 0..3");
+                }
+                for (uint8_t sk = wire::mods::SYNC_PUPPET_EXT; sk <= wire::mods::SYNC_CREATION_SIDECAR; sk++) {
+                    check(mod_sync_subkind_allowed(sk, true, 1u), "v1.1 host accepts guest subkind 4..6");
+                    check(!mod_sync_subkind_allowed(sk, false, 1u), "v1.1 client rejects non-host subkind 4..6");
+                    check(mod_sync_subkind_allowed(sk, false, 0u), "v1.1 client accepts host subkind 4..6");
+                }
+                uint32_t drops_before = 0u;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    drops_before = g_sync_auth_drops;
+                }
+                for (uint8_t sk = 0u; sk <= wire::mods::SYNC_WORLD_STORE; sk++) {
+                    wire::mods::ModSyncMsg spoof;
+                    spoof.subkind = sk;
+                    spoof.mod_id_hash = mod_id_hash(sinfo.id);
+                    spoof.target_net_id = 0u;
+                    spoof.key = (sk == wire::mods::SYNC_OPTION) ? "host_only" : "spoof_k";
+                    spoof.value = {1, 0, 0, 0};
+                    net::Writer sw;
+                    spoof.write(sw);
+                    net::Reader sr(sw.data.data(), sw.size());
+                    on_mod_sync(1u, sr);
+                }
+                uint32_t drops_after = 0u;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    drops_after = g_sync_auth_drops;
+                }
+                int32_t sv_after = -1;
+                check(api_ui_get_option_int(sh, "host_only", &sv_after) == SC_OK && sv_after == 0,
+                      "v1.1 guest-spoofed SYNC_OPTION did not overwrite host_only");
+                if (g_ctx.sess) {
+                    check(drops_after == drops_before + 4u,
+                          "v1.1 on_mod_sync dropped all 4 guest-spoofed subkinds 0..3");
+                }
+            }
+
             check(api_unregister_mod(sh) == SC_OK, "unregister selftest mod");
             sh = SC_MOD_HANDLE_INVALID;
             check(api_dbpf_gameplay_hash(&gp4, nullptr) == SC_OK && gp4 == gp0,
@@ -5052,7 +7195,164 @@ int cmd_coop_mods(void*, int argc, const char* const* argv, SkOut* out)
             say("selftest FAIL: " + f);
         return 1;
     }
-    say("usage: coop.mods [list | enable <id> | disable <id> | rescan | policy <warn|strict|allow> | diff | diag | test_rpc <msg>]");
+    if (sub == "v11") {
+        auto resolve_v11_handle = [&]() -> ScModHandle {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (ModRecord* hm = find_mod_by_id_locked("example.hello_coop")) {
+                if (hm->loaded && hm->handle != SC_MOD_HANDLE_INVALID)
+                    return hm->handle;
+            }
+            for (const auto& m : g_mods) {
+                if (m->loaded && m->handle != SC_MOD_HANDLE_INVALID)
+                    return m->handle;
+            }
+            return SC_MOD_HANDLE_INVALID;
+        };
+        auto parse_hex32 = [](const char* s) -> uint32_t {
+            return (s && *s) ? (uint32_t)strtoul(s, nullptr, 16) : 0u;
+        };
+        auto parse_hex64 = [](const char* s) -> uint64_t {
+            return (s && *s) ? (uint64_t)strtoull(s, nullptr, 16) : 0ull;
+        };
+        ScModHandle mh = resolve_v11_handle();
+        if (mh == SC_MOD_HANDLE_INVALID) {
+            say("v11: error=no_loaded_mod");
+            return 1;
+        }
+        std::string act = argc > 2 ? to_lower_ascii(argv[2]) : "";
+        if (act == "blob_pub" && argc >= 4) {
+            uint32_t sz = (uint32_t)strtoul(argv[3], nullptr, 10);
+            uint32_t salt = argc >= 5 ? (uint32_t)strtoul(argv[4], nullptr, 10) : 0u;
+            if (sz == 0u || sz > SC_BLOB_MAX_BYTES) {
+                say("v11 blob_pub: rc=-1");
+                return 1;
+            }
+            std::vector<uint8_t> buf(sz);
+            for (uint32_t i = 0; i < sz; i++)
+                buf[i] = (uint8_t)((i * 31u + 17u + salt) & 0xFFu);
+            uint64_t h = 0ull;
+            int32_t rc = api_blob_publish(mh, buf.data(), sz, wire::mods::BF_BROADCAST, &h);
+            say("v11 blob_pub: rc=" + std::to_string(rc) + " hash=" + hash64_full(h) + " size=" + std::to_string(sz));
+            return rc == SC_OK ? 0 : 1;
+        }
+        if (act == "blob_req" && argc >= 5) {
+            uint32_t peer = (uint32_t)strtoul(argv[3], nullptr, 10);
+            uint64_t h = parse_hex64(argv[4]);
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_diag_blob_cb = DiagBlobCbState{h, -1, 0u, 0u, 0u, false};
+            }
+            auto cb = +[](void*, uint64_t bh, int32_t st, uint32_t rx, uint32_t tot, const uint8_t*) SC_CDECL {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_diag_blob_cb.hash = bh;
+                g_diag_blob_cb.status = st;
+                g_diag_blob_cb.rx = rx;
+                g_diag_blob_cb.total = tot;
+                if (st == SC_BLOB_PROGRESS)
+                    g_diag_blob_cb.progress_hits++;
+                else
+                    g_diag_blob_cb.done = true;
+            };
+            int32_t rc = api_blob_request(mh, peer, h, cb, nullptr, nullptr);
+            say("v11 blob_req: rc=" + std::to_string(rc) + " hash=" + hash64_full(h));
+            return rc == SC_OK ? 0 : 1;
+        }
+        if (act == "blob_status" && argc >= 4) {
+            uint64_t h = parse_hex64(argv[3]);
+            uint8_t has = api_blob_has(mh, h);
+            uint32_t len = 0u;
+            if (has)
+                api_blob_read(mh, h, nullptr, 0u, &len);
+            DiagBlobCbState st{};
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                st = g_diag_blob_cb;
+            }
+            say("v11 blob_status: has=" + std::to_string((int)has) + " size=" + std::to_string(len) +
+                " cb_status=" + std::to_string(st.status) + " cb_rx=" + std::to_string(st.rx) +
+                " cb_total=" + std::to_string(st.total) + " cb_prog=" + std::to_string(st.progress_hits) +
+                " cb_done=" + std::to_string(st.done ? 1 : 0));
+            return 0;
+        }
+        if (act == "wobj_upsert" && argc >= 7) {
+            ScWorldObjectState st{};
+            st.struct_size = (uint32_t)sizeof(st);
+            st.obj_id = (uint64_t)strtoull(argv[3], nullptr, 10);
+            st.planet_id = (uint32_t)strtoul(argv[4], nullptr, 10);
+            st.scale = (float)atof(argv[5]);
+            st.type_id = 0x563131u;
+            st.quat[3] = 1.0f;
+            std::string tag = argv[6];
+            st.custom_len = (uint32_t)tag.size();
+            int32_t rc = api_world_obj_upsert(mh, &st, reinterpret_cast<const uint8_t*>(tag.data()), (uint32_t)tag.size());
+            say("v11 wobj_upsert: rc=" + std::to_string(rc) + " id=" + std::to_string((unsigned long long)st.obj_id));
+            return rc == SC_OK ? 0 : 1;
+        }
+        if (act == "wobj_get" && argc >= 4) {
+            uint64_t oid = (uint64_t)strtoull(argv[3], nullptr, 10);
+            ScWorldObjectState st{};
+            st.struct_size = (uint32_t)sizeof(st);
+            uint8_t cbuf[SC_WOBJ_MAX_CUSTOM_BYTES] = {};
+            uint32_t clen = 0u;
+            int32_t rc = api_world_obj_get(mh, oid, &st, cbuf, (uint32_t)sizeof(cbuf), &clen);
+            std::string cstr(reinterpret_cast<const char*>(cbuf), clen);
+            char line[256];
+            snprintf(line, sizeof line, "v11 wobj_get: rc=%d owner=%u planet=%u scale=%.2f custom=%s", (int)rc,
+                     st.owner_peer, st.planet_id, st.scale, cstr.c_str());
+            say(line);
+            return 0;
+        }
+        if (act == "wobj_remove" && argc >= 4) {
+            uint64_t oid = (uint64_t)strtoull(argv[3], nullptr, 10);
+            int32_t rc = api_world_obj_remove(mh, oid);
+            say("v11 wobj_remove: rc=" + std::to_string(rc) + " id=" + std::to_string((unsigned long long)oid));
+            return 0;
+        }
+        if (act == "sidecar_set" && argc >= 7) {
+            ScResourceKey ck{parse_hex32(argv[3]), 0x2B978C46u, parse_hex32(argv[4])};
+            uint64_t bh = parse_hex64(argv[5]);
+            std::string meta = argv[6];
+            int32_t rc = api_creation_sidecar_set(mh, &ck, bh, reinterpret_cast<const uint8_t*>(meta.data()),
+                                                  (uint32_t)meta.size());
+            say("v11 sidecar_set: rc=" + std::to_string(rc));
+            return rc == SC_OK ? 0 : 1;
+        }
+        if (act == "sidecar_get" && argc >= 5) {
+            ScResourceKey ck{parse_hex32(argv[3]), 0x2B978C46u, parse_hex32(argv[4])};
+            ScCreationSidecarInfo info{};
+            info.struct_size = (uint32_t)sizeof(info);
+            uint8_t mbuf[512] = {};
+            uint32_t mlen = 0u;
+            int32_t rc = api_creation_sidecar_get(mh, &ck, &info, mbuf, (uint32_t)sizeof(mbuf), &mlen);
+            std::string mstr(reinterpret_cast<const char*>(mbuf), std::min<uint32_t>(mlen, (uint32_t)sizeof(mbuf)));
+            say("v11 sidecar_get: rc=" + std::to_string(rc) + " owner=" + std::to_string(info.owner_peer) +
+                " blob=" + hash64_full(info.blob_hash64) + " meta=" + mstr);
+            return 0;
+        }
+        if (act == "pext_set" && argc >= 7) {
+            uint32_t fl = parse_hex32(argv[3]);
+            float f0 = (float)atof(argv[4]);
+            float f1 = (float)atof(argv[5]);
+            float f2 = (float)atof(argv[6]);
+            int32_t rc = api_puppet_set_local_ext(mh, fl, f0, f1, f2);
+            say("v11 pext_set: rc=" + std::to_string(rc));
+            return rc == SC_OK ? 0 : 1;
+        }
+        if (act == "pext_get" && argc >= 4) {
+            uint32_t pid = (uint32_t)strtoul(argv[3], nullptr, 10);
+            ScPuppetExtState ext{};
+            ext.struct_size = (uint32_t)sizeof(ext);
+            int32_t rc = api_puppet_get_peer_ext(mh, pid, &ext);
+            char line[256];
+            snprintf(line, sizeof line, "v11 pext_get: rc=%d valid=%u flags=0x%x f=%.2f,%.2f,%.2f seq=%u", (int)rc,
+                     (unsigned)ext.valid, ext.custom_flags, ext.ext_f[0], ext.ext_f[1], ext.ext_f[2], ext.seq);
+            say(line);
+            return 0;
+        }
+        say("usage: coop.mods v11 <blob_pub|blob_req|blob_status|wobj_upsert|wobj_get|wobj_remove|sidecar_set|sidecar_get|pext_set|pext_get>");
+        return 1;
+    }
+    say("usage: coop.mods [list | enable <id> | disable <id> | rescan | policy <warn|strict|allow> | diff | diag | test_rpc <msg> | selftest | v11 ...]");
     return 0;
 }
 
@@ -5105,6 +7405,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     }
     sync_session_authority();
     modsdk_hooks::set_entity_despawn_cb(on_entity_despawn_cb);
+    modsdk_hooks::set_creation_transfer_observer(on_creation_transfer_observer);
     poll_memory_status_now();
     g_mem_last_poll = g_H ? g_H->time_seconds() : 0.0;
 
@@ -5182,6 +7483,108 @@ void tick(double now, float dt)
         ev.peer_count = (uint32_t)g_ctx.sess->players().size();
         ev.is_rivals = (g_ctx.is_rivals && g_ctx.is_rivals()) ? 1u : 0u;
         modsdk_hooks::dispatch(SC_HOOK_SESSION_START, &ev);
+    }
+
+    // 3b. SDK v1.1: Pump rate-limited outbound blob chunks, prune stale inbound blob transfers,
+    //     and emit 20 Hz unreliable SYNC_PUPPET_EXT updates.
+    if (in_sess) {
+        // Outbound blob TX pump (bounded per-peer per-tick + BlobTransferLimiter).
+        std::vector<QueuedBlobChunk> tx_batch;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (!g_blob_tx_queue.empty()) {
+                std::map<uint8_t, size_t> per_peer_sent;
+                std::deque<QueuedBlobChunk> remaining;
+                while (!g_blob_tx_queue.empty()) {
+                    QueuedBlobChunk q = std::move(g_blob_tx_queue.front());
+                    g_blob_tx_queue.pop_front();
+                    const size_t wire_bytes = q.msg.payload.size() + 26u;
+                    if (per_peer_sent[q.wire_dest] < kMaxBlobTxChunksPerTickPerPeer &&
+                        g_blob_tx_limiter.allow(q.wire_dest, wire_bytes, now)) {
+                        per_peer_sent[q.wire_dest]++;
+                        tx_batch.push_back(std::move(q));
+                    } else {
+                        remaining.push_back(std::move(q));
+                    }
+                }
+                g_blob_tx_queue = std::move(remaining);
+            }
+        }
+        for (const auto& q : tx_batch) {
+            net::Writer w;
+            q.msg.write(w);
+            g_ctx.sess->send_reliable_to(q.wire_dest, net::MSG_MOD_BLOB, w);
+        }
+
+        // Prune stale inbound blob transfers (> 30 s idle) and fail expired pending requests.
+        struct ExpiredBlobReq {
+            std::shared_ptr<CallbackBox<ScBlobCallbackFn>> cb;
+            uint64_t hash = 0;
+            uint32_t total = 0;
+        };
+        std::vector<ExpiredBlobReq> expired;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_blob_assembler.prune_stale(now, kBlobStaleSec);
+            for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end();) {
+                if (now - it->last_activity >= kBlobStaleSec) {
+                    if (it->cb)
+                        expired.push_back({std::move(it->cb), it->blob_hash64, it->total_bytes});
+                    it = g_pending_blob_reqs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const auto& ex : expired) {
+            if (ex.cb && ex.cb->fn && !ex.cb->removed.load(std::memory_order_acquire))
+                ex.cb->fn(ex.cb->user, ex.hash, SC_BLOB_ERROR, 0u, ex.total, nullptr);
+        }
+
+        // 20 Hz unreliable SYNC_PUPPET_EXT transmission (on dirty or 1 s keepalive while non-zero).
+        bool send_pext = false;
+        LocalPuppetExt pext_snap{};
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (g_local_puppet_ext.has_value) {
+                const bool non_zero = g_local_puppet_ext.custom_flags != 0u || g_local_puppet_ext.f[0] != 0.f ||
+                                      g_local_puppet_ext.f[1] != 0.f || g_local_puppet_ext.f[2] != 0.f;
+                const double elapsed = now - g_local_puppet_ext.last_send_sec;
+                if ((g_local_puppet_ext.dirty && elapsed >= kPuppetExtSendIntervalSec) ||
+                    (non_zero && elapsed >= kPuppetExtKeepaliveSec)) {
+                    g_local_puppet_ext.dirty = false;
+                    g_local_puppet_ext.last_send_sec = now;
+                    pext_snap = g_local_puppet_ext;
+                    send_pext = true;
+                }
+            }
+        }
+        if (send_pext) {
+            wire::mods::PuppetExtPayload pp;
+            pp.player_id = g_ctx.sess->my_id();
+            pp.pose_flags = pext_snap.custom_flags;
+            pp.extra[0] = pext_snap.f[0];
+            pp.extra[1] = pext_snap.f[1];
+            pp.extra[2] = pext_snap.f[2];
+            pp.state_id = pext_snap.seq;
+            wire::mods::ModSyncMsg msg;
+            msg.subkind = wire::mods::SYNC_PUPPET_EXT;
+            msg.mod_id_hash =
+                pext_snap.mod_id_hash ? pext_snap.mod_id_hash : mod_id_hash(kPuppetExtFallbackModId);
+            msg.target_net_id = pp.player_id;
+            msg.key = "pext";
+            msg.seq = pext_snap.seq;
+            msg.value = pp.encode();
+            if (msg.valid_for_send()) {
+                if (g_ctx.sess->role() == net::Role::Host) {
+                    broadcast_v11_sync_from_host(msg, -1, true);
+                } else if (peer_supports_mods_v11(0u)) {
+                    net::Writer w;
+                    msg.write(w);
+                    g_ctx.sess->send_unreliable_to(0u, net::MSG_MOD_SYNC, w);
+                }
+            }
+        }
     }
 
     // 4. Poll registered mod hotkeys (only when game window focused & UI/chat input not blocked).
@@ -5332,6 +7735,7 @@ void shutdown()
     g_pending_pkg_mount.store(false, std::memory_order_release);
     g_pkg_mount_queued.store(false, std::memory_order_release);
     g_hotkey_count.store(0u, std::memory_order_release);
+    modsdk_hooks::set_creation_transfer_observer(nullptr);
     modsdk_hooks::clear_all();
     {
         DroppedCallbacks dropped;
@@ -5356,6 +7760,21 @@ void shutdown()
                 hk.cb->removed.store(true, std::memory_order_release);
                 dropped.hotkeys.push_back(std::move(hk.cb));
             }
+        for (auto& br : g_pending_blob_reqs)
+            if (br.cb) {
+                br.cb->removed.store(true, std::memory_order_release);
+                dropped.blob_reqs.push_back(std::move(br.cb));
+            }
+        for (auto& ws : g_wobj_subs)
+            if (ws.cb) {
+                ws.cb->removed.store(true, std::memory_order_release);
+                dropped.wobj_subs.push_back(std::move(ws.cb));
+            }
+        for (auto& scs : g_sidecar_subs)
+            if (scs.cb) {
+                scs.cb->removed.store(true, std::memory_order_release);
+                dropped.sidecar_subs.push_back(std::move(scs.cb));
+            }
         for (auto& m : g_mods) {
             for (auto& o : m->options)
                 if (o.cb) {
@@ -5376,7 +7795,23 @@ void shutdown()
         g_peer_manifests.clear();
         g_peer_reports.clear();
         g_net_limiter.clear();
-        g_manifest_limiter.clear();
+        g_manifest_page_limiter.clear();
+        g_manifest_assembler.clear();
+        g_blob_rx_limiter.clear();
+        g_blob_tx_limiter.clear();
+        g_blob_assembler.clear();
+        g_blob_mem_cache.clear();
+        g_pending_blob_reqs.clear();
+        g_blob_tx_queue.clear();
+        g_blob_advertised.clear();
+        g_local_puppet_ext = {};
+        g_peer_puppet_ext_seq.clear();
+        g_world_objects.clear_all();
+        g_wobj_subs.clear();
+        g_sidecars.clear_all();
+        g_sidecar_owners.clear();
+        g_sidecars_by_creation.clear();
+        g_sidecar_subs.clear();
         g_sync_kv.clear();
         g_entity_ext.clear();
         g_world_store_cache.clear();
@@ -5450,7 +7885,7 @@ void on_mod_manifest(uint8_t from, net::Reader& r)
     const double now = g_H ? g_H->time_seconds() : 0.0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_manifest_limiter.allow(from, now)) {
+        if (!g_manifest_page_limiter.allow(from, now)) {
             static uint32_t mf_drops = 0;
             if (++mf_drops <= 5 || mf_drops % 50 == 0) {
                 if (g_H && g_M)
@@ -5465,19 +7900,23 @@ void on_mod_manifest(uint8_t from, net::Reader& r)
         return;
 
     const bool is_host = g_ctx.sess->role() == net::Role::Host;
+    ManifestPageAssembler::CompletedManifest completed;
     ModMatchReport report;
     MismatchPolicy cur_policy = MismatchPolicy::Warn;
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        auto st = g_manifest_assembler.push_page(from, msg, &completed);
+        if (st != ManifestPageAssembler::Status::Complete)
+            return;
         cur_policy = g_policy;
-        g_peer_manifests[from] = msg.entries;
+        g_peer_manifests[from] = completed.entries;
         auto local = build_local_manifest_entries_locked();
         if (is_host) {
-            report = compute_mod_diff(local, msg.entries, g_policy);
+            report = compute_mod_diff(local, completed.entries, g_policy);
         } else {
             if (from == 0)
-                g_host_policy = (MismatchPolicy)msg.mismatch_policy;
-            report = compute_mod_diff(msg.entries, local, g_host_policy);
+                g_host_policy = (MismatchPolicy)completed.mismatch_policy;
+            report = compute_mod_diff(completed.entries, local, g_host_policy);
         }
         g_peer_reports[from] = report;
     }
@@ -5485,7 +7924,7 @@ void on_mod_manifest(uint8_t from, net::Reader& r)
     std::string pname = g_ctx.sess->name_of(from);
     if (g_H && g_M)
         g_H->log(g_M, SK_INFO, "modsdk: manifest from %s (peer %u, %zu mods): %s", pname.c_str(), from,
-                 msg.entries.size(), report.summary.c_str());
+                 completed.entries.size(), report.summary.c_str());
 
     if (is_host) {
         if (!report.allow_join && cur_policy == MismatchPolicy::Strict) {
@@ -5497,7 +7936,7 @@ void on_mod_manifest(uint8_t from, net::Reader& r)
         }
         if (report.overall_status == OverallMatchStatus::Mismatch && g_ctx.feed_kind)
             g_ctx.feed_kind("Mod mismatch with " + pname + ": " + report.summary, "info");
-        if (!(msg.msg_flags & wire::mods::MF_IS_ACK)) {
+        if (!(completed.msg_flags & wire::mods::MF_IS_ACK)) {
             uint8_t flags = (uint8_t)(wire::mods::MF_IS_ACK | wire::mods::MF_HAS_DIFF |
                                       (report.allow_join ? wire::mods::MF_COMPAT_OK : wire::mods::MF_MISMATCH));
             send_manifest_to_peer(from, flags, (uint8_t)report.overall_status, report.summary);
@@ -5597,11 +8036,33 @@ void on_mod_sync(uint8_t from, net::Reader& r)
 {
     if (!g_initialized.load(std::memory_order_acquire) || !g_ctx.sess)
         return;
-    if (g_ctx.sess->role() == net::Role::Host || from != 0)
-        return; // Host-authoritative only
     wire::mods::ModSyncMsg msg;
     if (!msg.read(r))
         return;
+
+    const bool is_host = (g_ctx.sess->role() == net::Role::Host);
+    if (!mod_sync_subkind_allowed(msg.subkind, is_host, from)) {
+        uint32_t drops = 0u;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            drops = ++g_sync_auth_drops;
+        }
+        if (drops <= 5u || drops % 50u == 0u) {
+            if (g_H && g_M)
+                g_H->log(g_M, SK_WARN,
+                         "modsdk: rejected unauthorized MSG_MOD_SYNC subkind=%u from peer %u (is_host=%d, drops=%u)",
+                         (unsigned)msg.subkind, (unsigned)from, is_host ? 1 : 0, drops);
+        }
+        return;
+    }
+
+    // Rate-limit Guest -> Host v1.1 sync packets so guests cannot flood Host state or relay buffers.
+    if (is_host) {
+        const double now = g_H ? g_H->time_seconds() : 0.0;
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_net_limiter.allow(from, msg.mod_id_hash, msg.value.size() + 16u, now))
+            return;
+    }
 
     if (msg.subkind == wire::mods::SYNC_OPTION) {
         if (msg.key.rfind("kv:", 0) == 0) {
@@ -5690,6 +8151,459 @@ void on_mod_sync(uint8_t from, net::Reader& r)
                     kv_map.erase(msg.key);
             }
         }
+    } else if (msg.subkind == wire::mods::SYNC_PUPPET_EXT) {
+        wire::mods::PuppetExtPayload pp;
+        if (!pp.decode(msg.value))
+            return;
+        const uint32_t seq = msg.seq ? msg.seq : pp.state_id;
+        if (is_host) {
+            // Host authoritatively stamps sender peer ID (never trust guest-claimed player_id).
+            pp.player_id = from;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                auto it = g_peer_puppet_ext_seq.find(from);
+                if (it != g_peer_puppet_ext_seq.end() && seq != 0u && (int32_t)(seq - it->second) < 0)
+                    return;
+                g_peer_puppet_ext_seq[from] = seq;
+            }
+            ScPuppetExtState st{};
+            st.struct_size = (uint32_t)sizeof(st);
+            st.peer_id = from;
+            st.custom_flags = pp.pose_flags;
+            st.seq = seq;
+            st.ext_f[0] = pp.extra[0];
+            st.ext_f[1] = pp.extra[1];
+            st.ext_f[2] = pp.extra[2];
+            st.valid = 1u;
+            modsdk_hooks::set_peer_puppet_ext(from, st);
+
+            wire::mods::ModSyncMsg relay = msg;
+            relay.target_net_id = from;
+            relay.seq = seq;
+            relay.value = pp.encode();
+            broadcast_v11_sync_from_host(relay, from, true);
+        } else {
+            if (pp.player_id >= 8u || pp.player_id == g_ctx.sess->my_id())
+                return;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                auto it = g_peer_puppet_ext_seq.find(pp.player_id);
+                if (it != g_peer_puppet_ext_seq.end() && seq != 0u && (int32_t)(seq - it->second) < 0)
+                    return;
+                g_peer_puppet_ext_seq[pp.player_id] = seq;
+            }
+            ScPuppetExtState st{};
+            st.struct_size = (uint32_t)sizeof(st);
+            st.peer_id = pp.player_id;
+            st.custom_flags = pp.pose_flags;
+            st.seq = seq;
+            st.ext_f[0] = pp.extra[0];
+            st.ext_f[1] = pp.extra[1];
+            st.ext_f[2] = pp.extra[2];
+            st.valid = 1u;
+            modsdk_hooks::set_peer_puppet_ext(pp.player_id, st);
+        }
+    } else if (msg.subkind == wire::mods::SYNC_OBJECT_OP) {
+        wire::mods::WorldObjectPayload op;
+        if (!op.decode(msg.value))
+            return;
+        if (is_host) {
+            if (op.op == wire::mods::OBJ_OP_SNAPSHOT_END)
+                return; // Guests cannot emit snapshot end sentinels.
+            std::vector<std::shared_ptr<CallbackBox<ScWorldObjCallbackFn>>> subs;
+            WorldObjectRecord rec;
+            uint32_t ev_kind = SC_WOBJ_SPAWN;
+            uint8_t wire_op = wire::mods::OBJ_OP_SPAWN;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                ModRecord* mod = find_mod_by_hash_locked(msg.mod_id_hash);
+                if (!mod || !mod->enabled || !mod->loaded)
+                    return;
+                if (op.op == wire::mods::OBJ_OP_SPAWN || op.op == wire::mods::OBJ_OP_UPDATE) {
+                    WorldObjectRecord prev;
+                    const bool existed = g_world_objects.get(msg.mod_id_hash, op.object_id, prev);
+                    if (existed && prev.owner_peer != from)
+                        return; // Guests cannot overwrite another player's world object.
+                    op.owner_peer = from;
+                    rec = WorldObjectRecord::from_payload(msg.mod_id_hash, op);
+                    rec.owner_peer = from;
+                    rec.revision = existed ? (prev.revision + 1u) : 1u;
+                    if (!g_world_objects.upsert(rec))
+                        return;
+                    ev_kind = existed ? SC_WOBJ_UPDATE : SC_WOBJ_SPAWN;
+                    wire_op = existed ? wire::mods::OBJ_OP_UPDATE : wire::mods::OBJ_OP_SPAWN;
+                } else if (op.op == wire::mods::OBJ_OP_REMOVE) {
+                    if (!g_world_objects.get(msg.mod_id_hash, op.object_id, rec))
+                        return;
+                    if (rec.owner_peer != from)
+                        return; // Guests can only remove objects they own.
+                    g_world_objects.remove(msg.mod_id_hash, op.object_id);
+                    rec.revision++;
+                    ev_kind = SC_WOBJ_REMOVE;
+                    wire_op = wire::mods::OBJ_OP_REMOVE;
+                } else {
+                    return;
+                }
+                for (const auto& s : g_wobj_subs) {
+                    if (s.mod_id_hash == msg.mod_id_hash && s.cb && s.cb->fn)
+                        subs.push_back(s.cb);
+                }
+            }
+            wire::mods::ModSyncMsg bcast;
+            bcast.subkind = wire::mods::SYNC_OBJECT_OP;
+            bcast.mod_id_hash = msg.mod_id_hash;
+            bcast.target_net_id = rec.object_id;
+            bcast.key = "wobj";
+            bcast.seq = rec.revision;
+            bcast.value = rec.to_payload(wire_op).encode();
+            broadcast_v11_sync_from_host(bcast, -1, false); // Echo authoritatively to all v1.1 guests including sender.
+
+            ScWorldObjectState sc_st = wobj_record_to_sc(rec);
+            if (ev_kind == SC_WOBJ_REMOVE)
+                sc_st.custom_len = 0u;
+            const uint8_t* cptr = (ev_kind == SC_WOBJ_REMOVE || rec.custom_data.empty()) ? nullptr : rec.custom_data.data();
+            const uint32_t clen = (ev_kind == SC_WOBJ_REMOVE) ? 0u : (uint32_t)rec.custom_data.size();
+            for (const auto& cb : subs) {
+                if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+                    cb->fn(cb->user, ev_kind, &sc_st, cptr, clen);
+            }
+        } else {
+            if (op.op == wire::mods::OBJ_OP_SNAPSHOT_END) {
+                const uint32_t sentinel_h = mod_id_hash(kWobjSnapshotSentinelId);
+                std::vector<std::pair<uint32_t, std::shared_ptr<CallbackBox<ScWorldObjCallbackFn>>>> subs;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    for (const auto& s : g_wobj_subs) {
+                        if (s.cb && s.cb->fn && (msg.mod_id_hash == sentinel_h || s.mod_id_hash == msg.mod_id_hash))
+                            subs.emplace_back(s.mod_id_hash, s.cb);
+                    }
+                }
+                for (const auto& [mh, cb] : subs) {
+                    if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire)) {
+                        ScWorldObjectState empty_st{};
+                        empty_st.struct_size = (uint32_t)sizeof(empty_st);
+                        empty_st.mod_id_hash = mh;
+                        cb->fn(cb->user, SC_WOBJ_SNAPSHOT_END, &empty_st, nullptr, 0u);
+                    }
+                }
+                return;
+            }
+            std::vector<std::shared_ptr<CallbackBox<ScWorldObjCallbackFn>>> subs;
+            WorldObjectRecord rec;
+            uint32_t ev_kind = SC_WOBJ_SPAWN;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (op.op == wire::mods::OBJ_OP_SPAWN || op.op == wire::mods::OBJ_OP_UPDATE) {
+                    WorldObjectRecord prev;
+                    const bool existed = g_world_objects.get(msg.mod_id_hash, op.object_id, prev);
+                    rec = WorldObjectRecord::from_payload(msg.mod_id_hash, op);
+                    if (!g_world_objects.upsert(rec))
+                        return;
+                    ev_kind = existed ? SC_WOBJ_UPDATE : SC_WOBJ_SPAWN;
+                } else if (op.op == wire::mods::OBJ_OP_REMOVE) {
+                    if (!g_world_objects.get(msg.mod_id_hash, op.object_id, rec))
+                        rec = WorldObjectRecord::from_payload(msg.mod_id_hash, op);
+                    g_world_objects.remove(msg.mod_id_hash, op.object_id);
+                    ev_kind = SC_WOBJ_REMOVE;
+                } else {
+                    return;
+                }
+                for (const auto& s : g_wobj_subs) {
+                    if (s.mod_id_hash == msg.mod_id_hash && s.cb && s.cb->fn)
+                        subs.push_back(s.cb);
+                }
+            }
+            ScWorldObjectState sc_st = wobj_record_to_sc(rec);
+            if (ev_kind == SC_WOBJ_REMOVE)
+                sc_st.custom_len = 0u;
+            const uint8_t* cptr = (ev_kind == SC_WOBJ_REMOVE || rec.custom_data.empty()) ? nullptr : rec.custom_data.data();
+            const uint32_t clen = (ev_kind == SC_WOBJ_REMOVE) ? 0u : (uint32_t)rec.custom_data.size();
+            for (const auto& cb : subs) {
+                if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+                    cb->fn(cb->user, ev_kind, &sc_st, cptr, clen);
+            }
+        }
+    } else if (msg.subkind == wire::mods::SYNC_CREATION_SIDECAR) {
+        wire::mods::CreationSidecarPayload sp;
+        if (!sp.decode(msg.value))
+            return;
+        const bool is_remove = (sp.flags & wire::mods::SIDECAR_FLAG_REMOVE) != 0;
+        uint32_t owner_peer = is_host ? (uint32_t)from : (msg.target_net_id < SC_MAX_PLAYERS ? msg.target_net_id : 0u);
+        CreationSidecarRecord rec = CreationSidecarRecord::from_payload(msg.mod_id_hash, sp);
+        std::vector<std::shared_ptr<CallbackBox<ScCreationSidecarCallbackFn>>> subs;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (is_host) {
+                ModRecord* mod = find_mod_by_hash_locked(msg.mod_id_hash);
+                if (!mod || !mod->enabled || !mod->loaded)
+                    return;
+                auto oit = g_sidecar_owners.find({rec.mod_id_hash, rec.creation_instance, rec.creation_group});
+                if (oit != g_sidecar_owners.end() && oit->second != from)
+                    return; // Guests cannot overwrite another player's creation sidecar.
+            }
+            const SidecarIndexKey idx{rec.mod_id_hash, rec.creation_instance, rec.creation_group};
+            if (is_remove) {
+                g_sidecars.remove(rec.mod_id_hash, rec.creation_instance, rec.creation_group);
+                g_sidecar_owners.erase(idx);
+                auto cit = g_sidecars_by_creation.find({rec.creation_instance, rec.creation_group});
+                if (cit != g_sidecars_by_creation.end()) {
+                    cit->second.erase(rec.mod_id_hash);
+                    if (cit->second.empty())
+                        g_sidecars_by_creation.erase(cit);
+                }
+            } else {
+                if (!g_sidecars.set(rec))
+                    return;
+                g_sidecar_owners[idx] = owner_peer;
+                g_sidecars_by_creation[{rec.creation_instance, rec.creation_group}].insert(rec.mod_id_hash);
+                for (const auto& s : g_sidecar_subs) {
+                    if (s.mod_id_hash == msg.mod_id_hash && s.cb && s.cb->fn)
+                        subs.push_back(s.cb);
+                }
+            }
+        }
+        if (is_host) {
+            wire::mods::ModSyncMsg relay = msg;
+            relay.target_net_id = from;
+            broadcast_v11_sync_from_host(relay, from, false);
+        }
+        if (!is_remove) {
+            const ScCreationSidecarInfo info = sidecar_record_to_sc(rec, owner_peer);
+            for (const auto& cb : subs) {
+                if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+                    cb->fn(cb->user, &info, rec.metadata.empty() ? nullptr : rec.metadata.data(),
+                           (uint32_t)rec.metadata.size());
+            }
+        }
+    }
+}
+
+void on_mod_blob(uint8_t from, net::Reader& r)
+{
+    if (!g_initialized.load(std::memory_order_acquire) || !g_ctx.sess || !g_ctx.sess->connected())
+        return;
+    wire::mods::ModBlobMsg msg;
+    if (!msg.read(r))
+        return;
+
+    const bool is_host = (g_ctx.sess->role() == net::Role::Host);
+    const uint8_t my_id = g_ctx.sess->my_id();
+    const double now = g_H ? g_H->time_seconds() : 0.0;
+
+    if (!is_host && from != 0u)
+        return;
+    if (is_host) {
+        if (from == 0u || from >= SC_MAX_PLAYERS)
+            return;
+        msg.sender_peer = from; // Authoritative sender stamping
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_hash_locked(msg.mod_id_hash);
+        if (!mod || !mod->enabled || !mod->loaded)
+            return;
+    }
+
+    if (msg.subkind == wire::mods::BLOB_ANNOUNCE) {
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            auto key = std::make_pair(msg.mod_id_hash, msg.blob_hash64);
+            if (g_blob_advertised.size() < kMaxBlobAdvertised || g_blob_advertised.count(key) > 0)
+                g_blob_advertised[key].insert(msg.sender_peer);
+        }
+        if (is_host)
+            broadcast_v11_blob_from_host(msg, from);
+        return;
+    }
+
+    if (msg.subkind == wire::mods::BLOB_REQUEST) {
+        std::vector<uint8_t> data;
+        if (blob_cache_load(msg.blob_hash64, data)) {
+            auto chunks = BlobTransferAssembler::split_blob(my_id, msg.sender_peer, msg.mod_id_hash, data.data(),
+                                                            data.size(), wire::mods::BF_NONE);
+            if (!chunks.empty()) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                // Deduplicate in-flight outbound transfer of the same blob to the same peer.
+                bool already_queued = false;
+                size_t peer_queued = 0u;
+                for (const auto& q : g_blob_tx_queue) {
+                    if (q.wire_dest == from) {
+                        peer_queued++;
+                        if (q.msg.mod_id_hash == msg.mod_id_hash && q.msg.blob_hash64 == msg.blob_hash64 &&
+                            q.msg.target_peer == msg.sender_peer)
+                            already_queued = true;
+                    }
+                }
+                if (!already_queued && g_blob_tx_queue.size() + chunks.size() <= kMaxBlobTxQueueChunks &&
+                    peer_queued + chunks.size() <= kMaxBlobTxChunksPerPeer) {
+                    for (auto& ch : chunks)
+                        g_blob_tx_queue.push_back({from, std::move(ch)});
+                }
+            }
+            return;
+        }
+        if (is_host && msg.target_peer != 0u && msg.target_peer != from && msg.target_peer < SC_MAX_PLAYERS &&
+            peer_supports_mods_v11(msg.target_peer)) {
+            net::Writer w;
+            msg.write(w);
+            g_ctx.sess->send_reliable_to(msg.target_peer, net::MSG_MOD_BLOB, w);
+            return;
+        }
+        wire::mods::ModBlobMsg nf;
+        nf.subkind = wire::mods::BLOB_NOT_FOUND;
+        nf.flags = wire::mods::BF_NONE;
+        nf.sender_peer = my_id;
+        nf.target_peer = msg.sender_peer;
+        nf.mod_id_hash = msg.mod_id_hash;
+        nf.blob_hash64 = msg.blob_hash64;
+        net::Writer w;
+        nf.write(w);
+        g_ctx.sess->send_reliable_to(from, net::MSG_MOD_BLOB, w);
+        return;
+    }
+
+    if (msg.subkind == wire::mods::BLOB_CHUNK) {
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (!g_blob_rx_limiter.allow(from, msg.payload.size() + 26u, now)) {
+                static uint32_t blob_drops = 0u;
+                if (++blob_drops <= 5u || blob_drops % 50u == 0u) {
+                    if (g_H && g_M)
+                        g_H->log(g_M, SK_WARN, "modsdk: rate-limited MSG_MOD_BLOB chunk from peer %u (%u drops)",
+                                 (unsigned)from, blob_drops);
+                }
+                return;
+            }
+        }
+        if (is_host && msg.target_peer != 0u && msg.target_peer != from && msg.target_peer < SC_MAX_PLAYERS &&
+            peer_supports_mods_v11(msg.target_peer)) {
+            net::Writer w;
+            msg.write(w);
+            g_ctx.sess->send_reliable_to(msg.target_peer, net::MSG_MOD_BLOB, w);
+            // If Host itself did not request this blob, forwarding is complete.
+            bool host_wants = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                for (const auto& req : g_pending_blob_reqs) {
+                    if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64) {
+                        host_wants = true;
+                        break;
+                    }
+                }
+            }
+            if (!host_wants)
+                return;
+        }
+
+        struct ProgNotify {
+            std::shared_ptr<CallbackBox<ScBlobCallbackFn>> cb;
+            uint32_t rx = 0u;
+            uint32_t total = 0u;
+        };
+        std::vector<ProgNotify> prog_list;
+        std::vector<std::shared_ptr<CallbackBox<ScBlobCallbackFn>>> done_list;
+        std::vector<std::shared_ptr<CallbackBox<ScBlobCallbackFn>>> err_list;
+        BlobTransferAssembler::CompletedBlob completed;
+        bool is_complete = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            bool any_req = false;
+            for (const auto& req : g_pending_blob_reqs) {
+                if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64) {
+                    any_req = true;
+                    break;
+                }
+            }
+            if (!any_req)
+                return; // Reject unsolicited chunks before allocating assembler state.
+
+            auto st = g_blob_assembler.push_chunk(msg.sender_peer, msg, now, &completed);
+            if (st == BlobTransferAssembler::Status::InProgress) {
+                for (auto& req : g_pending_blob_reqs) {
+                    if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64) {
+                        req.last_activity = now;
+                        req.total_bytes = msg.total_size;
+                        req.received_bytes =
+                            std::min<uint32_t>(msg.total_size, req.received_bytes + (uint32_t)msg.payload.size());
+                        if (req.cb && req.cb->fn)
+                            prog_list.push_back({req.cb, req.received_bytes, msg.total_size});
+                    }
+                }
+            } else if (st == BlobTransferAssembler::Status::Duplicate) {
+                for (auto& req : g_pending_blob_reqs) {
+                    if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64)
+                        req.last_activity = now;
+                }
+            } else if (st == BlobTransferAssembler::Status::Complete) {
+                is_complete = true;
+                for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end();) {
+                    if (it->mod_id_hash == msg.mod_id_hash && it->blob_hash64 == msg.blob_hash64) {
+                        if (it->cb)
+                            done_list.push_back(std::move(it->cb));
+                        it = g_pending_blob_reqs.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            } else {
+                // HashMismatch or Rejected
+                for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end();) {
+                    if (it->mod_id_hash == msg.mod_id_hash && it->blob_hash64 == msg.blob_hash64 &&
+                        (it->requested_peer == msg.sender_peer || it->requested_peer == from || from == 0u)) {
+                        if (it->cb)
+                            err_list.push_back(std::move(it->cb));
+                        it = g_pending_blob_reqs.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+
+        for (const auto& pn : prog_list) {
+            if (pn.cb && pn.cb->fn && !pn.cb->removed.load(std::memory_order_acquire))
+                pn.cb->fn(pn.cb->user, msg.blob_hash64, SC_BLOB_PROGRESS, pn.rx, pn.total, nullptr);
+        }
+        if (is_complete) {
+            blob_cache_put(completed.blob_hash64, completed.data.data(), completed.data.size());
+            const uint32_t tot = (uint32_t)completed.data.size();
+            const uint8_t* ptr = completed.data.empty() ? nullptr : completed.data.data();
+            for (const auto& cb : done_list) {
+                if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+                    cb->fn(cb->user, completed.blob_hash64, SC_BLOB_OK, tot, tot, ptr);
+            }
+        }
+        for (const auto& cb : err_list) {
+            if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+                cb->fn(cb->user, msg.blob_hash64, SC_BLOB_ERROR, 0u, msg.total_size, nullptr);
+        }
+        return;
+    }
+
+    if (msg.subkind == wire::mods::BLOB_NOT_FOUND) {
+        if (is_host && msg.target_peer != 0u && msg.target_peer != from && msg.target_peer < SC_MAX_PLAYERS &&
+            peer_supports_mods_v11(msg.target_peer)) {
+            net::Writer w;
+            msg.write(w);
+            g_ctx.sess->send_reliable_to(msg.target_peer, net::MSG_MOD_BLOB, w);
+        }
+        std::vector<std::shared_ptr<CallbackBox<ScBlobCallbackFn>>> nf_list;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end();) {
+                const bool peer_match = (it->requested_peer == msg.sender_peer || it->requested_peer == from ||
+                                         (from == 0u && msg.sender_peer == 0u));
+                if (it->mod_id_hash == msg.mod_id_hash && it->blob_hash64 == msg.blob_hash64 && peer_match) {
+                    if (it->cb)
+                        nf_list.push_back(std::move(it->cb));
+                    it = g_pending_blob_reqs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const auto& cb : nf_list) {
+            if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+                cb->fn(cb->user, msg.blob_hash64, SC_BLOB_NOT_FOUND, 0u, 0u, nullptr);
+        }
     }
 }
 
@@ -5755,12 +8669,15 @@ std::string diag_summary()
         auto lim = g_net_limiter.stats();
         snprintf(buf, sizeof buf,
                  "modsdk: policy=%s mods=%zu pkgs=%zu mounted_pkgs=%zu upe_audits=%zu collisions=%u "
-                 "va=%u/%uMB(free=%uMB,maxblk=%uMB,laa=%u) net_rx=%llu/%lluB(drop=%llu) diag_rpc=%u/%u\n",
+                 "va=%u/%uMB(free=%uMB,maxblk=%uMB,laa=%u) net_rx=%llu/%lluB(drop=%llu) diag_rpc=%u/%u "
+                 "v11(blobs=%zu wobj=%zu sidecars=%zu auth_drops=%u)\n",
                  mismatch_policy_name(g_policy), g_mods.size(), g_packages.size(), g_mounted_mod_dbs.size(),
                  g_upe_audits.size(), g_hook_collisions, g_mem_status.used_va_mb, g_mem_status.total_va_mb,
                  g_mem_status.free_va_mb, g_mem_status.largest_free_block_mb, (unsigned)g_mem_status.laa_enabled,
                  (unsigned long long)lim.accepted_packets, (unsigned long long)lim.accepted_bytes,
-                 (unsigned long long)lim.dropped_packets, g_diag_rpc_sent, g_diag_rpc_recv);
+                 (unsigned long long)lim.dropped_packets, g_diag_rpc_sent, g_diag_rpc_recv,
+                 g_blob_mem_cache.entries.size(), g_world_objects.total_count(), g_sidecars.total_count(),
+                 g_sync_auth_drops);
         out += buf;
         if (const char* active = modsdk_hooks::active_callback_mod_id()) {
             out += std::string("  active_hook_mod=") + active + "\n";

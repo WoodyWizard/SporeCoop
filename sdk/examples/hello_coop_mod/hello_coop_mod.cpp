@@ -116,6 +116,10 @@ public:
             return SC_HOOK_CONTINUE;
         });
 
+        // 4. SDK v1.1 total-conversion capabilities probe (guarded by SC_SDK_HAS).
+        if (SC_SDK_HAS(bridge().api(), d3d_inside_overlay))
+            run_v11_probe();
+
         if (SC_SDK_HAS(bridge().api(), log)) {
             bridge().api()->log(bridge().self(), SC_LOG_INFO,
                                 "hello_coop_mod ready (ping_toast=%d banner_style=%d bonus_dna=%d)",
@@ -275,6 +279,91 @@ private:
         }
     }
 
+    void run_v11_probe()
+    {
+        // a) Content-addressed blob publish + read-back
+        const std::string sample_blob_str = "hello_coop_v11_blob_probe";
+        std::vector<uint8_t> sample_blob(sample_blob_str.begin(), sample_blob_str.end());
+        uint64_t blob_hash = 0ull;
+        std::vector<uint8_t> blob_back;
+        const bool blob_ok = bridge().blob_publish(sample_blob, blob_hash) == SC_OK &&
+                             blob_hash != 0ull && bridge().blob_has(blob_hash) &&
+                             bridge().blob_read(blob_hash, blob_back) && blob_back == sample_blob;
+
+        // b) Per-world binary file write + read + delete
+        const std::vector<uint8_t> wf_bytes = {0x53u, 0x43u, 0x31u, 0x31u, 0xAAu, 0x55u};
+        std::vector<uint8_t> wf_back;
+        const bool wfile_ok = bridge().world_file_put("hello_v11_probe.bin", wf_bytes) == SC_OK &&
+                              bridge().world_file_get("hello_v11_probe.bin", wf_back) && wf_back == wf_bytes &&
+                              bridge().world_file_delete("hello_v11_probe.bin") == SC_OK;
+
+        // c) Custom replicated world object subscribe + upsert + list + remove
+        track_world_obj_sub(bridge().world_obj_subscribe(
+            [this](uint32_t event_kind, const ScWorldObjectState*, const uint8_t*, uint32_t) {
+                if (event_kind == SC_WOBJ_SPAWN || event_kind == SC_WOBJ_UPDATE)
+                    wobj_events_++;
+            }));
+        ScWorldObjectState obj{};
+        obj.obj_id = 0x11001ull;
+        obj.type_id = 0x00010001u;
+        obj.planet_id = 1u;
+        obj.scale = 1.0f;
+        obj.quat[3] = 1.0f;
+        const uint8_t tag[3] = {'v', '1', '1'};
+        std::vector<uint64_t> listed;
+        ScWorldObjectState obj_back{};
+        std::vector<uint8_t> custom_back;
+        const bool wobj_ok = bridge().world_obj_upsert(obj, tag, 3u) == SC_OK &&
+                             bridge().world_obj_get(obj.obj_id, obj_back, &custom_back) &&
+                             custom_back.size() == 3u &&
+                             bridge().world_obj_list(1u, listed) && !listed.empty() &&
+                             bridge().world_obj_remove(obj.obj_id) == SC_OK;
+
+        // d) Creation sidecar subscribe + set + get
+        track_sidecar_sub(bridge().creation_sidecar_subscribe(
+            [this](const ScCreationSidecarInfo*, const uint8_t*, uint32_t) {
+                sidecar_events_++;
+            }));
+        const ScResourceKey probe_ck{0x11001u, 0x2B978C46u, 0x40626200u};
+        const std::string meta_str = "hello_v11_traits";
+        ScCreationSidecarInfo sc_info{};
+        std::vector<uint8_t> meta_back;
+        const bool sidecar_ok =
+            bridge().creation_sidecar_set(probe_ck, blob_hash,
+                                          reinterpret_cast<const uint8_t*>(meta_str.data()),
+                                          static_cast<uint32_t>(meta_str.size())) == SC_OK &&
+            bridge().creation_sidecar_get(probe_ck, sc_info, &meta_back) &&
+            sc_info.blob_hash64 == blob_hash && meta_back.size() == meta_str.size();
+
+        // e) 20 Hz puppet ext state set + read-back + clean zero reset
+        ScSessionInfo si{};
+        const uint32_t local_pid = (bridge().session_info(si) && si.in_session) ? si.local_peer_id : 0u;
+        ScPuppetExtState pext{};
+        const bool pext_ok = bridge().puppet_set_local_ext(0x01u, 1.5f, -0.5f, 2.0f) == SC_OK &&
+                             bridge().puppet_get_peer_ext(local_pid, pext) && pext.valid == 1u &&
+                             pext.custom_flags == 0x01u &&
+                             bridge().puppet_set_local_ext(0u, 0.0f, 0.0f, 0.0f) == SC_OK;
+
+        // f) D3D9 overlay depth query & lightweight v1.1 pose / reset hooks
+        const bool inside_overlay = bridge().d3d_inside_overlay();
+        track_hook<ScEvPuppetPose>([](ScEvPuppetPose&) -> ScHookResult {
+            return SC_HOOK_CONTINUE;
+        });
+        track_hook<ScEvD3dReset>([this](ScEvD3dReset& ev) -> ScHookResult {
+            if (ev.phase == 1u)
+                d3d_resets_++;
+            return SC_HOOK_CONTINUE;
+        });
+
+        if (SC_SDK_HAS(bridge().api(), log)) {
+            bridge().api()->log(
+                bridge().self(), SC_LOG_INFO,
+                "hello_coop_mod v1.1 probe ok (blob=%d wfile=%d wobj=%d sidecar=%d pext=%d overlay=%d)",
+                blob_ok ? 1 : 0, wfile_ok ? 1 : 0, wobj_ok ? 1 : 0, sidecar_ok ? 1 : 0,
+                pext_ok ? 1 : 0, inside_overlay ? 1 : 0);
+        }
+    }
+
     sc::ScopedChannel* hello_ch_ = nullptr;
     bool ping_toast_ = true;
     int32_t banner_style_ = 0;
@@ -282,6 +371,9 @@ private:
     uint32_t cur_stage_ = SC_STAGE_NONE;
     uint32_t stage_visits_ = 0u;
     uint32_t rpc_pings_ = 0u;
+    uint32_t wobj_events_ = 0u;
+    uint32_t sidecar_events_ = 0u;
+    uint32_t d3d_resets_ = 0u;
 };
 
 } // namespace
