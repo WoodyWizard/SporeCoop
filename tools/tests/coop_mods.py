@@ -218,6 +218,20 @@ def run(mods_root):
         con.call('coop.uistate lang en')
         con.call(f'coop.name {nm}')
 
+    def click_and_wait(ui, btn, pred, what, timeout=5.0):
+        # BUG-1385: GGE_intro starts ~15.85 s after GalaxyGameEntry loads; a click whose WM_LBUTTONDOWN
+        # lands just before input_lock=1 and WM_LBUTTONUP lands just after is dropped by UTFWin while
+        # LockedClickController only arms on WM_LBUTTONDOWN under input_lock>0. Retry once if no
+        # locked-click fallback is pending after 1.8 s (> 3x kWaitSeconds=0.5 s).
+        if not ui.click(btn):
+            return False
+        if harness.wait_until(pred, 1.8, step=0.15, what=what):
+            return True
+        if ui.state().get('locked_pending', '0') == '0':
+            if not ui.click(btn):
+                return False
+        return bool(harness.wait_until(pred, timeout, step=0.15, what=what))
+
     # ---- 1. Pre-session Connect screen -> Mods tab (empty / discovered inventory, memory/LAA bar) ----
     hc.call('coop.uistate 1')
     st = host.wait(lambda s: s.get('open') == '1' and s.get('mods', {}).get('vis'), 15, 'Connect F9 with Mods tab')
@@ -260,11 +274,14 @@ def run(mods_root):
     mod_list_out = harness.out(hc, 'coop.mods list')
     ck(MOD_ID in mod_list_out, f'host: `coop.mods list` shows {MOD_ID} active ({mod_list_out.strip()!r})')
 
-    st = host.wait(lambda s: s.get('page') == 'lobby' and s.get('mods', {}).get('vis'), 10, 'host lobby with Mods tab')
+    st = host.wait(
+        lambda s: s.get('page') == 'lobby' and s.get('mods', {}).get('vis') and s.get('settings', {}).get('vis'),
+        10,
+        'host lobby with Mods tab',
+    )
     ck(st is not None, 'host: Lobby header shows 6th Mods tab')
-    ck(host.click('mods'), 'host: clicked Mods tab in Lobby')
-    st = host.wait(lambda s: s.get('page') == 'mods', 10, 'host lobby Mods page')
-    ck(st is not None, 'host: Lobby Mods page opened')
+    ok_lm = click_and_wait(host, 'mods', lambda: host.state().get('page') == 'mods', 'host lobby Mods page', timeout=10.0)
+    ck(ok_lm, 'host: Lobby Mods page opened')
     probs = layout_problems(hc)
     ck(not probs, f'host: Lobby Mods page has 0 layout problems ({probs})')
 
@@ -274,21 +291,26 @@ def run(mods_root):
        f'host: {MOD_ID} listed in Mods tab with Active/Synced status ({hello_row})')
     save_shot(hc, 'mods_lobby_host.png')
 
-    # Select hello_coop_mod row and toggle its declarative option (modopt0)
+    # Select hello_coop_mod row (only click if not already selected so a pending locked-click cannot eat modopt0)
     if hello_row is not None:
-        host.click(f'modsel{hello_row["idx"]}')
-        harness.wait_until(lambda: parse_mods_uistate(hc)['filter']['sel'] == MOD_ID, 5, step=0.15, what='select hello mod')
+        if (ms['filter'] or {}).get('sel') != MOD_ID:
+            click_and_wait(
+                host,
+                f'modsel{hello_row["idx"]}',
+                lambda: (parse_mods_uistate(hc)['filter'] or {}).get('sel') == MOD_ID,
+                'select hello mod',
+            )
         ms_sel = parse_mods_uistate(hc)
         if ms_sel['opts']:
             opt0 = ms_sel['opts'][0]
             old_val = opt0['value']
-            ck(opt0['en'] and host.click('modopt0'), f'host: clicked declarative mod option {opt0["key"]}')
-            toggled = harness.wait_until(
+            toggled = opt0['en'] and click_and_wait(
+                host,
+                'modopt0',
                 lambda: (parse_mods_uistate(hc)['opts'] or [{}])[0].get('value', old_val) != old_val,
-                5,
-                step=0.15,
-                what='declarative option toggle',
+                'declarative option toggle',
             )
+            ck(opt0['en'], f'host: declarative mod option {opt0["key"]} is editable')
             ms_after = parse_mods_uistate(hc)
             new_val = ms_after['opts'][0]['value'] if ms_after['opts'] else old_val
             ck(bool(toggled) and new_val != old_val,
@@ -296,20 +318,24 @@ def run(mods_root):
 
     # Cycle all 5 category filter pills and verify layout_problems == []
     for fidx in (1, 2, 3, 4, 0):
-        ck(host.click(f'modsfilter{fidx}'), f'host: clicked filter pill modsfilter{fidx}')
-        harness.wait_until(
+        ok_f = click_and_wait(
+            host,
+            f'modsfilter{fidx}',
             lambda f=fidx: (parse_mods_uistate(hc)['filter'] or {}).get('cat') == f,
-            5,
-            step=0.15,
-            what=f'filter pill {fidx}',
+            f'filter pill {fidx}',
         )
+        ck(ok_f, f'host: filter pill modsfilter{fidx} activated')
         probs = layout_problems(hc)
         ck(not probs, f'host: modsfilter{fidx} has 0 layout problems ({probs})')
 
     # Copy modlist button (wait past LockedClickController::kWaitSeconds = 0.5s if intro input_lock is active)
-    ck(host.click('modscopy'), 'host: clicked Copy button')
-    st = host.wait(lambda s: 'copied' in s.get('status', '').lower(), 5, 'Copy clipboard notice')
-    ck(st is not None, f'host: Copy button flashed clipboard notice ({host.state().get("status")!r})')
+    copied_ok = click_and_wait(
+        host,
+        'modscopy',
+        lambda: 'copied' in host.state().get('status', '').lower(),
+        'Copy clipboard notice',
+    )
+    ck(copied_ok, f'host: Copy button flashed clipboard notice ({host.state().get("status")!r})')
 
     # Verify all 5 locales on Mods page have 0 layout problems and 0 mojibake
     lang_probs = []
@@ -351,18 +377,17 @@ def run(mods_root):
     # Verify Guest sees read-only mismatch policy button while Host can cycle Warn -> Strict -> Allow -> Warn
     gc.call('coop.uistate 1')
     guest.wait(lambda s: s.get('open') == '1' and s.get('mods', {}).get('vis'), 10, 'guest F9 lobby')
-    ck(guest.click('mods'), 'guest: opened Mods tab in Lobby')
-    guest.wait(lambda s: s.get('page') == 'mods', 10, 'guest Mods page')
+    ck(click_and_wait(guest, 'mods', lambda: guest.state().get('page') == 'mods', 'guest Mods page', timeout=10.0),
+       'guest: opened Mods tab in Lobby')
     probs = layout_problems(gc)
     ck(not probs, f'guest: Lobby Mods page has 0 layout problems ({probs})')
 
     pol0 = parse_mods_uistate(hc)['filter']['policy']
-    ck(host.click('modspolicy'), 'host: clicked Host Mismatch Policy toggle')
-    pol_changed = harness.wait_until(
+    pol_changed = click_and_wait(
+        host,
+        'modspolicy',
         lambda: (parse_mods_uistate(hc)['filter'] or {}).get('policy') != pol0,
-        5,
-        step=0.15,
-        what='host mismatch policy cycle',
+        'host mismatch policy cycle',
     )
     pol1 = parse_mods_uistate(hc)['filter']['policy']
     ck(bool(pol_changed) and pol1 != pol0, f'host: mismatch policy cycled ({pol0} -> {pol1})')
@@ -371,12 +396,11 @@ def run(mods_root):
         cur_pol = (parse_mods_uistate(hc)['filter'] or {}).get('policy')
         if cur_pol == 0:
             break
-        host.click('modspolicy')
-        harness.wait_until(
+        click_and_wait(
+            host,
+            'modspolicy',
             lambda prev=cur_pol: (parse_mods_uistate(hc)['filter'] or {}).get('policy') != prev,
-            5,
-            step=0.15,
-            what='restore Warn policy',
+            'restore Warn policy',
         )
 
     # Custom MSG_MOD_NET ping/pong RPC round-trip via hello_coop_mod's "hello" channel + unconditional `coop.mods diag`
@@ -478,13 +502,30 @@ def run(mods_root):
     ck(st_800 is not None and not probs_800 and st_800.get('modsopts', {}).get('vis'),
        f'host: 800x600 compact Mods tab shows Options button with 0 layout problems ({probs_800})')
     save_shot(hc, 'mods_compact_800x600.png')
+    def click_resized(con, rect, cur_w, cur_h):
+        # Renderer_SetVideoMode downscales D3D9/HWND while UTFWin's 0xFFFFFFF0 root stays at sw0 x sh0
+        # (BUG-0806), so Spore scales WM_LBUTTONDOWN client coords by (root_w/cur_w, root_h/cur_h).
+        rw, rh = cur_w, cur_h
+        m_root = re.search(r'id=0xFFFFFFF0\b[^\[]*\[\s*\d+\s+\d+\s+(\d+)\s+(\d+)\s*\]',
+                           con.call('coop.ui').get('out', ''))
+        if m_root:
+            rw, rh = int(m_root.group(1)), int(m_root.group(2))
+        cx = int(round(((rect[0] + rect[2]) * 0.5) * cur_w / max(1, rw)))
+        cy = int(round(((rect[1] + rect[3]) * 0.5) * cur_h / max(1, rh)))
+        con.call(f'click {cx} {cy}')
+        con.call('wait.frames 12 5000')
+        return True
+
     if st_800.get('modsopts', {}).get('vis'):
-        ck(host.click('modsopts'), 'host: opened 800x600 compact Options inspector')
+        ck(click_resized(hc, st_800['modsopts']['rect'], 800, 600), 'host: opened 800x600 compact Options inspector')
         opts_800 = harness.wait_until(lambda: bool(parse_mods_uistate(hc)['opts']), 5, step=0.2, what='800x600 compact options')
         probs_800_opt = layout_problems(hc)
         ck(bool(opts_800) and not probs_800_opt,
            f'host: 800x600 compact Options inspector renders mod options with 0 layout problems ({probs_800_opt})')
-        host.click('modsopts')
+        save_shot(hc, 'mods_compact_800x600_opts.png')
+        st_800_back = host.state()
+        if st_800_back.get('modsopts', {}).get('vis'):
+            click_resized(hc, st_800_back['modsopts']['rect'], 800, 600)
 
     hc.call('coop.uistate 0')
     time.sleep(0.3)

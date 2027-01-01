@@ -1382,6 +1382,7 @@ static bool modal_tree_is_interactive(Win w, int depth, int& budget)
 
 constexpr uint32_t kNativeConfirmBoxId = 0x06318E78u; // Spore native OK / Yes-No confirm box ("is saved.", "Do you want to save?")
 constexpr uint32_t kNativeConfirmOkId = 0xFFFFFFF1u;  // Green checkmark OK button inside 0x06318E78
+constexpr uint32_t kNativeConfirmTextId = 0x01510D08u; // Message text child inside 0x06318E78 ("Network play disabled")
 
 static bool visible_id_in_tree(Win w, uint32_t id, int depth, int& budget)
 {
@@ -1409,8 +1410,9 @@ static Win find_menu_offline_notice_rec(Win w, int depth, int& budget)
     if ((sui::flags(w) & sui::kFlagVisible) == 0)
         return nullptr;
     if (sui::control_id(w) == kNativeConfirmBoxId) {
-        int b1 = 64;
-        if (visible_id_in_tree(w, kNativeConfirmOkId, 0, b1)) {
+        int b1 = 64, b_txt = 64;
+        if (visible_id_in_tree(w, kNativeConfirmOkId, 0, b1) &&
+            visible_id_in_tree(w, kNativeConfirmTextId, 0, b_txt)) {
             bool has_choice = false;
             for (uint32_t cid = 0x05107B17u; cid <= 0x05107B1Au; ++cid) {
                 int b2 = 64;
@@ -1434,28 +1436,23 @@ static Win find_menu_offline_notice_rec(Win w, int depth, int& budget)
 }
 
 // Visual P0-1: On GalaxyGameEntry, Spore's offline "Network play disabled" OK box (0x06318E78)
-// draws its 0xFFFFFFF1 green checkmark above F9 even with kFlagAlwaysInFront (docs/08-ui.md BUG-0599).
-// Temporarily hide that OK-only menu notice while F9 visibly covers the screen, and restore it as soon
-// as F9 closes, yields, steps aside, leaves the menu, or shuts down. Never touches Yes/No prompts or
-// in-stage "game saved" boxes.
+// draws its 0xFFFFFFF1 green checkmark above F9 even with kFlagAlwaysInFront (docs/08-ui.md BUG-0599),
+// and if re-shown after F9 closes it covers the planet Play button in the Galaxy menu.
+// Hide that non-modal OK-only offline notice when F9 opens on GalaxyGameEntry and keep it dismissed
+// (never touches Yes/No prompts or in-stage "game saved" boxes).
 static void restore_hidden_menu_notice()
 {
-    if (!g_hidden_menu_notice)
-        return;
-    Win main = sui::main_window();
-    if (main && window_in_subtree(g_hidden_menu_notice, main) &&
-        sui::control_id(g_hidden_menu_notice) == kNativeConfirmBoxId) {
-        sui::set_visible(g_hidden_menu_notice, true);
-    }
     g_hidden_menu_notice = nullptr;
 }
 
 static void sync_menu_offline_notice(bool f9_vis)
 {
-    if (!f9_vis || !in_menu()) {
-        restore_hidden_menu_notice();
+    if (!in_menu()) {
+        g_hidden_menu_notice = nullptr;
         return;
     }
+    if (!f9_vis)
+        return;
     Win main = sui::main_window();
     if (!main)
         return;

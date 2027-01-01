@@ -4728,7 +4728,7 @@
       "mods/coop/civ_rivals.cpp:L1437:(void*)thunk",
       "mods/coop/gamefixes.cpp:L4115:(void*)upd_col"
     ],
-    "used_symbol_count": 1100,
+    "used_symbol_count": 1101,
     "used_symbols": {
       "Anim::AnimatedCreature::PlayAnimation": "0x00A0C5D0",
       "App::Canvas::Tick": "0x008482F0",
@@ -4746,6 +4746,7 @@
       "App::Property::GetFloat": "0x0040CF10",
       "App::Property::GetInt32": "0x00410330",
       "App::Property::GetText": "0x006A1360",
+      "App::Property::GetUInt32": "0x004AF730",
       "App::Property::SetValueVector3": "0x006A3570",
       "App::PropertyList::SetParent": "0x006A1710",
       "App::Thumbnail_cImportExport::DecodePNG": "0x005FBB90",
@@ -6664,7 +6665,7 @@
         "id": 85,
         "name": "MSG_MOD_SYNC",
         "chan": "R",
-        "dir": "Any",
+        "dir": "Host",
         "cls": "Session",
         "route": "ModSync",
         "recv": "Both",
@@ -9827,11 +9828,11 @@
   "loc": {
     "prod_cpp": {
       "files": 449,
-      "lines": 358731,
+      "lines": 361452,
       "by_dir": {
         "mods/coop": {
           "files": 391,
-          "lines": 336087
+          "lines": 338761
         },
         "sporekit": {
           "files": 35,
@@ -9847,7 +9848,7 @@
         },
         "sdk": {
           "files": 10,
-          "lines": 4155
+          "lines": 4202
         },
         "loader": {
           "files": 2,
@@ -9857,15 +9858,15 @@
     },
     "cpp_tests": {
       "files": 50,
-      "lines": 96876
+      "lines": 97319
     },
     "python_tools": {
       "files": 977,
-      "lines": 171076
+      "lines": 171194
     },
     "total_executable": {
       "files": 1476,
-      "lines": 626683
+      "lines": 629965
     }
   },
   "allow_removed_registrations": {},
