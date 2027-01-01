@@ -108,6 +108,7 @@ inline uint32_t semantic_argb(SemanticColor c)
 struct ModUiOption {
     std::string key;
     std::string label;
+    std::string tooltip;
     int kind = kOptToggle; // 0 = toggle, 1 = choice, 2 = int_range
     int value = 0;
     int min_val = 0;
@@ -121,6 +122,7 @@ struct ModPeerEntry {
     std::string peer_name;
     int status_code = kPeerOk; // 0=ok, 1=optional, 2=missing, 3=mismatch, 4=pending
     std::string detail;        // e.g. "Host: OK", "Bob: Missing v1.2"
+    std::string version_note;  // structured non-localized note (e.g. "v1.2" or "hash") for 5-locale formatting
 };
 
 struct ModUiEntry {
