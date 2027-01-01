@@ -11,7 +11,7 @@ civ 1 4 e84908103095f6ac
 space 1 14 753b90f55cec97a0
 shared 1 0 2063c751b801a9ef
 creations 1 3 56d59736df30ae84
-mods 1 0 ef9670814b48b7a2
+mods 1 1 22d3516b8521732d
 # rebased space: C6 (BUG-1133): the Space wire structs join the lock; golden bytes identical (tests/wire_tests.cpp)
 # rebased shared: C6 (BUG-1133): the shared resource wire struct joins the lock; golden bytes identical (tests/wire_tests.cpp)
 # rebased creations: feat/w54-shims: species_line_core.h gets the Cell / Creature rule creation_counts (no wire change, golden bytes of tests/species_tests.cpp identical); MSG_CREATION kind 9 of WP-C2 (never released) removed: the designs ride MSG_SPECIES_LINE; still 1.1, unreleased

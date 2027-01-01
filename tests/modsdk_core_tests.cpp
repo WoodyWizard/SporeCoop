@@ -304,11 +304,11 @@ static void test_cap_mods_handshake()
         }
     }
 
-    // Verify manifest/family registration for Family 11 (mods) and MSG 83..85.
+    // Verify manifest/family registration for Family 11 (mods 1.1) and MSG 83..86.
     {
         CHECK((uint8_t)net::Family::mods == 11);
         const net::FamilyInfo* fi = net::family_info(11);
-        CHECK(fi != nullptr && std::string(fi->name) == "mods" && fi->rev == 1 && fi->minor == 0 &&
+        CHECK(fi != nullptr && std::string(fi->name) == "mods" && fi->rev == 1 && fi->minor == 1 &&
               (fi->stages & net::STAGE_ALWAYS) != 0);
         CHECK(net::MSG_MOD_MANIFEST == 83 && net::dispatch_route(83, true) == net::Route::ModManifest &&
               net::dispatch_route(83, false) == net::Route::ModManifest);
@@ -316,11 +316,18 @@ static void test_cap_mods_handshake()
               net::dispatch_route(84, false) == net::Route::ModNet);
         CHECK(net::MSG_MOD_SYNC == 85 && net::dispatch_route(85, true) == net::Route::ModSync &&
               net::dispatch_route(85, false) == net::Route::ModSync);
-        // Legacy 0.8.18 peer (10 families, no Family 11) has zero compatibility conflict with our 11 families!
+        CHECK(net::MSG_MOD_BLOB == 86 && net::dispatch_route(86, true) == net::Route::ModBlob &&
+              net::dispatch_route(86, false) == net::Route::ModBlob);
+        // Legacy 0.8.18 peer (10 families, no Family 11) and mods 1.0 peer both have zero conflict with mods 1.1!
         auto mine = net::compat::my_families();
         auto legacy = net::compat::base_families();
         CHECK(!net::compat::conflict(mine, legacy, true, 0x1654C01, true).any);
         CHECK(!net::compat::conflict(mine, {}, false, 0x1654C01, true).any);
+        auto v10 = mine;
+        for (auto& f : v10)
+            if (f.family == (uint8_t)net::Family::mods)
+                f.minor = 0;
+        CHECK(!net::compat::conflict(mine, v10, true, 0x1654C01, true).any);
     }
 }
 
@@ -360,12 +367,15 @@ static void test_wire_mods_codecs_and_fuzz()
         e2.flags = EF_ENABLED | EF_MISMATCH;
 
         msg.entries = {e1, e2};
+        msg.total_entries = 2;
         net::Writer w;
         msg.write(w);
+        CHECK(!msg.has_pagination_trailer());
 
         net::Reader r(w.data.data(), w.size());
         ModManifestMsg got;
         CHECK(got.read(r) && got == msg && r.left() == 0);
+        CHECK(got.page_index == 0 && got.page_count == 1 && got.total_entries == 2 && got.manifest_seq == 0);
 
         // Every truncation fails cleanly.
         for (size_t cut = 0; cut < w.size(); cut++) {
@@ -509,7 +519,7 @@ static void test_wire_mods_codecs_and_fuzz()
         }
     }
 
-    // 3. MSG_MOD_SYNC round-trip across all 4 subkinds + negative bounds.
+    // 3. MSG_MOD_SYNC round-trip across all 7 subkinds + negative bounds.
     {
         for (uint8_t sk = 0; sk <= SYNC_MAX; sk++) {
             ModSyncMsg m;
@@ -533,15 +543,33 @@ static void test_wire_mods_codecs_and_fuzz()
                 CHECK(!bad.read(rc));
             }
         }
-        // Invalid subkind (4), zero hash, empty key, oversized key.
+        // Invalid subkind (SYNC_MAX + 1 = 7), zero hash, empty key, oversized key, and subkind value caps.
         {
             net::Writer wb;
-            wb.u8(4);
+            wb.u8((uint8_t)(SYNC_MAX + 1));
             wb.u32(12345u);
             wb.u32(0);
             wb.u32(1);
             wb.str8("k");
             wb.u16(0);
+            net::Reader rb(wb.data.data(), wb.size());
+            ModSyncMsg out;
+            CHECK(!out.read(rb));
+        }
+        for (auto [sk, max_b] : std::vector<std::pair<uint8_t, size_t>>{
+                 {SYNC_PUPPET_EXT, kMaxPuppetExtBytes},
+                 {SYNC_OBJECT_OP, kMaxObjectOpBytes},
+                 {SYNC_CREATION_SIDECAR, kMaxCreationSidecarBytes},
+             }) {
+            net::Writer wb;
+            wb.u8(sk);
+            wb.u32(12345u);
+            wb.u32(0);
+            wb.u32(1);
+            wb.str8("k");
+            wb.u16((uint16_t)(max_b + 1));
+            std::vector<uint8_t> junk(max_b + 1, 0xAB);
+            wb.raw(junk.data(), junk.size());
             net::Reader rb(wb.data.data(), wb.size());
             ModSyncMsg out;
             CHECK(!out.read(rb));
@@ -596,6 +624,22 @@ static void test_wire_mods_codecs_and_fuzz()
             net::Reader r4(buf.data(), buf.size());
             ModSyncMsg sm;
             (void)sm.read(r4);
+
+            net::Reader r5(buf.data(), buf.size());
+            ModBlobMsg bm;
+            (void)bm.read(r5);
+
+            net::Reader r6(buf.data(), buf.size());
+            PuppetExtPayload pe;
+            (void)pe.read(r6);
+
+            net::Reader r7(buf.data(), buf.size());
+            WorldObjectPayload wo;
+            (void)wo.read(r7);
+
+            net::Reader r8(buf.data(), buf.size());
+            CreationSidecarPayload cs;
+            (void)cs.read(r8);
         }
     }
 }
@@ -1355,10 +1399,845 @@ static void test_p0_p1_hardening_and_bem_strip()
     }
 }
 
+static void test_mod_blob_wire_and_assembler()
+{
+    printf("MSG_MOD_BLOB (86), content_hash64, BlobTransferAssembler, and BlobTransferLimiter\n");
+    using namespace modsdk;
+    using namespace wire::mods;
+
+    // 1. content_hash64 determinism, non-zero invariant, avalanche, and length sensitivity.
+    {
+        uint64_t h_empty = content_hash64(nullptr, 0);
+        uint8_t dummy = 0;
+        CHECK(h_empty != 0 && h_empty == content_hash64(&dummy, 0));
+        uint8_t z1[1] = {0}, z2[2] = {0, 0};
+        uint64_t hz1 = content_hash64(z1, 1);
+        uint64_t hz2 = content_hash64(z2, 2);
+        CHECK(hz1 != 0 && hz2 != 0 && hz1 != h_empty && hz1 != hz2);
+
+        std::vector<uint8_t> a(1024);
+        for (size_t i = 0; i < a.size(); i++)
+            a[i] = (uint8_t)(i * 37u + 11u);
+        std::vector<uint8_t> b = a;
+        b[512] ^= 0x01u;
+        CHECK(content_hash64(a) == content_hash64(a.data(), a.size()));
+        CHECK(content_hash64(a) != content_hash64(b));
+    }
+
+    // 2. ModBlobMsg round-trip across all 4 subkinds + strict truncation & negative checks.
+    {
+        const uint32_t mhash = mod_id_hash("author.assets");
+        for (uint8_t sk : {BLOB_ANNOUNCE, BLOB_REQUEST, BLOB_NOT_FOUND}) {
+            ModBlobMsg m;
+            m.subkind = sk;
+            m.flags = (sk == BLOB_ANNOUNCE) ? (BF_COMPRESSED | BF_BROADCAST) : BF_NONE;
+            m.sender_peer = 0;
+            m.target_peer = 2;
+            m.mod_id_hash = mhash;
+            m.blob_hash64 = 0x1122334455667788ull;
+            m.total_size = (sk == BLOB_ANNOUNCE) ? 100000u : 0u;
+            m.chunk_index = 0;
+            m.chunk_count = (sk == BLOB_ANNOUNCE) ? 4u : 0u;
+            CHECK(m.valid_for_send());
+
+            net::Writer w;
+            m.write(w);
+            net::Reader r(w.data.data(), w.size());
+            ModBlobMsg got;
+            CHECK(got.read(r) && got == m && r.left() == 0);
+            for (size_t cut = 0; cut < w.size(); cut++) {
+                net::Reader rc(w.data.data(), cut);
+                ModBlobMsg bad;
+                CHECK(!bad.read(rc));
+            }
+        }
+
+        // Max 32 KiB BLOB_CHUNK round-trip.
+        {
+            ModBlobMsg ch;
+            ch.subkind = BLOB_CHUNK;
+            ch.flags = BF_COMPRESSED;
+            ch.sender_peer = 1;
+            ch.target_peer = 0;
+            ch.mod_id_hash = mhash;
+            ch.blob_hash64 = 0xFEEDFACECAFEBEEFull;
+            ch.total_size = kMaxBlobBytes;
+            ch.chunk_index = 255;
+            ch.chunk_count = kMaxBlobChunks;
+            ch.payload.resize(kMaxBlobChunkBytes);
+            for (size_t i = 0; i < ch.payload.size(); i++)
+                ch.payload[i] = (uint8_t)(i ^ 0x5Au);
+            CHECK(ch.valid_for_send());
+
+            net::Writer w;
+            ch.write(w);
+            net::Reader r(w.data.data(), w.size());
+            ModBlobMsg got;
+            CHECK(got.read(r) && got == ch && r.left() == 0);
+        }
+
+        // Helper to write raw ModBlobMsg header + payload bytes for negative testing.
+        auto make_raw = [](uint8_t sk, uint8_t fl, uint32_t mh, uint64_t bh, uint32_t tot, uint16_t ci, uint16_t cc,
+                           const std::vector<uint8_t>& pay) {
+            net::Writer w;
+            w.u8(sk);
+            w.u8(fl);
+            w.u8(1);
+            w.u8(0);
+            w.u32(mh);
+            put_u64(w, bh);
+            w.u32(tot);
+            w.u16(ci);
+            w.u16(cc);
+            w.u16((uint16_t)pay.size());
+            if (!pay.empty())
+                w.raw(pay.data(), pay.size());
+            return w.data;
+        };
+        auto check_bad = [](const std::vector<uint8_t>& raw) {
+            net::Reader r(raw.data(), raw.size());
+            ModBlobMsg out;
+            CHECK(!out.read(r) && out.payload.empty());
+        };
+
+        check_bad(make_raw(4, 0, mhash, 1, 10, 0, 1, {}));                                      // invalid subkind
+        check_bad(make_raw(BLOB_ANNOUNCE, 0x80, mhash, 1, 10, 0, 1, {}));                       // unknown flags
+        check_bad(make_raw(BLOB_ANNOUNCE, 0, 0, 1, 10, 0, 1, {}));                              // zero mod_id_hash
+        check_bad(make_raw(BLOB_ANNOUNCE, 0, mhash, 0, 10, 0, 1, {}));                          // zero blob_hash64
+        check_bad(make_raw(BLOB_ANNOUNCE, 0, mhash, 1, kMaxBlobBytes + 1, 0, 256, {}));         // > 8 MiB
+        check_bad(make_raw(BLOB_ANNOUNCE, 0, mhash, 1, 100, 0, kMaxBlobChunks + 1, {}));        // > 256 chunks
+        check_bad(make_raw(BLOB_ANNOUNCE, 0, mhash, 1, 100, 2, 2, {}));                         // chunk_index >= count
+        check_bad(make_raw(BLOB_ANNOUNCE, 0, mhash, 1, 100, 0, 1, {1, 2, 3}));                  // payload on ANNOUNCE
+        check_bad(make_raw(BLOB_REQUEST, 0, mhash, 1, 0, 0, 0, {1}));                           // payload on REQUEST
+        check_bad(make_raw(BLOB_NOT_FOUND, 0, mhash, 1, 0, 0, 0, {1}));                         // payload on NOT_FOUND
+        check_bad(make_raw(BLOB_CHUNK, 0, mhash, 1, 100, 0, 1, {}));                            // empty payload on CHUNK
+        check_bad(make_raw(BLOB_CHUNK, 0, mhash, 1, 100, 0, 1, std::vector<uint8_t>(50, 1)));   // 1 chunk != total_size
+        check_bad(make_raw(BLOB_CHUNK, 0, mhash, 1, 100000, 0, 2, std::vector<uint8_t>(10, 1))); // total > count*32KiB
+        check_bad(make_raw(BLOB_CHUNK, 0, mhash, 1, kMaxBlobChunkBytes + 1, 0, 2,
+                           std::vector<uint8_t>(kMaxBlobChunkBytes + 1, 1))); // payload > 32768 B
+    }
+
+    // 3. BlobTransferAssembler: out-of-order reassembly, duplicate tolerance, hash mismatch, cap, prune, forget_peer.
+    {
+        const uint32_t mhash = mod_id_hash("author.texpack");
+        std::vector<uint8_t> blob(100000); // 4 chunks: 32768 + 32768 + 32768 + 1696
+        for (size_t i = 0; i < blob.size(); i++)
+            blob[i] = (uint8_t)((i * 17u + (i >> 8)) & 0xFFu);
+
+        uint64_t bh = 0;
+        auto chunks = BlobTransferAssembler::split_blob(1, 0, mhash, blob.data(), blob.size(), BF_NONE,
+                                                        BlobTransferAssembler::kChunkSize, &bh);
+        CHECK(chunks.size() == 4 && bh == content_hash64(blob));
+
+        BlobTransferAssembler asm_;
+        BlobTransferAssembler::CompletedBlob done;
+        // Out-of-order delivery: 2, 0, duplicate 2, 3, 1.
+        CHECK(asm_.push_chunk(1, chunks[2], 10.0, &done) == BlobTransferAssembler::Status::InProgress);
+        CHECK(asm_.active_count() == 1 && asm_.has_active(1, mhash, bh));
+        CHECK(asm_.push_chunk(1, chunks[0], 11.0, &done) == BlobTransferAssembler::Status::InProgress);
+        CHECK(asm_.push_chunk(1, chunks[2], 12.0, &done) == BlobTransferAssembler::Status::Duplicate);
+        // Mismatched total_size or chunk_count mid-transfer rejected without corrupting transfer!
+        ModBlobMsg bad_meta = chunks[1];
+        bad_meta.total_size += 1;
+        CHECK(asm_.push_chunk(1, bad_meta, 12.5, &done) == BlobTransferAssembler::Status::Rejected);
+        CHECK(asm_.push_chunk(1, chunks[3], 13.0, &done) == BlobTransferAssembler::Status::InProgress);
+        CHECK(asm_.push_chunk(1, chunks[1], 14.0, &done) == BlobTransferAssembler::Status::Complete);
+        CHECK(asm_.active_count() == 0 && done.data == blob && done.blob_hash64 == bh && done.sender_peer == 1 &&
+              done.mod_id_hash == mhash);
+
+        // Hash mismatch rejection (1 bit flipped in chunk 1).
+        auto bad_chunks = chunks;
+        bad_chunks[1].payload[42] ^= 0x80u;
+        BlobTransferAssembler::CompletedBlob bad_done;
+        CHECK(asm_.push_chunk(1, bad_chunks[0], 20.0, &bad_done) == BlobTransferAssembler::Status::InProgress);
+        CHECK(asm_.push_chunk(1, bad_chunks[1], 20.1, &bad_done) == BlobTransferAssembler::Status::InProgress);
+        CHECK(asm_.push_chunk(1, bad_chunks[2], 20.2, &bad_done) == BlobTransferAssembler::Status::InProgress);
+        CHECK(asm_.push_chunk(1, bad_chunks[3], 20.3, &bad_done) == BlobTransferAssembler::Status::HashMismatch);
+        CHECK(asm_.active_count() == 0 && bad_done.data.empty());
+
+        // Max 8 MiB (256 * 32 KiB) blob boundary round-trip.
+        {
+            std::vector<uint8_t> big(kMaxBlobBytes);
+            for (size_t i = 0; i < big.size(); i += 257)
+                big[i] = (uint8_t)(i & 0xFFu);
+            auto big_chunks = BlobTransferAssembler::split_blob(2, 0, mhash, big.data(), big.size());
+            CHECK(big_chunks.size() == kMaxBlobChunks);
+            BlobTransferAssembler::CompletedBlob big_done;
+            for (size_t i = 0; i + 1 < big_chunks.size(); i++)
+                CHECK(asm_.push_chunk(2, big_chunks[i], 30.0, &big_done) == BlobTransferAssembler::Status::InProgress);
+            CHECK(asm_.push_chunk(2, big_chunks.back(), 30.5, &big_done) == BlobTransferAssembler::Status::Complete);
+            CHECK(big_done.data.size() == kMaxBlobBytes && big_done.data == big);
+        }
+
+        // kMaxActiveBlobs = 8 cap + prune_stale(now, 30.0) + forget_peer.
+        asm_.clear();
+        for (uint64_t id = 1; id <= BlobTransferAssembler::kMaxActiveBlobs; id++) {
+            ModBlobMsg p = chunks[0];
+            p.blob_hash64 = 0xAA000000ull + id;
+            uint8_t peer = (id <= 4) ? 1 : 2;
+            CHECK(asm_.push_chunk(peer, p, 100.0 + (double)id) == BlobTransferAssembler::Status::InProgress);
+        }
+        CHECK(asm_.active_count() == BlobTransferAssembler::kMaxActiveBlobs);
+        {
+            ModBlobMsg extra = chunks[0];
+            extra.blob_hash64 = 0xBB000001ull;
+            CHECK(asm_.push_chunk(3, extra, 110.0) == BlobTransferAssembler::Status::Rejected);
+        }
+        // Peer 1 had 4 transfers at t=101..104; peer 2 had 4 transfers at t=105..108.
+        // At now=133.0 with max_age=30.0 -> t=101, 102, 103 expire (3 pruned).
+        CHECK(asm_.prune_stale(133.0, 30.0) == 3u && asm_.active_count() == 5u);
+        // forget_peer(2) removes peer 2's 4 transfers, leaving peer 1's 1 transfer (t=104).
+        CHECK(asm_.forget_peer(2) == 4u && asm_.active_count() == 1u);
+        CHECK(asm_.forget_peer(1) == 1u && asm_.active_count() == 0u);
+    }
+
+    // 4. BlobTransferLimiter: 512 KiB/s sustained, 1 MiB burst per peer, isolated from gameplay ModNetLimiter.
+    {
+        BlobTransferLimiter blim;
+        // Full 1 MiB burst = 32 x 32 KiB chunks at t=10.0.
+        int ok = 0;
+        for (int i = 0; i < 36; i++)
+            ok += blim.allow(1, kMaxBlobChunkBytes, 10.0) ? 1 : 0;
+        CHECK(ok == 32);
+        CHECK(!blim.allow(1, 1, 10.0));
+        // Peer 2 has full independent 1 MiB burst.
+        CHECK(blim.allow(2, 1024 * 1024, 10.0));
+        // After 1.0 s, 512 KiB (16 x 32 KiB chunks) refills for peer 1.
+        int refill_ok = 0;
+        for (int i = 0; i < 20; i++)
+            refill_ok += blim.allow(1, kMaxBlobChunkBytes, 11.0) ? 1 : 0;
+        CHECK(refill_ok == 16);
+        // Single request > 1 MiB burst always rejected.
+        CHECK(!blim.allow(3, 1024 * 1024 + 1, 20.0));
+        CHECK(blim.stats().accepted_chunks == 49 && blim.stats().dropped_chunks == 10);
+        blim.forget_peer(1);
+        CHECK(blim.allow(1, 1024 * 1024, 11.0));
+    }
+}
+
+static void test_paginated_manifest_and_limiter()
+{
+    printf("paginated MSG_MOD_MANIFEST (1..16 pages / 4,096 entries), ManifestPageAssembler, and ManifestPageLimiter\n");
+    using namespace modsdk;
+    using namespace wire::mods;
+
+    auto make_entries = [](size_t count, const std::string& prefix) {
+        std::vector<ModManifestEntry> out;
+        out.reserve(count);
+        for (size_t i = 0; i < count; i++) {
+            ModManifestEntry e;
+            e.id = prefix + ".mod_" + std::to_string(i);
+            e.version = "1.0." + std::to_string(i % 100);
+            e.kind = (uint8_t)ModKind::Package;
+            e.tier = (uint8_t)(i % 3);
+            e.content_hash64 = 0x10000000ull + (uint64_t)i;
+            e.flags = EF_ENABLED | EF_LOADED;
+            out.push_back(std::move(e));
+        }
+        return out;
+    };
+
+    // 1. Legacy v1.0 compatibility: packet without 12-byte trailer decodes with default pagination fields.
+    {
+        ModManifestMsg legacy_base;
+        legacy_base.msg_flags = MF_COMPAT_OK;
+        legacy_base.sender_peer = 1;
+        legacy_base.mismatch_policy = (uint8_t)MismatchPolicy::Warn;
+        legacy_base.diff_status = (uint8_t)OverallMatchStatus::Matched;
+        legacy_base.required_count = 1;
+        legacy_base.optional_count = 2;
+        legacy_base.required_set_hash = 0xABCDEF0123456789ull;
+        legacy_base.status_text = "legacy v1.0";
+        legacy_base.entries = make_entries(3, "leg");
+
+        // Manually serialize v1.0 wire bytes (no trailing pagination fields).
+        net::Writer w_v10;
+        w_v10.u8(legacy_base.msg_flags);
+        w_v10.u8(legacy_base.sender_peer);
+        w_v10.u8(legacy_base.mismatch_policy);
+        w_v10.u8(legacy_base.diff_status);
+        w_v10.u16(legacy_base.mod_proto_ver);
+        w_v10.u16(legacy_base.required_count);
+        w_v10.u16(legacy_base.optional_count);
+        put_u64(w_v10, legacy_base.required_set_hash);
+        put_bounded_str8(w_v10, legacy_base.status_text, kMaxStatusTextLen);
+        w_v10.u16((uint16_t)legacy_base.entries.size());
+        for (const auto& e : legacy_base.entries)
+            e.write(w_v10);
+
+        // v1.1 writer on default single-page message produces identical v1.0 bytes!
+        net::Writer w_v11;
+        legacy_base.write(w_v11);
+        CHECK(w_v11.data == w_v10.data);
+
+        net::Reader r(w_v10.data.data(), w_v10.data.size());
+        ModManifestMsg decoded;
+        CHECK(decoded.read(r) && r.left() == 0);
+        CHECK(decoded.page_index == 0 && decoded.page_count == 1 && decoded.total_entries == 3 &&
+              decoded.manifest_seq == 0 && decoded.entries == legacy_base.entries);
+
+        // Single-page fast path in ManifestPageAssembler.
+        ManifestPageAssembler pasm;
+        ManifestPageAssembler::CompletedManifest done;
+        CHECK(pasm.push_page(1, decoded, &done) == ManifestPageAssembler::Status::Complete);
+        CHECK(!pasm.has_pending(1) && done.entries == legacy_base.entries && done.status_text == "legacy v1.0");
+    }
+
+    // 2. 4-page 800-modpack pagination + wire round-trip + out-of-order + duplicate + seq reset.
+    {
+        ModManifestMsg full;
+        full.msg_flags = MF_HAS_DIFF | MF_COMPAT_OK;
+        full.sender_peer = 2;
+        full.mismatch_policy = (uint8_t)MismatchPolicy::Strict;
+        full.diff_status = (uint8_t)OverallMatchStatus::OptionalDiffs;
+        full.required_count = 200;
+        full.optional_count = 600;
+        full.required_set_hash = 0x5566778899AABBCCull;
+        full.status_text = "800-modpack";
+        full.entries = make_entries(800, "pack");
+
+        auto pages = ManifestPageAssembler::paginate(full, /*manifest_seq=*/42);
+        CHECK(pages.size() == 4);
+        CHECK(pages[0].entries.size() == 256 && pages[1].entries.size() == 256 && pages[2].entries.size() == 256 &&
+              pages[3].entries.size() == 32);
+
+        // Wire round-trip every page, and verify partial trailer truncations fail while exact v1.0 prefix parses.
+        std::vector<ModManifestMsg> rx_pages;
+        for (size_t i = 0; i < pages.size(); i++) {
+            net::Writer w;
+            pages[i].write(w);
+            CHECK(pages[i].has_pagination_trailer());
+            net::Reader r(w.data.data(), w.size());
+            ModManifestMsg dec;
+            CHECK(dec.read(r) && dec == pages[i] && r.left() == 0);
+            // Truncated pagination trailer (1..11 bytes remaining) MUST fail!
+            for (size_t cut = 1; cut < ModManifestMsg::kPaginationTrailerBytes; cut++) {
+                net::Reader rc(w.data.data(), w.size() - cut);
+                ModManifestMsg bad;
+                CHECK(!bad.read(rc));
+            }
+            rx_pages.push_back(std::move(dec));
+        }
+
+        // Reassemble out of order: page 2, page 0, duplicate page 2, page 3, page 1.
+        ManifestPageAssembler pasm;
+        ManifestPageAssembler::CompletedManifest done;
+        CHECK(pasm.push_page(2, rx_pages[2], &done) == ManifestPageAssembler::Status::InProgress);
+        CHECK(pasm.has_pending(2));
+        CHECK(pasm.push_page(2, rx_pages[0], &done) == ManifestPageAssembler::Status::InProgress);
+        CHECK(pasm.push_page(2, rx_pages[2], &done) == ManifestPageAssembler::Status::Duplicate);
+        // Mismatched page_count for same manifest_seq is rejected without breaking assembly.
+        ModManifestMsg bad_pc = rx_pages[1];
+        bad_pc.page_count = 5;
+        CHECK(pasm.push_page(2, bad_pc, &done) == ManifestPageAssembler::Status::Rejected);
+        CHECK(pasm.push_page(2, rx_pages[3], &done) == ManifestPageAssembler::Status::InProgress);
+        CHECK(pasm.push_page(2, rx_pages[1], &done) == ManifestPageAssembler::Status::Complete);
+        CHECK(!pasm.has_pending(2) && done.entries.size() == 800 && done.entries == full.entries &&
+              done.manifest_seq == 42 && done.status_text == "800-modpack" &&
+              done.required_set_hash == full.required_set_hash);
+
+        // New manifest_seq resets an in-progress older sequence cleanly.
+        CHECK(pasm.push_page(2, rx_pages[0], &done) == ManifestPageAssembler::Status::InProgress);
+        CHECK(pasm.push_page(2, rx_pages[1], &done) == ManifestPageAssembler::Status::InProgress);
+        ModManifestMsg newer = full;
+        newer.status_text = "seq-43-update";
+        newer.entries = make_entries(300, "new");
+        auto new_pages = ManifestPageAssembler::paginate(newer, /*manifest_seq=*/43);
+        CHECK(new_pages.size() == 2);
+        CHECK(pasm.push_page(2, new_pages[1], &done) == ManifestPageAssembler::Status::InProgress);
+        CHECK(pasm.push_page(2, new_pages[0], &done) == ManifestPageAssembler::Status::Complete);
+        CHECK(done.manifest_seq == 43 && done.entries.size() == 300 && done.entries == newer.entries &&
+              done.status_text == "seq-43-update");
+
+        // forget_peer clears pending state.
+        CHECK(pasm.push_page(3, rx_pages[0], &done) == ManifestPageAssembler::Status::InProgress);
+        CHECK(pasm.has_pending(3));
+        pasm.forget_peer(3);
+        CHECK(!pasm.has_pending(3));
+    }
+
+    // 3. Max 16-page 4,096-entry manifest + >16 page / invalid trailer rejection.
+    {
+        ModManifestMsg big;
+        big.sender_peer = 1;
+        big.entries = make_entries(kMaxManifestTotalEntries, "max");
+        auto pages16 = ManifestPageAssembler::paginate(big, 7);
+        CHECK(pages16.size() == kMaxManifestPages);
+        ManifestPageAssembler pasm;
+        ManifestPageAssembler::CompletedManifest done;
+        for (size_t i = 0; i + 1 < pages16.size(); i++)
+            CHECK(pasm.push_page(1, pages16[i], &done) == ManifestPageAssembler::Status::InProgress);
+        CHECK(pasm.push_page(1, pages16.back(), &done) == ManifestPageAssembler::Status::Complete);
+        CHECK(done.entries.size() == kMaxManifestTotalEntries && done.entries[4095].id == "max.mod_4095");
+
+        auto check_bad_trailer = [&](uint16_t pi, uint16_t pc, uint32_t tot) {
+            ModManifestMsg m;
+            m.entries = make_entries(2, "bad");
+            m.page_index = pi;
+            m.page_count = pc;
+            m.total_entries = tot;
+            m.manifest_seq = 1;
+            net::Writer w;
+            m.write(w);
+            net::Reader r(w.data.data(), w.size());
+            ModManifestMsg out;
+            CHECK(!out.read(r));
+        };
+        check_bad_trailer(0, 0, 2);                               // page_count == 0
+        check_bad_trailer(0, (uint16_t)(kMaxManifestPages + 1), 4096); // page_count == 17 (> 16)
+        check_bad_trailer(2, 2, 300);                             // page_index >= page_count
+        check_bad_trailer(0, 16, kMaxManifestTotalEntries + 1);   // total_entries == 4097 (> 4096)
+        check_bad_trailer(0, 2, 1);                               // total_entries < entries.size()
+    }
+
+    // 4. ManifestPageLimiter: 16-page burst NEVER dropped, 24 burst max, flood blocked, 20 pages / 5s refill.
+    {
+        ManifestPageLimiter plim;
+        // Full 16-page 4,096-mod manifest at t=1.0 succeeds completely.
+        for (int i = 0; i < (int)kMaxManifestPages; i++)
+            CHECK(plim.allow(1, 1.0));
+        // Remaining 8 tokens of 24-page burst succeed; 25th blocked!
+        for (int i = 0; i < 8; i++)
+            CHECK(plim.allow(1, 1.0));
+        CHECK(!plim.allow(1, 1.0));
+        // Peer 2 isolated.
+        CHECK(plim.allow(2, 1.0));
+        // After 1.0 s at 4 pages/s (20/5s), 4 pages pass, 5th blocked.
+        for (int i = 0; i < 4; i++)
+            CHECK(plim.allow(1, 2.0));
+        CHECK(!plim.allow(1, 2.0));
+        plim.forget_peer(1);
+        CHECK(plim.allow(1, 2.0));
+    }
+}
+
+static void test_sync_v11_payloads_and_stores()
+{
+    printf("SYNC_PUPPET_EXT/OBJECT_OP/CREATION_SIDECAR payloads, WorldObjectStore, CreationSidecarRegistry, world file keys\n");
+    using namespace modsdk;
+    using namespace wire::mods;
+
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const float inf_f = std::numeric_limits<float>::infinity();
+
+    // 1. PuppetExtPayload wire round-trip + ModSyncMsg wrapping + negative bounds.
+    {
+        PuppetExtPayload p;
+        p.player_id = 2;
+        p.pose_flags = 0xA5A500FFu;
+        p.extra[0] = 1.25f;
+        p.extra[1] = -3.5f;
+        p.extra[2] = 0.75f;
+        p.state_id = 0x12345678u;
+        p.custom.assign(kMaxPuppetCustomBytes, 0x3Cu);
+        CHECK(p.valid_for_send());
+
+        auto bytes = p.encode();
+        CHECK(bytes.size() == kMaxPuppetExtBytes); // 22 + 42 == 64 B exact cap
+        PuppetExtPayload got;
+        CHECK(got.decode(bytes) && got == p);
+
+        // Wrap in ModSyncMsg(SYNC_PUPPET_EXT).
+        ModSyncMsg sm;
+        sm.subkind = SYNC_PUPPET_EXT;
+        sm.mod_id_hash = mod_id_hash("author.wings");
+        sm.target_net_id = 2;
+        sm.key = "puppet";
+        sm.value = bytes;
+        sm.seq = 12;
+        CHECK(sm.valid_for_send());
+        net::Writer w;
+        sm.write(w);
+        net::Reader r(w.data.data(), w.size());
+        ModSyncMsg sm_got;
+        CHECK(sm_got.read(r) && sm_got == sm);
+
+        for (size_t cut = 0; cut < bytes.size(); cut++) {
+            PuppetExtPayload bad;
+            CHECK(!bad.decode(bytes.data(), cut));
+        }
+        // NaN / Inf rejected.
+        for (float bad_v : {nan_f, inf_f, -inf_f}) {
+            PuppetExtPayload pf = p;
+            pf.extra[1] = bad_v;
+            CHECK(!pf.valid_for_send());
+            auto b = pf.encode();
+            PuppetExtPayload out;
+            CHECK(!out.decode(b));
+        }
+        // Custom > 42 B rejected on wire.
+        {
+            net::Writer wb;
+            wb.u8(0);
+            wb.u32(0);
+            wb.f32(0.f);
+            wb.f32(0.f);
+            wb.f32(0.f);
+            wb.u32(0);
+            wb.u8((uint8_t)(kMaxPuppetCustomBytes + 1));
+            std::vector<uint8_t> junk(kMaxPuppetCustomBytes + 1, 1);
+            wb.raw(junk.data(), junk.size());
+            PuppetExtPayload out;
+            CHECK(!out.decode(wb.data));
+        }
+    }
+
+    // 2. WorldObjectPayload wire round-trip + negative bounds.
+    {
+        for (uint8_t op : {OBJ_OP_SPAWN, OBJ_OP_UPDATE, OBJ_OP_REMOVE, OBJ_OP_SNAPSHOT_END}) {
+            WorldObjectPayload o;
+            o.op = op;
+            o.owner_peer = 1;
+            o.flags = 0x0007u;
+            o.object_id = (op == OBJ_OP_SNAPSHOT_END) ? 0u : 77u;
+            o.planet_id = 0x40001234u;
+            o.type_id = 0x99887766u;
+            o.model_instance = 0x11111111u;
+            o.model_type = 0x2B978C46u;
+            o.model_group = 0x40626200u;
+            o.pos[0] = 10.f;
+            o.pos[1] = 20.f;
+            o.pos[2] = -30.f;
+            o.rot[0] = 0.f;
+            o.rot[1] = 0.f;
+            o.rot[2] = 0.f;
+            o.rot[3] = 1.f;
+            o.scale = 1.5f;
+            o.revision = 9;
+            if (op == OBJ_OP_SPAWN || op == OBJ_OP_UPDATE)
+                o.custom_data.assign(kMaxWorldObjectCustomBytes, 0x7Eu);
+            CHECK(o.valid_for_send());
+
+            auto bytes = o.encode();
+            CHECK(bytes.size() <= kMaxObjectOpBytes);
+            WorldObjectPayload got;
+            CHECK(got.decode(bytes) && got == o);
+
+            for (size_t cut = 0; cut < bytes.size(); cut++) {
+                WorldObjectPayload bad;
+                CHECK(!bad.decode(bytes.data(), cut));
+            }
+        }
+        // Negative cases: invalid op, zero object_id on SPAWN, negative scale, NaN pos, > 512 B custom, custom on REMOVE.
+        {
+            WorldObjectPayload o;
+            o.op = 4;
+            o.object_id = 1;
+            CHECK(!o.valid_for_send());
+            WorldObjectPayload out;
+            CHECK(!out.decode(o.encode()));
+        }
+        {
+            WorldObjectPayload o;
+            o.op = OBJ_OP_SPAWN;
+            o.object_id = 0;
+            CHECK(!o.valid_for_send());
+            WorldObjectPayload out;
+            CHECK(!out.decode(o.encode()));
+        }
+        {
+            WorldObjectPayload o;
+            o.op = OBJ_OP_SPAWN;
+            o.object_id = 1;
+            o.scale = -0.1f;
+            CHECK(!o.valid_for_send());
+            WorldObjectPayload out;
+            CHECK(!out.decode(o.encode()));
+        }
+        {
+            WorldObjectPayload o;
+            o.op = OBJ_OP_SPAWN;
+            o.object_id = 1;
+            o.pos[2] = nan_f;
+            CHECK(!o.valid_for_send());
+            WorldObjectPayload out;
+            CHECK(!out.decode(o.encode()));
+        }
+        {
+            net::Writer wb;
+            WorldObjectPayload o;
+            o.op = OBJ_OP_REMOVE;
+            o.object_id = 5;
+            o.write(wb);
+            // Overwrite trailing u16 custom_len=0 with 2 and append 2 bytes -> must reject!
+            wb.data[wb.size() - 2] = 2;
+            wb.data[wb.size() - 1] = 0;
+            wb.u8(0xAA);
+            wb.u8(0xBB);
+            WorldObjectPayload out;
+            CHECK(!out.decode(wb.data));
+        }
+    }
+
+    // 3. CreationSidecarPayload wire round-trip + negative bounds.
+    {
+        CreationSidecarPayload s;
+        s.creation_instance = 0xCAFEBABEu;
+        s.creation_type = 0x2B978C46u;
+        s.creation_group = 0x40626200u;
+        s.blob_hash64 = 0x1122334455667788ull;
+        s.blob_size = 65536;
+        s.revision = 3;
+        s.flags = SIDECAR_FLAG_HAS_BLOB;
+        s.mime_or_tag = "json.v1";
+        s.metadata.assign(kMaxCreationSidecarMetaBytes, 0x42u);
+        CHECK(s.valid_for_send());
+
+        auto bytes = s.encode();
+        CHECK(bytes.size() <= kMaxCreationSidecarBytes);
+        CreationSidecarPayload got;
+        CHECK(got.decode(bytes) && got == s);
+
+        // Wrap in ModSyncMsg(SYNC_CREATION_SIDECAR).
+        ModSyncMsg sm;
+        sm.subkind = SYNC_CREATION_SIDECAR;
+        sm.mod_id_hash = mod_id_hash("author.sidecar");
+        sm.key = "sidecar";
+        sm.value = bytes;
+        CHECK(sm.valid_for_send());
+        net::Writer w;
+        sm.write(w);
+        net::Reader r(w.data.data(), w.size());
+        ModSyncMsg sm_got;
+        CHECK(sm_got.read(r) && sm_got == sm);
+
+        // Negative cases: zero creation_instance, HAS_BLOB with hash==0, blob_size > 8MiB, metadata > 8192 B.
+        {
+            CreationSidecarPayload b = s;
+            b.creation_instance = 0;
+            CHECK(!b.valid_for_send());
+            CreationSidecarPayload out;
+            CHECK(!out.decode(b.encode()));
+        }
+        {
+            CreationSidecarPayload b = s;
+            b.blob_hash64 = 0;
+            CHECK(!b.valid_for_send());
+            CreationSidecarPayload out;
+            CHECK(!out.decode(b.encode()));
+        }
+        {
+            CreationSidecarPayload b = s;
+            b.blob_size = kMaxBlobBytes + 1;
+            CHECK(!b.valid_for_send());
+            CreationSidecarPayload out;
+            CHECK(!out.decode(b.encode()));
+        }
+        {
+            net::Writer wb;
+            CreationSidecarPayload b = s;
+            b.metadata.clear();
+            b.write(wb);
+            uint16_t over = (uint16_t)(kMaxCreationSidecarMetaBytes + 1);
+            wb.data[wb.size() - 2] = (uint8_t)(over & 0xFFu);
+            wb.data[wb.size() - 1] = (uint8_t)(over >> 8);
+            wb.data.resize(wb.size() + over, 0x11u);
+            CreationSidecarPayload out;
+            CHECK(!out.decode(wb.data));
+        }
+    }
+
+    // 4. WorldObjectStore: upsert/update/remove/planet-filter/4096-cap/16384-total/clear.
+    {
+        WorldObjectStore store;
+        const uint32_t m1 = mod_id_hash("mod.world1");
+        const uint32_t m2 = mod_id_hash("mod.world2");
+
+        WorldObjectRecord r1;
+        r1.mod_id_hash = m1;
+        r1.object_id = 10;
+        r1.planet_id = 0x100u;
+        r1.pos[0] = 5.f;
+        r1.scale = 2.f;
+        r1.custom_data = {1, 2, 3};
+        CHECK(store.upsert(r1));
+        CHECK(store.total_count() == 1 && store.mod_count(m1) == 1);
+
+        // Update in place.
+        r1.pos[0] = 9.f;
+        r1.revision = 2;
+        CHECK(store.upsert(r1) && store.total_count() == 1);
+        WorldObjectRecord got;
+        CHECK(store.get(m1, 10, got) && got.pos[0] == 9.f && got.revision == 2);
+
+        // Second object on another planet and another mod on planet 0x100.
+        WorldObjectRecord r2 = r1;
+        r2.object_id = 20;
+        r2.planet_id = 0x200u;
+        CHECK(store.upsert(r2));
+        WorldObjectRecord r3 = r1;
+        r3.mod_id_hash = m2;
+        r3.object_id = 10;
+        r3.planet_id = 0x100u;
+        CHECK(store.upsert(r3));
+
+        CHECK(store.list_by_planet(0x100u).size() == 2);
+        CHECK(store.list_by_planet(0x100u, m1).size() == 1);
+        CHECK(store.list_by_planet(0x200u).size() == 1);
+        CHECK(store.snapshot_all().size() == 3 && store.snapshot_all(m1).size() == 2);
+
+        // Reject invalid records (zero ids, > 512 B custom, NaN, negative scale).
+        WorldObjectRecord bad = r1;
+        bad.custom_data.assign(WorldObjectStore::kMaxCustomBytes + 1, 0);
+        CHECK(!store.upsert(bad));
+        bad = r1;
+        bad.object_id = 0;
+        CHECK(!store.upsert(bad));
+        bad = r1;
+        bad.scale = -1.f;
+        CHECK(!store.upsert(bad));
+        bad = r1;
+        bad.pos[0] = nan_f;
+        CHECK(!store.upsert(bad));
+
+        // Remove & clear_mod.
+        CHECK(store.remove(m1, 20) && !store.remove(m1, 20));
+        CHECK(store.clear_mod(m1) == 1 && store.mod_count(m1) == 0 && store.total_count() == 1);
+        store.clear_all();
+        CHECK(store.total_count() == 0);
+
+        // Cap enforcement: kMaxPerMod = 4096 and kMaxTotal = 16384.
+        for (uint32_t i = 1; i <= WorldObjectStore::kMaxPerMod; i++) {
+            WorldObjectRecord o;
+            o.mod_id_hash = m1;
+            o.object_id = i;
+            o.planet_id = i % 4;
+            CHECK(store.upsert(o));
+        }
+        CHECK(store.mod_count(m1) == WorldObjectStore::kMaxPerMod);
+        // 4097th new object for m1 MUST fail!
+        {
+            WorldObjectRecord over;
+            over.mod_id_hash = m1;
+            over.object_id = (uint32_t)(WorldObjectStore::kMaxPerMod + 1);
+            CHECK(!store.upsert(over));
+            // Updating an existing object at the cap still succeeds!
+            over.object_id = 1;
+            over.revision = 99;
+            CHECK(store.upsert(over));
+        }
+        // Fill 3 more mods to reach kMaxTotal = 16384 (4 * 4096), then 5th mod MUST fail!
+        for (uint32_t m = 2; m <= 4; m++) {
+            uint32_t mh = mod_id_hash("mod.cap_" + std::to_string(m));
+            for (uint32_t i = 1; i <= WorldObjectStore::kMaxPerMod; i++) {
+                WorldObjectRecord o;
+                o.mod_id_hash = mh;
+                o.object_id = i;
+                CHECK(store.upsert(o));
+            }
+        }
+        CHECK(store.total_count() == WorldObjectStore::kMaxTotal);
+        {
+            WorldObjectRecord over_tot;
+            over_tot.mod_id_hash = mod_id_hash("mod.cap_5");
+            over_tot.object_id = 1;
+            CHECK(!store.upsert(over_tot));
+        }
+    }
+
+    // 5. CreationSidecarRegistry: set/get/overwrite/8KiB-cap/2048-cap/clear.
+    {
+        CreationSidecarRegistry reg;
+        const uint32_t m1 = mod_id_hash("mod.sidecar1");
+        const uint32_t m2 = mod_id_hash("mod.sidecar2");
+
+        CreationSidecarRecord c1;
+        c1.mod_id_hash = m1;
+        c1.creation_instance = 0x1001u;
+        c1.creation_type = 0x2B978C46u;
+        c1.creation_group = 0x40626200u;
+        c1.blob_hash64 = 0xABCD1234ull;
+        c1.blob_size = 1024;
+        c1.flags = SIDECAR_FLAG_HAS_BLOB;
+        c1.mime_or_tag = "meta";
+        c1.metadata.assign(CreationSidecarRegistry::kMaxMetaBytes, 0x5Au);
+        CHECK(reg.set(c1) && reg.total_count() == 1 && reg.mod_count(m1) == 1);
+
+        // Overwrite existing entry.
+        c1.revision = 5;
+        c1.metadata = {9, 8, 7};
+        CHECK(reg.set(c1) && reg.total_count() == 1);
+        CreationSidecarRecord got;
+        CHECK(reg.get(m1, 0x1001u, 0x40626200u, got) && got.revision == 5 && got.metadata == std::vector<uint8_t>({9, 8, 7}));
+
+        // Same creation_instance with different creation_group or different mod is distinct.
+        CreationSidecarRecord c2 = c1;
+        c2.creation_group = 0x40626201u;
+        CHECK(reg.set(c2) && reg.mod_count(m1) == 2);
+        CreationSidecarRecord c3 = c1;
+        c3.mod_id_hash = m2;
+        CHECK(reg.set(c3) && reg.list_for_mod(m1).size() == 2 && reg.list_for_mod(m2).size() == 1);
+
+        // > 8192 B metadata rejected.
+        CreationSidecarRecord over_meta = c1;
+        over_meta.metadata.assign(CreationSidecarRegistry::kMaxMetaBytes + 1, 0xFFu);
+        CHECK(!reg.set(over_meta));
+
+        CHECK(reg.remove_mod(m1) == 2 && reg.mod_count(m1) == 0 && reg.total_count() == 1);
+        reg.clear_all();
+        CHECK(reg.total_count() == 0);
+
+        // kMaxPerMod = 2048 cap enforcement.
+        for (uint32_t i = 1; i <= CreationSidecarRegistry::kMaxPerMod; i++) {
+            CreationSidecarRecord r;
+            r.mod_id_hash = m1;
+            r.creation_instance = i;
+            r.creation_group = 0x40626200u;
+            CHECK(reg.set(r));
+        }
+        CHECK(reg.mod_count(m1) == CreationSidecarRegistry::kMaxPerMod);
+        CreationSidecarRecord extra;
+        extra.mod_id_hash = m1;
+        extra.creation_instance = (uint32_t)(CreationSidecarRegistry::kMaxPerMod + 1);
+        extra.creation_group = 0x40626200u;
+        CHECK(!reg.set(extra));
+        // Overwrite existing at cap succeeds; another mod succeeds.
+        extra.creation_instance = 1;
+        extra.revision = 77;
+        CHECK(reg.set(extra));
+        extra.mod_id_hash = m2;
+        extra.creation_instance = 1;
+        CHECK(reg.set(extra));
+    }
+
+    // 6. is_safe_world_file_key path traversal & format rejection tests.
+    {
+        CHECK(is_safe_world_file_key("a"));
+        CHECK(is_safe_world_file_key("world_state-01.bin"));
+        CHECK(is_safe_world_file_key("ABC.def_123-xyz"));
+        CHECK(is_safe_world_file_key(std::string(64, 'k')));
+
+        CHECK(!is_safe_world_file_key(""));
+        CHECK(!is_safe_world_file_key("."));
+        CHECK(!is_safe_world_file_key(".."));
+        CHECK(!is_safe_world_file_key("../secret"));
+        CHECK(!is_safe_world_file_key("..\\secret"));
+        CHECK(!is_safe_world_file_key("a..b"));
+        CHECK(!is_safe_world_file_key("a/b"));
+        CHECK(!is_safe_world_file_key("a\\b"));
+        CHECK(!is_safe_world_file_key("/etc/passwd"));
+        CHECK(!is_safe_world_file_key("\\windows\\win.ini"));
+        CHECK(!is_safe_world_file_key("C:"));
+        CHECK(!is_safe_world_file_key("C:file.bin"));
+        CHECK(!is_safe_world_file_key("C:\\file.bin"));
+        CHECK(!is_safe_world_file_key("stream:ads"));
+        CHECK(!is_safe_world_file_key("has space.bin"));
+        CHECK(!is_safe_world_file_key("bad*name"));
+        CHECK(!is_safe_world_file_key(std::string(65, 'k')));
+        std::string with_nul = "abc";
+        with_nul.push_back('\0');
+        with_nul += "def";
+        CHECK(!is_safe_world_file_key(with_nul));
+    }
+}
+
 int main()
 {
     test_cap_mods_handshake();
     test_wire_mods_codecs_and_fuzz();
+    test_mod_blob_wire_and_assembler();
+    test_paginated_manifest_and_limiter();
+    test_sync_v11_payloads_and_stores();
     test_mod_json_and_modinfo_xml();
     test_load_order_and_conflicts();
     test_classifier_and_dbpf_hashing();

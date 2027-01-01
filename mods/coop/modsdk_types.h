@@ -71,6 +71,13 @@ uint32_t mod_id_hash_sv(std::string_view id);
 uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 0xCBF29CE484222325ull);
 uint64_t fnv1a_64_str(std::string_view s, uint64_t seed = 0xCBF29CE484222325ull);
 
+// Deterministic 64-bit FNV-1a + Sip-style ARX mixed content hash (never returns 0; used by blobs & world files).
+uint64_t content_hash64(const uint8_t* data, size_t len);
+uint64_t content_hash64(const std::vector<uint8_t>& data);
+
+// Validates mod world-file storage key against ^[a-zA-Z0-9._-]{1,64}$, rejecting ".", "..", slashes, colons, drive prefixes.
+bool is_safe_world_file_key(const std::string& key);
+
 // Validates mod ID against ^[a-z0-9][a-z0-9._-]{1,35}$ (rejects ".." and reserved "sporecoop.*" namespace).
 bool is_valid_mod_id(std::string_view id);
 
@@ -498,6 +505,308 @@ private:
     double packets_per_sec_;
     double burst_;
     std::map<uint8_t, PeerBucket> peers_;
+};
+
+// Per-peer rate limiter for paginated MSG_MOD_MANIFEST sequences (default: 20 pages / 5 s, burst 24).
+// Allows legitimate 16-page (4,096-mod) manifest bursts without drops while blocking manifest floods.
+class ManifestPageLimiter {
+public:
+    static constexpr double kDefaultPagesPerSec = 20.0 / 5.0; // 4.0 pages/s sustained
+    static constexpr double kDefaultBurst = 24.0;             // >= kMaxManifestPages (16)
+    static constexpr size_t kMaxPeers = 64;
+
+    explicit ManifestPageLimiter(double pages_per_sec = kDefaultPagesPerSec, double burst = kDefaultBurst);
+
+    bool allow(uint8_t peer_id, double now_sec);
+    void forget_peer(uint8_t peer_id);
+    void clear();
+    size_t tracked_peers() const { return peers_.size(); }
+
+private:
+    struct PeerBucket {
+        double tokens = 0.0;
+        double last_refill_sec = 0.0;
+    };
+    double pages_per_sec_;
+    double burst_;
+    std::map<uint8_t, PeerBucket> peers_;
+};
+
+// Dedicated fair per-peer token bucket for MSG_MOD_BLOB transfers (512 KiB/s sustained, 1 MiB burst).
+// Kept separate from ModNetLimiter so multi-MiB asset transfers never starve gameplay RPCs.
+class BlobTransferLimiter {
+public:
+    static constexpr double kDefaultBytesPerSec = 512.0 * 1024.0; // 512 KiB/s sustained per peer
+    static constexpr double kDefaultBurstBytes = 1024.0 * 1024.0; // 1 MiB burst per peer
+    static constexpr size_t kMaxPeers = 64;
+
+    struct Stats {
+        uint64_t accepted_chunks = 0;
+        uint64_t accepted_bytes = 0;
+        uint64_t dropped_chunks = 0;
+        uint64_t dropped_bytes = 0;
+        size_t active_peers = 0;
+    };
+
+    explicit BlobTransferLimiter(double bytes_per_sec = kDefaultBytesPerSec, double burst_bytes = kDefaultBurstBytes);
+
+    bool allow(uint8_t peer_id, size_t bytes, double now_sec);
+    void forget_peer(uint8_t peer_id);
+    void clear();
+    Stats stats() const;
+    double available_bytes(uint8_t peer_id, double now_sec) const;
+
+private:
+    struct PeerBucket {
+        double tokens = 0.0;
+        double last_refill_sec = 0.0;
+    };
+    double bytes_per_sec_;
+    double burst_bytes_;
+    std::map<uint8_t, PeerBucket> peers_;
+    uint64_t accepted_chunks_ = 0;
+    uint64_t accepted_bytes_ = 0;
+    uint64_t dropped_chunks_ = 0;
+    uint64_t dropped_bytes_ = 0;
+};
+
+// ---------------------------------------------------------------- Blob Chunk & Manifest Page Assemblers
+
+// Bounded chunk reassembler for MSG_MOD_BLOB (86): up to 8 active blobs, 8 MiB max, 256 chunks max.
+// Handles out-of-order chunks, ignores duplicates, rejects size/chunk mismatches, verifies content_hash64
+// on completion, and supports stale expiry and peer disconnect cleanup.
+class BlobTransferAssembler {
+public:
+    static constexpr size_t kMaxActiveBlobs = 8;
+    static constexpr uint32_t kMaxBlobBytes = wire::mods::kMaxBlobBytes;
+    static constexpr uint16_t kMaxBlobChunks = wire::mods::kMaxBlobChunks;
+    static constexpr size_t kChunkSize = wire::mods::kMaxBlobChunkBytes;
+    static constexpr double kDefaultStaleSec = 30.0;
+
+    enum class Status : uint8_t {
+        InProgress = 0,
+        Duplicate = 1,
+        Complete = 2,
+        HashMismatch = 3,
+        Rejected = 4,
+    };
+
+    struct CompletedBlob {
+        uint8_t sender_peer = 0;
+        uint32_t mod_id_hash = 0;
+        uint64_t blob_hash64 = 0;
+        uint8_t flags = wire::mods::BF_NONE;
+        std::vector<uint8_t> data;
+    };
+
+    Status push_chunk(uint8_t sender_peer, const wire::mods::ModBlobMsg& msg, double now_sec,
+                      CompletedBlob* completed_out = nullptr);
+
+    size_t prune_stale(double now_sec, double max_age_sec = kDefaultStaleSec);
+    size_t forget_peer(uint8_t peer_id);
+    void clear();
+
+    size_t active_count() const { return active_.size(); }
+    bool has_active(uint8_t sender_peer, uint32_t mod_id_hash, uint64_t blob_hash64) const;
+
+    // Splits a binary blob into valid wire::mods::ModBlobMsg BLOB_CHUNK packets (default 32 KiB chunks).
+    static std::vector<wire::mods::ModBlobMsg> split_blob(uint8_t sender_peer, uint8_t target_peer,
+                                                          uint32_t mod_id_hash, const uint8_t* data, size_t len,
+                                                          uint8_t flags = wire::mods::BF_NONE,
+                                                          size_t chunk_size = kChunkSize,
+                                                          uint64_t* out_hash64 = nullptr);
+
+private:
+    struct TransferKey {
+        uint8_t sender_peer = 0;
+        uint32_t mod_id_hash = 0;
+        uint64_t blob_hash64 = 0;
+        bool operator<(const TransferKey& o) const
+        {
+            if (sender_peer != o.sender_peer)
+                return sender_peer < o.sender_peer;
+            if (mod_id_hash != o.mod_id_hash)
+                return mod_id_hash < o.mod_id_hash;
+            return blob_hash64 < o.blob_hash64;
+        }
+    };
+    struct ActiveTransfer {
+        uint32_t total_size = 0;
+        uint16_t chunk_count = 0;
+        uint16_t received_chunks = 0;
+        size_t received_bytes = 0;
+        uint8_t flags = 0;
+        double last_activity_sec = 0.0;
+        std::vector<uint8_t> received;
+        std::vector<std::vector<uint8_t>> chunks;
+    };
+    std::map<TransferKey, ActiveTransfer> active_;
+};
+
+// Reassembles multi-page MSG_MOD_MANIFEST (83) sequences (1..16 pages, up to 4,096 entries per peer).
+// Handles single-page fast path, resets cleanly on new manifest_seq, enforces per-peer bounds,
+// and cleans up on peer disconnect.
+class ManifestPageAssembler {
+public:
+    static constexpr uint16_t kMaxPages = (uint16_t)wire::mods::kMaxManifestPages;
+    static constexpr size_t kMaxEntriesPerPeer = wire::mods::kMaxManifestTotalEntries;
+    static constexpr size_t kMaxPeers = 64;
+
+    enum class Status : uint8_t {
+        InProgress = 0,
+        Duplicate = 1,
+        Complete = 2,
+        Rejected = 3,
+    };
+
+    struct CompletedManifest {
+        uint8_t sender_peer = 0;
+        uint8_t msg_flags = wire::mods::MF_NONE;
+        uint8_t mismatch_policy = 0;
+        uint8_t diff_status = 0;
+        uint16_t mod_proto_ver = wire::mods::kModProtoVersion;
+        uint16_t required_count = 0;
+        uint16_t optional_count = 0;
+        uint64_t required_set_hash = 0;
+        std::string status_text;
+        uint32_t manifest_seq = 0;
+        std::vector<wire::mods::ModManifestEntry> entries;
+    };
+
+    Status push_page(uint8_t peer_id, const wire::mods::ModManifestMsg& msg,
+                     CompletedManifest* completed_out = nullptr);
+
+    void forget_peer(uint8_t peer_id);
+    void clear();
+    size_t pending_count() const { return pending_.size(); }
+    bool has_pending(uint8_t peer_id) const { return pending_.find(peer_id) != pending_.end(); }
+
+    // Splits a ModManifestMsg (up to 4,096 entries) into 1..16 paginated ModManifestMsg packets.
+    static std::vector<wire::mods::ModManifestMsg> paginate(const wire::mods::ModManifestMsg& base,
+                                                            uint32_t manifest_seq = 0);
+
+private:
+    struct PendingManifest {
+        uint32_t manifest_seq = 0;
+        uint16_t page_count = 0;
+        uint16_t received_pages = 0;
+        uint32_t total_entries = 0;
+        size_t received_entries = 0;
+        bool has_page0_meta = false;
+        CompletedManifest meta;
+        std::vector<uint8_t> received;
+        std::vector<std::vector<wire::mods::ModManifestEntry>> pages;
+    };
+    std::map<uint8_t, PendingManifest> pending_;
+};
+
+// ---------------------------------------------------------------- Replicated World Object Store & Creation Sidecar Registry
+
+struct WorldObjectRecord {
+    uint32_t mod_id_hash = 0;
+    uint32_t object_id = 0;
+    uint8_t owner_peer = 0;
+    uint16_t flags = 0;
+    uint32_t planet_id = 0;
+    uint32_t type_id = 0;
+    uint32_t model_instance = 0;
+    uint32_t model_type = 0;
+    uint32_t model_group = 0;
+    float pos[3] = {0.f, 0.f, 0.f};
+    float rot[4] = {0.f, 0.f, 0.f, 1.f};
+    float scale = 1.f;
+    uint32_t revision = 0;
+    std::vector<uint8_t> custom_data;
+
+    bool operator==(const WorldObjectRecord&) const = default;
+
+    wire::mods::WorldObjectPayload to_payload(uint8_t op = wire::mods::OBJ_OP_SPAWN) const;
+    static WorldObjectRecord from_payload(uint32_t mod_id_hash, const wire::mods::WorldObjectPayload& p);
+};
+
+// Bounded replicated custom world-object store (4,096 per mod, 16,384 total, 512 B custom payload).
+class WorldObjectStore {
+public:
+    static constexpr size_t kMaxPerMod = 4096;
+    static constexpr size_t kMaxTotal = 16384;
+    static constexpr size_t kMaxCustomBytes = wire::mods::kMaxWorldObjectCustomBytes;
+
+    bool upsert(const WorldObjectRecord& rec);
+    bool remove(uint32_t mod_id_hash, uint32_t object_id);
+    bool get(uint32_t mod_id_hash, uint32_t object_id, WorldObjectRecord& out) const;
+    std::vector<WorldObjectRecord> list_by_planet(uint32_t planet_id, uint32_t mod_id_hash = 0) const;
+    std::vector<WorldObjectRecord> snapshot_all(uint32_t mod_id_hash = 0) const;
+    size_t clear_mod(uint32_t mod_id_hash);
+    void clear_all();
+
+    size_t total_count() const { return objects_.size(); }
+    size_t mod_count(uint32_t mod_id_hash) const;
+
+private:
+    struct ObjectKey {
+        uint32_t mod_id_hash = 0;
+        uint32_t object_id = 0;
+        bool operator<(const ObjectKey& o) const
+        {
+            return mod_id_hash != o.mod_id_hash ? mod_id_hash < o.mod_id_hash : object_id < o.object_id;
+        }
+    };
+    std::map<ObjectKey, WorldObjectRecord> objects_;
+    std::map<uint32_t, size_t> per_mod_count_;
+};
+
+struct CreationSidecarRecord {
+    uint32_t mod_id_hash = 0;
+    uint32_t creation_instance = 0;
+    uint32_t creation_type = 0;
+    uint32_t creation_group = 0;
+    uint64_t blob_hash64 = 0;
+    uint32_t blob_size = 0;
+    uint32_t revision = 0;
+    uint8_t flags = wire::mods::SIDECAR_FLAG_NONE;
+    std::string mime_or_tag;
+    std::vector<uint8_t> metadata;
+
+    bool operator==(const CreationSidecarRecord&) const = default;
+
+    wire::mods::CreationSidecarPayload to_payload() const;
+    static CreationSidecarRecord from_payload(uint32_t mod_id_hash, const wire::mods::CreationSidecarPayload& p);
+};
+
+// Bounded per-creation sidecar metadata registry keyed by (mod_id_hash, creation_inst, creation_group).
+// Caps at 2,048 entries per mod and 8,192 B metadata per sidecar.
+class CreationSidecarRegistry {
+public:
+    static constexpr size_t kMaxPerMod = 2048;
+    static constexpr size_t kMaxTotal = 16384;
+    static constexpr size_t kMaxMetaBytes = wire::mods::kMaxCreationSidecarMetaBytes;
+
+    bool set(const CreationSidecarRecord& rec);
+    bool get(uint32_t mod_id_hash, uint32_t creation_inst, uint32_t creation_group, CreationSidecarRecord& out) const;
+    bool remove(uint32_t mod_id_hash, uint32_t creation_inst, uint32_t creation_group);
+    std::vector<CreationSidecarRecord> list_for_mod(uint32_t mod_id_hash) const;
+    size_t remove_mod(uint32_t mod_id_hash);
+    void clear_all();
+
+    size_t total_count() const { return records_.size(); }
+    size_t mod_count(uint32_t mod_id_hash) const;
+
+private:
+    struct SidecarKey {
+        uint32_t mod_id_hash = 0;
+        uint32_t creation_instance = 0;
+        uint32_t creation_group = 0;
+        bool operator<(const SidecarKey& o) const
+        {
+            if (mod_id_hash != o.mod_id_hash)
+                return mod_id_hash < o.mod_id_hash;
+            if (creation_instance != o.creation_instance)
+                return creation_instance < o.creation_instance;
+            return creation_group < o.creation_group;
+        }
+    };
+    std::map<SidecarKey, CreationSidecarRecord> records_;
+    std::map<uint32_t, size_t> per_mod_count_;
 };
 
 } // namespace modsdk

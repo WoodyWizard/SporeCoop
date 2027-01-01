@@ -83,6 +83,7 @@ inline host_world::MsgClass msg_class(uint8_t type)
     case net::MSG_MOD_MANIFEST: // (added in Modding SDK: a type 0.8.18 did not know)
     case net::MSG_MOD_NET:      // (added in Modding SDK: a type 0.8.18 did not know)
     case net::MSG_MOD_SYNC:     // (added in Modding SDK: a type 0.8.18 did not know)
+    case net::MSG_MOD_BLOB:     // (added in Modding SDK v1.1: a type 0.8.18 did not know)
         return host_world::MsgClass::Unknown;
     }
     return host_world::MsgClass::Unknown;
