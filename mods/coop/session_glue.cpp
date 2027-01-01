@@ -141,6 +141,7 @@ inline bool sync_pose_generation(net::SnapshotBuffer& buf, uint32_t& seen_genera
 #include "fields.h"
 #include "find.h"
 #include "mirror_fx.h"
+#include "modsdk.h"
 #include "nest.h"
 #include "notify_text.h"
 #include "own_world.h"
@@ -357,6 +358,7 @@ const std::string& space_save_key() { return g_space_key; }
 
 void on_mode_change(uint32_t from, uint32_t to)
 {
+    modsdk::on_stage_change(from, to);
     if (from == modes::kSpace && to == modes::kMenu) { // BUG-0941: the save it leaves (as written by the quit)
         std::string k = world::current_game_key();
         if (!k.empty())
@@ -1272,6 +1274,7 @@ static void handle_connected()
     g_role_client_sync.reset();
     g_role_tracker.on_join(g_sess.my_id(), g_sess.player_key(g_sess.my_id()));
     coop_ui::set_civ_role_reclaim(0, 0);
+    modsdk::on_peer_connected(0);
     feed_kind(i18n::tr("Connected to host"), "join");
     coop_ui::session_event(true, ""); // BUG-0104: "Connecting to ..." ends here
 }
@@ -1586,6 +1589,8 @@ static void handle_player_join(const net::PlayerInfo& p)
         chat_log("* " + p.name + i18n::tr(" joined"));
     }
     g_lobby.dirty = true;
+    if (g_sess.role() == net::Role::Host && p.id != 0)
+        modsdk::on_peer_connected(p.id);
     if (auto it = g_remotes.find(p.id); it != g_remotes.end())
         handle_world_transfer_on_join(p, it->second);
 }
@@ -2149,6 +2154,9 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
     case net::Route::PlayerRule:    player_rules::on_message(type, from, r); return;
     case net::Route::MirrorFx:      mirror_fx::on_message(type, from, r); return;
     case net::Route::World:         handle_world_transfer(type, from, r); return;
+    case net::Route::ModManifest:   modsdk::on_mod_manifest(from, r); return;
+    case net::Route::ModNet:        modsdk::on_mod_net(from, r); return;
+    case net::Route::ModSync:       modsdk::on_mod_sync(from, r); return;
     }
 }
 
@@ -2242,6 +2250,9 @@ void setup_callbacks()
     g_sess.cb.player_leave = handle_player_leave;
     g_sess.cb.player_state = handle_player_state;
     g_sess.cb.chat = handle_chat_message;
+    g_sess.send_mods = true;
+    g_sess.mods_digest = modsdk::build_handshake_digest;
+    g_sess.mod_handshake_check = modsdk::check_incoming_handshake;
 }
 
 // ---------------- actions (commands and UI) ----------------

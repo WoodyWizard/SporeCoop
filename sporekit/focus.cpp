@@ -164,6 +164,19 @@ static bool g_pace_timer_tried = false;
 static bool g_pace_high_res = false;
 static LARGE_INTEGER g_qpc_freq{};
 
+static bool ribosome_present()
+{
+    static std::atomic<int> state{-1};
+    int cur = state.load(std::memory_order_acquire);
+    if (cur >= 0)
+        return cur != 0;
+    bool found = GetModuleHandleW(L"ribosome.dll") != nullptr;
+    state.store(found ? 1 : 0, std::memory_order_release);
+    if (found)
+        SKLOG(SK_INFO, "coexistence: ribosome.dll detected; deferring unmodified frame-limit and borderless settings");
+    return found;
+}
+
 static void frame_target_ensure_loaded()
 {
     std::call_once(g_frame_target_once, [] {
@@ -329,7 +342,13 @@ void apply_frame_limit()
     }
     uint32_t mode = game_mode_id();
     bool menu = mode == 0 || mode == 0x2CCD1D2; // startup / GalaxyGameEntry
-    int want = skdisp::desired_frame_ms(g_frame_target.load(std::memory_order_acquire), fixed(g_fix_frametarget),
+    int target_fps = g_frame_target.load(std::memory_order_acquire);
+    if (ribosome_present() && target_fps <= 0 && g_forced < 0 && g_menu_ms < 0) {
+        // Leave kFrameLimitMS to Ribosome when the user did not explicitly configure a SporeKit override.
+        g_last_seen.store(cur, std::memory_order_release);
+        return;
+    }
+    int want = skdisp::desired_frame_ms(target_fps, fixed(g_fix_frametarget),
                                         g_forced, g_menu_ms, menu, game_ms);
     if (*f != want)
         *f = want;
@@ -350,6 +369,8 @@ static void borderless_ensure_loaded()
     g_bl.enabled = ini_int(mods_dirw() + L"\\sporekit.ini", "sporekit", "borderless", 0) != 0;
     if (g_bl.enabled)
         SKLOG(SK_INFO, "borderless: loaded on from sporekit.ini");
+    else if (ribosome_present())
+        SKLOG(SK_INFO, "borderless: ribosome.dll detected and sporekit borderless is off; deferring window style");
 }
 
 static bool monitor_rect_of(HWND w, skdisp::RectI& out)

@@ -47,6 +47,14 @@ static uint32_t g_by_why[3];    // timer, milestone, (unused)
 static constexpr double kCrisisDeferSec = 45.0; // BUG-1854: defer autosave during Tribal crisis
 static double g_crisis_defer_until = 0.0;
 static std::string g_crisis_reason;
+static bool (*g_inhibit_fn)() = nullptr;
+static const char* (*g_inhibit_reason_fn)() = nullptr;
+
+void set_inhibit_probe(bool (*inhibited)(), const char* (*reason)())
+{
+    g_inhibit_fn = inhibited;
+    g_inhibit_reason_fn = reason;
+}
 
 static bool hosting() { return S && S->role() == net::Role::Host && S->connected(); }
 
@@ -93,6 +101,11 @@ static void try_task(void*)
     // BUG-1747: never fire an autosave while Pause Menu, Sporepedia, or Save & Exit modal is up
     if (const char* pwhy = world::share_pause_block_reason()) {
         g_clock.tried(now, false, pwhy);
+        return;
+    }
+    if (g_inhibit_fn && g_inhibit_fn()) {
+        const char* why_mod = g_inhibit_reason_fn ? g_inhibit_reason_fn() : nullptr;
+        g_clock.tried(now, false, why_mod && *why_mod ? why_mod : "inhibited by a mod");
         return;
     }
     // BUG-1854: never overwrite the host's save mid-crisis in Tribe stage (defer 45 s)
@@ -183,10 +196,16 @@ void tick()
     if (g_task || g_clock.due(now).empty())
         return;
     // the game's own moments that a save must not break; save_game refuses the others (editors, loads, a planet)
+    const char* mod_wait = (g_inhibit_fn && g_inhibit_fn())
+                               ? ((g_inhibit_reason_fn && g_inhibit_reason_fn() && *g_inhibit_reason_fn())
+                                      ? g_inhibit_reason_fn()
+                                      : "inhibited by a mod")
+                               : nullptr;
     const char* wait = world::cinematic_playing()      ? "a cinematic plays"
                        : world::save_busy()            ? "a world share's save is being written"
                        : world::saved_box_up()         ? "the last save's box is up"
-                       : world::share_pause_block_reason();
+                       : mod_wait                      ? mod_wait
+                                                       : world::share_pause_block_reason();
     if (wait) {
         g_clock.tried(now, false, wait);
         return;

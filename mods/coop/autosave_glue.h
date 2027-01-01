@@ -10,6 +10,7 @@
 namespace autosave {
 
 void init(const SkHost* host, SkMod* mod, net::Session* sess, std::function<void(const std::string&)> feed);
+void set_inhibit_probe(bool (*inhibited)(), const char* (*reason)());
 void tick();                         // every frame (main thread)
 void milestone(const char* why);     // a milestone of the host's game (a colony founded, a city captured, ...)
 std::string saved_line();            // the co-op window (host): "saved 3 min ago", "" when not hosting

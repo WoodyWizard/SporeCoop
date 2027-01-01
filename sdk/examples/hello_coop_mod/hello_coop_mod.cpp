@@ -1,0 +1,248 @@
+// Hello Co-op Mod - Native SporeCoop Modding SDK C++17 Example
+//
+// Build (from SporeCoop root):
+//   make examples
+// Install:
+//   Copy mod.json and build/examples/hello_coop_mod.dll into
+//   SporebinEP1/mods/coop_mods/example.hello_coop/
+//
+// Demonstrates:
+//   1. Declarative F9 Mods UI options (toggle, choice, host-synced int_range)
+//   2. Custom reliable network channel "hello" with ping/pong RPC
+//   3. Typed SC_HOOK_STAGE_CHANGE and SC_HOOK_CREATURE_DNA_GAIN hooks
+//   4. HUD extra line and toast notifications
+//   5. World-scoped persistent counters via store_put_world / store_get_world
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "sporecoop_mod.hpp"
+
+namespace {
+
+constexpr uint16_t kOpPing = 1u;
+constexpr uint16_t kOpPong = 2u;
+
+const char* stage_label(uint32_t stage)
+{
+    switch (stage) {
+    case SC_STAGE_MENU:      return "Menu";
+    case SC_STAGE_CELL:      return "Cell";
+    case SC_STAGE_CREATURE:  return "Creature";
+    case SC_STAGE_TRIBE:     return "Tribe";
+    case SC_STAGE_CIV:       return "Civ";
+    case SC_STAGE_SPACE:     return "Space";
+    case SC_STAGE_ADVENTURE: return "Adventure";
+    case SC_STAGE_EDITOR:    return "Editor";
+    case SC_STAGE_LOAD:      return "Load";
+    default:                 return "None";
+    }
+}
+
+class HelloCoopMod final : public sc::ModBase {
+public:
+    static ScModInfo info()
+    {
+        ScModInfo out{};
+        out.abi_version = SC_MOD_ABI_VERSION;
+        out.struct_size = static_cast<uint32_t>(sizeof(ScModInfo));
+        out.id = "example.hello_coop";
+        out.name = "Hello Co-op Mod";
+        out.version = "1.0.0";
+        out.author = "SporeCoop SDK";
+        out.description = "Example native SporeCoop SDK mod.";
+        out.kind = SC_MOD_KIND_SDK_DLL;
+        out.tier = SC_MOD_TIER_GAMEPLAY_SYNC;
+        out.flags = SC_MOD_FLAG_HOT_RELOADABLE | SC_MOD_FLAG_HAS_OPTIONS | SC_MOD_FLAG_USES_NET |
+                    SC_MOD_FLAG_USES_STORE;
+        return out;
+    }
+
+    bool on_init() override
+    {
+        // 1. Register F9 Mods tab options and bind live change listeners.
+        sc::OptionBuilder::toggle("ping_toast", "Ping Toast", true)
+            .tooltip("Show a toast when ping/pong RPC arrives.")
+            .register_with(bridge(), [this](std::string_view, int32_t v) {
+                ping_toast_ = (v != 0);
+            });
+
+        sc::OptionBuilder::choice("banner_style", "Banner Style", {"Compact", "Detailed"}, 0)
+            .tooltip("Format for the Hello Co-op HUD status line.")
+            .register_with(bridge(), [this](std::string_view, int32_t v) {
+                banner_style_ = v;
+                refresh_hud();
+            });
+
+        sc::OptionBuilder::int_range("bonus_dna", "Bonus DNA", 0, 50, 0)
+            .tooltip("Host-synced bonus DNA added on Creature stage DNA gains.")
+            .host_synced(true)
+            .register_with(bridge(), [this](std::string_view, int32_t v) {
+                bonus_dna_ = v;
+                refresh_hud();
+            });
+
+        sync_options_from_host();
+        load_world_counters();
+
+        // 2. Open custom reliable RPC channel "hello".
+        auto& ch = track_channel(bridge().open_channel("hello", SC_NET_CH_RELIABLE));
+        if (ch) {
+            hello_ch_ = &ch;
+            ch.set_handler([this](uint32_t from_peer, ScChannelId, uint16_t opcode, const uint8_t* data,
+                                  uint32_t len, uint32_t) {
+                on_hello_packet(from_peer, opcode, data, len);
+            });
+        }
+
+        // 3. Subscribe to stage transitions and Creature DNA gains.
+        track_hook<ScEvStageChange>([this](ScEvStageChange& ev) -> ScHookResult {
+            on_stage_change(ev);
+            return SC_HOOK_CONTINUE;
+        });
+
+        track_hook<ScEvCreatureDnaGain>([this](ScEvCreatureDnaGain& ev) -> ScHookResult {
+            if (bonus_dna_ > 0 && ev.is_host != 0 && ev.amount > 0.0f) {
+                ev.amount += static_cast<float>(bonus_dna_);
+                return SC_HOOK_MODIFIED;
+            }
+            return SC_HOOK_CONTINUE;
+        });
+
+        if (SC_SDK_HAS(bridge().api(), log)) {
+            bridge().api()->log(bridge().self(), SC_LOG_INFO,
+                                "hello_coop_mod ready (ping_toast=%d banner_style=%d bonus_dna=%d)",
+                                ping_toast_ ? 1 : 0, banner_style_, bonus_dna_);
+        }
+        return true;
+    }
+
+    void on_unload() override
+    {
+        if (SC_SDK_HAS(bridge().api(), ui_hud_set_line))
+            bridge().api()->ui_hud_set_line(bridge().self(), "hello_status", nullptr, 0u);
+        hello_ch_ = nullptr;
+    }
+
+private:
+    void sync_options_from_host()
+    {
+        const ScModApi* api = bridge().api();
+        if (!SC_SDK_HAS(api, ui_get_option_int))
+            return;
+        int32_t v = 0;
+        if (api->ui_get_option_int(bridge().self(), "ping_toast", &v) == SC_OK)
+            ping_toast_ = (v != 0);
+        if (api->ui_get_option_int(bridge().self(), "banner_style", &v) == SC_OK)
+            banner_style_ = v;
+        if (api->ui_get_option_int(bridge().self(), "bonus_dna", &v) == SC_OK)
+            bonus_dna_ = v;
+    }
+
+    uint32_t load_u32_world_key(const char* key) const
+    {
+        std::vector<uint8_t> raw;
+        if (!bridge().store_get_world_bytes(key, raw) || raw.size() < 4u)
+            return 0u;
+        uint32_t v = 0u;
+        std::memcpy(&v, raw.data(), 4u);
+        return v;
+    }
+
+    void save_u32_world_key(const char* key, uint32_t val) const
+    {
+        bridge().store_put_world(key, &val, static_cast<uint32_t>(sizeof(val)));
+    }
+
+    void load_world_counters()
+    {
+        stage_visits_ = load_u32_world_key("stage_visits");
+        rpc_pings_ = load_u32_world_key("rpc_pings");
+    }
+
+    void refresh_hud()
+    {
+        const ScModApi* api = bridge().api();
+        if (!SC_SDK_HAS(api, ui_hud_set_line))
+            return;
+        if (stage_visits_ == 0u && rpc_pings_ == 0u && bonus_dna_ == 0) {
+            api->ui_hud_set_line(bridge().self(), "hello_status", nullptr, 0u);
+            return;
+        }
+        char buf[120];
+        if (banner_style_ == 1) {
+            std::snprintf(buf, sizeof(buf), "HelloMod: %s | visits=%u pings=%u bonusDNA=+%d",
+                          stage_label(cur_stage_), stage_visits_, rpc_pings_, bonus_dna_);
+        } else {
+            std::snprintf(buf, sizeof(buf), "HelloMod: pings=%u (+%d DNA)", rpc_pings_, bonus_dna_);
+        }
+        api->ui_hud_set_line(bridge().self(), "hello_status", buf, 0xFF7AD4FFu);
+    }
+
+    void on_stage_change(const ScEvStageChange& ev)
+    {
+        cur_stage_ = ev.new_stage;
+        if (ev.new_stage >= SC_STAGE_CELL && ev.new_stage <= SC_STAGE_ADVENTURE) {
+            load_world_counters();
+            stage_visits_++;
+            save_u32_world_key("stage_visits", stage_visits_);
+            refresh_hud();
+        }
+    }
+
+    void on_hello_packet(uint32_t from_peer, uint16_t opcode, const uint8_t* data, uint32_t len)
+    {
+        std::string payload;
+        if (data && len > 0u)
+            payload.assign(reinterpret_cast<const char*>(data), len);
+
+        if (opcode == kOpPing) {
+            rpc_pings_++;
+            save_u32_world_key("rpc_pings", rpc_pings_);
+            refresh_hud();
+            if (SC_SDK_HAS(bridge().api(), log)) {
+                bridge().api()->log(bridge().self(), SC_LOG_INFO, "hello RPC ping #%u from peer %u: %s",
+                                    rpc_pings_, from_peer, payload.c_str());
+            }
+            if (ping_toast_) {
+                std::string toast = "HelloMod ping #" + std::to_string(rpc_pings_) +
+                                    (payload.empty() ? "" : (": " + payload));
+                bridge().notify(SC_NOTIFY_MOD, toast.c_str());
+            }
+            if (hello_ch_ && hello_ch_->valid()) {
+                std::string reply = "pong:" + payload;
+                if (bridge().is_host())
+                    hello_ch_->send_to_peer(from_peer, kOpPong, reply.data(),
+                                            static_cast<uint32_t>(reply.size()), SC_NET_SEND_RELIABLE);
+                else
+                    hello_ch_->send_to_host(kOpPong, reply.data(),
+                                            static_cast<uint32_t>(reply.size()), SC_NET_SEND_RELIABLE);
+            }
+        } else if (opcode == kOpPong) {
+            if (SC_SDK_HAS(bridge().api(), log)) {
+                bridge().api()->log(bridge().self(), SC_LOG_INFO, "hello RPC pong from peer %u: %s",
+                                    from_peer, payload.c_str());
+            }
+            if (ping_toast_) {
+                std::string toast = "HelloMod " + (payload.empty() ? std::string("pong") : payload);
+                bridge().notify(SC_NOTIFY_SUCCESS, toast.c_str());
+            }
+        }
+    }
+
+    sc::ScopedChannel* hello_ch_ = nullptr;
+    bool ping_toast_ = true;
+    int32_t banner_style_ = 0;
+    int32_t bonus_dna_ = 0;
+    uint32_t cur_stage_ = SC_STAGE_NONE;
+    uint32_t stage_visits_ = 0u;
+    uint32_t rpc_pings_ = 0u;
+};
+
+} // namespace
+
+SC_DEFINE_MOD_ENTRY(HelloCoopMod)

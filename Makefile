@@ -26,8 +26,8 @@ KIT_OBJ := $(patsubst %.cpp,$(B)/obj/%.o,$(KIT_SRC))
 COOP_SRC := $(wildcard mods/coop/*.cpp) $(wildcard mods/coop/net/*.cpp) $(wildcard updater/*.cpp)
 COOP_OBJ := $(patsubst %.cpp,$(B)/obj/%.o,$(COOP_SRC))
 
-.PHONY: test-win test-asan test-tsan all loader sporekit coop res setup clean test sanitizer-probe
-all: loader sporekit coop res setup $(B)/test/rtsshooks.dll
+.PHONY: test-win test-asan test-tsan all loader sporekit coop res setup examples clean test sanitizer-probe
+all: loader sporekit coop res setup examples $(B)/test/rtsshooks.dll
 
 # game resources (icons, Sporepedia Shared Creations tab, ...) for SporeCoop: Data/SporeCoop.package
 UI_PNG := $(wildcard data/ui/*.png)
@@ -82,12 +82,19 @@ $(B)/obj/%.o: %.cpp
 $(B)/sporekit.dll: $(KIT_OBJ) $(MH_OBJ) $(B)/obj/sporekit/sporekit_rc.o
 	$(CXX) $(LDDLL) -o $@ $^ -lws2_32 -luser32 -lshell32 -ladvapi32 -ld3d9 -Wl,--out-implib,$(B)/libsporekit.a
 
-# session_glue.cpp takes COOP_VERSION from build/version.h (it is defined in coop.cpp, where the tools read it)
+# session_glue.cpp and modsdk.cpp take COOP_VERSION from build/version.h (it is defined in coop.cpp, where the tools read it)
 $(B)/obj/mods/coop/session_glue.o: $(B)/version.h
 $(B)/obj/mods/coop/session_glue.o: CXXFLAGS += -I$(B)
+$(B)/obj/mods/coop/modsdk.o: $(B)/version.h
+$(B)/obj/mods/coop/modsdk.o: CXXFLAGS += -I$(B)
 
 $(B)/coop.dll: $(COOP_OBJ) $(B)/obj/mods/coop/coop_rc.o
 	$(CXX) $(LDDLL) -o $@ $^ -lws2_32 -luser32 -liphlpapi -lwinhttp -lshell32
+
+examples: $(B)/examples/hello_coop_mod.dll
+$(B)/examples/hello_coop_mod.dll: sdk/examples/hello_coop_mod/hello_coop_mod.cpp sdk/include/sporecoop_mod_sdk.h sdk/include/sporecoop_mod.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isdk/include $(LDDLL) -o $@ $<
 
 # SporeCoopSetup.exe: install / update / uninstall (installer/, updater/)
 SETUP_SRC := installer/setup.cpp installer/install.cpp updater/winupdate.cpp updater/pack.cpp updater/sha256.cpp
@@ -216,10 +223,11 @@ UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests social_
 	species_tests core_tests dna_tests own_progress_tests revive_tests party_tests display_fov_tests adventure_tests rivals_tests \
 	adv_editor_tests creature_rivals_tests civ_rivals_tests space_rivals_tests history_rivals_tests \
 	editor_depth_tests library_tests tribe_tests tribe_rivals_tests wire_tests text_tests \
-	wire_golden_tests i18n_golden_tests rivals_equivalence_tests pump_tests ui_input_tests
+	wire_golden_tests i18n_golden_tests rivals_equivalence_tests pump_tests ui_input_tests ui_mods_layout_tests
 UNIT_CPP_BINS := $(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)) \
 	$(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/jpeg_tests $(HOST_UNIT_DIR)/fixes_tests $(HOST_UNIT_DIR)/readable_cache_tests \
-	$(HOST_UNIT_DIR)/sim_chaos_tests $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests
+	$(HOST_UNIT_DIR)/sim_chaos_tests $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests \
+	$(HOST_UNIT_DIR)/modsdk_abi_tests $(HOST_UNIT_DIR)/modsdk_core_tests
 UNIT_CPP_SIMPLE_OBJ := $(patsubst %,$(HOST_UNIT_DIR)/obj/tests/%.o,$(UNIT_CPP_SIMPLE))
 UNIT_I18N_OBJ := $(HOST_UNIT_DIR)/obj/mods/coop/i18n.o
 UNIT_CPP_DEPS := $(addsuffix .d,$(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/readable_cache_tests) \
@@ -233,13 +241,15 @@ $(HOST_UNIT_DIR)/path_mask_tests: tests/path_mask_tests.cpp $(HOST_CFG_STAMP) | 
 
 $(HOST_UNIT_DIR)/obj/%.o: %.cpp $(HOST_CFG_STAMP)
 	@mkdir -p $(dir $@)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -c $< -o $@ -MMD -MP
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -Isdk/include -c $< -o $@ -MMD -MP
 
 JPEG_TEST_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/jpeg_tests.cpp sporekit/jpeg.cpp)
 FIXES_TEST_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/fixes_tests.cpp mods/coop/fixes.cpp)
 SIM_CHAOS_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/sim_chaos_tests.cpp $(wildcard mods/coop/net/*.cpp) updater/sha256.cpp)
 INFRA_CRYPTO_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/infra_crypto_equivalence_tests.cpp mods/coop/net/crc32.cpp updater/sha256.cpp)
-HOST_UNIT_MULTI_OBJ := $(sort $(JPEG_TEST_OBJ) $(FIXES_TEST_OBJ) $(SIM_CHAOS_OBJ) $(INFRA_CRYPTO_OBJ))
+MODSDK_ABI_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/modsdk_abi_tests.cpp mods/coop/modsdk_hooks.cpp)
+MODSDK_CORE_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/modsdk_core_tests.cpp mods/coop/modsdk_types.cpp mods/coop/net/dbpf.cpp mods/coop/net/crc32.cpp)
+HOST_UNIT_MULTI_OBJ := $(sort $(JPEG_TEST_OBJ) $(FIXES_TEST_OBJ) $(SIM_CHAOS_OBJ) $(INFRA_CRYPTO_OBJ) $(MODSDK_ABI_OBJ) $(MODSDK_CORE_OBJ))
 
 $(HOST_UNIT_DIR)/jpeg_tests: $(JPEG_TEST_OBJ) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(JPEG_TEST_OBJ)
@@ -256,6 +266,12 @@ $(HOST_UNIT_DIR)/sim_chaos_tests: $(SIM_CHAOS_OBJ) | $(HOST_UNIT_DIR)
 $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests: $(INFRA_CRYPTO_OBJ) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(INFRA_CRYPTO_OBJ)
 
+$(HOST_UNIT_DIR)/modsdk_abi_tests: $(MODSDK_ABI_OBJ) | $(HOST_UNIT_DIR)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(MODSDK_ABI_OBJ)
+
+$(HOST_UNIT_DIR)/modsdk_core_tests: $(MODSDK_CORE_OBJ) | $(HOST_UNIT_DIR)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(MODSDK_CORE_OBJ)
+
 $(HOST_UNIT_DIR):
 	@mkdir -p $(HOST_UNIT_DIR)/jpeg
 
@@ -270,6 +286,8 @@ unit-cpp: sanitizer-probe $(UNIT_CPP_BINS)
 	$(HOST_UNIT_DIR)/readable_cache_tests
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/sim_chaos_tests
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/modsdk_abi_tests
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/modsdk_core_tests
 
 unit-lint:
 	@mkdir -p $(B)/host
@@ -287,6 +305,8 @@ unit-lint:
 	python3 tools/fix_retire.py check --self-test
 	python3 tools/msg_manifest.py check
 	python3 tools/msg_manifest.py --self-test > $(B)/host/msg_manifest_selftest.txt || { cat $(B)/host/msg_manifest_selftest.txt; exit 1; }
+	python3 tools/mod_validate.py --self-test
+	python3 tools/mod_validate.py sdk/examples/hello_coop_mod/mod.json
 	python3 tools/labimpact.py --check
 
 unit-tools:
