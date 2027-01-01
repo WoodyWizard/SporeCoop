@@ -43,53 +43,67 @@ struct LocalePack {
     int header_pad;
     int body_pad;
     std::array<std::string, kFilterCount> filters;
+    std::array<std::string, kFilterCount> filters_issues;
     ModsButtonCaptions caps;
     std::array<std::string, kHeaderTabCount> header_plain;
     std::array<std::string, kHeaderTabCount> header_badge;
+    std::array<std::string, kHeaderTabCount> header_alert;
     std::array<std::string, kHeaderTabCount> header_race;
 };
 
 static const std::array<LocalePack, 5>& locale_packs()
 {
+    // Code P2-7: test the EXACT shipped captions ("Co-op SDK", "< Lobby", "Кооп SDK", "联机 SDK",
+    // "Issues (1)", "Mods (1!)", "Проверка: Предупр.") across all resolutions and all 5 locales.
     static const std::array<LocalePack, 5> kPacks = {{
         {
             "EN", 52, 50,
-            {"All", "SDK", "Packages", "External", "Issues"},
-            {"< Back", "Mods", "Disabled", "Policy: Warn", "Rescan", "Copy", "Folder", "<", ">", "Change"},
+            {"All", "Co-op SDK", "Packages", "External", "Issues"},
+            {"All", "Co-op SDK", "Packages", "External", "Issues (1)"},
+            {"< Lobby", "Search:", "Disabled", "Policy: Warn", "Rescan", "Copy", "Folder", "<", ">", "< 0 / 50 >", "Options"},
             {"Lobby", "Creations", "Mods", "Settings (12)", "Rivals", "Space"},
             {"Lobby", "Creations", "Mods (9)", "Settings (12)", "Rivals", "Space"},
+            {"Lobby", "Creations", "Mods (1!)", "Settings (12)", "Rivals", "Space"},
             {"Lobby", "Creations", "Mods (9)", "Settings (12)", "Race", "Space"},
         },
         {
             "RU", 56, 52,
-            {"Все", "SDK", "Пакеты", "Внешние", "Проблемы"},
-            {"< Назад", "Моды", "Отключено", "Режим: Предупр.", "Обновить", "Копировать", "Папка", "<", ">", "Изменить"},
+            {"Все", "Кооп SDK", "Пакеты", "Внешние", "Проблемы"},
+            {"Все", "Кооп SDK", "Пакеты", "Внешние", "Проблемы (1)"},
+            {"< Лобби", "Поиск:", "Откл.", "Проверка: Предупр.", "Обновить", "Копировать", "Папка", "<", ">", "< 0 / 50 >", "< Список"},
             {"Лобби", "Творения", "Моды", "Настройки (12)", "Соперники", "Космос"},
             {"Лобби", "Творения", "Моды (9)", "Настройки (12)", "Соперники", "Космос"},
+            {"Лобби", "Творения", "Моды (1!)", "Настройки (12)", "Соперники", "Космос"},
             {"Лобби", "Творения", "Моды (9)", "Настройки (12)", "Гонка", "Космос"},
         },
         {
             "HU", 56, 52,
-            {"Összes", "SDK", "Csomagok", "Külső", "Hibák"},
-            {"< Vissza", "Modok", "Kikapcsolva", "Mód: Figyelmez.", "Frissítés", "Másolás", "Mappa", "<", ">", "Váltás"},
+            {"Összes", "Co-op SDK", "Csomagok", "Külső", "Hibák"},
+            {"Összes", "Co-op SDK", "Csomagok", "Külső", "Hibák (1)"},
+            {"< Lobbi", "Keresés:", "Kikapcs.", "Mód: Figyelmez.", "Frissítés", "Másolás", "Mappa", "<", ">", "< 0 / 50 >", "Részletek"},
             {"Lobbi", "Alkotások", "Modok", "Beállítások (12)", "Riválisok", "Űr"},
             {"Lobbi", "Alkotások", "Modok (9)", "Beállítások (12)", "Riválisok", "Űr"},
+            {"Lobbi", "Alkotások", "Modok (1!)", "Beállítások (12)", "Riválisok", "Űr"},
             {"Lobbi", "Alkotások", "Modok (9)", "Beállítások (12)", "Verseny", "Űr"},
         },
         {
             "ES", 56, 52,
-            {"Todos", "SDK", "Paquetes", "Externos", "Problemas"},
-            {"< Volver", "Mods", "Desactivado", "Modo: Aviso", "Reescanear", "Copiar", "Carpeta", "<", ">", "Cambiar"},
+            {"Todos", "Co-op SDK", "Paquetes", "Externos", "Problemas"},
+            {"Todos", "Co-op SDK", "Paquetes", "Externos", "Problemas (1)"},
+            {"< Volver", "Buscar:", "Desact.", "Política: Estricta", "Reescanear", "Copiar", "Carpeta", "<", ">", "< 0 / 50 >", "Opciones"},
             {"Sala", "Creaciones", "Mods", "Ajustes (12)", "Rivales", "Espacio"},
             {"Sala", "Creaciones", "Mods (9)", "Ajustes (12)", "Rivales", "Espacio"},
+            {"Sala", "Creaciones", "Mods (1!)", "Ajustes (12)", "Rivales", "Espacio"},
             {"Sala", "Creaciones", "Mods (9)", "Ajustes (12)", "Carrera", "Espacio"},
         },
         {
             "ZH", 56, 52,
-            {"全部", "SDK", "资源包", "外部", "问题"},
-            {"< 返回", "模组", "已禁用", "策略: 警告", "重新扫描", "复制", "目录", "<", ">", "更改"},
+            {"全部", "联机 SDK", "资源包", "外部", "问题"},
+            {"全部", "联机 SDK", "资源包", "外部", "问题 (1)"},
+            {"< 返回大厅", "搜索:", "已禁用", "策略: 警告", "重新扫描", "复制", "目录", "<", ">", "< 0 / 50 >", "< 列表"},
             {"大厅", "作品库", "模组", "设置 (12)", "对手", "太空阶段"},
             {"大厅", "作品库", "模组 (9)", "设置 (12)", "对手", "太空阶段"},
+            {"大厅", "作品库", "模组 (1!)", "设置 (12)", "对手", "太空阶段"},
             {"大厅", "作品库", "模组 (9)", "设置 (12)", "竞速", "太空阶段"},
         },
     }};
@@ -134,7 +148,7 @@ static void test_geometry_primitives_calibration()
 
 static void test_compute_mods_layout_all_resolutions_and_locales()
 {
-    std::printf("compute_mods_layout: 8 resolutions x 5 locales bounds, overlaps, and BUTTON_PAD=46\n");
+    std::printf("compute_mods_layout: 8 resolutions x 5 locales bounds, overlaps, BUTTON_PAD=46, and compact inspector\n");
 
     const std::pair<int, int> kRes[] = {
         {800, 600}, {1024, 768}, {1280, 720}, {960, 640},
@@ -143,154 +157,217 @@ static void test_compute_mods_layout_all_resolutions_and_locales()
 
     for (const auto& res : kRes) {
         const ui_layout::ShellMetrics sh = ui_layout::compute_shell(res.first, res.second);
+        const bool expect_two_col = (sh.body.w() >= 900.f && sh.body.h() >= 450.f);
         for (const auto& lp : locale_packs()) {
-            char ctx[96];
-            std::snprintf(ctx, sizeof(ctx), "%dx%d/%s", res.first, res.second, lp.code);
+            const std::array<std::string, kFilterCount>* fsets[2] = {&lp.filters, &lp.filters_issues};
+            for (int fmode = 0; fmode < 2; ++fmode) {
+                const auto& flist = *fsets[fmode];
+                for (int comp_insp = 0; comp_insp <= (expect_two_col ? 0 : 1); ++comp_insp) {
+                    char ctx[128];
+                    std::snprintf(ctx, sizeof(ctx), "%dx%d/%s/f%d/ci%d",
+                                  res.first, res.second, lp.code, fmode, comp_insp);
 
-            const ModsLayout lo = compute_mods_layout(sh, lp.filters, lp.body_pad, lp.caps);
-            CHECK_MSG(lo.row_count >= kMinRows && lo.row_count <= kMaxRows,
-                      "%s: row_count=%d out of [%d,%d]", ctx, lo.row_count, kMinRows, kMaxRows);
-            CHECK_MSG(lo.two_col == sh.two_col, "%s: two_col mismatch", ctx);
+                    const ModsLayout lo = compute_mods_layout(
+                        sh, flist, lp.body_pad, lp.caps, kMaxDetailPeers, kMaxDescLines, true, comp_insp != 0);
+                    CHECK_MSG(lo.row_count >= kMinRows && lo.row_count <= kMaxRows,
+                              "%s: row_count=%d out of [%d,%d]", ctx, lo.row_count, kMinRows, kMaxRows);
+                    CHECK_MSG(lo.two_col == expect_two_col, "%s: two_col mismatch", ctx);
+                    CHECK_MSG(lo.compact_inspector == (!expect_two_col && comp_insp != 0),
+                              "%s: compact_inspector flag mismatch", ctx);
 
-            // Top-level structural regions inside sh.body
-            std::vector<NamedRect> top_siblings;
-            top_siblings.push_back({"back_btn", lo.back_btn});
-            top_siblings.push_back({"title_lbl", lo.title_lbl});
-            top_siblings.push_back({"search_box", lo.search_box});
-            for (int i = 0; i < kFilterCount; ++i)
-                top_siblings.push_back({"filter_pill_" + std::to_string(i), lo.filter_pills[i]});
-            top_siblings.push_back({"list_area", lo.list_area});
-            top_siblings.push_back({"detail_card", lo.detail_card});
-            top_siblings.push_back({"mem_lbl", lo.mem_lbl});
-            top_siblings.push_back({"policy_btn", lo.policy_btn});
-            top_siblings.push_back({"rescan_btn", lo.rescan_btn});
-            top_siblings.push_back({"copy_btn", lo.copy_btn});
-            top_siblings.push_back({"folder_btn", lo.folder_btn});
-            top_siblings.push_back({"prev_btn", lo.prev_btn});
-            top_siblings.push_back({"page_lbl", lo.page_lbl});
-            top_siblings.push_back({"next_btn", lo.next_btn});
+                    // Visual P0-2: 1280x720 MUST render full two-column inspector (not compact fallback).
+                    if (res.first == 1280 && res.second == 720) {
+                        CHECK_MSG(lo.two_col, "%s: 1280x720 must enable two-column Mods Inspector", ctx);
+                        if (fmode == 0 && std::string(lp.code) == "EN")
+                            CHECK_MSG(!lo.toolbar_two_rows, "%s: 1280x720 EN toolbar must stay 1-row", ctx);
+                    }
+                    // Visual P2-5: narrow 2-row toolbar MUST left-align filter pills with Back button.
+                    if (lo.toolbar_two_rows) {
+                        CHECK_MSG(std::fabs(lo.filter_pills[0].x1 - lo.back_btn.x1) < 0.5f,
+                                  "%s: row-2 filter pills must left-align with back_btn", ctx);
+                    }
 
-            for (const auto& nr : top_siblings)
-                CHECK_MSG(rect_inside(nr.r, sh.body), "%s: %s outside sh.body", ctx, nr.name.c_str());
-            assert_no_pairwise_overlap(top_siblings, ctx);
+                    // Top-level structural regions inside sh.body
+                    std::vector<NamedRect> top_siblings;
+                    top_siblings.push_back({"back_btn", lo.back_btn});
+                    top_siblings.push_back({"search_lbl", lo.search_lbl});
+                    top_siblings.push_back({"search_box", lo.search_box});
+                    for (int i = 0; i < kFilterCount; ++i)
+                        top_siblings.push_back({"filter_pill_" + std::to_string(i), lo.filter_pills[i]});
+                    if (!lo.compact_inspector)
+                        top_siblings.push_back({"list_area", lo.list_area});
+                    top_siblings.push_back({"detail_card", lo.detail_card});
+                    top_siblings.push_back({"mem_lbl", lo.mem_lbl});
+                    top_siblings.push_back({"policy_btn", lo.policy_btn});
+                    top_siblings.push_back({"rescan_btn", lo.rescan_btn});
+                    top_siblings.push_back({"copy_btn", lo.copy_btn});
+                    top_siblings.push_back({"folder_btn", lo.folder_btn});
+                    top_siblings.push_back({"prev_btn", lo.prev_btn});
+                    top_siblings.push_back({"page_lbl", lo.page_lbl});
+                    top_siblings.push_back({"next_btn", lo.next_btn});
 
-            // Wide vs compact geometry contracts
-            if (sh.two_col) {
-                CHECK_MSG(lo.list_area.x2 + 11.5f <= lo.detail_card.x1, "%s: wide column gap < 12", ctx);
-                const float total_cols = lo.list_area.w() + lo.detail_card.w();
-                const float left_ratio = lo.list_area.w() / total_cols;
-                CHECK_MSG(left_ratio >= 0.55f && left_ratio <= 0.61f,
-                          "%s: unexpected wide split ratio %.3f", ctx, left_ratio);
-            } else {
-                CHECK_MSG(lo.list_area.y2 < lo.detail_card.y1, "%s: compact detail must sit below list", ctx);
-                CHECK_MSG(std::fabs(lo.list_area.w() - lo.detail_card.w()) < 1.f,
-                          "%s: compact list and detail bar should align full width", ctx);
-            }
+                    for (const auto& nr : top_siblings)
+                        CHECK_MSG(rect_inside(nr.r, sh.body), "%s: %s outside sh.body", ctx, nr.name.c_str());
+                    assert_no_pairwise_overlap(top_siblings, ctx);
 
-            // Collect ALL leaf interactive/text controls across the entire page and verify zero overlaps
-            std::vector<NamedRect> leaf_controls;
-            leaf_controls.push_back({"back_btn", lo.back_btn});
-            leaf_controls.push_back({"title_lbl", lo.title_lbl});
-            leaf_controls.push_back({"search_box", lo.search_box});
-            for (int i = 0; i < kFilterCount; ++i)
-                leaf_controls.push_back({"filter_pill_" + std::to_string(i), lo.filter_pills[i]});
-            leaf_controls.push_back({"mem_lbl", lo.mem_lbl});
-            leaf_controls.push_back({"policy_btn", lo.policy_btn});
-            leaf_controls.push_back({"rescan_btn", lo.rescan_btn});
-            leaf_controls.push_back({"copy_btn", lo.copy_btn});
-            leaf_controls.push_back({"folder_btn", lo.folder_btn});
-            leaf_controls.push_back({"prev_btn", lo.prev_btn});
-            leaf_controls.push_back({"page_lbl", lo.page_lbl});
-            leaf_controls.push_back({"next_btn", lo.next_btn});
+                    // Wide vs compact geometry contracts
+                    if (lo.two_col) {
+                        CHECK_MSG(lo.list_area.x2 + 11.5f <= lo.detail_card.x1, "%s: wide column gap < 12", ctx);
+                        const float total_cols = lo.list_area.w() + lo.detail_card.w();
+                        const float left_ratio = lo.list_area.w() / total_cols;
+                        CHECK_MSG(left_ratio >= 0.55f && left_ratio <= 0.61f,
+                                  "%s: unexpected wide split ratio %.3f", ctx, left_ratio);
+                    } else if (!lo.compact_inspector) {
+                        CHECK_MSG(lo.list_area.y2 < lo.detail_card.y1, "%s: compact detail must sit below list", ctx);
+                        CHECK_MSG(lo.detail_card.h() >= 54.f, "%s: compact detail bar < 54px (Visual P1-3)", ctx);
+                        CHECK_MSG(std::fabs(lo.list_area.w() - lo.detail_card.w()) < 1.f,
+                                  "%s: compact list and detail bar should align full width", ctx);
+                        CHECK_MSG(rect_inside(lo.compact_opts_btn, lo.detail_card),
+                                  "%s: compact_opts_btn outside detail_card", ctx);
+                        CHECK_MSG(button_fits_caption(lo.compact_opts_btn, lp.caps.options, kButtonPad),
+                                  "%s: compact_opts_btn clips '%s'", ctx, lp.caps.options.c_str());
+                    }
 
-            // List rows: strictly inside list_area, zero overlap, uniform action_btn width
-            std::vector<NamedRect> row_bgs;
-            const float first_act_w = lo.rows[0].action_btn.w();
-            for (int i = 0; i < lo.row_count; ++i) {
-                const auto& rr = lo.rows[i];
-                CHECK_MSG(rect_inside(rr.row_bg, lo.list_area), "%s: row_bg[%d] outside list_area", ctx, i);
-                CHECK_MSG(rect_inside(rr.name_lbl, rr.row_bg), "%s: name_lbl[%d] outside row_bg", ctx, i);
-                CHECK_MSG(rect_inside(rr.badge_lbl, rr.row_bg), "%s: badge_lbl[%d] outside row_bg", ctx, i);
-                CHECK_MSG(rect_inside(rr.action_btn, rr.row_bg), "%s: action_btn[%d] outside row_bg", ctx, i);
-                CHECK_MSG(std::fabs(rr.action_btn.w() - first_act_w) < 0.01f,
-                          "%s: non-uniform action_btn width at row %d", ctx, i);
-                CHECK_MSG(button_fits_caption(rr.action_btn, lp.caps.row_action, kButtonPad),
-                          "%s: action_btn[%d] clips '%s'", ctx, i, lp.caps.row_action.c_str());
+                    // Empty-state 2-line rects strictly inside list_area and disjoint (Visual P0-4)
+                    if (!lo.compact_inspector) {
+                        CHECK_MSG(rect_inside(lo.empty_title, lo.list_area), "%s: empty_title outside list_area", ctx);
+                        CHECK_MSG(rect_inside(lo.empty_sub, lo.list_area), "%s: empty_sub outside list_area", ctx);
+                        CHECK_MSG(!rects_overlap(lo.empty_title, lo.empty_sub), "%s: empty_title/sub overlap", ctx);
+                    }
 
-                row_bgs.push_back({"row_bg_" + std::to_string(i), rr.row_bg});
-                leaf_controls.push_back({"name_" + std::to_string(i), rr.name_lbl});
-                leaf_controls.push_back({"badge_" + std::to_string(i), rr.badge_lbl});
-                leaf_controls.push_back({"act_" + std::to_string(i), rr.action_btn});
-            }
-            assert_no_pairwise_overlap(row_bgs, ctx);
+                    // Collect ALL leaf interactive/text controls across the entire page and verify zero overlaps
+                    std::vector<NamedRect> leaf_controls;
+                    leaf_controls.push_back({"back_btn", lo.back_btn});
+                    leaf_controls.push_back({"search_lbl", lo.search_lbl});
+                    leaf_controls.push_back({"search_box", lo.search_box});
+                    for (int i = 0; i < kFilterCount; ++i)
+                        leaf_controls.push_back({"filter_pill_" + std::to_string(i), lo.filter_pills[i]});
+                    leaf_controls.push_back({"mem_lbl", lo.mem_lbl});
+                    leaf_controls.push_back({"policy_btn", lo.policy_btn});
+                    leaf_controls.push_back({"rescan_btn", lo.rescan_btn});
+                    leaf_controls.push_back({"copy_btn", lo.copy_btn});
+                    leaf_controls.push_back({"folder_btn", lo.folder_btn});
+                    leaf_controls.push_back({"prev_btn", lo.prev_btn});
+                    leaf_controls.push_back({"page_lbl", lo.page_lbl});
+                    leaf_controls.push_back({"next_btn", lo.next_btn});
 
-            // Inspector / Detail panel children strictly inside detail_card
-            std::vector<NamedRect> detail_items;
-            detail_items.push_back({"detail_title", lo.detail_title});
-            detail_items.push_back({"detail_meta", lo.detail_meta});
-            if (sh.two_col) {
-                detail_items.push_back({"detail_desc", lo.detail_desc});
-                detail_items.push_back({"detail_peers_hdr", lo.detail_peers_hdr});
-                for (int p = 0; p < kMaxDetailPeers; ++p)
-                    detail_items.push_back({"detail_peer_" + std::to_string(p), lo.detail_peers[p]});
-                detail_items.push_back({"detail_opts_hdr", lo.detail_opts_hdr});
-                for (int k = 0; k < kMaxDetailOpts; ++k) {
-                    detail_items.push_back({"detail_opt_lbl_" + std::to_string(k), lo.detail_opt_lbl[k]});
-                    detail_items.push_back({"detail_opt_btn_" + std::to_string(k), lo.detail_opt_btn[k]});
-                    CHECK_MSG(button_fits_caption(lo.detail_opt_btn[k], lp.caps.opt_action, kButtonPad),
-                              "%s: detail_opt_btn[%d] clips '%s'", ctx, k, lp.caps.opt_action.c_str());
+                    // List rows (when not hidden by compact inspector): strictly inside list_area,
+                    // zero overlap, uniform action_btn width, and row_act_h <= 28.f (Visual P1-1!)
+                    if (!lo.compact_inspector) {
+                        std::vector<NamedRect> row_bgs;
+                        const float first_act_w = lo.rows[0].action_btn.w();
+                        for (int i = 0; i < lo.row_count; ++i) {
+                            const auto& rr = lo.rows[i];
+                            CHECK_MSG(rect_inside(rr.row_bg, lo.list_area), "%s: row_bg[%d] outside list_area", ctx, i);
+                            CHECK_MSG(rect_inside(rr.name_lbl, rr.row_bg), "%s: name_lbl[%d] outside row_bg", ctx, i);
+                            CHECK_MSG(rect_inside(rr.badge_lbl, rr.row_bg), "%s: badge_lbl[%d] outside row_bg", ctx, i);
+                            CHECK_MSG(rect_inside(rr.action_btn, rr.row_bg), "%s: action_btn[%d] outside row_bg", ctx, i);
+                            CHECK_MSG(rr.action_btn.h() <= 28.01f && rr.action_btn.h() >= 22.f,
+                                      "%s: action_btn[%d] height %.1f must be in [22, 28] (Visual P1-1)",
+                                      ctx, i, rr.action_btn.h());
+                            CHECK_MSG(std::fabs(rr.action_btn.w() - first_act_w) < 0.01f,
+                                      "%s: non-uniform action_btn width at row %d", ctx, i);
+                            CHECK_MSG(button_fits_caption(rr.action_btn, lp.caps.row_action, kButtonPad),
+                                      "%s: action_btn[%d] clips '%s'", ctx, i, lp.caps.row_action.c_str());
+
+                            // Right-aligned row badge strictly stays inside badge_lbl and flushes to badge_lbl.x2 (Visual P1-7)
+                            const Rect rb = align_right_label_rect(rr.badge_lbl, "Mismatch");
+                            CHECK_MSG(rect_inside(rb, rr.badge_lbl) && std::fabs(rb.x2 - rr.badge_lbl.x2) < 0.01f,
+                                      "%s: right-aligned badge[%d] invalid", ctx, i);
+
+                            row_bgs.push_back({"row_bg_" + std::to_string(i), rr.row_bg});
+                            leaf_controls.push_back({"name_" + std::to_string(i), rr.name_lbl});
+                            leaf_controls.push_back({"badge_" + std::to_string(i), rr.badge_lbl});
+                            leaf_controls.push_back({"act_" + std::to_string(i), rr.action_btn});
+                        }
+                        assert_no_pairwise_overlap(row_bgs, ctx);
+                    }
+
+                    // Inspector / Detail panel children strictly inside detail_card
+                    std::vector<NamedRect> detail_items;
+                    detail_items.push_back({"detail_title", lo.detail_title});
+                    detail_items.push_back({"detail_meta", lo.detail_meta});
+                    if (!lo.two_col)
+                        detail_items.push_back({"compact_opts_btn", lo.compact_opts_btn});
+                    if (lo.two_col || lo.compact_inspector) {
+                        for (int li = 0; li < lo.detail_desc_count; ++li)
+                            detail_items.push_back({"detail_desc_" + std::to_string(li), lo.detail_desc_lines[li]});
+                        detail_items.push_back({"detail_meta_sub", lo.detail_meta_sub});
+                        if (lo.two_col)
+                            detail_items.push_back({"detail_peers_hdr", lo.detail_peers_hdr});
+                        for (int p = 0; p < lo.detail_peer_count; ++p)
+                            detail_items.push_back({"detail_peer_" + std::to_string(p), lo.detail_peers[p]});
+                        detail_items.push_back({"detail_opts_div", lo.detail_opts_div});
+                        detail_items.push_back({"detail_opts_hdr", lo.detail_opts_hdr});
+                        detail_items.push_back({"detail_opt_prev", lo.detail_opt_prev});
+                        detail_items.push_back({"detail_opt_page", lo.detail_opt_page});
+                        detail_items.push_back({"detail_opt_next", lo.detail_opt_next});
+                        CHECK_MSG(button_fits_caption(lo.detail_opt_prev, "<", 6.f), "%s: detail_opt_prev clips '<'", ctx);
+                        CHECK_MSG(button_fits_caption(lo.detail_opt_next, ">", 6.f), "%s: detail_opt_next clips '>'", ctx);
+                        for (int k = 0; k < kMaxDetailOpts; ++k) {
+                            detail_items.push_back({"detail_opt_lbl_" + std::to_string(k), lo.detail_opt_lbl[k]});
+                            detail_items.push_back({"detail_opt_btn_" + std::to_string(k), lo.detail_opt_btn[k]});
+                            CHECK_MSG(lo.detail_opt_btn[k].h() <= 28.01f && lo.detail_opt_btn[k].h() >= 20.f,
+                                      "%s: detail_opt_btn[%d] height %.1f must be in [20, 28]",
+                                      ctx, k, lo.detail_opt_btn[k].h());
+                            CHECK_MSG(button_fits_caption(lo.detail_opt_btn[k], lp.caps.opt_action, kButtonPad),
+                                      "%s: detail_opt_btn[%d] clips '%s'", ctx, k, lp.caps.opt_action.c_str());
+                        }
+                    }
+                    for (const auto& di : detail_items) {
+                        CHECK_MSG(rect_inside(di.r, lo.detail_card), "%s: %s outside detail_card", ctx, di.name.c_str());
+                        leaf_controls.push_back(di);
+                    }
+                    assert_no_pairwise_overlap(leaf_controls, ctx);
+
+                    // Every button caption fits with BUTTON_PAD = 46 across all 5 locales
+                    CHECK_MSG(button_fits_caption(lo.back_btn, lp.caps.back, kButtonPad),
+                              "%s: back_btn clips '%s'", ctx, lp.caps.back.c_str());
+                    for (int i = 0; i < kFilterCount; ++i) {
+                        CHECK_MSG(button_fits_caption(lo.filter_pills[i], flist[i], kButtonPad),
+                                  "%s: filter_pill[%d] clips '%s' (need=%.1f, w=%.1f)",
+                                  ctx, i, flist[i].c_str(), caption_width(flist[i]) + kButtonPad,
+                                  lo.filter_pills[i].w());
+                    }
+                    CHECK_MSG(button_fits_caption(lo.policy_btn, lp.caps.policy, kButtonPad),
+                              "%s: policy_btn clips '%s'", ctx, lp.caps.policy.c_str());
+                    CHECK_MSG(button_fits_caption(lo.rescan_btn, lp.caps.rescan, kButtonPad),
+                              "%s: rescan_btn clips '%s'", ctx, lp.caps.rescan.c_str());
+                    CHECK_MSG(button_fits_caption(lo.copy_btn, lp.caps.copy, kButtonPad),
+                              "%s: copy_btn clips '%s'", ctx, lp.caps.copy.c_str());
+                    CHECK_MSG(button_fits_caption(lo.folder_btn, lp.caps.folder, kButtonPad),
+                              "%s: folder_btn clips '%s'", ctx, lp.caps.folder.c_str());
+                    CHECK_MSG(button_fits_caption(lo.prev_btn, lp.caps.prev, kButtonPad),
+                              "%s: prev_btn clips '%s'", ctx, lp.caps.prev.c_str());
+                    CHECK_MSG(button_fits_caption(lo.next_btn, lp.caps.next, kButtonPad),
+                              "%s: next_btn clips '%s'", ctx, lp.caps.next.c_str());
+
+                    // Memory health label fits the worst-case non-LAA warning string without clipping
+                    const std::string worst_mem = format_mem_health(make_mem_health(1638, 2048, 410, 180, false));
+                    CHECK_MSG(text_width(worst_mem) <= lo.mem_lbl.w() + 0.01f,
+                              "%s: mem_lbl (w=%.1f) too narrow for '%s' (need=%.1f)",
+                              ctx, lo.mem_lbl.w(), worst_mem.c_str(), text_width(worst_mem));
                 }
             }
-            for (const auto& di : detail_items) {
-                CHECK_MSG(rect_inside(di.r, lo.detail_card), "%s: %s outside detail_card", ctx, di.name.c_str());
-                leaf_controls.push_back(di);
-            }
-            assert_no_pairwise_overlap(leaf_controls, ctx);
-
-            // Every button caption fits with BUTTON_PAD = 46 across all 5 locales
-            CHECK_MSG(button_fits_caption(lo.back_btn, lp.caps.back, kButtonPad),
-                      "%s: back_btn clips '%s'", ctx, lp.caps.back.c_str());
-            for (int i = 0; i < kFilterCount; ++i) {
-                CHECK_MSG(button_fits_caption(lo.filter_pills[i], lp.filters[i], kButtonPad),
-                          "%s: filter_pill[%d] clips '%s' (need=%.1f, w=%.1f)",
-                          ctx, i, lp.filters[i].c_str(), caption_width(lp.filters[i]) + kButtonPad,
-                          lo.filter_pills[i].w());
-            }
-            CHECK_MSG(button_fits_caption(lo.policy_btn, lp.caps.policy, kButtonPad),
-                      "%s: policy_btn clips '%s'", ctx, lp.caps.policy.c_str());
-            CHECK_MSG(button_fits_caption(lo.rescan_btn, lp.caps.rescan, kButtonPad),
-                      "%s: rescan_btn clips '%s'", ctx, lp.caps.rescan.c_str());
-            CHECK_MSG(button_fits_caption(lo.copy_btn, lp.caps.copy, kButtonPad),
-                      "%s: copy_btn clips '%s'", ctx, lp.caps.copy.c_str());
-            CHECK_MSG(button_fits_caption(lo.folder_btn, lp.caps.folder, kButtonPad),
-                      "%s: folder_btn clips '%s'", ctx, lp.caps.folder.c_str());
-            CHECK_MSG(button_fits_caption(lo.prev_btn, lp.caps.prev, kButtonPad),
-                      "%s: prev_btn clips '%s'", ctx, lp.caps.prev.c_str());
-            CHECK_MSG(button_fits_caption(lo.next_btn, lp.caps.next, kButtonPad),
-                      "%s: next_btn clips '%s'", ctx, lp.caps.next.c_str());
-
-            // Memory health label fits the worst-case non-LAA warning string without clipping
-            const std::string worst_mem = format_mem_health(make_mem_health(1638, 2048, 410, 180, false));
-            CHECK_MSG(text_width(worst_mem) <= lo.mem_lbl.w() + 0.01f,
-                      "%s: mem_lbl (w=%.1f) too narrow for '%s' (need=%.1f)",
-                      ctx, lo.mem_lbl.w(), worst_mem.c_str(), text_width(worst_mem));
         }
     }
 
-    // Verify 3-arg default call signature compiles and yields valid layout
+    // Verify 3-arg default call signature compiles and yields valid layout, and dynamic peer height shrinks chasm
     {
         const auto sh = ui_layout::compute_shell(1440, 1080);
-        const auto lo = compute_mods_layout(sh, {"All", "SDK", "Packages", "External", "Issues"}, 52);
-        CHECK(lo.two_col && !lo.toolbar_two_rows && !lo.footer_split);
-        CHECK(lo.row_count == kMaxRows);
-        CHECK(rect_inside(lo.detail_card, sh.body));
-        CHECK(rect_inside(lo.list_area, sh.body));
+        const auto lo4 = compute_mods_layout(sh, {"All", "Co-op SDK", "Packages", "External", "Issues"}, 52);
+        const auto lo1 = compute_mods_layout(sh, {"All", "Co-op SDK", "Packages", "External", "Issues"}, 52, {}, 1, 3, true);
+        CHECK(lo4.two_col && !lo4.toolbar_two_rows && !lo4.footer_split);
+        CHECK(lo4.row_count == kMaxRows);
+        CHECK(lo1.detail_opts_hdr.y1 < lo4.detail_opts_hdr.y1 - 60.f); // Visual P2-2: dynamic peer rows eliminate dead chasm
+        CHECK(rect_inside(lo4.detail_card, sh.body));
+        CHECK(rect_inside(lo4.list_area, sh.body));
     }
 }
 
 static void test_verify_header_tabs_fit_all_resolutions_and_locales()
 {
-    std::printf("verify_header_tabs_fit: 7 resolutions x 5 locales x (Mods, Mods (9), Race)\n");
+    std::printf("verify_header_tabs_fit: 7 resolutions x 5 locales x (Mods, Mods (9), Mods (1!), Race)\n");
 
     const std::pair<int, int> kRes[] = {
         {800, 600}, {1024, 768}, {1280, 720}, {1440, 1080},
@@ -303,6 +380,7 @@ static void test_verify_header_tabs_fit_all_resolutions_and_locales()
             const std::pair<const char*, const std::array<std::string, kHeaderTabCount>*> variants[] = {
                 {"plain", &lp.header_plain},
                 {"badge", &lp.header_badge},
+                {"alert", &lp.header_alert},
                 {"race",  &lp.header_race},
             };
             for (const auto& v : variants) {
@@ -382,9 +460,9 @@ static std::vector<ModUiEntry> make_sample_mods()
     sdk_ok.hash_short = "a1b2c3d4";
     sdk_ok.peers = {{"Host", kPeerOk, "Host: OK"}, {"Bob", kPeerOk, "Bob: OK"}};
     sdk_ok.options = {
-        {"show_beacons", "Show Beacons", kOptToggle, 1, 0, 1, {}, false, true},
-        {"ping_style", "Ping Style", kOptChoice, 1, 0, 2, {"Pulse", "Ring", "Icon"}, true, true},
-        {"range_pc", "Range (pc)", kOptIntRange, 15, 5, 40, {}, true, true},
+        {"show_beacons", "Show Beacons", "Draw ally radar beacons", kOptToggle, 1, 0, 1, {}, false, true},
+        {"ping_style", "Ping Style", "Beacon visual style", kOptChoice, 1, 0, 2, {"Pulse", "Ring", "Icon"}, true, true},
+        {"range_pc", "Range (pc)", "Maximum detection radius", kOptIntRange, 15, 5, 40, {}, true, true},
     };
     out.push_back(sdk_ok);
 
@@ -593,14 +671,23 @@ static void test_memory_badges_peers_options_and_tooltips()
         CHECK(crit_frag.severity == kMemCritical);
     }
 
-    // All 8 ModRowStatus badges and semantic colors
+    // All 8 ModRowStatus badges, pre-join Active vs Synced/Pending (Visual P1-4), and semantic colors
     {
         ModUiEntry e;
-        e.tier = kTierOptional;
-        e.status = ModRowStatus::Active;
-        CHECK(format_badge_text(e) == "Active" && format_badge_color(e) == SemanticColor::Green);
         e.tier = kTierRequired;
-        CHECK(format_badge_text(e) == "Synced" && format_badge_color(e) == SemanticColor::Green);
+        e.status = ModRowStatus::Active;
+        // Pre-join / solo host with empty peers MUST display "Active" (never contradictory "Synced"!)
+        CHECK(format_badge_text(e, false) == "Active" && format_badge_color(e, false) == SemanticColor::Green);
+        CHECK(format_badge_text(e, true) == "Active" && format_badge_color(e, true) == SemanticColor::Green);
+        // Pending peer manifest shows "Pending" in Blue
+        e.peers = {{"Bob", kPeerPending, "Bob: Pending", ""}};
+        CHECK(format_badge_text(e, true) == "Pending" && format_badge_color(e, true) == SemanticColor::Blue);
+        // All peers verified OK in session -> Required mod shows "Synced" in Green
+        e.peers = {{"Bob", kPeerOk, "Bob: OK", ""}};
+        CHECK(format_badge_text(e, true) == "Synced" && format_badge_color(e, true) == SemanticColor::Green);
+        // Optional mod with all peers OK still shows "Active" in Green
+        e.tier = kTierOptional;
+        CHECK(format_badge_text(e, true) == "Active" && format_badge_color(e, true) == SemanticColor::Green);
 
         e.status = ModRowStatus::Disabled;
         CHECK(format_badge_text(e) == "Disabled" && format_badge_color(e) == SemanticColor::Dim);
@@ -625,11 +712,27 @@ static void test_memory_badges_peers_options_and_tooltips()
         CHECK(semantic_argb(SemanticColor::Dim) == 0xFF9DB8CCu);
     }
 
-    // Peer formatting, option formatting, snapshot counts, and copy modlist
+    // Peer formatting (EN + localized RU), compact detail color (Visual P1-3), options (Visual P1-9), copy modlist
     {
-        CHECK(format_peer_entry({"Host", kPeerOk, ""}) == "Host: OK");
-        CHECK(format_peer_entry({"Bob", kPeerMissing, "Missing v1.2"}) == "Bob: Missing v1.2");
-        CHECK(format_peer_entry({"Bob", kPeerMissing, "Bob: Missing v1.2"}) == "Bob: Missing v1.2");
+        CHECK(format_peer_entry({"Host", kPeerOk, "", ""}) == "Host: OK");
+        CHECK(format_peer_entry({"Bob", kPeerMissing, "Missing v1.2", ""}) == "Bob: Missing v1.2");
+        CHECK(format_peer_entry({"Bob", kPeerMissing, "Bob: Missing v1.2", ""}) == "Bob: Missing v1.2");
+
+        // Visual P1-6: localized RU peer formatting strips English leakage even with legacy detail strings
+        PeerLabels ru_peers;
+        ru_peers.ok = "ОК";
+        ru_peers.optional = "Клиент";
+        ru_peers.missing = "Нет мода";
+        ru_peers.extra = "Лишний";
+        ru_peers.mismatch = "Расхожд.";
+        ru_peers.hash_mismatch = "Разные файлы";
+        ru_peers.pending = "Ожидание";
+        CHECK(format_peer_entry({"Bob", kPeerOk, "Bob: OK", ""}, ru_peers) == "Bob: ОК");
+        CHECK(format_peer_entry({"Bob", kPeerMissing, "Bob: Missing", ""}, ru_peers) == "Bob: Нет мода");
+        CHECK(format_peer_entry({"Bob", kPeerMismatch, "Bob: Hash mismatch", "hash"}, ru_peers) == "Bob: Разные файлы");
+        CHECK(format_peer_entry({"Bob", kPeerMismatch, "Bob: v2.0", "v2.0"}, ru_peers) == "Bob: Расхожд. (v2.0)");
+        CHECK(format_peer_entry({"Bob", kPeerPending, "Bob: Pending", ""}, ru_peers) == "Bob: Ожидание");
+
         CHECK(peer_status_color(kPeerOk) == SemanticColor::Green);
         CHECK(peer_status_color(kPeerOptional) == SemanticColor::Gold);
         CHECK(peer_status_color(kPeerMissing) == SemanticColor::Red);
@@ -637,6 +740,7 @@ static void test_memory_badges_peers_options_and_tooltips()
         CHECK(peer_status_color(kPeerPending) == SemanticColor::Blue);
 
         ModsSnapshot snap;
+        snap.in_session = true;
         snap.entries = make_sample_mods();
         snap.mem = make_mem_health(1434, 4096, 2662, 1200, true);
         recompute_snapshot_counts(snap);
@@ -646,13 +750,19 @@ static void test_memory_badges_peers_options_and_tooltips()
         CHECK(snap.issue_count == 2);
         CHECK(snap.mem.severity == kMemOk);
 
+        // Visual P1-3: compact detail meta color reflects mismatch/OK/optional semantically
+        CHECK(compact_detail_meta_color(snap.entries[0]) == SemanticColor::Green);
+        CHECK(compact_detail_meta_color(snap.entries[1]) == SemanticColor::Red);
+        CHECK(compact_detail_meta_color(snap.entries[2]) == SemanticColor::Amber);
+
+        // Visual P1-9: kOptIntRange renders "< val / max >" stepper affordance
         const auto& opts = snap.entries[0].options;
         CHECK(format_option_value(opts[0]) == "On");
         CHECK(format_option_value(opts[1]) == "Ring");
-        CHECK(format_option_value(opts[2]) == "15");
+        CHECK(format_option_value(opts[2]) == "< 15 / 40 >");
         ModUiOption clamped = opts[2];
         clamped.value = 999;
-        CHECK(format_option_value(clamped) == "40");
+        CHECK(format_option_value(clamped) == "< 40 / 40 >");
 
         const std::string copied = format_copy_modlist(snap);
         CHECK(copied.find("Shared Radar v1.2.0 [Synced, a1b2c3d4]") != std::string::npos);
@@ -660,7 +770,7 @@ static void test_memory_badges_peers_options_and_tooltips()
         CHECK(copied.find("\xE2\x80\x94") == std::string::npos);
     }
 
-    // Compact-mode hover tooltip wrapping via tooltip_wrap::wrap
+    // Hover tooltip wrapping & 5-locale localization via tooltip_wrap::wrap (Visual P1-6)
     {
         auto mods = make_sample_mods();
         ModUiEntry& m = mods[1];
@@ -668,17 +778,40 @@ static void test_memory_badges_peers_options_and_tooltips()
                         "synchronized across all players in the session.";
         bool trunc = false;
         const float max_px = 300.f;
-        const auto lines = format_mod_tooltip_lines(m, max_px, 6, &trunc);
+        const auto lines = format_mod_tooltip_lines(m, max_px, 6, &trunc, true);
         CHECK(!lines.empty() && lines.size() <= 6);
         for (const auto& ln : lines)
             CHECK_MSG(tooltip_wrap::measure(ln) <= max_px + 0.01f,
                       "tooltip line exceeds %.1f px: '%s' (%.1f)", max_px, ln.c_str(), tooltip_wrap::measure(ln));
-        const std::string flat = format_mod_tooltip(m, max_px, 6);
+        const std::string flat = format_mod_tooltip(m, max_px, 6, nullptr, true);
         CHECK(flat.find("Spainter Weather") != std::string::npos);
         CHECK(flat.find("Conflict:") != std::string::npos);
         CHECK(flat.find("Peers:") != std::string::npos);
         CHECK(flat.find("\xE2\x80\x94") == std::string::npos);
         CHECK(trunc);
+
+        // Russian tooltip contains ZERO hardcoded English labels ("by", "Conflict:", "Peers:", "Mismatch", "Missing")
+        BadgeLabels ru_b;
+        ru_b.mismatch = "Расхожд.";
+        TooltipLabels ru_t;
+        ru_t.by = "от";
+        ru_t.conflict = "Конфликт: ";
+        ru_t.peers = "Игроки: ";
+        ru_t.hash = "Хэш: ";
+        ru_t.tier_required = "Обязательный";
+        PeerLabels ru_p;
+        ru_p.ok = "ОК";
+        ru_p.missing = "Нет мода";
+        const std::string ru_tip = format_mod_tooltip(m, 420.f, 8, nullptr, true, ru_b, ru_t, ru_p);
+        CHECK(ru_tip.find(" от ") != std::string::npos);
+        CHECK(ru_tip.find("Расхожд.") != std::string::npos);
+        CHECK(ru_tip.find("Конфликт: ") != std::string::npos);
+        CHECK(ru_tip.find("Игроки: ") != std::string::npos);
+        CHECK(ru_tip.find("Нет мода") != std::string::npos);
+        CHECK(ru_tip.find(" by ") == std::string::npos);
+        CHECK(ru_tip.find("Conflict:") == std::string::npos);
+        CHECK(ru_tip.find("Peers:") == std::string::npos);
+        CHECK(ru_tip.find("Missing") == std::string::npos);
 
         // CJK tooltip wrapping strictly respects max_px
         ModUiEntry zh_mod;

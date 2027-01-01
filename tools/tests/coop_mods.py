@@ -379,11 +379,12 @@ def run(mods_root):
             what='restore Warn policy',
         )
 
-    # Custom MSG_MOD_NET ping/pong RPC round-trip via hello_coop_mod's "hello" channel
+    # Custom MSG_MOD_NET ping/pong RPC round-trip via hello_coop_mod's "hello" channel + unconditional `coop.mods diag`
     host_log = os.path.join(lane.game_dir(), 'SporebinEP1', 'mods', 'logs',
                             'sporekit.log' if lane.HOST == 1 else f'sporekit.{lane.HOST}.log')
     ping_out = harness.out(hc, 'coop.mods test_rpc hello_ping')
-    ck('example.hello_coop/hello rc=0' in ping_out, f'host: sent MSG_MOD_NET ping via hello_coop_mod ({ping_out.strip()!r})')
+    ck('usage' not in ping_out.lower() and 'example.hello_coop/hello rc=0' in ping_out,
+       f'host: sent MSG_MOD_NET ping via hello_coop_mod ({ping_out.strip()!r})')
     rpc_ok = harness.wait_until(
         lambda: os.path.isfile(host_log) and 'hello RPC pong from peer' in open(host_log, encoding='utf-8', errors='replace').read(),
         10,
@@ -391,8 +392,11 @@ def run(mods_root):
         what='MSG_MOD_NET ping/pong RPC round-trip',
     )
     ck(bool(rpc_ok), 'host: received MSG_MOD_NET pong reply from guest hello_coop_mod')
+    diag_out = harness.out(hc, 'coop.mods diag')
+    ck('usage' not in diag_out.lower() and bool(diag_out.strip()) and (MOD_ID in diag_out or 'mods=' in diag_out.lower() or 'va' in diag_out.lower()),
+       f'host: `coop.mods diag` reported live SDK diagnostics ({diag_out.strip()[:160]!r})')
 
-    # Mismatch detection: guest leaves, disables example.hello_coop locally, rejoins -> Host flags mismatch
+    # Mismatch detection: guest leaves, disables example.hello_coop locally, rejoins -> BOTH Host and Guest flag mismatch
     gc.call('coop.leave')
     harness.wait_until(lambda: 'players=1' in harness.out(hc, 'coop.status'), 15, step=0.5, what='guest left')
     gc.call(f'coop.mods disable {MOD_ID}')
@@ -415,24 +419,76 @@ def run(mods_root):
         what='host detects missing mod on guest',
     )
     ck(bool(mismatch_seen), f'host: detected peer mod mismatch ({parse_mods_uistate(hc)["peers"]})')
+    time.sleep(0.30)
     save_shot(hc, 'mods_mismatch.png')
 
-    # Compact 1280x720 Mods tab verification + screenshot (restore original mode afterward)
+    # Verify Guest ALSO sees Host's missing/mismatched mod in Guest's F9 Mods tab and capture guest screenshot
+    gc.call('coop.uistate 1')
+    gst = guest.wait(lambda s: s.get('open') == '1' and s.get('mods', {}).get('vis'), 10, 'guest F9 mismatch')
+    if gst and gst.get('page') != 'mods':
+        guest.click('mods')
+        guest.wait(lambda s: s.get('page') == 'mods', 10, 'guest Mods mismatch page')
+    guest_mismatch = harness.wait_until(
+        lambda: any(
+            r['id'] == MOD_ID and (r['status'] == 4 or not r['enabled'])
+            for r in parse_mods_uistate(gc)['rows']
+        ) or any(
+            ('missing' in txt.lower() or 'mismatch' in txt.lower() or 'host' in txt.lower())
+            for _, txt in parse_mods_uistate(gc)['peers']
+        ),
+        15,
+        step=0.5,
+        what='guest sees host missing/mismatched mod in F9 UI',
+    )
+    g_probs = layout_problems(gc)
+    ck(bool(guest_mismatch) and not g_probs,
+       f'guest: F9 Mods tab flags Host mod mismatch with 0 layout problems (rows={parse_mods_uistate(gc)["rows"]}, peers={parse_mods_uistate(gc)["peers"]}, probs={g_probs})')
+    time.sleep(0.30)
+    save_shot(gc, 'mods_mismatch_guest.png')
+
+    # 1280x720 two-column Mods tab verification (Visual P0-2 + P1-10: wait past 0.25s fade after resize)
     sw0, sh0 = coop_window_layout.screen(hc)
     hc.call('coop.uistate 0')
     time.sleep(0.4)
     coop_window_layout.set_mode(hc, 1280, 720)
     hc.call('coop.uistate 1')
-    st_c = host.wait(lambda s: s.get('open') == '1' and s.get('mods', {}).get('vis'), 10, 'compact F9 open')
+    st_c = host.wait(lambda s: s.get('open') == '1' and s.get('mods', {}).get('vis'), 10, '1280x720 F9 open')
     if st_c and st_c.get('page') != 'mods':
         host.click('mods')
-        st_c = host.wait(lambda s: s.get('page') == 'mods', 10, 'compact Mods page')
+        st_c = host.wait(lambda s: s.get('page') == 'mods', 10, '1280x720 Mods page')
+    time.sleep(0.35)
     probs_c = layout_problems(hc)
-    ck(st_c is not None and not probs_c, f'host: Compact 1280x720 Mods tab has 0 layout problems ({probs_c})')
+    ms_720 = parse_mods_uistate(hc)
+    ck(st_c is not None and not probs_c and bool(ms_720['opts']),
+       f'host: 1280x720 Mods tab renders two-column Inspector + Options with 0 layout problems (opts={len(ms_720["opts"])}, probs={probs_c})')
     save_shot(hc, 'mods_compact_1280x720.png')
+
+    # 800x600 true compact mode verification + compact "Options" subview screenshot (Visual P0-2 + Code P1-8a)
+    hc.call('coop.uistate 0')
+    time.sleep(0.35)
+    coop_window_layout.set_mode(hc, 800, 600)
+    hc.call('coop.uistate 1')
+    st_800 = host.wait(lambda s: s.get('open') == '1' and s.get('mods', {}).get('vis'), 10, '800x600 F9 open')
+    if st_800 and st_800.get('page') != 'mods':
+        host.click('mods')
+        st_800 = host.wait(lambda s: s.get('page') == 'mods', 10, '800x600 Mods page')
+    time.sleep(0.35)
+    probs_800 = layout_problems(hc)
+    st_800 = host.state()
+    ck(st_800 is not None and not probs_800 and st_800.get('modsopts', {}).get('vis'),
+       f'host: 800x600 compact Mods tab shows Options button with 0 layout problems ({probs_800})')
+    save_shot(hc, 'mods_compact_800x600.png')
+    if st_800.get('modsopts', {}).get('vis'):
+        ck(host.click('modsopts'), 'host: opened 800x600 compact Options inspector')
+        opts_800 = harness.wait_until(lambda: bool(parse_mods_uistate(hc)['opts']), 5, step=0.2, what='800x600 compact options')
+        probs_800_opt = layout_problems(hc)
+        ck(bool(opts_800) and not probs_800_opt,
+           f'host: 800x600 compact Options inspector renders mod options with 0 layout problems ({probs_800_opt})')
+        host.click('modsopts')
+
     hc.call('coop.uistate 0')
     time.sleep(0.3)
-    if sw0 > 0 and sh0 > 0 and (sw0, sh0) != (1280, 720):
+    if sw0 > 0 and sh0 > 0 and (sw0, sh0) != (800, 600):
         coop_window_layout.set_mode(hc, sw0, sh0)
 
     # Restore enabled state on guest & close F9 cleanly
