@@ -140,9 +140,10 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 80 | `RIVALS` | R | any | Session | Rivals | session | u8 kind (wire/rivals.h): Rivals shared systems (stage modes, 4x4 relations + 60 s war notice, influence, race progress & catch-up timer, draft, chronicle; WP-R1, BUG-0794) |
 | 81 | `RIVALS_FACTION` | R | any | Module | RivalsFaction | npc | u8 stage, u8 subkind (wire/rivals_faction.h): per-stage Rivals faction ownership, base sites, per-player NPC relations, alliance gifts, PvP, Space emigration (WP-R2..R6, BUG-1546..1550) |
 | 82 | `ADV_EDITOR` | RU | any | Module | AdvEditor | creature | u8 kind (wire/adv_editor.h): shared Adventure Editor (hello/snapshot, op req/applied/reject, per-marker renewable leases, 10 Hz live drag preview, per-player Undo/Redo; WP-AE, BUG-0863) |
-| 83 | `MOD_MANIFEST` | R | any | Session | ModManifest | mods | peer mod inventory, handshake digest, mismatch policy, and diff/ack status (net/wire/mods.h) |
+| 83 | `MOD_MANIFEST` | R | any | Session | ModManifest | mods | peer mod inventory, handshake digest, mismatch policy, diff/ack status, and optional v1.1 pagination up to 16 pages / 4,096 entries (net/wire/mods.h) |
 | 84 | `MOD_NET` | RU | any | Session | ModNet | mods | multiplexed custom mod transport envelope with mod_id_hash, channel_id, opcode, routing flags, and bounded payload (net/wire/mods.h) |
-| 85 | `MOD_SYNC` | R | host | Session | ModSync | mods | mod synchronized state updates: OptionSync, EntityExtState, LimitGuardSync, WorldStoreDelta (net/wire/mods.h) |
+| 85 | `MOD_SYNC` | R | host | Session | ModSync | mods | mod synchronized state updates: OptionSync, EntityExtState, LimitGuardSync, WorldStoreDelta, PuppetExt, ObjectOp, CreationSidecar (net/wire/mods.h) |
+| 86 | `MOD_BLOB` | R | any | Session | ModBlob | mods | content-addressed mod binary blob announce, request, 32 KiB chunks up to 8 MiB, and not-found (net/wire/mods.h) |
 
 | Family | Id | Rev | Used in | Covers |
 |---|---|---|---|---|
@@ -156,7 +157,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | space (Space) | 8 | 1.14 | Space | `UFO_STATE`, `UFO_HIT`, `UFO_DAMAGE`, `SPACE`, `UFO_LEAD` |
 | shared (shared resources) | 9 | 1.0 | Tribe, Civilization, Space | `RES`, `RES_ADD` |
 | creations (creations) | 10 | 1.3 | every stage and the menus | `CREATION`, `SPECIES_LINE` |
-| mods (mods) | 11 | 1.0 | every stage and the menus | `MOD_MANIFEST`, `MOD_NET`, `MOD_SYNC` |
+| mods (mods) | 11 | 1.1 | every stage and the menus | `MOD_MANIFEST`, `MOD_NET`, `MOD_SYNC`, `MOD_BLOB` |
 
 | `MSG_SPACE` kind | Feature | Name | Sent by |
 |---|---|---|---|

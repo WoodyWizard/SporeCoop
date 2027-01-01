@@ -774,6 +774,53 @@ uint64_t fnv1a_64_str(std::string_view s, uint64_t seed)
     return fnv1a_64(reinterpret_cast<const uint8_t*>(s.data()), s.size(), seed);
 }
 
+uint64_t content_hash64(const uint8_t* data, size_t len)
+{
+    // Dual-lane FNV-1a 64-bit + Sip-style ARX accumulation + SplitMix64 avalanche finalizer.
+    uint64_t h1 = 0xCBF29CE484222325ull;
+    uint64_t h2 = 0x736F6D6570736575ull ^ (uint64_t)len;
+    if (data && len > 0) {
+        for (size_t i = 0; i < len; i++) {
+            uint64_t b = data[i];
+            h1 ^= b;
+            h1 *= 0x100000001B3ull;
+            h2 += b + 0x9E3779B97F4A7C15ull;
+            h2 = (h2 << 13) | (h2 >> 51);
+            h2 ^= h1;
+        }
+    }
+    uint64_t v = h1 ^ ((h2 << 17) | (h2 >> 47)) ^ ((uint64_t)len * 0x9E3779B97F4A7C15ull);
+    v ^= v >> 30;
+    v *= 0xBF58476D1CE4E5B9ull;
+    v ^= v >> 27;
+    v *= 0x94D049BB133111EBull;
+    v ^= v >> 31;
+    return v == 0 ? 1ull : v;
+}
+
+uint64_t content_hash64(const std::vector<uint8_t>& data)
+{
+    return content_hash64(data.empty() ? nullptr : data.data(), data.size());
+}
+
+bool is_safe_world_file_key(const std::string& key)
+{
+    // Strict ^[a-zA-Z0-9._-]{1,64}$ plus rejection of "." and any ".." substring.
+    // Automatically rejects '/', '\', ':', drive prefixes, whitespace, and control bytes.
+    if (key.empty() || key.size() > 64 || key == ".")
+        return false;
+    for (size_t i = 0; i < key.size(); i++) {
+        char c = key[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                  c == '-';
+        if (!ok)
+            return false;
+        if (c == '.' && i + 1 < key.size() && key[i + 1] == '.')
+            return false;
+    }
+    return true;
+}
+
 bool is_valid_mod_id(std::string_view id)
 {
     // Matches ^[a-z0-9][a-z0-9._-]{1,35}$ (total 2..36 chars so "mod." + id <= 40 chars).
@@ -2457,5 +2504,704 @@ bool ModManifestLimiter::allow(uint8_t peer_id, double now_sec)
 void ModManifestLimiter::forget_peer(uint8_t peer_id) { peers_.erase(peer_id); }
 
 void ModManifestLimiter::clear() { peers_.clear(); }
+
+// ---------------------------------------------------------------- Paginated Manifest Rate Limiter
+
+ManifestPageLimiter::ManifestPageLimiter(double pages_per_sec, double burst)
+    : pages_per_sec_(std::max(0.0, pages_per_sec)), burst_(std::max(0.0, burst))
+{
+}
+
+bool ManifestPageLimiter::allow(uint8_t peer_id, double now_sec)
+{
+    if (!std::isfinite(now_sec))
+        now_sec = 0.0;
+    auto it = peers_.find(peer_id);
+    if (it == peers_.end()) {
+        if (peers_.size() >= kMaxPeers) {
+            auto oldest = peers_.begin();
+            for (auto jt = peers_.begin(); jt != peers_.end(); ++jt)
+                if (jt->second.last_refill_sec < oldest->second.last_refill_sec)
+                    oldest = jt;
+            if (oldest != peers_.end())
+                peers_.erase(oldest);
+        }
+        it = peers_.emplace(peer_id, PeerBucket{burst_, now_sec}).first;
+    }
+    PeerBucket& b = it->second;
+    if (now_sec > b.last_refill_sec) {
+        double dt = now_sec - b.last_refill_sec;
+        b.tokens = std::min(burst_, b.tokens + dt * pages_per_sec_);
+        b.last_refill_sec = now_sec;
+    }
+    if (b.tokens + 1e-9 < 1.0)
+        return false;
+    b.tokens = std::max(0.0, b.tokens - 1.0);
+    return true;
+}
+
+void ManifestPageLimiter::forget_peer(uint8_t peer_id) { peers_.erase(peer_id); }
+
+void ManifestPageLimiter::clear() { peers_.clear(); }
+
+// ---------------------------------------------------------------- Dedicated Blob Transfer Rate Limiter
+
+BlobTransferLimiter::BlobTransferLimiter(double bytes_per_sec, double burst_bytes)
+    : bytes_per_sec_(std::max(0.0, bytes_per_sec)), burst_bytes_(std::max(0.0, burst_bytes))
+{
+}
+
+bool BlobTransferLimiter::allow(uint8_t peer_id, size_t bytes, double now_sec)
+{
+    if (!std::isfinite(now_sec))
+        now_sec = 0.0;
+    auto it = peers_.find(peer_id);
+    if (it == peers_.end()) {
+        if (peers_.size() >= kMaxPeers) {
+            auto oldest = peers_.begin();
+            for (auto jt = peers_.begin(); jt != peers_.end(); ++jt)
+                if (jt->second.last_refill_sec < oldest->second.last_refill_sec)
+                    oldest = jt;
+            if (oldest != peers_.end())
+                peers_.erase(oldest);
+        }
+        it = peers_.emplace(peer_id, PeerBucket{burst_bytes_, now_sec}).first;
+    }
+    PeerBucket& b = it->second;
+    if (now_sec > b.last_refill_sec) {
+        double dt = now_sec - b.last_refill_sec;
+        b.tokens = std::min(burst_bytes_, b.tokens + dt * bytes_per_sec_);
+        b.last_refill_sec = now_sec;
+    }
+    const double need = (double)bytes;
+    if (need > burst_bytes_ || b.tokens + 1e-9 < need) {
+        dropped_chunks_++;
+        dropped_bytes_ += bytes;
+        return false;
+    }
+    b.tokens = std::max(0.0, b.tokens - need);
+    accepted_chunks_++;
+    accepted_bytes_ += bytes;
+    return true;
+}
+
+void BlobTransferLimiter::forget_peer(uint8_t peer_id) { peers_.erase(peer_id); }
+
+void BlobTransferLimiter::clear()
+{
+    peers_.clear();
+    accepted_chunks_ = 0;
+    accepted_bytes_ = 0;
+    dropped_chunks_ = 0;
+    dropped_bytes_ = 0;
+}
+
+BlobTransferLimiter::Stats BlobTransferLimiter::stats() const
+{
+    return {accepted_chunks_, accepted_bytes_, dropped_chunks_, dropped_bytes_, peers_.size()};
+}
+
+double BlobTransferLimiter::available_bytes(uint8_t peer_id, double now_sec) const
+{
+    if (!std::isfinite(now_sec))
+        now_sec = 0.0;
+    auto it = peers_.find(peer_id);
+    if (it == peers_.end())
+        return burst_bytes_;
+    double tokens = it->second.tokens;
+    if (now_sec > it->second.last_refill_sec)
+        tokens = std::min(burst_bytes_, tokens + (now_sec - it->second.last_refill_sec) * bytes_per_sec_);
+    return tokens;
+}
+
+// ---------------------------------------------------------------- BlobTransferAssembler
+
+BlobTransferAssembler::Status BlobTransferAssembler::push_chunk(uint8_t sender_peer, const wire::mods::ModBlobMsg& msg,
+                                                                double now_sec, CompletedBlob* completed_out)
+{
+    if (!std::isfinite(now_sec))
+        now_sec = 0.0;
+
+    if (msg.subkind != wire::mods::BLOB_CHUNK || !msg.valid_for_send())
+        return Status::Rejected;
+
+    const TransferKey key{sender_peer, msg.mod_id_hash, msg.blob_hash64};
+    auto it = active_.find(key);
+    const bool is_new = (it == active_.end());
+
+    if (is_new) {
+        if (active_.size() >= kMaxActiveBlobs)
+            return Status::Rejected;
+        // Validate single-chunk or first-chunk feasibility before allocating state.
+        const size_t new_bytes = msg.payload.size();
+        const uint16_t rem = (uint16_t)(msg.chunk_count - 1u);
+        if (rem == 0) {
+            if (new_bytes != msg.total_size)
+                return Status::Rejected;
+        } else {
+            if (new_bytes + (size_t)rem > msg.total_size ||
+                new_bytes + (size_t)rem * kChunkSize < msg.total_size)
+                return Status::Rejected;
+        }
+        ActiveTransfer fresh;
+        fresh.total_size = msg.total_size;
+        fresh.chunk_count = msg.chunk_count;
+        fresh.flags = msg.flags;
+        fresh.last_activity_sec = now_sec;
+        fresh.received.assign(msg.chunk_count, 0u);
+        fresh.chunks.resize(msg.chunk_count);
+        it = active_.emplace(key, std::move(fresh)).first;
+    } else {
+        ActiveTransfer& t = it->second;
+        if (t.total_size != msg.total_size || t.chunk_count != msg.chunk_count || t.flags != msg.flags)
+            return Status::Rejected;
+        if (t.received[msg.chunk_index])
+            return Status::Duplicate;
+
+        const size_t new_bytes = t.received_bytes + msg.payload.size();
+        const uint16_t rem = (uint16_t)(t.chunk_count - t.received_chunks - 1u);
+        if (new_bytes > t.total_size)
+            return Status::Rejected;
+        if (rem == 0) {
+            if (new_bytes != t.total_size) {
+                active_.erase(it);
+                return Status::Rejected;
+            }
+        } else {
+            if (new_bytes + (size_t)rem > t.total_size ||
+                new_bytes + (size_t)rem * kChunkSize < t.total_size)
+                return Status::Rejected;
+        }
+    }
+
+    ActiveTransfer& t = it->second;
+    t.chunks[msg.chunk_index] = msg.payload;
+    t.received[msg.chunk_index] = 1u;
+    t.received_chunks++;
+    t.received_bytes += msg.payload.size();
+    t.last_activity_sec = now_sec;
+
+    if (t.received_chunks < t.chunk_count)
+        return Status::InProgress;
+
+    std::vector<uint8_t> assembled;
+    assembled.reserve(t.total_size);
+    for (const auto& ch : t.chunks)
+        assembled.insert(assembled.end(), ch.begin(), ch.end());
+
+    const uint8_t flags = t.flags;
+    const uint32_t expected_size = t.total_size;
+    active_.erase(it);
+
+    if (assembled.size() != expected_size)
+        return Status::Rejected;
+
+    const uint64_t actual_hash = content_hash64(assembled.data(), assembled.size());
+    if (actual_hash != key.blob_hash64)
+        return Status::HashMismatch;
+
+    if (completed_out) {
+        completed_out->sender_peer = sender_peer;
+        completed_out->mod_id_hash = key.mod_id_hash;
+        completed_out->blob_hash64 = key.blob_hash64;
+        completed_out->flags = flags;
+        completed_out->data = std::move(assembled);
+    }
+    return Status::Complete;
+}
+
+size_t BlobTransferAssembler::prune_stale(double now_sec, double max_age_sec)
+{
+    if (!std::isfinite(now_sec) || !std::isfinite(max_age_sec) || max_age_sec < 0.0)
+        return 0;
+    size_t removed = 0;
+    for (auto it = active_.begin(); it != active_.end();) {
+        if (now_sec - it->second.last_activity_sec >= max_age_sec) {
+            it = active_.erase(it);
+            removed++;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
+}
+
+size_t BlobTransferAssembler::forget_peer(uint8_t peer_id)
+{
+    size_t removed = 0;
+    for (auto it = active_.begin(); it != active_.end();) {
+        if (it->first.sender_peer == peer_id) {
+            it = active_.erase(it);
+            removed++;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
+}
+
+void BlobTransferAssembler::clear() { active_.clear(); }
+
+bool BlobTransferAssembler::has_active(uint8_t sender_peer, uint32_t mod_id_hash, uint64_t blob_hash64) const
+{
+    return active_.find({sender_peer, mod_id_hash, blob_hash64}) != active_.end();
+}
+
+std::vector<wire::mods::ModBlobMsg> BlobTransferAssembler::split_blob(uint8_t sender_peer, uint8_t target_peer,
+                                                                      uint32_t mod_id_hash, const uint8_t* data,
+                                                                      size_t len, uint8_t flags, size_t chunk_size,
+                                                                      uint64_t* out_hash64)
+{
+    std::vector<wire::mods::ModBlobMsg> out;
+    if (!data || len == 0 || len > kMaxBlobBytes || mod_id_hash == 0 || (flags & ~wire::mods::BF_VALID_MASK) != 0)
+        return out;
+    size_t cs = std::clamp<size_t>(chunk_size, 1u, kChunkSize);
+    size_t min_cs = (len + kMaxBlobChunks - 1u) / kMaxBlobChunks;
+    if (cs < min_cs)
+        cs = min_cs;
+    if (cs > kChunkSize)
+        return out;
+
+    const uint64_t h = content_hash64(data, len);
+    if (out_hash64)
+        *out_hash64 = h;
+
+    const uint16_t count = (uint16_t)((len + cs - 1u) / cs);
+    out.reserve(count);
+    for (uint16_t i = 0; i < count; i++) {
+        size_t off = (size_t)i * cs;
+        size_t n = std::min(cs, len - off);
+        wire::mods::ModBlobMsg m;
+        m.subkind = wire::mods::BLOB_CHUNK;
+        m.flags = flags;
+        m.sender_peer = sender_peer;
+        m.target_peer = target_peer;
+        m.mod_id_hash = mod_id_hash;
+        m.blob_hash64 = h;
+        m.total_size = (uint32_t)len;
+        m.chunk_index = i;
+        m.chunk_count = count;
+        m.payload.assign(data + off, data + off + n);
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- ManifestPageAssembler
+
+ManifestPageAssembler::Status ManifestPageAssembler::push_page(uint8_t peer_id, const wire::mods::ModManifestMsg& msg,
+                                                               CompletedManifest* completed_out)
+{
+    if (msg.page_count == 0 || msg.page_count > kMaxPages || msg.page_index >= msg.page_count ||
+        msg.entries.size() > wire::mods::kMaxManifestEntries || msg.total_entries > kMaxEntriesPerPeer) {
+        return Status::Rejected;
+    }
+
+    const uint32_t eff_total =
+        (msg.total_entries == 0 && msg.page_count == 1) ? (uint32_t)msg.entries.size() : msg.total_entries;
+    if (eff_total < msg.entries.size() ||
+        eff_total > (uint32_t)msg.page_count * (uint32_t)wire::mods::kMaxManifestEntries ||
+        (msg.page_count == 1 && eff_total != msg.entries.size()) || (msg.page_count > 1 && eff_total == 0)) {
+        return Status::Rejected;
+    }
+
+    auto fill_meta = [&](CompletedManifest& dst) {
+        dst.sender_peer = peer_id;
+        dst.msg_flags = msg.msg_flags;
+        dst.mismatch_policy = msg.mismatch_policy;
+        dst.diff_status = msg.diff_status;
+        dst.mod_proto_ver = msg.mod_proto_ver;
+        dst.required_count = msg.required_count;
+        dst.optional_count = msg.optional_count;
+        dst.required_set_hash = msg.required_set_hash;
+        dst.status_text = msg.status_text;
+        dst.manifest_seq = msg.manifest_seq;
+    };
+
+    // Fast path for single-page (including legacy v1.0) manifests.
+    if (msg.page_count == 1) {
+        pending_.erase(peer_id);
+        if (completed_out) {
+            *completed_out = CompletedManifest{};
+            fill_meta(*completed_out);
+            completed_out->entries = msg.entries;
+        }
+        return Status::Complete;
+    }
+
+    auto it = pending_.find(peer_id);
+    if (it == pending_.end()) {
+        if (pending_.size() >= kMaxPeers)
+            return Status::Rejected;
+        PendingManifest fresh;
+        fresh.manifest_seq = msg.manifest_seq;
+        fresh.page_count = msg.page_count;
+        fresh.total_entries = eff_total;
+        fresh.received.assign(msg.page_count, 0u);
+        fresh.pages.resize(msg.page_count);
+        it = pending_.emplace(peer_id, std::move(fresh)).first;
+    } else if (it->second.manifest_seq != msg.manifest_seq) {
+        // New manifest_seq resets cleanly.
+        PendingManifest fresh;
+        fresh.manifest_seq = msg.manifest_seq;
+        fresh.page_count = msg.page_count;
+        fresh.total_entries = eff_total;
+        fresh.received.assign(msg.page_count, 0u);
+        fresh.pages.resize(msg.page_count);
+        it->second = std::move(fresh);
+    } else {
+        PendingManifest& st = it->second;
+        if (st.page_count != msg.page_count || st.total_entries != eff_total)
+            return Status::Rejected;
+        if (st.received[msg.page_index])
+            return Status::Duplicate;
+    }
+
+    PendingManifest& st = it->second;
+    const size_t new_count = st.received_entries + msg.entries.size();
+    if (new_count > kMaxEntriesPerPeer || new_count > st.total_entries)
+        return Status::Rejected;
+    if ((uint16_t)(st.received_pages + 1u) == st.page_count && new_count != st.total_entries) {
+        pending_.erase(it);
+        return Status::Rejected;
+    }
+
+    if (msg.page_index == 0 || (!st.has_page0_meta && st.received_pages == 0)) {
+        fill_meta(st.meta);
+        if (msg.page_index == 0)
+            st.has_page0_meta = true;
+    }
+
+    st.pages[msg.page_index] = msg.entries;
+    st.received[msg.page_index] = 1u;
+    st.received_pages++;
+    st.received_entries = new_count;
+
+    if (st.received_pages < st.page_count)
+        return Status::InProgress;
+
+    if (completed_out) {
+        *completed_out = std::move(st.meta);
+        completed_out->entries.clear();
+        completed_out->entries.reserve(st.received_entries);
+        for (auto& page : st.pages) {
+            for (auto& e : page)
+                completed_out->entries.push_back(std::move(e));
+        }
+    }
+    pending_.erase(it);
+    return Status::Complete;
+}
+
+void ManifestPageAssembler::forget_peer(uint8_t peer_id) { pending_.erase(peer_id); }
+
+void ManifestPageAssembler::clear() { pending_.clear(); }
+
+std::vector<wire::mods::ModManifestMsg> ManifestPageAssembler::paginate(const wire::mods::ModManifestMsg& base,
+                                                                        uint32_t manifest_seq)
+{
+    std::vector<wire::mods::ModManifestMsg> pages;
+    const size_t total = std::min(base.entries.size(), kMaxEntriesPerPeer);
+    if (total == 0) {
+        wire::mods::ModManifestMsg p = base;
+        p.entries.clear();
+        p.page_index = 0;
+        p.page_count = 1;
+        p.total_entries = 0;
+        p.manifest_seq = manifest_seq;
+        pages.push_back(std::move(p));
+        return pages;
+    }
+    const uint16_t page_count =
+        (uint16_t)((total + wire::mods::kMaxManifestEntries - 1u) / wire::mods::kMaxManifestEntries);
+    pages.reserve(page_count);
+    for (uint16_t pi = 0; pi < page_count; pi++) {
+        size_t start = (size_t)pi * wire::mods::kMaxManifestEntries;
+        size_t end = std::min(total, start + wire::mods::kMaxManifestEntries);
+        wire::mods::ModManifestMsg p = base;
+        p.entries.assign(base.entries.begin() + (ptrdiff_t)start, base.entries.begin() + (ptrdiff_t)end);
+        p.page_index = pi;
+        p.page_count = page_count;
+        p.total_entries = (uint32_t)total;
+        p.manifest_seq = manifest_seq;
+        pages.push_back(std::move(p));
+    }
+    return pages;
+}
+
+// ---------------------------------------------------------------- WorldObjectStore
+
+wire::mods::WorldObjectPayload WorldObjectRecord::to_payload(uint8_t op) const
+{
+    wire::mods::WorldObjectPayload p;
+    p.op = op;
+    p.owner_peer = owner_peer;
+    p.flags = flags;
+    p.object_id = object_id;
+    p.planet_id = planet_id;
+    p.type_id = type_id;
+    p.model_instance = model_instance;
+    p.model_type = model_type;
+    p.model_group = model_group;
+    for (int i = 0; i < 3; i++)
+        p.pos[i] = pos[i];
+    for (int i = 0; i < 4; i++)
+        p.rot[i] = rot[i];
+    p.scale = scale;
+    p.revision = revision;
+    if (op != wire::mods::OBJ_OP_REMOVE && op != wire::mods::OBJ_OP_SNAPSHOT_END)
+        p.custom_data = custom_data;
+    return p;
+}
+
+WorldObjectRecord WorldObjectRecord::from_payload(uint32_t mod_id_hash, const wire::mods::WorldObjectPayload& p)
+{
+    WorldObjectRecord r;
+    r.mod_id_hash = mod_id_hash;
+    r.object_id = p.object_id;
+    r.owner_peer = p.owner_peer;
+    r.flags = p.flags;
+    r.planet_id = p.planet_id;
+    r.type_id = p.type_id;
+    r.model_instance = p.model_instance;
+    r.model_type = p.model_type;
+    r.model_group = p.model_group;
+    for (int i = 0; i < 3; i++)
+        r.pos[i] = p.pos[i];
+    for (int i = 0; i < 4; i++)
+        r.rot[i] = p.rot[i];
+    r.scale = p.scale;
+    r.revision = p.revision;
+    r.custom_data = p.custom_data;
+    return r;
+}
+
+bool WorldObjectStore::upsert(const WorldObjectRecord& rec)
+{
+    if (rec.mod_id_hash == 0 || rec.object_id == 0 || rec.custom_data.size() > kMaxCustomBytes)
+        return false;
+    for (int i = 0; i < 3; i++)
+        if (!std::isfinite(rec.pos[i]))
+            return false;
+    for (int i = 0; i < 4; i++)
+        if (!std::isfinite(rec.rot[i]))
+            return false;
+    if (!std::isfinite(rec.scale) || rec.scale < 0.f)
+        return false;
+
+    const ObjectKey key{rec.mod_id_hash, rec.object_id};
+    auto it = objects_.find(key);
+    if (it != objects_.end()) {
+        it->second = rec;
+        return true;
+    }
+    if (objects_.size() >= kMaxTotal || mod_count(rec.mod_id_hash) >= kMaxPerMod)
+        return false;
+    objects_.emplace(key, rec);
+    per_mod_count_[rec.mod_id_hash]++;
+    return true;
+}
+
+bool WorldObjectStore::remove(uint32_t mod_id_hash, uint32_t object_id)
+{
+    auto it = objects_.find({mod_id_hash, object_id});
+    if (it == objects_.end())
+        return false;
+    objects_.erase(it);
+    auto mit = per_mod_count_.find(mod_id_hash);
+    if (mit != per_mod_count_.end()) {
+        if (mit->second <= 1)
+            per_mod_count_.erase(mit);
+        else
+            mit->second--;
+    }
+    return true;
+}
+
+bool WorldObjectStore::get(uint32_t mod_id_hash, uint32_t object_id, WorldObjectRecord& out) const
+{
+    auto it = objects_.find({mod_id_hash, object_id});
+    if (it == objects_.end())
+        return false;
+    out = it->second;
+    return true;
+}
+
+std::vector<WorldObjectRecord> WorldObjectStore::list_by_planet(uint32_t planet_id, uint32_t mod_id_hash) const
+{
+    std::vector<WorldObjectRecord> out;
+    if (mod_id_hash != 0) {
+        for (auto it = objects_.lower_bound({mod_id_hash, 0u});
+             it != objects_.end() && it->first.mod_id_hash == mod_id_hash; ++it) {
+            if (it->second.planet_id == planet_id)
+                out.push_back(it->second);
+        }
+    } else {
+        for (const auto& [_, rec] : objects_) {
+            if (rec.planet_id == planet_id)
+                out.push_back(rec);
+        }
+    }
+    return out;
+}
+
+std::vector<WorldObjectRecord> WorldObjectStore::snapshot_all(uint32_t mod_id_hash) const
+{
+    std::vector<WorldObjectRecord> out;
+    if (mod_id_hash != 0) {
+        out.reserve(mod_count(mod_id_hash));
+        for (auto it = objects_.lower_bound({mod_id_hash, 0u});
+             it != objects_.end() && it->first.mod_id_hash == mod_id_hash; ++it) {
+            out.push_back(it->second);
+        }
+    } else {
+        out.reserve(objects_.size());
+        for (const auto& [_, rec] : objects_)
+            out.push_back(rec);
+    }
+    return out;
+}
+
+size_t WorldObjectStore::clear_mod(uint32_t mod_id_hash)
+{
+    size_t removed = 0;
+    auto it = objects_.lower_bound({mod_id_hash, 0u});
+    while (it != objects_.end() && it->first.mod_id_hash == mod_id_hash) {
+        it = objects_.erase(it);
+        removed++;
+    }
+    per_mod_count_.erase(mod_id_hash);
+    return removed;
+}
+
+void WorldObjectStore::clear_all()
+{
+    objects_.clear();
+    per_mod_count_.clear();
+}
+
+size_t WorldObjectStore::mod_count(uint32_t mod_id_hash) const
+{
+    auto it = per_mod_count_.find(mod_id_hash);
+    return it != per_mod_count_.end() ? it->second : 0u;
+}
+
+// ---------------------------------------------------------------- CreationSidecarRegistry
+
+wire::mods::CreationSidecarPayload CreationSidecarRecord::to_payload() const
+{
+    wire::mods::CreationSidecarPayload p;
+    p.creation_instance = creation_instance;
+    p.creation_type = creation_type;
+    p.creation_group = creation_group;
+    p.blob_hash64 = blob_hash64;
+    p.blob_size = blob_size;
+    p.revision = revision;
+    p.flags = flags;
+    p.mime_or_tag = mime_or_tag;
+    p.metadata = metadata;
+    return p;
+}
+
+CreationSidecarRecord CreationSidecarRecord::from_payload(uint32_t mod_id_hash,
+                                                          const wire::mods::CreationSidecarPayload& p)
+{
+    CreationSidecarRecord r;
+    r.mod_id_hash = mod_id_hash;
+    r.creation_instance = p.creation_instance;
+    r.creation_type = p.creation_type;
+    r.creation_group = p.creation_group;
+    r.blob_hash64 = p.blob_hash64;
+    r.blob_size = p.blob_size;
+    r.revision = p.revision;
+    r.flags = p.flags;
+    r.mime_or_tag = p.mime_or_tag;
+    r.metadata = p.metadata;
+    return r;
+}
+
+bool CreationSidecarRegistry::set(const CreationSidecarRecord& rec)
+{
+    if (rec.mod_id_hash == 0 || rec.creation_instance == 0 || rec.metadata.size() > kMaxMetaBytes ||
+        rec.blob_size > wire::mods::kMaxBlobBytes || rec.mime_or_tag.size() > wire::mods::kMaxSidecarTagLen ||
+        (rec.flags & ~wire::mods::SIDECAR_FLAG_VALID_MASK) != 0) {
+        return false;
+    }
+    if ((rec.flags & wire::mods::SIDECAR_FLAG_HAS_BLOB) != 0 && rec.blob_hash64 == 0)
+        return false;
+
+    const SidecarKey key{rec.mod_id_hash, rec.creation_instance, rec.creation_group};
+    auto it = records_.find(key);
+    if (it != records_.end()) {
+        it->second = rec;
+        return true;
+    }
+    if (records_.size() >= kMaxTotal || mod_count(rec.mod_id_hash) >= kMaxPerMod)
+        return false;
+    records_.emplace(key, rec);
+    per_mod_count_[rec.mod_id_hash]++;
+    return true;
+}
+
+bool CreationSidecarRegistry::get(uint32_t mod_id_hash, uint32_t creation_inst, uint32_t creation_group,
+                                  CreationSidecarRecord& out) const
+{
+    auto it = records_.find({mod_id_hash, creation_inst, creation_group});
+    if (it == records_.end())
+        return false;
+    out = it->second;
+    return true;
+}
+
+bool CreationSidecarRegistry::remove(uint32_t mod_id_hash, uint32_t creation_inst, uint32_t creation_group)
+{
+    auto it = records_.find({mod_id_hash, creation_inst, creation_group});
+    if (it == records_.end())
+        return false;
+    records_.erase(it);
+    auto mit = per_mod_count_.find(mod_id_hash);
+    if (mit != per_mod_count_.end()) {
+        if (mit->second <= 1)
+            per_mod_count_.erase(mit);
+        else
+            mit->second--;
+    }
+    return true;
+}
+
+std::vector<CreationSidecarRecord> CreationSidecarRegistry::list_for_mod(uint32_t mod_id_hash) const
+{
+    std::vector<CreationSidecarRecord> out;
+    out.reserve(mod_count(mod_id_hash));
+    for (auto it = records_.lower_bound({mod_id_hash, 0u, 0u});
+         it != records_.end() && it->first.mod_id_hash == mod_id_hash; ++it) {
+        out.push_back(it->second);
+    }
+    return out;
+}
+
+size_t CreationSidecarRegistry::remove_mod(uint32_t mod_id_hash)
+{
+    size_t removed = 0;
+    auto it = records_.lower_bound({mod_id_hash, 0u, 0u});
+    while (it != records_.end() && it->first.mod_id_hash == mod_id_hash) {
+        it = records_.erase(it);
+        removed++;
+    }
+    per_mod_count_.erase(mod_id_hash);
+    return removed;
+}
+
+void CreationSidecarRegistry::clear_all()
+{
+    records_.clear();
+    per_mod_count_.clear();
+}
+
+size_t CreationSidecarRegistry::mod_count(uint32_t mod_id_hash) const
+{
+    auto it = per_mod_count_.find(mod_id_hash);
+    return it != per_mod_count_.end() ? it->second : 0u;
+}
 
 } // namespace modsdk

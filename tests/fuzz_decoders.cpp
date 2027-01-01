@@ -1272,8 +1272,10 @@ struct RivalsFactionHdr {
         adv_editor::read_snapshot_elevations_tail(r, n, el);
         return !el.empty();
     },
-    // net/wire/mods.h (Family 11: MSG_MOD_MANIFEST 83, MSG_MOD_NET 84, MSG_MOD_SYNC 85)
+    // net/wire/mods.h (Family 11: MSG_MOD_MANIFEST 83, MSG_MOD_NET 84, MSG_MOD_SYNC 85, MSG_MOD_BLOB 86 + sync v1.1 payloads)
     wire_dec<wire::mods::ModManifestMsg>, wire_dec<wire::mods::ModNetPacket>, wire_dec<wire::mods::ModSyncMsg>,
+    wire_dec<wire::mods::ModBlobMsg>, wire_dec<wire::mods::PuppetExtPayload>,
+    wire_dec<wire::mods::WorldObjectPayload>, wire_dec<wire::mods::CreationSidecarPayload>,
 };
 
 // fuzz_struct with a rule per prefix length instead of one base length (MSG_RES: the head alone is an older host's
@@ -2020,34 +2022,59 @@ static void fuzz_wire_mods(Rng& R, int iters)
             c = (char)('a' + R.below(26));
         return s;
     };
+    auto fin_f32 = [](Rng& R, float lo = -5000.f, float hi = 5000.f) {
+        return lo + (hi - lo) * ((float)R.below(100001u) / 100000.f);
+    };
     namespace wm = wire::mods;
-    fuzz_struct<wm::ModManifestMsg>("mods Manifest", R, iters, [&](Rng& R) {
-        wm::ModManifestMsg m;
-        m.msg_flags = (uint8_t)(R.u8() & wm::MF_VALID_MASK);
-        m.sender_peer = (uint8_t)R.below(8);
-        m.mismatch_policy = (uint8_t)R.below(wm::kMaxMismatchPolicy + 1u);
-        m.diff_status = (uint8_t)R.below(wm::kMaxDiffStatus + 1u);
-        m.mod_proto_ver = (uint16_t)(1u + R.below(4));
-        m.required_count = (uint16_t)R.below(16);
-        m.optional_count = (uint16_t)R.below(16);
-        m.required_set_hash = ((uint64_t)R.u32() << 32) | R.u32();
-        m.status_text = ascii_str(R, 0, 48);
-        int ne = (int)R.below(6);
-        for (int i = 0; i < ne; i++) {
-            wm::ModManifestEntry e;
-            e.id = ascii_str(R, 2, 24);
-            e.version = ascii_str(R, 1, 12);
-            e.kind = (uint8_t)R.below(wm::kMaxModKind + 1u);
-            e.tier = (uint8_t)R.below(wm::kMaxModTier + 1u);
-            e.content_hash64 = ((uint64_t)R.u32() << 32) | R.u32();
-            e.flags = (uint8_t)(R.u8() & wm::EF_VALID_MASK);
-            int nc = (int)R.below(4);
-            for (int c = 0; c < nc; c++)
-                e.channels.push_back({R.u16(), ascii_str(R, 1, 16)});
-            m.entries.push_back(std::move(e));
-        }
-        return m;
-    });
+    fuzz_struct_px<wm::ModManifestMsg>(
+        "mods Manifest", R, iters,
+        [&](Rng& R) {
+            wm::ModManifestMsg m;
+            m.msg_flags = (uint8_t)(R.u8() & wm::MF_VALID_MASK);
+            m.sender_peer = (uint8_t)R.below(8);
+            m.mismatch_policy = (uint8_t)R.below(wm::kMaxMismatchPolicy + 1u);
+            m.diff_status = (uint8_t)R.below(wm::kMaxDiffStatus + 1u);
+            m.mod_proto_ver = (uint16_t)(1u + R.below(4));
+            m.required_count = (uint16_t)R.below(16);
+            m.optional_count = (uint16_t)R.below(16);
+            m.required_set_hash = ((uint64_t)R.u32() << 32) | R.u32();
+            m.status_text = ascii_str(R, 0, 48);
+            int ne = (int)R.below(6);
+            for (int i = 0; i < ne; i++) {
+                wm::ModManifestEntry e;
+                e.id = ascii_str(R, 2, 24);
+                e.version = ascii_str(R, 1, 12);
+                e.kind = (uint8_t)R.below(wm::kMaxModKind + 1u);
+                e.tier = (uint8_t)R.below(wm::kMaxModTier + 1u);
+                e.content_hash64 = ((uint64_t)R.u32() << 32) | R.u32();
+                e.flags = (uint8_t)(R.u8() & wm::EF_VALID_MASK);
+                int nc = (int)R.below(4);
+                for (int c = 0; c < nc; c++)
+                    e.channels.push_back({R.u16(), ascii_str(R, 1, 16)});
+                m.entries.push_back(std::move(e));
+            }
+            if (R.below(2) == 0) {
+                // Single-page (legacy v1.0 layout when manifest_seq == 0, or v1.1 trailer when seq != 0).
+                m.page_index = 0;
+                m.page_count = 1;
+                m.total_entries = (uint32_t)m.entries.size();
+                m.manifest_seq = R.below(2) ? 0u : (1u + R.below(100));
+            } else {
+                // Multi-page v1.1 manifest (2..16 pages).
+                m.page_count = (uint16_t)(2u + R.below((uint32_t)(wm::kMaxManifestPages - 1u)));
+                m.page_index = (uint16_t)R.below(m.page_count);
+                uint32_t lo = std::max<uint32_t>(1u, (uint32_t)m.entries.size());
+                uint32_t hi = (uint32_t)m.page_count * (uint32_t)wm::kMaxManifestEntries;
+                m.total_entries = lo + R.below(hi - lo + 1u);
+                m.manifest_seq = R.u32();
+            }
+            return m;
+        },
+        [](const wm::ModManifestMsg& x, size_t k) {
+            if (!x.has_pagination_trailer())
+                return false;
+            return k + wm::ModManifestMsg::kPaginationTrailerBytes == enc(x).size();
+        });
     fuzz_struct<wm::ModNetPacket>("mods NetPkt", R, iters, [&](Rng& R) {
         static const uint8_t kRoutes[3] = {wm::NF_TO_HOST, wm::NF_BROADCAST, wm::NF_TO_PEER};
         wm::ModNetPacket p;
@@ -2071,10 +2098,103 @@ static void fuzz_wire_mods(Rng& R, int iters)
         s.target_net_id = R.u32();
         s.seq = R.u32();
         s.key = ascii_str(R, 1, 32);
-        size_t n = R.below(128u);
+        size_t cap = std::min<size_t>(128u, wm::ModSyncMsg::max_value_for_subkind(s.subkind));
+        size_t n = R.below((uint32_t)(cap + 1u));
         s.value.resize(n);
         for (uint8_t& b : s.value)
             b = R.u8();
+        return s;
+    });
+    fuzz_struct<wm::ModBlobMsg>("mods Blob", R, iters, [&](Rng& R) {
+        wm::ModBlobMsg b;
+        b.subkind = (uint8_t)R.below(wm::BLOB_MAX + 1u);
+        b.flags = (uint8_t)(R.u8() & wm::BF_VALID_MASK);
+        b.sender_peer = (uint8_t)R.below(8);
+        b.target_peer = (uint8_t)R.below(8);
+        b.mod_id_hash = R.u32() | 1u;
+        b.blob_hash64 = (((uint64_t)R.u32() << 32) | R.u32()) | 1ull;
+        if (b.subkind == wm::BLOB_CHUNK) {
+            b.chunk_count = (uint16_t)(1u + R.below(8u));
+            b.chunk_index = (uint16_t)R.below(b.chunk_count);
+            size_t n = 1u + R.below(256u);
+            if (b.chunk_count == 1) {
+                b.total_size = (uint32_t)n;
+            } else {
+                uint32_t hi = (uint32_t)b.chunk_count * (uint32_t)wm::kMaxBlobChunkBytes;
+                uint32_t extra = R.below(std::min<uint32_t>(4096u, hi - (uint32_t)n + 1u));
+                b.total_size = (uint32_t)n + extra;
+            }
+            b.payload.resize(n);
+            for (uint8_t& x : b.payload)
+                x = R.u8();
+        } else {
+            if (R.below(2) == 0) {
+                b.chunk_count = 0;
+                b.chunk_index = 0;
+                b.total_size = R.below(wm::kMaxBlobBytes + 1u);
+            } else {
+                b.chunk_count = (uint16_t)(1u + R.below(16u));
+                b.chunk_index = (uint16_t)R.below(b.chunk_count);
+                b.total_size = R.below((uint32_t)b.chunk_count * (uint32_t)wm::kMaxBlobChunkBytes + 1u);
+            }
+        }
+        return b;
+    });
+    fuzz_struct<wm::PuppetExtPayload>("mods PuppetExt", R, iters, [&](Rng& R) {
+        wm::PuppetExtPayload p;
+        p.player_id = (uint8_t)R.below(8);
+        p.pose_flags = R.u32();
+        p.extra[0] = fin_f32(R);
+        p.extra[1] = fin_f32(R);
+        p.extra[2] = fin_f32(R);
+        p.state_id = R.u32();
+        size_t n = R.below((uint32_t)(wm::kMaxPuppetCustomBytes + 1u));
+        p.custom.resize(n);
+        for (uint8_t& x : p.custom)
+            x = R.u8();
+        return p;
+    });
+    fuzz_struct<wm::WorldObjectPayload>("mods WorldObj", R, iters, [&](Rng& R) {
+        wm::WorldObjectPayload o;
+        o.op = (uint8_t)R.below(wm::OBJ_OP_MAX + 1u);
+        o.owner_peer = (uint8_t)R.below(8);
+        o.flags = R.u16();
+        o.object_id = (o.op == wm::OBJ_OP_SNAPSHOT_END && R.below(2) == 0) ? 0u : (R.u32() | 1u);
+        o.planet_id = R.u32();
+        o.type_id = R.u32();
+        o.model_instance = R.u32();
+        o.model_type = R.u32();
+        o.model_group = R.u32();
+        for (int i = 0; i < 3; i++)
+            o.pos[i] = fin_f32(R);
+        for (int i = 0; i < 4; i++)
+            o.rot[i] = fin_f32(R, -1.f, 1.f);
+        o.scale = fin_f32(R, 0.f, 100.f);
+        o.revision = R.u32();
+        if (o.op != wm::OBJ_OP_REMOVE && o.op != wm::OBJ_OP_SNAPSHOT_END) {
+            size_t n = R.below((uint32_t)(wm::kMaxWorldObjectCustomBytes + 1u));
+            o.custom_data.resize(n);
+            for (uint8_t& x : o.custom_data)
+                x = R.u8();
+        }
+        return o;
+    });
+    fuzz_struct<wm::CreationSidecarPayload>("mods Sidecar", R, iters, [&](Rng& R) {
+        wm::CreationSidecarPayload s;
+        s.creation_instance = R.u32() | 1u;
+        s.creation_type = R.u32();
+        s.creation_group = R.u32();
+        s.flags = (uint8_t)(R.u8() & wm::SIDECAR_FLAG_VALID_MASK);
+        s.blob_hash64 = (s.flags & wm::SIDECAR_FLAG_HAS_BLOB) ? ((((uint64_t)R.u32() << 32) | R.u32()) | 1ull) : 0ull;
+        s.blob_size = (s.flags & wm::SIDECAR_FLAG_HAS_BLOB) ? R.below(wm::kMaxBlobBytes + 1u) : 0u;
+        s.revision = R.u32();
+        s.mime_or_tag = ascii_str(R, 0, wm::kMaxSidecarTagLen);
+        if (!(s.flags & wm::SIDECAR_FLAG_REMOVE)) {
+            size_t n = R.below(512u);
+            s.metadata.resize(n);
+            for (uint8_t& x : s.metadata)
+                x = R.u8();
+        }
         return s;
     });
 }
