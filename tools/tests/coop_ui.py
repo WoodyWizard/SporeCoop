@@ -669,7 +669,8 @@ def run(restart):
 
     if guest.state().get('open') != '1':
         gc.call(f'key {VK_F9}')
-    st = guest.wait(lambda s: s.get('colors') == {0: PINK, 1: GREEN}, 10, 'restored guest colour')
+    st = guest.wait(lambda s: s.get('open') == '1' and s.get('page') == 'lobby' and
+                    s.get('colors') == {0: PINK, 1: GREEN}, 15, 'restored guest colour')
     check(st is not None, 'guest: rejoined in green with orange available')
     guest.click('colour')
     for ui in (guest, host):

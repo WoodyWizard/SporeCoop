@@ -27,12 +27,13 @@ def mode(con):
 
 
 def silent_ok_count(con):
-    m = re.search(r'silent save: fix=\d+ ok=(\d+) fail=(\d+)', con.call('coop.world')['out'])
+    m = re.search(r'silent save: fix=\d+ ok=(\d+) fail=(\d+)', con.call('coop.status')['out'])
     return int(m.group(1)) if m else -1
 
 
 def save_silent_and_wait(ck, h, label):
     before = silent_ok_count(h)
+    ck(before >= 0, f'{label}: coop.status reports silent save counters (before={before})')
     t0 = time.time()
     ck('saved' in h.call('coop.save')['out'], f'{label}: the host saves silently')
     seen_box = False
@@ -40,7 +41,7 @@ def save_silent_and_wait(ck, h, label):
     while time.time() - t0 < 15:
         if box_up(h):
             seen_box = True
-        if silent_ok_count(h) > before:
+        if before >= 0 and silent_ok_count(h) > before:
             done = True
             break
         time.sleep(0.25)
