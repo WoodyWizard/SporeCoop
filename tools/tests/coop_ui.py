@@ -672,9 +672,18 @@ def run(restart):
     check(st is not None, f'guest: joined by a typed host name (localhost:{lane.PORT}): {st and st["rows"]}')
     st = host.wait(lambda s: len(s['rows']) == 2, 20, 'the guest is back')
     check(st is not None, 'host: the guest is back in the lobby')
+    # Wait for any rejoin world share + guest reload to finish so F9 does not step aside mid-click.
+    time.sleep(2)
     t0 = time.time()
-    while time.time() - t0 < 240 and not (gc.call('coop.avatar')['ok'] and 'players=2' in hc.call('coop.status')['out']):
-        time.sleep(2)
+    while time.time() - t0 < 240:
+        hst = hc.call('coop.status').get('out', '')
+        gst = gc.call('coop.status').get('out', '')
+        sharing = ('sending world' in hst) or ('share for ' in hst)
+        loading = ('load queued' in gst) or ('busy: loading' in gst) or ('receiving world:' in gst)
+        if not sharing and not loading and gc.call('coop.avatar')['ok'] and 'players=2' in hst:
+            break
+        time.sleep(1)
+    gc.call('wait.frames 60 30000')
 
     if guest.state().get('open') != '1':
         gc.call(f'key {VK_F9}')

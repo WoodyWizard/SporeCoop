@@ -984,9 +984,10 @@ void poll_memory_status_now()
     st.free_va_mb = (uint32_t)(m.ullAvailVirtual >> 20);
     st.used_va_mb = (uint32_t)((m.ullTotalVirtual - m.ullAvailVirtual) >> 20);
     st.largest_free_block_mb = (uint32_t)(largest_free >> 20);
-    st.laa_enabled = laa ? 1u : 0u;
+    const bool has_4gb = laa || (st.total_va_mb >= 3072u);
+    st.laa_enabled = has_4gb ? 1u : 0u;
     auto ui_mem = coop_ui::mods_layout::make_mem_health((int)st.used_va_mb, (int)st.total_va_mb, (int)st.free_va_mb,
-                                                        (int)st.largest_free_block_mb, laa);
+                                                        (int)st.largest_free_block_mb, has_4gb);
     st.severity = (uint32_t)ui_mem.severity;
 
     std::lock_guard<std::mutex> lk(g_mu);
@@ -3173,7 +3174,7 @@ void scan_external_loaders_and_hazards(const std::wstring& bin_dir, const std::w
                 } else if (lo.find("ribosome") != std::string::npos) {
                     add_external_entry_locked("ext.ribosome", "Ribosome Loader", "loaded",
                                               "Ribosome C plugin loader detected (coexisting cleanly).", base, false, "");
-                } else if (cls.cls == FileClassification::ExternalLoader) {
+                } else if (lo == "sporemodapi.dll" || lo.rfind("sporemodapi-", 0) == 0 || lo == "sporemodloader.dll") {
                     add_external_entry_locked("ext." + sanitize_id_part(base, 28),
                                               cls.label.empty() ? base : cls.label, "loaded",
                                               "External Spore mod loader detected in process.", base, false, "");

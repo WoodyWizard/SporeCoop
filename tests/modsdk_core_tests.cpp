@@ -238,13 +238,13 @@ static void test_cap_mods_handshake()
         net::Hello gl;
         CHECK(gl.read(rl) && !gl.has_mods && (gl.caps & net::CAP_MODS) == 0 && gl.has_resume_receipt);
 
-        // Setting caps |= CAP_MODS directly also serializes ModHandshakeDigest.
+        // Setting caps |= CAP_MODS without has_mods strips CAP_MODS on write (matches CAP_TOKEN/JOIN_PROOF/RESUME_WORLD).
         net::Hello via_cap = leg;
         via_cap.caps |= net::CAP_MODS;
         via_cap.mods = h.mods;
         net::Writer wvc;
         via_cap.write(wvc);
-        CHECK(wvc.data == w.data);
+        CHECK(wvc.data == wl.data);
 
         // Bit 0x20 reserved (Lineages): prevents reading CAP_MODS past unknown payload.
         net::Hello fork_h = h;

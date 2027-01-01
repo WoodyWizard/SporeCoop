@@ -71,7 +71,7 @@
           "Editors::cEditor::GetBlockingErrors"
         ],
         "files": [
-          "mods/coop/coop.cpp"
+          "mods/coop/vote.cpp"
         ]
       },
       "0x00588570": {
@@ -103,7 +103,7 @@
           "Editors::EditorRequest::Submit"
         ],
         "files": [
-          "mods/coop/coop.cpp"
+          "mods/coop/vote.cpp"
         ]
       },
       "0x005BF1E0": {
@@ -646,7 +646,7 @@
           "SporeCoop::Simulator_HandleMessage"
         ],
         "files": [
-          "mods/coop/coop.cpp"
+          "mods/coop/vote.cpp"
         ]
       },
       "0x00B6C970": {
@@ -654,7 +654,7 @@
           "Simulator::CreatureSelectionUI"
         ],
         "files": [
-          "mods/coop/coop.cpp"
+          "mods/coop/vote.cpp"
         ]
       },
       "0x00B8E540": {
@@ -2494,7 +2494,7 @@
           "SporeCoop::CreatureHoverFilter"
         ],
         "files": [
-          "mods/coop/coop.cpp"
+          "mods/coop/puppets.cpp"
         ]
       },
       "0x00D39360": {
@@ -2542,7 +2542,7 @@
           "SporeCoop::CreatureGame_HandleMessage"
         ],
         "files": [
-          "mods/coop/coop.cpp"
+          "mods/coop/vote.cpp"
         ]
       },
       "0x00D43DE0": {
@@ -2558,7 +2558,7 @@
           "Simulator::CreatureStageEventHandler"
         ],
         "files": [
-          "mods/coop/coop.cpp"
+          "mods/coop/vote.cpp"
         ]
       },
       "0x00D49220": {
@@ -3146,7 +3146,7 @@
           "SporeCoop::CellStage_ToCreature"
         ],
         "files": [
-          "mods/coop/coop.cpp"
+          "mods/coop/vote.cpp"
         ]
       },
       "0x00E63BF0": {
@@ -3216,7 +3216,7 @@
           "SporeCoop::CellStage_End"
         ],
         "files": [
-          "mods/coop/coop.cpp"
+          "mods/coop/vote.cpp"
         ]
       },
       "0x00E73E50": {
@@ -4225,7 +4225,7 @@
           "SporeCoop::Havok_GroupFilter_IsCollisionEnabled"
         ],
         "files": [
-          "mods/coop/coop.cpp"
+          "mods/coop/puppets.cpp"
         ]
       },
       "0x011F02C0": {
@@ -4724,8 +4724,8 @@
       "VirtualFree"
     ],
     "dynamic_unresolved_hooks": [
-      "mods/coop/civ_rivals.cpp:L1437:(void*)dtor",
-      "mods/coop/civ_rivals.cpp:L1443:(void*)thunk",
+      "mods/coop/civ_rivals.cpp:L1431:(void*)dtor",
+      "mods/coop/civ_rivals.cpp:L1437:(void*)thunk",
       "mods/coop/gamefixes.cpp:L4115:(void*)upd_col"
     ],
     "used_symbol_count": 1100,
@@ -5835,8 +5835,8 @@
     "missing_hook_symbols": []
   },
   "wire_manifest": {
-    "message_count": 80,
-    "family_count": 10,
+    "message_count": 83,
+    "family_count": 11,
     "space_feature_count": 11,
     "space_kind_count": 72,
     "messages": [
@@ -6639,6 +6639,36 @@
         "route": "AdvEditor",
         "recv": "Both",
         "family": "creature"
+      },
+      {
+        "id": 83,
+        "name": "MSG_MOD_MANIFEST",
+        "chan": "R",
+        "dir": "Any",
+        "cls": "Session",
+        "route": "ModManifest",
+        "recv": "Both",
+        "family": "mods"
+      },
+      {
+        "id": 84,
+        "name": "MSG_MOD_NET",
+        "chan": "RU",
+        "dir": "Any",
+        "cls": "Session",
+        "route": "ModNet",
+        "recv": "Both",
+        "family": "mods"
+      },
+      {
+        "id": 85,
+        "name": "MSG_MOD_SYNC",
+        "chan": "R",
+        "dir": "Any",
+        "cls": "Session",
+        "route": "ModSync",
+        "recv": "Both",
+        "family": "mods"
       }
     ],
     "families": [
@@ -6646,7 +6676,7 @@
         "name": "session",
         "id": 1,
         "rev": 1,
-        "minor": 6,
+        "minor": 7,
         "stages": [
           "STAGE_ALWAYS"
         ],
@@ -6784,6 +6814,18 @@
         "files": [
           "species_line_core.h",
           "library_core.h"
+        ]
+      },
+      {
+        "name": "mods",
+        "id": 11,
+        "rev": 1,
+        "minor": 0,
+        "stages": [
+          "STAGE_ALWAYS"
+        ],
+        "files": [
+          "net/wire/mods.h"
         ]
       }
     ],
@@ -7704,7 +7746,7 @@
     ]
   },
   "commands": {
-    "coop_count": 164,
+    "coop_count": 165,
     "other_count": 67,
     "coop_commands": [
       "coop.abilities",
@@ -7794,6 +7836,7 @@
       "coop.menuintro",
       "coop.menuslot",
       "coop.mirrorfx",
+      "coop.mods",
       "coop.msglisteners",
       "coop.name",
       "coop.nest",
@@ -7951,8 +7994,10 @@
       "civ.cycle",
       "civ.guest_editors",
       "civ.guest_ship_editor",
+      "civ_rivals.drafts",
       "core.guest_seen_space",
       "core.host_busy",
+      "core.hud_last_stage",
       "core.own_civ_arrival",
       "core.refused_color",
       "core.vote_switch",
@@ -7960,6 +8005,8 @@
       "creature_rivals.session",
       "designs.own_outfitter",
       "history.session",
+      "lineage_cells.registrations",
+      "modsdk.session",
       "nest.own",
       "parts.cell_queue",
       "puppets.strays",
@@ -7983,15 +8030,21 @@
       "cell.body",
       "cell.own_good",
       "civ.own_designs",
+      "civ_rivals.draft_callbacks",
+      "civ_rivals.pending_leave_native",
       "core.host_busy_barrier",
       "designs.civ",
       "designs.outfit",
       "drama.last_events",
       "drama.test_hold",
       "game.combat_music",
+      "game.destroy_later",
       "history.archetype",
+      "modes.cell_removals",
+      "npc.pending_pack_releases",
       "own_progress.world",
       "shared.world",
+      "social.meter_world",
       "tribe.own_species",
       "tribe.world_map",
       "world.host_reload",
@@ -8002,12 +8055,18 @@
     "LIFECYCLE_STATE": [
       "adventure.hud_sync",
       "adventure.spawned_missing",
+      "cell.editor_food_buf",
       "cell.food_queue",
+      "cell.guest_attacks",
+      "cell.hatch_fade",
       "cell.join",
       "cell.party_dmg_carry",
       "cell.party_hp_scaled",
       "cell.puppet_poison_vfx",
       "cell.refused_tiles",
+      "cell.rivals.tasks",
+      "cell.spawn_invuln_avatar",
+      "civ.city_orders",
       "civ.convert_party_carry",
       "civ.ff_orders",
       "civ.guest_claiming_nodes",
@@ -8018,6 +8077,7 @@
       "civ.host_veh_roster",
       "civ.hv_birth",
       "civ.influence_rx",
+      "civ.local_gifts",
       "civ.shared_refund_pool",
       "civ.specialty_questions",
       "civ.trade_cash_fx",
@@ -8025,6 +8085,7 @@
       "civ_rivals.npc_comm_alerts",
       "civ_rivals.suppressed_comm_events",
       "cocoon.partners",
+      "coop.space_world",
       "core.dna_refund",
       "core.pause_guard",
       "core.session_glue_guards",
@@ -8036,16 +8097,23 @@
       "dna.credit",
       "dna.gd_caps",
       "drama.flock_owners",
+      "fields.writes",
       "game.air",
       "game.held_poses",
       "game.holds",
       "game.our_herds",
+      "game.puppets",
       "guest_mating.state",
       "mirror_fx.keys",
+      "modes.cell_creates",
+      "modes.cell_kills",
+      "nest.migration_sender",
       "npc.civ_sent",
       "npc.guest_rings",
       "npc.pack_rebind",
       "npc.peer_mode",
+      "npc.removals",
+      "npc.spawns",
       "player_rules.carry",
       "player_rules.proxy_siren",
       "player_rules.ufo_mirrors",
@@ -8066,6 +8134,7 @@
       "tribe.epic_stash",
       "tribe.guest_combat",
       "tribe.guest_social",
+      "tribe.hands",
       "tribe.host_living",
       "tribe.host_max_hp",
       "tribe.lifecycle_tables",
@@ -8090,13 +8159,16 @@
     ],
     "LIFECYCLE_STATE_D": [],
     "PLAYER_STATE": [
+      "civ.city_orders",
       "civ.held_builds",
       "civ.held_cmds",
       "civ.held_planner_syncs",
       "civ.shared_pending_refunds",
       "civ.siege",
       "civ.wallet",
+      "civ_rivals.offline_order_notice",
       "core.dna_refund_player",
+      "core.remote_last_stage",
       "creations.captain_lists",
       "creations.captains",
       "creations.designs",
@@ -8107,6 +8179,8 @@
       "fields",
       "history.sent",
       "host_busy.guest_long",
+      "modsdk.player",
+      "nest.migration",
       "puppets.appeared",
       "puppets.models",
       "ready",
@@ -8119,6 +8193,7 @@
       "space_inventory_kept",
       "space_map",
       "space_map_kept",
+      "space_planets.host",
       "space_rivalry",
       "space_rivals",
       "space_trade_applied",
@@ -8151,8 +8226,12 @@
       "civ.wallet",
       "civ.world",
       "civ_rivals.lifecycle",
+      "civ_rivals.player_leave_game",
+      "civ_rivals.player_leave_sync",
+      "cocoon.player_fx",
       "cocoon.player_leave",
       "cocoon.session_end_fx",
+      "cocoon.session_extract",
       "cocoon.world_change_fx",
       "core.host_busy_end",
       "core.own_civ_arrival_world",
@@ -8167,17 +8246,24 @@
       "dna.ephemeral_wallet_leave",
       "dna.ephemeral_wallet_session",
       "dna.pending_seed",
+      "dna.wallet_world",
       "drama.flock_owners_player",
       "effects.session",
       "effects.world",
       "fields.session",
       "fields.world",
+      "history.cell_world_post",
+      "history.cell_world_pre",
       "modes.adv_content_key",
       "modes.ufo_ident",
+      "modsdk.lifecycle",
+      "nest.player",
       "nest.session",
       "nest.world",
       "npc.guest_rings_leave",
+      "npc.guest_rings_leave_detach",
       "npc.guest_rings_release",
+      "npc.pack_release",
       "npc.peer_mode_player",
       "npc.player",
       "npc.session",
@@ -8199,8 +8285,10 @@
       "revive.world",
       "rivals.player",
       "settings.join",
+      "shared.join_causes",
       "shared.leave",
       "shared.session",
+      "social.player",
       "social.session",
       "social.world",
       "space_badges.world",
@@ -8208,14 +8296,17 @@
       "space_finale.world",
       "space_rivalry.world",
       "space_rivals.world",
+      "space_trade.slot_gen",
       "spacecoop.mission_world",
       "spacecoop.session",
       "spacecoop.star_gen_join",
       "spacecoop.ufo_flags_leave",
+      "species.world_change",
       "squadron.session",
       "squadron.world",
       "sreport.leave",
       "support.session",
+      "tribe.baby_slot",
       "tribe.beastmaster_leave",
       "tribe.session",
       "tribe.world",
@@ -8237,6 +8328,7 @@
       "adventure.applying_outcome",
       "adventure.applying_talk",
       "adventure.damage_mirror",
+      "adventure.draining_jobs",
       "adventure.prop_mirror",
       "adventure.restarting",
       "adventure.suppress_goal_credit",
@@ -8277,6 +8369,7 @@
       "game.puppet_anim",
       "gamefixes.in_sim_reset",
       "mirror_fx.playing",
+      "modes.force_key",
       "nest.egg_dmg_other",
       "nest.egg_set",
       "nest.join_nest",
@@ -8340,6 +8433,7 @@
       "game.idle_depth",
       "game.live_scope",
       "gamefixes.plant_probe_depth",
+      "modes.cell_destroy_depth",
       "modes.cell_scope",
       "pause_guard.gameplay_ui",
       "pause_guard.planner_enter",
@@ -8354,13 +8448,14 @@
       "space_diplomacy.star_internal",
       "space_rivals.capture_depth",
       "spacecoop.tool_hit_depth",
-      "spaceext.remote_action_depth"
+      "spaceext.remote_action_depth",
+      "tribe.felling_hut"
     ]
   },
   "suite_tests": {
-    "total_count": 1618,
+    "total_count": 1621,
     "twin_count": 256,
-    "non_twin_count": 1362,
+    "non_twin_count": 1365,
     "non_twin_names": [
       "ability_bar",
       "adapters",
@@ -8618,6 +8713,7 @@
       "civ_own_arrival",
       "civ_own_designs",
       "civ_own_money",
+      "civ_own_money_adopt_editor",
       "civ_own_money_merge",
       "civ_own_money_old",
       "civ_own_money_space",
@@ -8678,6 +8774,7 @@
       "content_own_cell",
       "content_own_ufo",
       "content_space",
+      "coop_mods",
       "copy_slot_keep",
       "copy_slot_notice",
       "copy_slot_planets",
@@ -9424,6 +9521,7 @@
       "space_spice_cap",
       "space_spice_mirror",
       "space_spice_names",
+      "space_spice_reload_pickup",
       "space_spice_rivals",
       "space_stale",
       "space_starter_tools",
@@ -9728,28 +9826,28 @@
   },
   "loc": {
     "prod_cpp": {
-      "files": 407,
-      "lines": 310608,
+      "files": 449,
+      "lines": 358731,
       "by_dir": {
         "mods/coop": {
-          "files": 359,
-          "lines": 292620
+          "files": 391,
+          "lines": 336087
         },
         "sporekit": {
-          "files": 33,
-          "lines": 12727
+          "files": 35,
+          "lines": 13234
         },
         "updater": {
           "files": 7,
-          "lines": 2976
+          "lines": 3044
         },
         "installer": {
-          "files": 3,
-          "lines": 1541
+          "files": 4,
+          "lines": 2044
         },
         "sdk": {
-          "files": 3,
-          "lines": 577
+          "files": 10,
+          "lines": 4155
         },
         "loader": {
           "files": 2,
@@ -9758,16 +9856,16 @@
       }
     },
     "cpp_tests": {
-      "files": 44,
-      "lines": 53455
+      "files": 50,
+      "lines": 96876
     },
     "python_tools": {
-      "files": 973,
-      "lines": 167026
+      "files": 977,
+      "lines": 171076
     },
     "total_executable": {
-      "files": 1424,
-      "lines": 531089
+      "files": 1476,
+      "lines": 626683
     }
   },
   "allow_removed_registrations": {},

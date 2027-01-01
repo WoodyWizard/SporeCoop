@@ -333,19 +333,18 @@ struct Hello {
     std::string join_proof;
     bool has_resume_receipt = false; // CAP_RESUME_WORLD (BUG-0869): HELLO only, u64 Cell warm reconnect receipt
     uint64_t resume_receipt = 0;
-    bool has_mods = false;           // CAP_MODS: optional 16-byte ModHandshakeDigest (opt-in via has_mods or caps & CAP_MODS)
+    bool has_mods = false;           // CAP_MODS: optional 16-byte ModHandshakeDigest (opt-in via has_mods)
     ModHandshakeDigest mods;
     void write(Writer& w) const
     {
         w.u16(proto); w.u32(build); w.str8(name);
         if (!ext)
             return;
-        const bool write_mods = has_mods || ((caps & CAP_MODS) != 0);
         uint32_t c = (caps & ~((uint32_t)CAP_TOKEN | (uint32_t)CAP_JOIN_PROOF | (uint32_t)CAP_RESUME_WORLD |
                                (uint32_t)CAP_MODS)) |
                      (has_token ? (uint32_t)CAP_TOKEN : 0u) | (has_join_proof ? (uint32_t)CAP_JOIN_PROOF : 0u) |
                      (has_resume_receipt ? (uint32_t)CAP_RESUME_WORLD : 0u) |
-                     (write_mods ? (uint32_t)CAP_MODS : 0u);
+                     (has_mods ? (uint32_t)CAP_MODS : 0u);
         w.u32(c);
         if (has_token)
             w.raw(&token, 8);
@@ -358,7 +357,7 @@ struct Hello {
         if (has_resume_receipt)
             w.raw(&resume_receipt, 8);
         // CAP_SEQ32 (128) carries no payload; CAP_MODS (256) follows strictly after it.
-        if (write_mods)
+        if (has_mods)
             mods.write(w);
     }
     bool read(Reader& r)
@@ -438,7 +437,7 @@ struct Welcome {
     std::string host_version; // CAP_VERSION (read: "" = an older host); the players' in `players`
     bool has_families = false;       // CAP_FAMILIES read (false: an older host, or a bad payload)
     std::vector<FamilyRev> families; // the host's (written when caps has CAP_FAMILIES)
-    bool has_mods = false;           // CAP_MODS: host's 16-byte ModHandshakeDigest (opt-in via has_mods or caps & CAP_MODS)
+    bool has_mods = false;           // CAP_MODS: host's 16-byte ModHandshakeDigest (opt-in via has_mods)
     ModHandshakeDigest mods;
     void write(Writer& w) const
     {
@@ -448,10 +447,9 @@ struct Welcome {
         for (auto& p : players) { w.u8(p.id); w.str8(p.name); }
         if (!ext)
             return;
-        const bool write_mods = has_mods || ((caps & CAP_MODS) != 0);
         uint32_t c = (caps & ~((uint32_t)CAP_TOKEN | (uint32_t)CAP_JOIN_PROOF | (uint32_t)CAP_RESUME_WORLD |
                                (uint32_t)CAP_MODS)) |
-                     (write_mods ? (uint32_t)CAP_MODS : 0u);
+                     (has_mods ? (uint32_t)CAP_MODS : 0u);
         w.u32(c);
         if (c & CAP_VERSION) {
             w.str8(host_version);
@@ -468,7 +466,7 @@ struct Welcome {
         if (c & CAP_FAMILIES)
             write_families(w, families);
         // CAP_SEQ32 (128) carries no payload; CAP_MODS (256) follows strictly after it.
-        if (write_mods)
+        if (has_mods)
             mods.write(w);
     }
     bool read(Reader& r)

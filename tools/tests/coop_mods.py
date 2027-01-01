@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Live Wine lab test for the SporeCoop Modding SDK & Cosmic Glass F9 Mods Tab.
-# suite: none (Modding SDK live Wine lab test; register in tools/tests/suite.py after integration)
 
 End-to-end verification across two Wine instances (Host & Guest):
  1. Pre-session Connect screen -> click header `Mods` tab (`U1`):
@@ -37,6 +36,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tools'))
 sys.path.insert(0, HERE)
 
 import coop_ui  # noqa: E402
+import coop_window_layout  # noqa: E402
 import harness  # noqa: E402
 import lane  # noqa: E402
 import twoinst  # noqa: E402
@@ -46,6 +46,15 @@ from twoinst import Checks, shot, wait_up  # noqa: E402
 
 MOD_ID = 'example.hello_coop'
 LANGS = ('en', 'ru', 'hu', 'es', 'zh')
+
+
+def save_shot(con, name):
+    """Capture normal lab shot and, when SPORE_MODS_SHOT_DIR is set, also save a full-res native PNG."""
+    shot_dir = os.environ.get('SPORE_MODS_SHOT_DIR', '').strip()
+    if shot_dir:
+        os.makedirs(shot_dir, exist_ok=True)
+        con.call('shot ' + os.path.join(shot_dir, name))
+    shot(con, name)
 
 
 def parse_mods_uistate(con):
@@ -123,6 +132,7 @@ def parse_mods_uistate(con):
 def find_hello_mod_artifacts():
     """Locate built hello_coop_mod DLL and mod.json inside the repo checkout."""
     dll_candidates = [
+        os.path.join(ROOT, 'build', 'examples', 'hello_coop_mod.dll'),
         os.path.join(ROOT, 'build', 'examples', 'hello_coop_mod', 'hello_coop_mod.dll'),
         os.path.join(ROOT, 'build', 'hello_coop_mod.dll'),
         os.path.join(ROOT, 'build', 'coop_mods', MOD_ID, 'hello_coop_mod.dll'),
@@ -228,12 +238,11 @@ def run(mods_root):
     ms = parse_mods_uistate(hc)
     ck(ms['mem'] is not None and ms['mem']['limit'] >= 1024 and 'RAM' in ms['mem']['text'],
        f'host: 32-bit memory/LAA indicator populated ({ms["mem"]})')
-    shot(hc, 'mods_connect.png')
+    save_shot(hc, 'mods_connect.png')
 
     ck(host.click('modsrescan'), 'host: clicked Rescan on Connect Mods page')
-    time.sleep(0.5)
-    st = host.state()
-    ck('rescan' in st.get('status', '').lower(), f'host: Rescan feedback shown ({st.get("status")!r})')
+    st = host.wait(lambda s: 'rescan' in s.get('status', '').lower(), 5, 'Rescan feedback')
+    ck(st is not None, f'host: Rescan feedback shown ({host.state().get("status")!r})')
 
     ck(host.click('modsback'), 'host: clicked < Back on Connect Mods page')
     st = host.wait(lambda s: s.get('page') == 'connect', 10, 'return to Connect from Mods')
@@ -245,7 +254,6 @@ def run(mods_root):
     if installed:
         for con in (hc, gc):
             con.call('coop.mods rescan')
-            con.call('coop.mods reload')
             con.call('wait.frames 30 10000')
 
     ck(twoinst.host_up(hc), 'host: started lobby session')
@@ -264,34 +272,44 @@ def run(mods_root):
     hello_row = next((r for r in ms['rows'] if r['id'] == MOD_ID), None)
     ck(hello_row is not None and hello_row['enabled'] and hello_row['status'] == 0,
        f'host: {MOD_ID} listed in Mods tab with Active/Synced status ({hello_row})')
-    shot(hc, 'mods_lobby_host.png')
+    save_shot(hc, 'mods_lobby_host.png')
 
     # Select hello_coop_mod row and toggle its declarative option (modopt0)
     if hello_row is not None:
         host.click(f'modsel{hello_row["idx"]}')
-        time.sleep(0.4)
+        harness.wait_until(lambda: parse_mods_uistate(hc)['filter']['sel'] == MOD_ID, 5, step=0.15, what='select hello mod')
         ms_sel = parse_mods_uistate(hc)
         if ms_sel['opts']:
             opt0 = ms_sel['opts'][0]
             old_val = opt0['value']
             ck(opt0['en'] and host.click('modopt0'), f'host: clicked declarative mod option {opt0["key"]}')
-            time.sleep(0.5)
+            toggled = harness.wait_until(
+                lambda: (parse_mods_uistate(hc)['opts'] or [{}])[0].get('value', old_val) != old_val,
+                5,
+                step=0.15,
+                what='declarative option toggle',
+            )
             ms_after = parse_mods_uistate(hc)
             new_val = ms_after['opts'][0]['value'] if ms_after['opts'] else old_val
-            ck(new_val != old_val, f'host: declarative option {opt0["key"]} toggled ({old_val!r} -> {new_val!r})')
+            ck(bool(toggled) and new_val != old_val,
+               f'host: declarative option {opt0["key"]} toggled ({old_val!r} -> {new_val!r})')
 
     # Cycle all 5 category filter pills and verify layout_problems == []
     for fidx in (1, 2, 3, 4, 0):
         ck(host.click(f'modsfilter{fidx}'), f'host: clicked filter pill modsfilter{fidx}')
-        time.sleep(0.3)
+        harness.wait_until(
+            lambda f=fidx: (parse_mods_uistate(hc)['filter'] or {}).get('cat') == f,
+            5,
+            step=0.15,
+            what=f'filter pill {fidx}',
+        )
         probs = layout_problems(hc)
         ck(not probs, f'host: modsfilter{fidx} has 0 layout problems ({probs})')
 
-    # Copy modlist button
+    # Copy modlist button (wait past LockedClickController::kWaitSeconds = 0.5s if intro input_lock is active)
     ck(host.click('modscopy'), 'host: clicked Copy button')
-    time.sleep(0.4)
-    st = host.state()
-    ck('copied' in st.get('status', '').lower(), f'host: Copy button flashed clipboard notice ({st.get("status")!r})')
+    st = host.wait(lambda s: 'copied' in s.get('status', '').lower(), 5, 'Copy clipboard notice')
+    ck(st is not None, f'host: Copy button flashed clipboard notice ({host.state().get("status")!r})')
 
     # Verify all 5 locales on Mods page have 0 layout problems and 0 mojibake
     lang_probs = []
@@ -303,6 +321,8 @@ def run(mods_root):
             lang_probs.append(f'{lang}: mojibake ????')
         for p in layout_problems(hc):
             lang_probs.append(f'{lang}: {p}')
+        if lang == 'ru':
+            save_shot(hc, 'mods_lobby_host_ru.png')
     ck(not lang_probs, f'host: Mods tab has 0 layout/mojibake issues across all 5 languages ({lang_probs[:6]})')
     hc.call('coop.uistate lang en')
     time.sleep(0.3)
@@ -326,6 +346,7 @@ def run(mods_root):
     )
     ms_peers = parse_mods_uistate(hc)
     ck(bool(peers_ok), f'host: peer sync matrix populated after MSG_MOD_MANIFEST ({ms_peers["peers"]})')
+    save_shot(hc, 'mods_lobby_host_peers.png')
 
     # Verify Guest sees read-only mismatch policy button while Host can cycle Warn -> Strict -> Allow -> Warn
     gc.call('coop.uistate 1')
@@ -337,31 +358,44 @@ def run(mods_root):
 
     pol0 = parse_mods_uistate(hc)['filter']['policy']
     ck(host.click('modspolicy'), 'host: clicked Host Mismatch Policy toggle')
-    time.sleep(0.4)
+    pol_changed = harness.wait_until(
+        lambda: (parse_mods_uistate(hc)['filter'] or {}).get('policy') != pol0,
+        5,
+        step=0.15,
+        what='host mismatch policy cycle',
+    )
     pol1 = parse_mods_uistate(hc)['filter']['policy']
-    ck(pol1 != pol0, f'host: mismatch policy cycled ({pol0} -> {pol1})')
+    ck(bool(pol_changed) and pol1 != pol0, f'host: mismatch policy cycled ({pol0} -> {pol1})')
     # Restore Warn (0) so mismatch test below observes Warn without rejecting guest
-    while parse_mods_uistate(hc)['filter']['policy'] != 0:
+    for _ in range(4):
+        cur_pol = (parse_mods_uistate(hc)['filter'] or {}).get('policy')
+        if cur_pol == 0:
+            break
         host.click('modspolicy')
-        time.sleep(0.3)
-
-    # Custom MSG_MOD_NET ping/pong RPC check (when hello_coop_mod / coop.mods ping command is available)
-    ping_out = harness.out(hc, 'coop.mods ping')
-    if 'unknown command' not in ping_out.lower() and 'usage' not in ping_out.lower():
-        rpc_ok = harness.wait_until(
-            lambda: 'pong' in harness.out(hc, 'coop.mods status').lower()
-            or 'pong' in harness.out(hc, 'coop.mods list').lower(),
-            10,
-            step=0.5,
-            what='MSG_MOD_NET ping/pong RPC',
+        harness.wait_until(
+            lambda prev=cur_pol: (parse_mods_uistate(hc)['filter'] or {}).get('policy') != prev,
+            5,
+            step=0.15,
+            what='restore Warn policy',
         )
-        ck(bool(rpc_ok), f'MSG_MOD_NET custom ping/pong RPC succeeded ({ping_out.strip()!r})')
+
+    # Custom MSG_MOD_NET ping/pong RPC round-trip via hello_coop_mod's "hello" channel
+    host_log = os.path.join(lane.game_dir(), 'SporebinEP1', 'mods', 'logs',
+                            'sporekit.log' if lane.HOST == 1 else f'sporekit.{lane.HOST}.log')
+    ping_out = harness.out(hc, 'coop.mods test_rpc hello_ping')
+    ck('example.hello_coop/hello rc=0' in ping_out, f'host: sent MSG_MOD_NET ping via hello_coop_mod ({ping_out.strip()!r})')
+    rpc_ok = harness.wait_until(
+        lambda: os.path.isfile(host_log) and 'hello RPC pong from peer' in open(host_log, encoding='utf-8', errors='replace').read(),
+        10,
+        step=0.5,
+        what='MSG_MOD_NET ping/pong RPC round-trip',
+    )
+    ck(bool(rpc_ok), 'host: received MSG_MOD_NET pong reply from guest hello_coop_mod')
 
     # Mismatch detection: guest leaves, disables example.hello_coop locally, rejoins -> Host flags mismatch
     gc.call('coop.leave')
     harness.wait_until(lambda: 'players=1' in harness.out(hc, 'coop.status'), 15, step=0.5, what='guest left')
     gc.call(f'coop.mods disable {MOD_ID}')
-    gc.call('coop.mods reload')
     gc.call('wait.frames 20 5000')
     gc.call(f'coop.join 127.0.0.1:{lane.PORT}')
     rejoined = harness.wait_until(
@@ -381,10 +415,28 @@ def run(mods_root):
         what='host detects missing mod on guest',
     )
     ck(bool(mismatch_seen), f'host: detected peer mod mismatch ({parse_mods_uistate(hc)["peers"]})')
+    save_shot(hc, 'mods_mismatch.png')
+
+    # Compact 1280x720 Mods tab verification + screenshot (restore original mode afterward)
+    sw0, sh0 = coop_window_layout.screen(hc)
+    hc.call('coop.uistate 0')
+    time.sleep(0.4)
+    coop_window_layout.set_mode(hc, 1280, 720)
+    hc.call('coop.uistate 1')
+    st_c = host.wait(lambda s: s.get('open') == '1' and s.get('mods', {}).get('vis'), 10, 'compact F9 open')
+    if st_c and st_c.get('page') != 'mods':
+        host.click('mods')
+        st_c = host.wait(lambda s: s.get('page') == 'mods', 10, 'compact Mods page')
+    probs_c = layout_problems(hc)
+    ck(st_c is not None and not probs_c, f'host: Compact 1280x720 Mods tab has 0 layout problems ({probs_c})')
+    save_shot(hc, 'mods_compact_1280x720.png')
+    hc.call('coop.uistate 0')
+    time.sleep(0.3)
+    if sw0 > 0 and sh0 > 0 and (sw0, sh0) != (1280, 720):
+        coop_window_layout.set_mode(hc, sw0, sh0)
 
     # Restore enabled state on guest & close F9 cleanly
     gc.call(f'coop.mods enable {MOD_ID}')
-    hc.call('coop.uistate 0')
     gc.call('coop.uistate 0')
     ck.faults(host=hc, guest=gc)
     return ck.result()
