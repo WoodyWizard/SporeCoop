@@ -35,6 +35,7 @@
 #include "settings.h"
 #include "wire/space_core.h"
 #include "wire/space_planets.h"
+#include "modsdk_hooks.h"
 
 using skg::cdecl_call;
 using skg::thiscall;
@@ -134,9 +135,37 @@ bool rivals_world_packet_allowed(uint8_t origin, uint32_t pid)
     return spacerivals::allow_rivals_world_packet(riv, prot, sender_owns, target_rival_owned, at_war);
 }
 
+static bool dispatch_space_terra(int which, float& d)
+{
+    if (!in_space() || !modsdk_hooks::has_hooks(SC_HOOK_SPACE_TERRAFORM))
+        return true;
+    const uint32_t pid = active_planet_id_now();
+    ScEvSpaceTerraform ev{};
+    ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+    ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+    ev.star_id = pid & 0xFFFFFFu;
+    ev.planet_id = pid;
+    ev.temp_delta = (which == 2) ? d : 0.f;
+    ev.atmo_delta = (which == 0) ? d : 0.f;
+    ev.old_tscore = 0;
+    ev.new_tscore = 0;
+    ev.is_host = spaceext::is_host() ? 1u : 0u;
+    const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_SPACE_TERRAFORM, &ev);
+    if (rc == SC_HOOK_BLOCK)
+        return false;
+    if (rc == SC_HOOK_MODIFIED) {
+        const float nv = (which == 2) ? ev.temp_delta : (which == 0 ? ev.atmo_delta : d);
+        if (std::isfinite(nv))
+            d = nv;
+    }
+    return true;
+}
+
 void SK_THISCALL h_TerraA(void* tm, void* p, float d)
 {
     if (!g_applying && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
+        return;
+    if (!dispatch_space_terra(0, d))
         return;
     note_terra(0, p, d);
     o_Terra[0](tm, p, d);
@@ -145,12 +174,16 @@ void SK_THISCALL h_TerraW(void* tm, void* p, float d)
 {
     if (!g_applying && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
         return;
+    if (!dispatch_space_terra(1, d))
+        return;
     note_terra(1, p, d);
     o_Terra[1](tm, p, d);
 }
 void SK_THISCALL h_TerraT(void* tm, void* p, float d)
 {
     if (!g_applying && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
+        return;
+    if (!dispatch_space_terra(2, d))
         return;
     note_terra(2, p, d);
     o_Terra[2](tm, p, d);

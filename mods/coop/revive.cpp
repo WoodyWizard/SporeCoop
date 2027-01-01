@@ -25,6 +25,7 @@
 #include "revive_logic.h"
 #include "rivals.h"
 #include "settings.h"
+#include "modsdk_hooks.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -577,6 +578,16 @@ static void resolve(const Verdict& v)
     if (!body || !in_creature() || !alive(body))
         return; // (it died another way meanwhile: the game's death is done)
     if (v.result == R_REVIVED) {
+        if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_KO_REVIVE)) {
+            ScEvCreatureKoRevive ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.peer_id = static_cast<uint32_t>(me());
+            ev.reviver_peer_id = SC_PEER_INVALID;
+            ev.state = 2u; // revived
+            ev.downed_timer_sec = 0.f;
+            ev.is_host = is_host() ? 1u : 0u;
+            modsdk_hooks::dispatch(SC_HOOK_CREATURE_KO_REVIVE, &ev);
+        }
         const double now = H->time_seconds();
         game::set_health(body, std::max(1.f, game::max_health(body) * kUpHealth));
         if (skg::readable((const uint8_t*)body + game::kHungerOff, 4) && game::hunger(body) < 25.f)
@@ -595,6 +606,16 @@ static void resolve(const Verdict& v)
         if (C.feed)
             C.feed(i18n::tr("You are back on your feet."));
         return;
+    }
+    if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_KO_REVIVE)) {
+        ScEvCreatureKoRevive ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(me());
+        ev.reviver_peer_id = SC_PEER_INVALID;
+        ev.state = 3u; // respawned
+        ev.downed_timer_sec = 0.f;
+        ev.is_host = is_host() ? 1u : 0u;
+        modsdk_hooks::dispatch(SC_HOOK_CREATURE_KO_REVIVE, &ev);
     }
     g_revive_cd_until = 0; // actual death clears the cooldown for the fresh respawn
     g_revive_cd_world = 0;
@@ -728,6 +749,17 @@ bool down_now(void* avatar, float& damage)
                                      : i18n::tr("Rescue unavailable: partner too far"));
         }
         return false;
+    }
+    if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_KO_REVIVE)) {
+        ScEvCreatureKoRevive ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(me());
+        ev.reviver_peer_id = SC_PEER_INVALID;
+        ev.state = 1u; // knocked_out
+        ev.downed_timer_sec = static_cast<float>(kWindowS);
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_CREATURE_KO_REVIVE, &ev) == SC_HOOK_BLOCK)
+            return false;
     }
     // Bind once. Re-capturing the pointer at verdict time could target a recycled pool slot.
     g_body = game::live_ref(avatar, 0x18EB45Eu);
@@ -982,14 +1014,27 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         // BUG-1685: exclude War rivals and recent PvP/friendly-fire attackers from proximity auto-revive.
         bool near = v != my && host_standing && can_revive_pair(my, v, now) &&
                     net::dist(game::position(avatar), at) <= kReachM;
+        uint32_t reviver_id = near ? static_cast<uint32_t>(my) : SC_PEER_INVALID;
         for (const auto& p : peers)
             if (!near && p.id != v && p.id < kMaxPlayers && helpers[p.id] &&
-                can_revive_pair(p.id, v, now) && net::dist(p.pos, at) <= kReachM)
+                can_revive_pair(p.id, v, now) && net::dist(p.pos, at) <= kReachM) {
                 near = true;
+                reviver_id = static_cast<uint32_t>(p.id);
+            }
         const bool gave_up = w.gave_up;
         const Step st = step(w, near, now, kWindowS);
         if (st == Step::Waiting)
             continue;
+        if (v != my && modsdk_hooks::has_hooks(SC_HOOK_CREATURE_KO_REVIVE)) {
+            ScEvCreatureKoRevive ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.peer_id = static_cast<uint32_t>(v);
+            ev.reviver_peer_id = (st == Step::Revived) ? reviver_id : SC_PEER_INVALID;
+            ev.state = (st == Step::Revived) ? 2u : 3u;
+            ev.downed_timer_sec = 0.f;
+            ev.is_host = 1u;
+            modsdk_hooks::dispatch(SC_HOOK_CREATURE_KO_REVIVE, &ev);
+        }
         const std::string who = C.sess->name_of(v);
         Verdict vd;
         vd.id = w.id;

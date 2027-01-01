@@ -18,6 +18,7 @@
 #include "species_line_core.h"
 #include "sui.h"
 #include "world_name.h"
+#include "modsdk_hooks.h"
 
 namespace coop_core {
 uint32_t host_save_known();
@@ -1235,7 +1236,17 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
                 continue;
             int fe = fe_count(bid);
             uint32_t sub = 0;
-            if (descs) { // BUG-0559: the sender's description of the part
+            uint32_t hint_flags = SC_PART_HINT_NONE;
+            if (modsdk_hooks::part_hint_has_any()) {
+                ScPartFallbackHint hint{};
+                if (modsdk_hooks::part_hint_lookup({bid, 0x00B1B104u, bg}, &hint)) {
+                    hint_flags = hint.flags;
+                    const uint32_t fg = hint.fallback_key.group ? hint.fallback_key.group : bg;
+                    if (hint.fallback_key.instance != 0u && part_known(hint.fallback_key.instance, fg))
+                        sub = hint.fallback_key.instance;
+                }
+            }
+            if (!sub && descs) { // BUG-0559: the sender's description of the part
                 auto d = descs->find(bid);
                 if (d != descs->end()) {
                     uint32_t s = lookalike_of(bid, bg, d->second);
@@ -1250,11 +1261,29 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
                 if (s && part_known(s, kPartGroup))
                     sub = s;
             }
-            if (!sub) {
+            if (!sub && !(hint_flags & SC_PART_HINT_OMIT_ON_FALLBACK)) {
                 uint32_t s = (bg == kOutfitPartGroup) ? outfit_part_fallback() : part_fallback(k, fe);
                 if (s) {
                     sub = s;
                     fb++;
+                }
+            }
+            if (modsdk_hooks::has_hooks(SC_HOOK_PART_SUBSTITUTE)) {
+                ScEvPartSubstitute pev{};
+                pev.struct_size = static_cast<uint32_t>(sizeof(pev));
+                pev.peer_id = 0u;
+                pev.missing_part = {bid, 0x00B1B104u, bg};
+                pev.replacement_part = {sub, 0x00B1B104u, bg};
+                pev.hint_flags = hint_flags;
+                pev.omit_part = (hint_flags & SC_PART_HINT_OMIT_ON_FALLBACK) ? 1u : 0u;
+                const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_PART_SUBSTITUTE, &pev);
+                if (rc == SC_HOOK_BLOCK)
+                    continue;
+                if (rc == SC_HOOK_MODIFIED) {
+                    if (pev.omit_part)
+                        continue;
+                    if (pev.replacement_part.instance != 0u)
+                        sub = pev.replacement_part.instance;
                 }
             }
             if (!sub)
@@ -1687,6 +1716,19 @@ unsigned ensure_content(std::vector<dbpf::Record>& recs, ModelKind k, const std:
                    "creations: %s: paint %08X could not be substituted; leaving unpainted instead of refusing creation",
                    whose.c_str(), id);
     }
+    if (!remaining.empty() && modsdk_hooks::has_hooks(SC_HOOK_VALIDATION_POLICY)) {
+        ScEvValidationPolicy vev{};
+        vev.struct_size = static_cast<uint32_t>(sizeof(vev));
+        vev.peer_id = 0u;
+        vev.check_kind = 0u; // force_save / unknown-part policy
+        vev.metric_value = static_cast<uint32_t>(remaining.size());
+        if (!recs.empty())
+            vev.creation_key = {recs[0].key.instance, recs[0].key.type, recs[0].key.group};
+        vev.allow = 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_VALIDATION_POLICY, &vev);
+        if (rc == SC_HOOK_MODIFIED && vev.allow != 0u)
+            remaining.clear();
+    }
     return (unsigned)remaining.size();
 }
 
@@ -1694,30 +1736,67 @@ uint32_t runtime_part_substitute(uint32_t id, uint32_t group)
 {
     if (!id)
         return 0;
-    if (auto d = g_rx_descs.find(id); d != g_rx_descs.end()) {
-        uint32_t s = lookalike_of(id, group, d->second);
-        if (s && part_known(s, group))
-            return s;
+    uint32_t sub = 0;
+    uint32_t hint_flags = SC_PART_HINT_NONE;
+    if (modsdk_hooks::part_hint_has_any()) {
+        ScPartFallbackHint hint{};
+        if (modsdk_hooks::part_hint_lookup({id, 0x00B1B104u, group}, &hint)) {
+            hint_flags = hint.flags;
+            const uint32_t fg = hint.fallback_key.group ? hint.fallback_key.group : group;
+            if (hint.fallback_key.instance != 0u && part_known(hint.fallback_key.instance, fg))
+                sub = hint.fallback_key.instance;
+        }
     }
-    if (group == kPartGroup) {
+    if (!sub) {
+        if (auto d = g_rx_descs.find(id); d != g_rx_descs.end()) {
+            uint32_t s = lookalike_of(id, group, d->second);
+            if (s && part_known(s, group))
+                sub = s;
+        }
+    }
+    if (!sub && group == kPartGroup) {
         if (uint32_t s = substitute_of(id); s && part_known(s, kPartGroup))
-            return s;
+            sub = s;
     }
-    if (group == kOutfitPartGroup)
-        return outfit_part_fallback();
-    ModelKind mk = kMkCreature;
-    if (group == kCellPartGroup)
-        mk = kMkCell;
-    else if (group == kUfoPartGroup)
-        mk = kMkUfo;
-    else if (group == 0x40636000u)
-        mk = kMkBuilding;
-    else if (group != kPartGroup)
-        return 0;
-    for (auto& f : kBasePartFallbacks)
-        if (f.kind == (uint8_t)mk && part_known(f.base, group))
-            return f.base;
-    return 0;
+    if (!sub && group == kOutfitPartGroup)
+        sub = outfit_part_fallback();
+    if (!sub && !(hint_flags & SC_PART_HINT_OMIT_ON_FALLBACK)) {
+        ModelKind mk = kMkCreature;
+        if (group == kCellPartGroup)
+            mk = kMkCell;
+        else if (group == kUfoPartGroup)
+            mk = kMkUfo;
+        else if (group == 0x40636000u)
+            mk = kMkBuilding;
+        else if (group != kPartGroup)
+            mk = kMkKinds;
+        if (mk < kMkKinds) {
+            for (auto& f : kBasePartFallbacks)
+                if (f.kind == (uint8_t)mk && part_known(f.base, group)) {
+                    sub = f.base;
+                    break;
+                }
+        }
+    }
+    if (modsdk_hooks::has_hooks(SC_HOOK_PART_SUBSTITUTE)) {
+        ScEvPartSubstitute pev{};
+        pev.struct_size = static_cast<uint32_t>(sizeof(pev));
+        pev.peer_id = 0u;
+        pev.missing_part = {id, 0x00B1B104u, group};
+        pev.replacement_part = {sub, 0x00B1B104u, group};
+        pev.hint_flags = hint_flags;
+        pev.omit_part = (hint_flags & SC_PART_HINT_OMIT_ON_FALLBACK) ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_PART_SUBSTITUTE, &pev);
+        if (rc == SC_HOOK_BLOCK)
+            return 0u;
+        if (rc == SC_HOOK_MODIFIED) {
+            if (pev.omit_part)
+                return 0u;
+            if (pev.replacement_part.instance != 0u)
+                sub = pev.replacement_part.instance;
+        }
+    }
+    return sub;
 }
 
 std::string world_missing_parts()
@@ -1966,6 +2045,18 @@ std::vector<uint8_t> pack(const Bundle& b)
         for (uint8_t c : r.data)
             w.u8(c);
     }
+    if (modsdk_hooks::has_hooks(SC_HOOK_CREATION_SERIALIZE)) {
+        ScEvCreationSerialize ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.direction = 0u; // outbound_pack
+        ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        ev.data_len = static_cast<uint32_t>(w.data.size());
+        ev.creation_key = {b.key.instance, b.key.type, b.key.group};
+        ev.flags = 0u;
+        ev.data = w.data.empty() ? nullptr : w.data.data();
+        if (modsdk_hooks::dispatch(SC_HOOK_CREATION_SERIALIZE, &ev) == SC_HOOK_BLOCK)
+            return {};
+    }
     return w.data;
 }
 
@@ -1975,8 +2066,24 @@ bool unpack(const std::vector<uint8_t>& d, Bundle& b)
     net::Reader r(d.data(), d.size());
     b.key.instance = r.u32(); b.key.type = r.u32(); b.key.group = r.u32();
     uint16_t n = r.u16();
-    if (!r.ok() || n > model_paint::kMaxBundleRecords)
+    if (!r.ok())
         return false;
+    if (n > model_paint::kMaxBundleRecords) {
+        bool allow_over = false;
+        if (n <= 4096u && modsdk_hooks::has_hooks(SC_HOOK_VALIDATION_POLICY)) {
+            ScEvValidationPolicy vev{};
+            vev.struct_size = static_cast<uint32_t>(sizeof(vev));
+            vev.peer_id = 0u;
+            vev.check_kind = 1u; // complexity / record count
+            vev.metric_value = static_cast<uint32_t>(n);
+            vev.creation_key = {b.key.instance, b.key.type, b.key.group};
+            vev.allow = 0u;
+            if (modsdk_hooks::dispatch(SC_HOOK_VALIDATION_POLICY, &vev) == SC_HOOK_MODIFIED && vev.allow != 0u)
+                allow_over = true;
+        }
+        if (!allow_over)
+            return false;
+    }
     for (int i = 0; i < n && r.ok(); i++) {
         dbpf::Record rec;
         rec.key.type = r.u32(); rec.key.group = r.u32(); rec.key.instance = r.u32();
@@ -1988,7 +2095,22 @@ bool unpack(const std::vector<uint8_t>& d, Bundle& b)
             r.raw(rec.data.data(), sz);
         b.recs.push_back(std::move(rec));
     }
-    return r.ok() && r.left() == 0;
+    const bool ok = r.ok() && r.left() == 0;
+    if (ok && modsdk_hooks::has_hooks(SC_HOOK_CREATION_SERIALIZE)) {
+        ScEvCreationSerialize ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.direction = 1u; // inbound_unpack
+        ev.peer_id = 0u;
+        ev.data_len = static_cast<uint32_t>(d.size());
+        ev.creation_key = {b.key.instance, b.key.type, b.key.group};
+        ev.flags = 0u;
+        ev.data = d.empty() ? nullptr : d.data();
+        if (modsdk_hooks::dispatch(SC_HOOK_CREATION_SERIALIZE, &ev) == SC_HOOK_BLOCK) {
+            b.recs.clear();
+            return false;
+        }
+    }
+    return ok;
 }
 
 static bool bundle_has_model(Kind k, const Bundle& b)
@@ -2630,6 +2752,20 @@ Model ensure_model(const Key& model, ModelKind kind, bool /*allow_copy*/)
         have_model = false;
         for (auto& r : recs)
             have_model |= r.key.type == kBem;
+    }
+    if (have_model && modsdk_hooks::has_hooks(SC_HOOK_CREATION_BAKE)) {
+        uint32_t total_bytes = 0u;
+        for (const auto& r : recs)
+            total_bytes += static_cast<uint32_t>(r.data.size());
+        ScEvCreationBake bev{};
+        bev.struct_size = static_cast<uint32_t>(sizeof(bev));
+        bev.peer_id = 0u;
+        bev.creation_key = {model.instance, model.type, model.group};
+        bev.part_count = static_cast<uint32_t>(recs.size());
+        bev.payload_bytes = total_bytes;
+        bev.is_remote_puppet = 1u;
+        if (modsdk_hooks::dispatch(SC_HOOK_CREATION_BAKE, &bev) == SC_HOOK_BLOCK)
+            return refuse();
     }
     if (!have_model) {
         // the records of this key are not in a package we can read (a baked model, a database format
@@ -4543,6 +4679,17 @@ static void prebake_task(void*)
         return;
     if (g_prebake_fix && !game::species_by_key({k.instance, k.type, k.group}))
         return;
+    if (modsdk_hooks::has_hooks(SC_HOOK_CREATION_BAKE)) {
+        ScEvCreationBake bev{};
+        bev.struct_size = static_cast<uint32_t>(sizeof(bev));
+        bev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        bev.creation_key = {k.instance, k.type, k.group};
+        bev.part_count = 0u;
+        bev.payload_bytes = 0u;
+        bev.is_remote_puppet = 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_CREATION_BAKE, &bev) == SC_HOOK_BLOCK)
+            return;
+    }
     g_pre_bake = game::model_baked({k.instance, k.type, k.group}, g_prebake_fix);
     g_pre_asks += g_prebake_fix && g_pre_bake == 0;
 }

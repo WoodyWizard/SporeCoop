@@ -229,6 +229,7 @@ static void apply_guest_pack_adds(
 #include "gamefixes.h"
 #include "dna_ledger.h"
 #include "trace.h"
+#include "modsdk_hooks.h"
 
 namespace coop_core {
 extern int g_home_kill_suppress_count;
@@ -2224,6 +2225,47 @@ static void host_pack_prune()
     }
 }
 
+static int effective_pack_cap()
+{
+    return std::max(social_logic::kMaxPackSize, static_cast<int>(modsdk_hooks::limit_effective(SC_LIMIT_PACK_SIZE)));
+}
+
+static bool pack_owners_add_capped(uint16_t id, uint8_t player, int max_pack)
+{
+    const int cap = std::clamp(max_pack, 0, effective_pack_cap());
+    if (cap <= social_logic::kMaxPackSize)
+        return g_pack_owners.add(id, player, cap);
+    if (player == 0 || player >= 8 || g_pack_owners.owners.count(id) || g_pack_owners.count_of(player) >= cap)
+        return false;
+    g_pack_owners.owners[id] = player;
+    return true;
+}
+
+static void dispatch_npc_lifecycle(uint32_t action, uint16_t id, void* c)
+{
+    if (!modsdk_hooks::has_hooks(SC_HOOK_NPC_LIFECYCLE))
+        return;
+    ScEvNpcLifecycle ev{};
+    ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+    ev.action = action;
+    ev.npc_net_id = static_cast<uint32_t>(id);
+    ev.is_host = is_host() ? 1u : 0u;
+    if (c && game::creature_listed(c)) {
+        void* hd = skg::readable(c, game::kHerdOff + 4) ? game::herd_of(c) : nullptr;
+        ev.herd_id = (hd && skg::readable(hd, 0x28)) ? game::object_serial(hd) : 0u;
+        const game::Key sk = game::species_key(c);
+        ev.species_key = {sk.instance, sk.type, sk.group};
+        const net::Vec3 p = game::position(c);
+        ev.pos = {p.x, p.y, p.z};
+        ev.is_alpha = game::alpha(c) ? 1u : 0u;
+        ev.is_epic = (game::scale(c) >= 3.0f) ? 1u : 0u;
+        const game::LiveRef lr = game::live_ref(c, kCreatureNoun);
+        if (lr)
+            ev.npc = {lr.serial, lr.noun, reinterpret_cast<uintptr_t>(lr.p)};
+    }
+    modsdk_hooks::dispatch(SC_HOOK_NPC_LIFECYCLE, &ev);
+}
+
 static void host_pack_try_rebind(void* c, uint16_t new_id, uint32_t serial)
 {
     uint8_t bound_owner = social_logic::kNoOwner;
@@ -2233,7 +2275,7 @@ static void host_pack_try_rebind(void* c, uint16_t new_id, uint32_t serial)
             bound_owner = ow;
             if (!IsBadWritePtr((uint8_t*)c + 0xE68, 1))
                 *(uint8_t*)((uint8_t*)c + 0xE68) = 0;
-            return g_pack_owners.add(new_id, ow, social_logic::kMaxPackSize);
+            return pack_owners_add_capped(new_id, ow, effective_pack_cap());
         });
     if (res == npc_logic::RebindResult::Rebound) {
         g_pack_dirty = true;
@@ -3575,6 +3617,7 @@ static void send_despawn(uint8_t guest, uint16_t id)
 // host: net id `id` of creature object `c` is over: the guests that mirror it drop it
 static void retire(uint16_t id, void* c)
 {
+    dispatch_npc_lifecycle(2u, id, c);
     for (auto& [g, ks] : g_known)
         if (ks.erase(id))
             send_despawn(g, id);
@@ -4380,9 +4423,13 @@ static void host_tick(double now, const std::vector<void*>& creatures)
         if (fresh) {
             *it = {id, now, species, dead};
             host_pack_try_rebind(c, id, game::object_serial(c)); // BUG-1560: preserve guest pack owner across species evolution re-ID
+            dispatch_npc_lifecycle(0u, id, c);
         } else {
+            const bool was_dead = it->dead;
             it->last_seen = now;
             it->dead = dead;
+            if (!was_dead && dead)
+                dispatch_npc_lifecycle(1u, id, c);
         }
         {
             HostNpc& hn = *it;
@@ -4712,7 +4759,9 @@ static bool g_herd_identity_fix = true;
 COOP_FIX("npc.herd_identity", "BUG-0843", g_herd_identity_fix, "creature: a guest's copy of a host animal is never put into another herd that the game built where the species' herd was");
 static void note_herd(void* h)
 {
-    if (g_herd_serial.size() > 512)
+    const size_t herd_cache_cap =
+        std::max<size_t>(512u, static_cast<size_t>(modsdk_hooks::limit_effective(SC_LIMIT_NESTS)) * 32u);
+    if (g_herd_serial.size() > herd_cache_cap)
         g_herd_serial.clear();
     g_herd_serial[h] = game::object_serial(h);
 }
@@ -7583,7 +7632,7 @@ bool recruit_for_player(uint16_t id, uint8_t player, int max_pack)
         return false;
     if (g_pack_owners.owner_of(id) != social_logic::kNoOwner)
         return false;
-    int cap = std::clamp(max_pack, 0, social_logic::kMaxPackSize);
+    int cap = std::clamp(max_pack, 0, effective_pack_cap());
     if (cap <= 0 || g_pack_owners.count_of(player) >= cap)
         return false;
     void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
@@ -7598,7 +7647,7 @@ bool recruit_for_player(uint16_t id, uint8_t player, int max_pack)
     *(uint8_t*)((uint8_t*)c + 0xE68) = ok ? 0 : prev_temp;
     if (!ok)
         return false;
-    if (!g_pack_owners.add(id, player, cap)) {
+    if (!pack_owners_add_capped(id, player, cap)) {
         host_pack_remove_creature(c);
         return false;
     }
@@ -7683,8 +7732,9 @@ std::vector<uint32_t> pack_species_of(uint8_t player)
     std::vector<uint32_t> out;
     if (!is_host() || !game::in_creature_stage())
         return out;
+    const size_t max_pack = static_cast<size_t>(effective_pack_cap());
     auto push_species = [&](void* c) {
-        if (!c || out.size() >= (size_t)social_logic::kMaxPackSize)
+        if (!c || out.size() >= max_pack)
             return;
         if (!game::creature_listed(c) || game::is_dead(c))
             return;
@@ -7738,7 +7788,7 @@ int local_posse_count()
 int local_posse_max()
 {
     void* posse = a_PosseGet && game::in_creature_stage() ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
-    return posse && a_PosseMax ? std::clamp(skg::thiscall<int>(a_PosseMax, posse), 0, social_logic::kMaxPackSize) : 0;
+    return posse && a_PosseMax ? std::clamp(skg::thiscall<int>(a_PosseMax, posse), 0, effective_pack_cap()) : 0;
 }
 
 bool debug_guest_dismiss(uint16_t id)

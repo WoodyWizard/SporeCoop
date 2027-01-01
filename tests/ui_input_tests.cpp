@@ -5,6 +5,7 @@
 #include "coop_ui.h"
 #include "ui_layout.h"
 #undef COOP_UI_PURE_HELPERS_ONLY
+#include "net/utf8.h"
 #define NOTIFY_PORTABLE_ONLY
 #include "notify.h"
 #undef NOTIFY_PORTABLE_ONLY
@@ -1386,6 +1387,304 @@ static void test_unified_hud_dock_and_coalescing()
     }
 }
 
+static void test_mods_tab_i18n_and_locked_click_integration()
+{
+    printf("Mods tab: 5-language i18n completeness, real-locale fit, and ModsViewState + LockedClickController\n");
+
+    using namespace coop_ui::mods_layout;
+    constexpr i18n::Lang kLangs[5] = {
+        i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+
+    // 1. Every Mods tab i18n key exists in kStrings[], is valid UTF-8 across all 5 locales, and has zero U+2014.
+    static constexpr const char* kModsKeys[] = {
+        "Mods",
+        "Mods (%d)",
+        "CO-OP: MODS",
+        "Co-op SDK",
+        "Packages",
+        "External",
+        "Issues",
+        "Synced",
+        "Disabled",
+        "Client-Only",
+        "Restart req.",
+        "Mismatch",
+        "Conflict",
+        "Error",
+        "Info",
+        "Policy: Warn",
+        "Policy: Strict",
+        "Policy: Allow",
+        "Rescan",
+        "Folder",
+        "RAM",
+        "GB",
+        "4GB OK",
+        "NO 4GB PATCH!",
+        "LOW RAM",
+        "CRITICAL RAM!",
+        "No mods installed yet - place SDK mods in mods/coop_mods/ or add .package mods",
+        "No mods match the current filter or search",
+        "Mod Inspector",
+        "Select a mod to view details",
+        "Place native SDK mods or .package packs in mods/coop_mods/ and click Rescan.",
+        "Peer Sync Status",
+        "Mod Options",
+        "No configurable options",
+        "Join or host a session to compare mods",
+        "Waiting for peer manifest...",
+        "Package",
+        "Optional",
+        "Required",
+        "Conflict: ",
+        "Claims: ",
+        "Requires: ",
+        "Mod list copied to clipboard",
+        "Mod list rescanned",
+        "Opened mods folder",
+        "Could not toggle mod",
+        "Could not change policy",
+        "Could not update mod option",
+        "Inspect and manage installed mods, .package packs, and peer compatibility",
+        "Host mismatch policy: Warn (notify), Strict (require matching synced mods), or Allow",
+        "Rescan mods/coop_mods/ and Spore Data folders for installed mods",
+        "Copy the installed mod list to your clipboard to share with friends",
+        "Open the SporeCoop mods folder (mods/coop_mods/)",
+        "Mods folder: SporebinEP1\\mods\\coop_mods",
+    };
+
+    for (const char* key : kModsKeys) {
+        CHECK(i18n::string_map().count(key) == 1);
+        for (i18n::Lang l : kLangs) {
+            const char* tr = i18n::tr_lang(l, key);
+            CHECK(tr != nullptr && *tr != '\0');
+            if (!tr)
+                continue;
+            std::string s(tr);
+            CHECK(utf8::valid(s));
+            CHECK(s.find("\xE2\x80\x94") == std::string::npos); // zero U+2014 em dashes
+        }
+    }
+    // Verify printf specifier parity for "Mods (%d)" and actual non-English localization.
+    for (i18n::Lang l : kLangs) {
+        std::string fmt = i18n::tr_lang(l, "Mods (%d)");
+        CHECK(fmt.find("%d") != std::string::npos);
+        if (l != i18n::Lang::En) {
+            CHECK(std::string(i18n::tr_lang(l, "Packages")) != "Packages");
+            CHECK(std::string(i18n::tr_lang(l, "Issues")) != "Issues");
+            CHECK(std::string(i18n::tr_lang(l, "Policy: Warn")) != "Policy: Warn");
+            CHECK(std::string(i18n::tr_lang(l, "Rescan")) != "Rescan");
+            CHECK(std::string(i18n::tr_lang(l, "Folder")) != "Folder");
+            CHECK(std::string(i18n::tr_lang(l, "Peer Sync Status")) != "Peer Sync Status");
+        }
+    }
+
+    // 2. Real localized strings from i18n.cpp satisfy compute_mods_layout + verify_header_tabs_fit across
+    //    800x600, 1024x768, 1280x720, and 1440x1080 in ALL 5 languages with BUTTON_PAD=46 and zero overlap!
+    const std::pair<int, int> kRes[] = {{800, 600}, {1024, 768}, {1280, 720}, {1440, 1080}};
+    auto pick_widest = [](std::initializer_list<std::string> items) {
+        std::string best;
+        float best_w = -1.f;
+        for (const auto& s : items) {
+            float w = caption_width(s);
+            if (w > best_w) {
+                best_w = w;
+                best = s;
+            }
+        }
+        return best;
+    };
+    for (const auto& res : kRes) {
+        const auto sh = ui_layout::compute_shell(res.first, res.second);
+        for (i18n::Lang l : kLangs) {
+            const int hdr_pad = (l == i18n::Lang::En) ? 52 : 56;
+            const int body_pad = (l == i18n::Lang::En) ? 50 : 52;
+            char mods_b[64], set_b[64];
+            std::snprintf(mods_b, sizeof mods_b, i18n::tr_lang(l, "Mods (%d)"), 9);
+            std::snprintf(set_b, sizeof set_b, i18n::tr_lang(l, "Settings (%d)"), 12);
+
+            std::array<std::string, kHeaderTabCount> hcaps = {
+                i18n::tr_lang(l, "Lobby"),
+                i18n::tr_lang(l, "Creations"),
+                mods_b,
+                set_b,
+                i18n::tr_lang(l, "Rivals"),
+                i18n::tr_lang(l, "Space"),
+            };
+            auto hfit = verify_header_tabs_fit(sh, hcaps, hdr_pad, {true, true, true, true, true, true}, true);
+            CHECK(hfit.ok);
+            // Pre-session Connect screen 1-tab Mods entry fits with subtitle visible even at 800x600.
+            auto cfit = verify_header_tabs_fit(sh, hcaps, hdr_pad, {false, false, true, false, false, false}, true);
+            CHECK(cfit.ok && cfit.subtitle_visible);
+
+            std::array<std::string, kFilterCount> filters = {
+                i18n::tr_lang(l, "All"),
+                i18n::tr_lang(l, "Co-op SDK"),
+                i18n::tr_lang(l, "Packages"),
+                i18n::tr_lang(l, "External"),
+                i18n::tr_lang(l, "Issues"),
+            };
+            ModsButtonCaptions caps;
+            caps.back = pick_widest({i18n::tr_lang(l, "< Back"), i18n::tr_lang(l, "< Lobby")});
+            caps.title = i18n::tr_lang(l, "Mods");
+            caps.row_action = pick_widest({i18n::tr_lang(l, "On"), i18n::tr_lang(l, "Off"),
+                                           i18n::tr_lang(l, "Info"), i18n::tr_lang(l, "Disabled")});
+            caps.policy = pick_widest({i18n::tr_lang(l, "Policy: Warn"), i18n::tr_lang(l, "Policy: Strict"),
+                                       i18n::tr_lang(l, "Policy: Allow")});
+            caps.rescan = i18n::tr_lang(l, "Rescan");
+            caps.copy = i18n::tr_lang(l, "Copy");
+            caps.folder = i18n::tr_lang(l, "Folder");
+            caps.prev = "<";
+            caps.next = ">";
+            caps.opt_action = i18n::tr_lang(l, "Change");
+
+            const ModsLayout lo = compute_mods_layout(sh, filters, body_pad, caps);
+            CHECK(rect_inside(lo.back_btn, sh.body) && button_fits_caption(lo.back_btn, caps.back, kButtonPad));
+            for (int i = 0; i < kFilterCount; ++i)
+                CHECK(rect_inside(lo.filter_pills[i], sh.body) &&
+                      button_fits_caption(lo.filter_pills[i], filters[i], kButtonPad));
+            CHECK(button_fits_caption(lo.policy_btn, i18n::tr_lang(l, "Policy: Warn"), kButtonPad));
+            CHECK(button_fits_caption(lo.policy_btn, i18n::tr_lang(l, "Policy: Strict"), kButtonPad));
+            CHECK(button_fits_caption(lo.policy_btn, i18n::tr_lang(l, "Policy: Allow"), kButtonPad));
+            CHECK(button_fits_caption(lo.rescan_btn, caps.rescan, kButtonPad));
+            CHECK(button_fits_caption(lo.copy_btn, caps.copy, kButtonPad));
+            CHECK(button_fits_caption(lo.folder_btn, caps.folder, kButtonPad));
+            CHECK(button_fits_caption(lo.rows[0].action_btn, caps.row_action, kButtonPad));
+            std::string mem_warn = format_mem_health(
+                make_mem_health(1638, 2048, 410, 180, false), i18n::tr_lang(l, "RAM"), i18n::tr_lang(l, "GB"),
+                i18n::tr_lang(l, "4GB OK"), i18n::tr_lang(l, "NO 4GB PATCH!"), i18n::tr_lang(l, "LOW RAM"),
+                i18n::tr_lang(l, "CRITICAL RAM!"));
+            CHECK(text_width(mem_warn) <= lo.mem_lbl.w() + 0.01f);
+        }
+    }
+
+    // 3. ModsViewState + LockedClickController + LockedEditController integration (BUG-2234 / BUG-2236)
+    std::vector<ModUiEntry> mods(4);
+    mods[0].id = "example.alpha";
+    mods[0].name = "Alpha SDK";
+    mods[0].version = "1.0.0";
+    mods[0].kind = kModKindSdk;
+    mods[0].status = ModRowStatus::Active;
+    mods[0].enabled = true;
+    mods[1].id = "example.beta";
+    mods[1].name = "Beta Conflict";
+    mods[1].version = "1.1.0";
+    mods[1].kind = kModKindSdk;
+    mods[1].status = ModRowStatus::Mismatch;
+    mods[1].enabled = true;
+    mods[2].id = "pkg.gamma";
+    mods[2].name = "Gamma Pack";
+    mods[2].version = "2.0.0";
+    mods[2].kind = kModKindPackage;
+    mods[2].status = ModRowStatus::Active;
+    mods[2].enabled = true;
+    mods[3].id = "ext.delta";
+    mods[3].name = "Delta Loader";
+    mods[3].version = "0.5.0";
+    mods[3].kind = kModKindExternal;
+    mods[3].status = ModRowStatus::ExternalInfo;
+    mods[3].enabled = true;
+    mods[3].toggleable = false;
+
+    auto run_mods_click_scenario = [&](int scenario) -> std::string {
+        FakeClickEnv env;
+        coop_ui::LockedClickController ctl;
+        env.ctl = &ctl;
+
+        ModsViewState view;
+        FakeWidget row_btn0{{0.f, 0.f, 120.f, 30.f}, "On"};
+        std::string bound_id;
+        std::string toggled;
+
+        env.add_button(&row_btn0, [&] {
+            if (!bound_id.empty())
+                toggled += bound_id;
+        });
+
+        auto refresh = [&] {
+            auto sl = view.reconcile(mods, /*per_page=*/2, /*sort_rows=*/true);
+            std::vector<std::string> toks, caps;
+            std::vector<bool> clickables;
+            for (int i = 0; i < sl.visible_count; ++i) {
+                const auto& e = mods[(size_t)sl.filtered[(size_t)(sl.first_idx + i)]];
+                toks.push_back(make_mod_row_id_token(e));
+                caps.push_back(e.toggleable ? (e.enabled ? "On" : "Off") : "Info");
+                clickables.push_back(true);
+            }
+            auto ids_in = build_row_identity_input<coop_ui::RowIdentityInput>(
+                sl.first_idx, view.filter, view.search, toks, caps, clickables);
+            auto ids = coop_ui::compute_row_identities("mods", sl.first_idx, (int)view.filter, ids_in);
+            if (sl.visible_count > 0) {
+                const auto& e0 = mods[(size_t)sl.filtered[(size_t)sl.first_idx]];
+                bound_id = e0.id;
+                row_btn0.visible = true;
+                row_btn0.caption = caps[0];
+                ctl.set_binding(&row_btn0, ids[0]);
+            } else {
+                bound_id.clear();
+                row_btn0.visible = false;
+                ctl.set_binding(&row_btn0, "");
+            }
+        };
+
+        refresh(); // Sorted order: [0]=example.beta (Mismatch), [1]=example.alpha (SDK), [2]=pkg.gamma, [3]=ext.delta
+        CHECK(bound_id == "example.beta");
+        env.click_x = 40;
+        env.click_y = 15;
+        ctl.tick(true, 1.00, env);
+        CHECK(ctl.has_pending());
+
+        if (scenario == 0) {
+            // Unchanged redraw during 0.5 s wait -> executes click on example.beta.
+            refresh();
+        } else if (scenario == 1) {
+            // Category filter changed to Packages during wait -> row 0 becomes pkg.gamma -> click invalidated!
+            view.set_filter(ModFilterCat::Packages);
+            refresh();
+        } else if (scenario == 2) {
+            // Search query changed during wait -> row 0 becomes example.alpha -> click invalidated!
+            view.set_search("alpha");
+            refresh();
+        } else if (scenario == 3) {
+            // Mouse wheel scrolled to page 2 during wait -> row 0 becomes pkg.gamma -> click invalidated!
+            view.wheel(-120, (int)mods.size(), 2);
+            refresh();
+        }
+
+        ctl.tick(false, 1.51, env);
+        env.flush_outside();
+        return toggled;
+    };
+
+    CHECK(run_mods_click_scenario(0) == "example.beta");
+    CHECK(run_mods_click_scenario(1).empty());
+    CHECK(run_mods_click_scenario(2).empty());
+    CHECK(run_mods_click_scenario(3).empty());
+
+    // 4. LockedEditController typing into modssearch filters ModsViewState cleanly under input lock.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController edit_ctl;
+        env.ctl = &edit_ctl;
+        FakeEditWidget mods_search{{10.f, 10.f, 210.f, 38.f}, "", 48};
+        env.add_edit(&mods_search, 48);
+
+        env.click_x = 50;
+        env.click_y = 24;
+        env.set_typed(u"gamma");
+        edit_ctl.tick(true, env);
+        env.flush_outside();
+        CHECK(mods_search.value == "gamma");
+
+        ModsViewState view;
+        view.set_search(mods_search.value);
+        auto sl = view.reconcile(mods, 9, true);
+        CHECK(sl.filtered.size() == 1);
+        CHECK(mods[(size_t)sl.filtered[0]].id == "pkg.gamma");
+        CHECK(view.selected_id == "pkg.gamma");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1399,6 +1698,7 @@ int main()
     test_bug2261_no_double_player_label();
     test_bug2262_modal_history_yield_and_editor_labels();
     test_unified_hud_dock_and_coalescing();
+    test_mods_tab_i18n_and_locked_click_integration();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

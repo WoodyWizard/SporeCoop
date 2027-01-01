@@ -438,6 +438,15 @@ def run(restart):
     check(st and '(1' in st['settings']['text'], f'host: the Settings button counts the changed setting ({st and st["settings"]["text"]!r})')
     probs = layout_problems(hc)
     check(not probs, f'host: the lobby with a changed setting: captions fit, nothing overlaps {probs} (BUG-0904)')
+    # Mods tab: open from Lobby header, verify layout_problems == [] and return cleanly via modsback
+    check(host.click('mods'), 'host: Mods tab button visible in the lobby')
+    st = host.wait(lambda s: s.get('page') == 'mods' and s.get('modsback', {}).get('vis'), 10, 'the Mods page')
+    check(st is not None, 'host: the Mods tab opens from the lobby')
+    probs = layout_problems(hc)
+    check(not probs, f'host: the Mods tab: captions fit, nothing overlaps {probs}')
+    host.click('modsback')
+    st = host.wait(lambda s: s.get('page') == 'lobby', 5, 'back in the lobby from Mods')
+    check(st is not None, 'host: < Lobby returns cleanly from Mods to the lobby')
     host.click('close')
     check(host.wait(lambda s: s['open'] == '0', 10, 'closed') is not None, 'host: the window closes')
 

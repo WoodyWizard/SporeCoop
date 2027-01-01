@@ -32,6 +32,7 @@
 #include "npc.h"
 #include "npc_proxy_rules.h"
 #include "sporekit_game.hpp"
+#include "modsdk_hooks.h"
 
 using namespace skg;
 
@@ -631,6 +632,13 @@ static int SK_CDECL h_SocialAbilityStatus(void* av, void* target)
     return st;
 }
 
+static int effective_pack_cap()
+{
+    const uint32_t lim = modsdk_hooks::limit_effective(SC_LIMIT_PACK_SIZE);
+    const int cap = std::max(social_logic::kMaxPackSize, static_cast<int>(lim));
+    return std::min(cap, 255);
+}
+
 static void send_engage(uint16_t id, uint16_t seq) // BUG-0525 / BUG-1256 / BUG-1984 / BUG-1999: trailing pack_limit + optional seq
 {
     net::Writer w;
@@ -638,7 +646,7 @@ static void send_engage(uint16_t id, uint16_t seq) // BUG-0525 / BUG-1256 / BUG-
     msg.id = id;
     if (g_guest_recruit_fix) {
         msg.has_pack_limit = true;
-        msg.pack_limit = (uint8_t)std::clamp(npc::local_posse_max(), 0, social_logic::kMaxPackSize);
+        msg.pack_limit = (uint8_t)std::clamp(npc::local_posse_max(), 0, effective_pack_cap());
         msg.has_seq = true;
         msg.seq = seq;
     }
@@ -888,10 +896,39 @@ static void SK_THISCALL h_RelEvent(void* mgr, int event, void* key, void* creatu
         (rec[2] != i0 || (r0 != 6 && (int32_t)rec[0] == 6)) &&
         (actor::current() == actor::kNone || actor::current() == 0))
         creature_rivals::on_host_impress((const uint32_t*)key, r0 != 6 && (int32_t)rec[0] == 6); // WP-R3 (BUG-1547)
-    if (rec && ((int32_t)rec[0] != r0 || rec[2] != i0 || rec[3] != k0))
+    if (rec && ((int32_t)rec[0] != r0 || rec[2] != i0 || rec[3] != k0)) {
         H->log(M, SK_INFO, "social: relationship event %d species %08X by %p (npc %d%s): relation %d -> %d, impressed %u -> %u, "
                "killed %u -> %u", event, *(uint32_t*)key, creature, creature ? npc::host_id(creature) : -1,
                creature && creature == game::avatar() ? ", the avatar" : "", r0, (int32_t)rec[0], i0, rec[2], k0, rec[3]);
+        if ((actor::current() == actor::kNone || actor::current() == 0) &&
+            modsdk_hooks::has_hooks(SC_HOOK_CREATURE_SOCIAL_RESULT)) {
+            uint32_t outcome = 0u;
+            bool fire = false;
+            if (event == 3 && (rec[2] != i0 || (int32_t)rec[0] == 6)) {
+                outcome = ((int32_t)rec[0] == 6) ? 2u : 1u;
+                fire = true;
+            } else if ((int32_t)rec[0] == 5 && r0 != 5) {
+                outcome = 3u;
+                fire = true;
+            }
+            if (fire) {
+                ScEvCreatureSocialResult ev{};
+                ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+                ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+                const int hid = creature ? npc::host_id(creature) : -1;
+                ev.npc_net_id = hid >= 0 ? static_cast<uint32_t>(hid) : 0u;
+                ev.outcome = outcome;
+                ev.reaction_anim = 0u;
+                ev.dna_reward = 0.f;
+                if (key && skg::readable(key, 12)) {
+                    const uint32_t* k3 = static_cast<const uint32_t*>(key);
+                    ev.species_key = {k3[0], k3[1], k3[2]};
+                }
+                ev.is_host = is_host() ? 1u : 0u;
+                modsdk_hooks::dispatch(SC_HOOK_CREATURE_SOCIAL_RESULT, &ev);
+            }
+        }
+    }
 }
 
 // SpeciesGoal_Update 0xC2EE60 pays the card's DNA (allied: 25 for the Kook, extinct: its hunt
@@ -1291,6 +1328,41 @@ static void SK_CDECL h_BarUse(int idx)
         return; // BUG-1561: Tribe guest instrument play during synced Tribal social performance
     if (game::in_creature_stage() && revive::down())
         return; // BUG-1685: block HUD ability bar actions while knocked out
+    if (game::in_creature_stage() && modsdk_hooks::has_hooks(SC_HOOK_CREATURE_ABILITY_USE)) {
+        void* local_av = game::avatar();
+        ScEvCreatureAbilityUse ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.ability_id = idx >= 0 ? static_cast<uint32_t>(idx) : 0u;
+        ev.ability_level = 0u;
+        ev.actor_net_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        ev.target_net_id = 0u;
+        ev.cooldown_sec = 0.f;
+        ev.energy_cost = 0.f;
+        ev.is_host = is_host() ? 1u : 0u;
+        if (local_av) {
+            const game::LiveRef lr = game::live_ref(local_av, 0x18EB45Eu);
+            if (lr)
+                ev.actor = {lr.serial, lr.noun, reinterpret_cast<uintptr_t>(lr.p)};
+            if (idx >= 0 && idx < ability_count(local_av)) {
+                void* ab = ability(local_av, idx);
+                if (ab && skg::readable(ab, 0x40)) {
+                    ev.ability_id = field<uint32_t>(ab, 0x08);
+                    ev.ability_level = static_cast<uint32_t>(std::max(0.f, field<float>(ab, 0x3C)));
+                }
+            }
+            const int tid = avatar_target_proxy_id(local_av);
+            if (tid >= 0) {
+                ev.target_net_id = static_cast<uint32_t>(tid);
+                if (void* px = npc::proxy(static_cast<uint16_t>(tid))) {
+                    const game::LiveRef tr = game::live_ref(px, 0x18EB45Eu);
+                    if (tr)
+                        ev.target = {tr.serial, tr.noun, reinterpret_cast<uintptr_t>(tr.p)};
+                }
+            }
+        }
+        if (modsdk_hooks::dispatch(SC_HOOK_CREATURE_ABILITY_USE, &ev) == SC_HOOK_BLOCK)
+            return;
+    }
     void* av = is_guest() && game::in_creature_stage() && !(C.blocked && C.blocked())
                    ? game::avatar()
                    : nullptr;
@@ -2228,6 +2300,21 @@ static void send_result(uint16_t id, uint8_t player, bool ok, uint32_t anim, flo
 {
     if (!C.sess)
         return;
+    if (!ok && modsdk_hooks::has_hooks(SC_HOOK_CREATURE_SOCIAL_RESULT)) {
+        ScEvCreatureSocialResult ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(player);
+        ev.npc_net_id = static_cast<uint32_t>(id);
+        ev.outcome = 0u;
+        ev.reaction_anim = anim;
+        ev.dna_reward = 0.f;
+        if (void* c = npc::host_npc(id)) {
+            const game::Key sk = game::species_key(c);
+            ev.species_key = {sk.instance, sk.type, sk.group};
+        }
+        ev.is_host = is_host() ? 1u : 0u;
+        modsdk_hooks::dispatch(SC_HOOK_CREATURE_SOCIAL_RESULT, &ev);
+    }
     net::Writer w;
     wire::creature_social::Result{id, player, ok, anim, dna, seq}.write(w); // BUG-1999
     if (g_meter_polish_fix && ok && new_rel >= 1 && new_rel <= 6)
@@ -2599,6 +2686,21 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
     if (!crivals && H)
         flush_species_table_now(H->time_seconds());
     const uint8_t post_rel = social_logic::sanitize_result_relation(host_npc_relation(c, player));
+    if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_SOCIAL_RESULT)) {
+        ScEvCreatureSocialResult ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(player);
+        ev.npc_net_id = static_cast<uint32_t>(id);
+        ev.outcome = (post_rel == 6u) ? 2u : 1u;
+        ev.reaction_anim = anim;
+        ev.dna_reward = dna;
+        const game::Key sk = game::species_key(c);
+        ev.species_key = {sk.instance, sk.type, sk.group};
+        ev.is_host = 1u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CREATURE_SOCIAL_RESULT, &ev);
+        if (rc == SC_HOOK_MODIFIED && std::isfinite(ev.dna_reward))
+            dna = ev.dna_reward;
+    }
     send_result(id, player, true, anim, dna, seq, post_rel); // BUG-2036: authoritative post-impress relation face
     release_finishing_game(player, id, true);
     // BUG-1712 (CRE-29): do not leak rival Guest DNA impression gains across fog-of-war in Creature Rivals
@@ -2854,7 +2956,7 @@ static void host_pre_engage(uint8_t from, uint16_t id, int pack_limit = -1)
     if (!game::in_creature_stage() || !game::avatar() || from == 0 || from >= 8)
         return;
     if (pack_limit >= 0)
-        g_guest_pack_cap[from] = std::clamp(pack_limit, 0, social_logic::kMaxPackSize);
+        g_guest_pack_cap[from] = std::clamp(pack_limit, 0, effective_pack_cap());
     void* c = npc::host_npc(id);
     if (!c || game::is_dead(c) || is_epic_creature(c))
         return;
@@ -2948,7 +3050,7 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit, uint16_t seq 
     }
     g_pre_holds.erase(from);
     if (pack_limit >= 0)
-        g_guest_pack_cap[from] = std::clamp(pack_limit, 0, social_logic::kMaxPackSize);
+        g_guest_pack_cap[from] = std::clamp(pack_limit, 0, effective_pack_cap());
     void* c = npc::host_npc(id);
     if (!c || game::is_dead(c) || is_epic_creature(c)) {
         send_result(id, from, false, 0, 0, seq);

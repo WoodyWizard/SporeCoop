@@ -8,6 +8,7 @@
 #include "party_difficulty.h"
 #include "rivals.h"
 #include "net/compat.h"
+#include "modsdk_hooks.h"
 
 namespace cellsync {
 bool is_pvp_puppet_damageable(uint8_t* c);
@@ -759,10 +760,61 @@ static void apply_cell_party_extra_damage(uint8_t* victim, uint8_t* attacker, in
     }
 }
 
+static thread_local struct {
+    bool active = false;
+    uint8_t* att = nullptr;
+    uint8_t* vic = nullptr;
+    int dmg = 0;
+} t_modsdk_cell_dmg;
+
 bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir, int type, int x, float dt)
 {
     if (!in_cell())
         return o_DamageCell(victim, attacker, dir, type, x, dt);
+    struct ScopedCellDmgOverride {
+        bool prev_active = false;
+        uint8_t* prev_att = nullptr;
+        uint8_t* prev_vic = nullptr;
+        int prev_dmg = 0;
+        bool armed = false;
+        void arm(uint8_t* a, uint8_t* v, int d)
+        {
+            prev_active = t_modsdk_cell_dmg.active;
+            prev_att = t_modsdk_cell_dmg.att;
+            prev_vic = t_modsdk_cell_dmg.vic;
+            prev_dmg = t_modsdk_cell_dmg.dmg;
+            t_modsdk_cell_dmg.active = true;
+            t_modsdk_cell_dmg.att = a;
+            t_modsdk_cell_dmg.vic = v;
+            t_modsdk_cell_dmg.dmg = d;
+            armed = true;
+        }
+        ~ScopedCellDmgOverride()
+        {
+            if (armed) {
+                t_modsdk_cell_dmg.active = prev_active;
+                t_modsdk_cell_dmg.att = prev_att;
+                t_modsdk_cell_dmg.vic = prev_vic;
+                t_modsdk_cell_dmg.dmg = prev_dmg;
+            }
+        }
+    } modsdk_dmg_override;
+    if (modsdk_hooks::has_hooks(SC_HOOK_CELL_DAMAGE)) {
+        ScEvCellDamage ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.attacker_cell_idx = (attacker && skg::readable(attacker, 4)) ? F<uint32_t>(attacker, 0) : 0u;
+        ev.victim_cell_idx = (victim && skg::readable(victim, 4)) ? F<uint32_t>(victim, 0) : 0u;
+        ev.damage_type = (type >= 0) ? static_cast<uint32_t>(type) : 4u;
+        ev.damage = (attacker && victim && a_GetDamage)
+                        ? static_cast<float>(skg::cdecl_call<int>(a_GetDamage, attacker, victim))
+                        : 1.f;
+        ev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CELL_DAMAGE, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return false;
+        if (rc == SC_HOOK_MODIFIED && std::isfinite(ev.damage) && attacker && victim)
+            modsdk_dmg_override.arm(attacker, victim, std::max(0, static_cast<int>(std::lround(ev.damage))));
+    }
     if (g_downed && attacker && attacker == avatar() && victim != attacker) {
         g_n.ko_bites_blocked++; // BUG-0509: a knocked-out cell's spike, poison or bite hurts nobody
         return false;
@@ -1898,6 +1950,8 @@ uint32_t g_guest_attack_types[8]; // tests
 GetDamage_t o_GetDamage;
 int SK_CDECL h_GetDamage(uint8_t* att, uint8_t* vic)
 {
+    if (t_modsdk_cell_dmg.active && att == t_modsdk_cell_dmg.att && vic == t_modsdk_cell_dmg.vic)
+        return t_modsdk_cell_dmg.dmg;
     if (g_forced.att && att == g_forced.att && vic == g_forced.vic)
         return g_forced.dmg;
     return o_GetDamage(att, vic);

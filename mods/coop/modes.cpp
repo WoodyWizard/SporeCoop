@@ -24,6 +24,7 @@
 #include "fixes.h"
 #include "world_name.h"
 #include "net/interp.h"
+#include "modsdk_hooks.h"
 
 extern const SkHost* g_host_for_modes;
 extern SkMod* g_mod_for_modes;
@@ -1421,6 +1422,15 @@ static void __cdecl h_SimUpdate(float dt)
 {
     if (g_cell_hold && !cell_leaving()) {
         g_cell_held_steps++;
+        if (modsdk_hooks::has_hooks(SC_HOOK_CELL_STEP)) {
+            ScEvCellStep ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.cell_count = 0u;
+            ev.dt_seconds = dt;
+            ev.is_host = 0u;
+            ev.held = 1u;
+            modsdk_hooks::dispatch(SC_HOOK_CELL_STEP, &ev);
+        }
         return;
     }
     // Cache the Cell pool VirtualQuery check and skg::readable regions for the entire simulation step
@@ -1450,6 +1460,16 @@ static void __cdecl h_SimUpdate(float dt)
     }
     if (g_cell_after_step)
         g_cell_after_step();
+    if (modsdk_hooks::has_hooks(SC_HOOK_CELL_STEP)) {
+        ScEvCellStep ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        uint8_t* g = cell_game();
+        ev.cell_count = (g && skg::readable(g + 0x542C, 4)) ? *(uint32_t*)(g + 0x542C) : 0u;
+        ev.dt_seconds = dt;
+        ev.is_host = 1u;
+        ev.held = 0u;
+        modsdk_hooks::dispatch(SC_HOOK_CELL_STEP, &ev);
+    }
 }
 
 static void* cell_local()
@@ -1532,6 +1552,15 @@ static skg::ResourceKey* __cdecl h_GetModelKey(skg::ResourceKey* ret, void* res)
         uint32_t k[3] = {r->instance, r->type, r->group};
         g_cell_model_filter(k, res);
         *r = {k[0], k[1], k[2]};
+    }
+    if (r && modsdk_hooks::has_hooks(SC_HOOK_CELL_MODEL_KEY)) {
+        ScEvCellModelKey ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.flags = 0u;
+        ev.model_key = {r->instance, r->type, r->group};
+        ev.cell_res = res;
+        if (modsdk_hooks::dispatch(SC_HOOK_CELL_MODEL_KEY, &ev) == SC_HOOK_MODIFIED)
+            *r = {ev.model_key.instance, ev.model_key.type, ev.model_key.group};
     }
     return r;
 }
@@ -2292,9 +2321,67 @@ std::string current_world_name()
 
 // once per frame: the memory follows the game; every change of the game's own name is logged
 // (BUG-0258: when "snapshot.spo" comes and goes)
+static uint32_t modsdk_stage_of(uint32_t m) noexcept
+{
+    switch (m) {
+    case kCell: return SC_STAGE_CELL;
+    case kCreature: return SC_STAGE_CREATURE;
+    case kTribe: return SC_STAGE_TRIBE;
+    case kCiv: return SC_STAGE_CIV;
+    case kSpace: return SC_STAGE_SPACE;
+    case kScenario: return SC_STAGE_ADVENTURE;
+    case kEdit:
+    case kEditor: return SC_STAGE_EDITOR;
+    case kLoad: return SC_STAGE_LOAD;
+    case kMenu: return SC_STAGE_MENU;
+    default: return SC_STAGE_NONE;
+    }
+}
+
 void world_name_tick()
 {
     static std::string seen;
+    static bool s_in_editor = false;
+    static uint32_t s_prev_stage = SC_STAGE_NONE;
+    static uint32_t s_editor_id = 0u;
+    const uint32_t cur_mode = game::mode_id();
+    const bool is_editor_now = (cur_mode == kEdit || cur_mode == kEditor);
+    if (!s_in_editor && is_editor_now) {
+        s_in_editor = true;
+        s_editor_id = cur_mode;
+        if (uintptr_t ep = S("Editors::cEditor::ptr"); ep && skg::readable((const void*)ep, 4)) {
+            void* ed = *(void**)ep;
+            if (ed && skg::readable(ed, 0x30)) {
+                void* em = skg::field<void*>(ed, 0x28);
+                if (em && skg::readable(em, 0x5C)) {
+                    const uint32_t mt = skg::field<uint32_t>(em, 0x58);
+                    if (mt != 0u)
+                        s_editor_id = mt;
+                }
+            }
+        }
+        if (modsdk_hooks::has_hooks(SC_HOOK_EDITOR_ENTER)) {
+            ScEvEditorEnter ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.editor_id = s_editor_id;
+            ev.stage = s_prev_stage;
+            ev.is_host = 1u;
+            modsdk_hooks::dispatch(SC_HOOK_EDITOR_ENTER, &ev);
+        }
+    } else if (s_in_editor && !is_editor_now) {
+        s_in_editor = false;
+        if (modsdk_hooks::has_hooks(SC_HOOK_EDITOR_EXIT)) {
+            ScEvEditorExit ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.editor_id = s_editor_id;
+            ev.saved = 0u;
+            modsdk_hooks::dispatch(SC_HOOK_EDITOR_EXIT, &ev);
+        }
+        s_editor_id = 0u;
+    }
+    if (!is_editor_now && cur_mode != 0u && cur_mode != kLoad)
+        s_prev_stage = modsdk_stage_of(cur_mode);
+
     std::string raw = raw_world_name();
     std::string eff;
     {
