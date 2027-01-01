@@ -108,4 +108,18 @@ using EntityDespawnFn = void (*)(uint32_t net_id);
 void set_entity_despawn_cb(EntityDespawnFn fn) noexcept;
 void notify_entity_despawn(uint32_t net_id) noexcept;
 
+// ---- SDK v1.1: D3D9 Overlay Depth Flag & Creation Transfer Observer Bridge ----
+// Zero-cycle atomic bridges so d3d9/UI overlay and creations.cpp can coordinate with
+// modsdk.cpp without introducing header or TU dependency cycles.
+
+void set_d3d_inside_overlay(bool inside) noexcept;
+bool is_d3d_inside_overlay() noexcept;
+
+// direction: 0 = outbound send/broadcast, 1 = inbound receive/apply.
+using CreationTransferObserverFn = void (*)(uint32_t direction, uint32_t peer_id,
+                                            const ScResourceKey& creation_key);
+void set_creation_transfer_observer(CreationTransferObserverFn fn) noexcept;
+void notify_creation_transfer(uint32_t direction, uint32_t peer_id,
+                              const ScResourceKey& creation_key) noexcept;
+
 } // namespace modsdk_hooks

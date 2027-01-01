@@ -66,6 +66,8 @@ std::atomic<uint32_t> g_session_role{SC_ROLE_SOLO};
 std::atomic<uint32_t> g_local_peer_id{SC_PEER_INVALID};
 std::atomic<NetIdLookupFn> g_net_id_lookup{nullptr};
 std::atomic<EntityDespawnFn> g_entity_despawn_cb{nullptr};
+std::atomic<bool> g_d3d_overlay_active{false};
+std::atomic<CreationTransferObserverFn> g_creation_transfer_observer{nullptr};
 
 struct Listener {
     ScHookHandle      handle = SC_HOOK_HANDLE_INVALID;
@@ -295,6 +297,8 @@ void clear_all()
     g_local_peer_id.store(SC_PEER_INVALID, std::memory_order_release);
     g_net_id_lookup.store(nullptr, std::memory_order_release);
     g_entity_despawn_cb.store(nullptr, std::memory_order_release);
+    g_d3d_overlay_active.store(false, std::memory_order_release);
+    g_creation_transfer_observer.store(nullptr, std::memory_order_release);
     // `dropped` releases outside the mutex.
 }
 
@@ -553,6 +557,31 @@ void notify_entity_despawn(uint32_t net_id) noexcept
     EntityDespawnFn fn = g_entity_despawn_cb.load(std::memory_order_acquire);
     if (fn)
         fn(net_id);
+}
+
+void set_d3d_inside_overlay(bool inside) noexcept
+{
+    g_d3d_overlay_active.store(inside, std::memory_order_release);
+}
+
+bool is_d3d_inside_overlay() noexcept
+{
+    return g_d3d_overlay_active.load(std::memory_order_acquire);
+}
+
+void set_creation_transfer_observer(CreationTransferObserverFn fn) noexcept
+{
+    g_creation_transfer_observer.store(fn, std::memory_order_release);
+}
+
+void notify_creation_transfer(uint32_t direction, uint32_t peer_id,
+                              const ScResourceKey& creation_key) noexcept
+{
+    if (creation_key.instance == 0u)
+        return;
+    CreationTransferObserverFn fn = g_creation_transfer_observer.load(std::memory_order_acquire);
+    if (fn)
+        fn(direction, peer_id, creation_key);
 }
 
 } // namespace modsdk_hooks

@@ -14,9 +14,10 @@ supported.
 2. [Quickstart Guides](#quickstart-guides)
 3. [Manifest Schema (`mod.json`) and Offline Validator](#manifest-schema-modjson-and-offline-validator)
 4. [12-Domain API Reference](#12-domain-api-reference)
-5. [Typed Stage and Subsystem Hooks (All 61 Hooks)](#typed-stage-and-subsystem-hooks-all-61-hooks)
+5. [Typed Stage and Subsystem Hooks (All 65 Hooks)](#typed-stage-and-subsystem-hooks-all-65-hooks)
 6. [ABI Stability, Threading, Networking, Persistence, and F9 UI Rules](#abi-stability-threading-networking-persistence-and-f9-ui-rules)
 7. [50 Popular Spore Mods Compatibility and Porting Matrix](#50-popular-spore-mods-compatibility-and-porting-matrix)
+8. [SDK v1.1: Total-Conversion Overhaul Extensions (SporeEat / Spainter Blueprint)](#sdk-v11-total-conversion-overhaul-extensions-sporeeat--spainter-blueprint)
 
 ---
 
@@ -29,7 +30,7 @@ corruption, or link-time dependencies, the SporeCoop Modding SDK exposes two pub
 
 * [`sdk/include/sporecoop_mod_sdk.h`](../sdk/include/sporecoop_mod_sdk.h): strict C99/C11
   cross-compiler ABI (`extern "C"`, explicit `__cdecl` via `SC_CDECL`, fixed-width POD structs,
-  `uint8_t` booleans, `SC_MOD_ABI_VERSION = 1`, `SC_SDK_HAS(api, field)`).
+  `uint8_t` booleans, `SC_MOD_ABI_VERSION = 1`, `SC_MOD_ABI_MINOR = 1`, `SC_SDK_HAS(api, field)`).
 * [`sdk/include/sporecoop_mod.hpp`](../sdk/include/sporecoop_mod.hpp): optional zero-dependency,
   header-only C++17 wrapper (`sc::Bridge`, `sc::ScopedHook`, `sc::ScopedChannel`,
   `sc::OptionBuilder`, `sc::ModBase`, and compile-time `on<EventStruct>(...)` subscriptions).
@@ -454,7 +455,7 @@ future fields with `SC_SDK_HAS(api, field)`.
 
 ### Domain 5: Typed Stage and Subsystem Hooks
 * `hook_add(self, hook_id, priority, fn, user, destroy)` / `hook_remove(handle)`.
-* See the full 61-hook reference table in [Typed Stage and Subsystem Hooks](#typed-stage-and-subsystem-hooks-all-61-hooks).
+* See the full 65-hook reference table in [Typed Stage and Subsystem Hooks](#typed-stage-and-subsystem-hooks-all-65-hooks).
 
 ### Domain 6: Persistence and Autosave
 * `store_put_world`, `store_get_world`, `store_put_player`, `store_get_player`: out-of-slot
@@ -507,7 +508,7 @@ future fields with `SC_SDK_HAS(api, field)`.
 
 ---
 
-## Typed Stage and Subsystem Hooks (All 61 Hooks)
+## Typed Stage and Subsystem Hooks (All 65 Hooks)
 
 Listeners execute in **ascending `priority` order** (`-100` pre-filter, `0` normal, `+100` post),
 tie-broken by registration order (FIFO). Return values:
@@ -583,6 +584,10 @@ attribution.
 | | `SC_HOOK_CHAT_MESSAGE` | `ScEvChatMessage` | Observe, mutate `text`, or block outbound/inbound chat |
 | | `SC_HOOK_SAVE_STRIP_OBJ` | `ScEvSaveStripObj` | Strip mod-spawned ephemeral entities from `.spo` |
 | | `SC_HOOK_SAVE_STRIP_KEY` | `ScEvSaveStripKey` | Rewrite ephemeral resource keys during save |
+| **Total-Conversion (v1.1)** | `SC_HOOK_CREATURE_ACTION` | `ScEvCreatureAction` | Wraps `cCreatureModeStrategy::ExecuteAction`; blockable via `SC_HOOK_BLOCK` |
+| | `SC_HOOK_PLAY_ANIMATION` | `ScEvPlayAnimation` | Wraps `AnimatedCreature::PlayAnimation`; mutable `anim_id` & `loop`, blockable |
+| | `SC_HOOK_PUPPET_POSE` | `ScEvPuppetPose` | Remote puppet pre-drive hook in `puppets.cpp`; mutable pos/quat/scale/anim + `skip_ground_clamp` |
+| | `SC_HOOK_D3D_RESET` | `ScEvD3dReset` | D3D9 device lost/reset notification (`phase = 0` before reset, `1` after reset) |
 
 ---
 
@@ -760,3 +765,173 @@ Synthesized from the Spore modding ecosystem audit (DavoOnline, Spore Mod Browse
 | 48 | **Spore-AdventureCheckpoints** (Liskomato) | ModAPI DLL | Gameplay-Sync (SDK Bridge) | `sporecoop_try_connect`, `net_register_channel`, `SC_HOOK_ADV_ACT_CHANGE`, `SC_HOOK_ADV_STATE`, `SC_HOOK_ADV_CHECKPOINT`, `store_put_world`, `ui_register_option` | Gate Act-checkpoint restart on `is_authoritative()` and broadcast synchronized party restart + speedrun timer over a reliable `ScopedChannel`. |
 | 49 | **Spore-Always100AdventurePoints / No Joker Badge** (Liskomato / Davo) | ModAPI DLL | Gameplay-Sync (SDK Bridge) | `sporecoop_try_connect`, `SC_HOOK_ADV_REWARD` (`captain_points=100`), `SC_HOOK_SPACE_BADGE` (`is_joker_lock=0`), `ui_register_option` (`host_synced=1`) | Host-synced F9 policy guarantees identical Captain XP awards and cheat-badge lock behavior across all co-op captains. |
 | 50 | **Spore-AdventureTextLimitBreak** (+ Slot/Voice/Anim siblings) (Liskomato) | ModAPI DLL | Gameplay-Sync (SDK Bridge) | `sporecoop_try_connect`, `limit_guard_request` (`SC_LIMIT_GA_TEXT_BYTES` -> 4096), `SC_HOOK_ADV_EDITOR_OP`, `SC_HOOK_CREATION_SERIALIZE` | Request `SC_LIMIT_GA_TEXT_BYTES = 4096` so extended GA dialogue, act descriptions, and voice/animation metadata transfer intact without 192-byte truncation. |
+
+---
+
+## SDK v1.1: Total-Conversion Overhaul Extensions (SporeEat / Spainter Blueprint)
+
+SDK v1.1 (`SC_MOD_ABI_VERSION = 1`, `SC_MOD_ABI_MINOR = 1`) is **100% append-only and binary
+compatible** with v1.0: all 20 new `ScModApi` function pointers are appended strictly after
+`get_coop_version`, and the 4 new `ScHookId` values (`62..65`, `SC_HOOK_COUNT = 66`) are appended
+strictly after `SC_HOOK_SAVE_STRIP_KEY (61)`. Always guard v1.1 calls with `SC_SDK_HAS(api, field)`
+(done automatically by `sc::Bridge`) so mods built against v1.1 degrade gracefully on older hosts.
+
+These extensions close the 6 infrastructure gaps uncovered while porting mega-overhauls such as
+**SporeEat 0.19.429** and **Spainter** (custom DDS paint sheets, underwater diving, custom flight
+styles, sleeping/grabbing poses, Build-mode world props, Space-planet fauna, Trait sidecars,
+large `mLibs/*.package` modpacks, and custom D3D9 depth-buffer shaders).
+
+### (a) Content-Addressed Blobs (8 MiB DDS Textures) and Per-World Binary Files (4 MiB/File)
+
+Standard `MSG_MOD_NET` packets cap at 64 KiB and `store_put_world` caps at 32 KiB per mod. Total
+conversions that generate runtime DDS paint atlases (such as Spainter's `dibujos/sheet.dds`),
+heightmaps, or large binary world state use two dedicated v1.1 primitives:
+
+* **Content-Addressed Blobs (`SC_BLOB_MAX_BYTES = 8 MiB`):**
+  * `blob_publish(self, bytes, len, flags, out_hash64)`: stores a binary blob locally under its
+    deterministic 64-bit content hash and announces availability.
+  * `blob_has(self, blob_hash64)` / `blob_read(self, blob_hash64, out_buf, cap, out_len)`:
+    O(1) local cache lookup and read without re-transferring identical textures.
+  * `blob_request(self, peer_id, blob_hash64, cb, user, destroy)`: streams chunks over
+    `MSG_MOD_BLOB (86)` on a dedicated fair token bucket (separate from gameplay `MSG_MOD_NET`
+    so a 2 MiB DDS transfer never starves combat RPCs). The callback reports `SC_BLOB_PROGRESS (1)`
+    and terminates with `SC_BLOB_OK (0)`, `SC_BLOB_NOT_FOUND (2)`, `SC_BLOB_ERROR (3)`, or
+    `SC_BLOB_TOO_LARGE (4)`.
+* **Per-World Binary Files (`SC_WORLD_FILE_MAX_BYTES = 4 MiB` per file, `32 MiB` per mod per world):**
+  * `world_file_put(self, key, bytes, len)`, `world_file_get(self, key, out_buf, cap, out_len)`,
+    and `world_file_delete(self, key)` persist large binary payloads outside `.spo` save slots
+    using strict traversal-safe keys (`^[a-zA-Z0-9._-]{1,64}$`, rejecting `..`, slashes, and drive
+    prefixes).
+
+### (b) `ExecuteAction`, `PlayAnimation`, `PuppetPose` and 20 Hz Puppet Ext State
+
+Custom locomotion and emote systems (`EatDive`, `EatFlight`, `EatSleep`, `EatGrab`) need both
+engine-level interception and lightweight pose-stream synchronization without burning reliable RPCs:
+
+* **`SC_HOOK_CREATURE_ACTION (62)` (`ScEvCreatureAction`):** wraps
+  `App::cCreatureModeStrategy::ExecuteAction` with `actor`, `action_id`, `game_mode`, `is_host`,
+  and raw `data_ptr`. Return `SC_HOOK_BLOCK` to suppress or replace vanilla creature actions.
+* **`SC_HOOK_PLAY_ANIMATION (63)` (`ScEvPlayAnimation`):** wraps
+  `Anim::AnimatedCreature::PlayAnimation` with `creature`, `net_id`, mutable `anim_id` and `loop`,
+  plus `is_local`, `is_puppet`, and `is_host`. Return `SC_HOOK_MODIFIED` to remap animations or
+  `SC_HOOK_BLOCK` to cancel playback cleanly.
+* **20 Hz Puppet Extended State (`puppet_set_local_ext`, `puppet_get_peer_ext`):**
+  * `puppet_set_local_ext(self, custom_flags, f0, f1, f2)` piggybacks 32 custom state flags (e.g.
+    diving, gliding, sleeping, grabbing) and 3 float parameters (e.g. dive depth, wing pitch, grab
+    offset) onto SporeCoop's 20 Hz pose updates (`SYNC_PUPPET_EXT`).
+  * `puppet_get_peer_ext(self, peer_id, out_ext)` reads the latest `ScPuppetExtState` (`custom_flags`,
+    `seq`, `ext_f[3]`, `valid`) for any connected peer.
+* **`SC_HOOK_PUPPET_POSE (64)` (`ScEvPuppetPose`):** fires in `puppets.cpp` immediately before
+  driving a remote partner's puppet, pre-populated with that peer's latest `custom_flags` and
+  `ext_f[3]`. Mutate `pos`, `quat`, `scale`, or `anim_id`, set the corresponding `override_pos` /
+  `override_quat` / `override_anim` / `skip_ground_clamp` flags, and return `SC_HOOK_MODIFIED` so
+  underwater diving and aerial flight stay aligned instead of snapping back to terrain height.
+
+### (c) Replicated Custom World Objects (Build Mode Props, Space Fauna and Food)
+
+Mods that spawn non-vanilla props, Build-mode structures, dropped food items, or custom Space
+planet fauna use the bounded replicated object registry (`SC_WOBJ_MAX_PER_MOD = 4096`,
+`SC_WOBJ_MAX_CUSTOM_BYTES = 512`):
+
+* `world_obj_upsert(self, state, custom_data, custom_len)` and `world_obj_remove(self, obj_id)`
+  publish spawns, transform/flag updates, and removals across peers via `SYNC_OBJECT_OP` (with
+  automatic late-join snapshots terminating in `SC_WOBJ_SNAPSHOT_END`).
+* `world_obj_get(self, obj_id, out_state, out_custom, custom_cap, out_custom_len)` and
+  `world_obj_list(self, planet_id, out_ids, cap, out_count)` query current planet or session state
+  (`planet_id == 0` lists all planets).
+* `world_obj_subscribe(self, cb, user, destroy)` / `world_obj_unsubscribe(self, sub_handle)`
+  (wrapped by RAII `sc::ScopedWorldObjSub`) deliver `SC_WOBJ_SPAWN (1)`, `SC_WOBJ_UPDATE (2)`,
+  `SC_WOBJ_REMOVE (3)`, and `SC_WOBJ_SNAPSHOT_END (4)` callbacks on the main thread.
+
+### (d) Creation Sidecars (Traits + DDS Paint Sheets Linked to Creation Sync)
+
+Overhauls like SporeEat (`Traits (+)`) and Spainter (`dibujos/sheet.dds`) attach custom gameplay
+traits and high-resolution painted texture sheets to individual creations without breaking Spore's
+vanilla `.bem` DBPF record format:
+
+* `creation_sidecar_set(self, creation_key, blob_hash64, meta_bytes, meta_len)` binds up to
+  `SC_SIDECAR_MAX_META_BYTES (8192)` bytes of opaque trait/mod metadata and an optional
+  content-addressed `blob_hash64` (published via `blob_publish`) to a `ScResourceKey`.
+* Whenever `creations.cpp` sends or receives that creation, SporeCoop automatically replicates the
+  associated sidecar record via `SYNC_CREATION_SIDECAR`, notifying peers registered with
+  `creation_sidecar_subscribe` (`sc::ScopedSidecarSub`). Receiving peers inspect
+  `ScCreationSidecarInfo::blob_hash64`, check `blob_has()`, and fetch any missing DDS paint sheet
+  on demand with `blob_request()`.
+* `creation_sidecar_get(self, creation_key, out_info, out_meta, meta_cap, out_meta_len)` queries
+  previously synced sidecars on demand (for example when spawning or baking a remote puppet).
+
+### (e) `mLibs/*.package` Scanning and Paginated 4,096-Mod Manifests
+
+Mega-overhaul packs frequently ship dozens or hundreds of modular `.package` files inside
+SporeModAPI's `mLibs/` directory in addition to `Data/`, `DataEP1/`, and `mods/coop_mods/`:
+
+* SporeCoop's DBPF scanner discovers `mLibs/*.package` archives alongside managed mods so their
+  gameplay and asset hashes participate accurately in `dbpf_gameplay_hash()` and peer diff checks.
+* `MSG_MOD_MANIFEST (83)` supports backward-compatible trailing pagination (`page_index`,
+  `page_count <= 16`, `total_entries <= 4096`, `manifest_seq`), expanding peer manifest capacity
+  from 256 to **4,096 entries** while decoding legacy v1.0 single-page manifests unchanged.
+
+### (f) D3D9 Depth-Buffer Coexistence (`d3d_inside_overlay()` and `SC_HOOK_D3D_RESET`)
+
+Graphics and post-processing mods such as **EatDepth** wrap `IDirect3DDevice9::SetDepthStencilSurface`
+and hold device-dependent D3D9 resources (render targets, depth textures, shaders):
+
+* **`d3d_inside_overlay()`:** O(1) lock-free atomic check returning `1` while SporeCoop's Cosmic
+  Glass overlay is actively bracketing its own `SetDepthStencilSurface` calls inside `Present()`.
+  Depth-capture detours simply early-pass when `api->d3d_inside_overlay() != 0` so the F9 UI
+  overlay never corrupts captured scene depth buffers.
+* **`SC_HOOK_D3D_RESET (65)` (`ScEvD3dReset`):** fires before (`phase = 0`) and after (`phase = 1`)
+  `IDirect3DDevice9::Reset` with the `device` pointer and backbuffer `width` x `height`, allowing
+  shader mods to release and recreate `D3DPOOL_DEFAULT` resources without installing competing
+  raw `Reset` vtable hooks.
+
+### C++17 v1.1 Quick Example (Spainter Paint Sheet + Diving Puppet + EatDepth Guard)
+
+```cpp
+#include "sporecoop_mod.hpp"
+
+void setup_total_conversion_bridge(sc::Bridge& coop, const ScResourceKey& my_creature,
+                                   const std::vector<uint8_t>& sheet_dds,
+                                   const std::vector<uint8_t>& traits_blob,
+                                   sc::ScopedSidecarSub& out_sidecar_sub,
+                                   sc::ScopedHook& out_pose_hook)
+{
+    // 1. Publish 2 MiB DDS paint sheet once and attach it + Traits (+) as a creation sidecar.
+    uint64_t sheet_hash = 0ull;
+    if (coop.blob_publish(sheet_dds, sheet_hash) == SC_OK) {
+        coop.creation_sidecar_set(my_creature, sheet_hash,
+                                  traits_blob.data(), static_cast<uint32_t>(traits_blob.size()));
+    }
+
+    // 2. Receive remote creation sidecars and stream any missing DDS paint sheets on demand.
+    out_sidecar_sub = coop.creation_sidecar_subscribe(
+        [&coop](const ScCreationSidecarInfo* info, const uint8_t* meta, uint32_t meta_len) {
+            if (!info)
+                return;
+            (void)meta;
+            (void)meta_len;
+            if (info->blob_hash64 != 0ull && !coop.blob_has(info->blob_hash64)) {
+                coop.blob_request(info->owner_peer, info->blob_hash64,
+                    [](uint64_t hash, int32_t status, uint32_t rx, uint32_t total, const uint8_t* data) {
+                        if (status == SC_BLOB_OK && data && rx == total) {
+                            // Bind received DDS texture sheet to the remote puppet material.
+                            (void)hash;
+                        }
+                    });
+            }
+        });
+
+    // 3. Drive remote diving/flying puppets smoothly without terrain snap-back.
+    constexpr uint32_t kFlagDiving = 1u << 0;
+    coop.puppet_set_local_ext(kFlagDiving, /*depth=*/-4.5f, 0.0f, 0.0f);
+    out_pose_hook = coop.on<ScEvPuppetPose>([](ScEvPuppetPose& ev) -> ScHookResult {
+        if ((ev.custom_flags & kFlagDiving) != 0u) {
+            ev.pos[2] += ev.ext_f[0];
+            ev.override_pos = 1u;
+            ev.skip_ground_clamp = 1u;
+            return SC_HOOK_MODIFIED;
+        }
+        return SC_HOOK_CONTINUE;
+    });
+}
+```

@@ -49,6 +49,7 @@ extern "C" {
  * ========================================================================= */
 
 #define SC_MOD_ABI_VERSION 1u
+#define SC_MOD_ABI_MINOR   1u
 
 #define SC_MOD_MAIN_SYMBOL       "sporecoop_mod_main"
 #define SC_MOD_CAN_UNLOAD_SYMBOL "sporecoop_mod_can_unload"
@@ -85,6 +86,8 @@ extern "C" {
 #define SC_HOOK_HANDLE_INVALID     ((ScHookHandle)0ull)
 #define SC_HOTKEY_HANDLE_INVALID   ((ScHotkeyHandle)0u)
 #define SC_SUB_HANDLE_INVALID      ((ScSubHandle)0u)
+#define SC_WOBJ_SUB_INVALID        0ull
+#define SC_SIDECAR_SUB_INVALID     0ull
 
 #define SC_PEER_HOST               0u
 #define SC_PEER_INVALID            0xFFu
@@ -93,6 +96,12 @@ extern "C" {
 #define SC_NET_MAX_RELIABLE_BYTES  65535u
 #define SC_NET_MAX_UNRELIABLE_BYTES 1140u
 #define SC_STORE_MAX_MOD_BYTES     32768u
+#define SC_BLOB_MAX_BYTES          (8u * 1024u * 1024u)
+#define SC_WORLD_FILE_MAX_BYTES    (4u * 1024u * 1024u)
+#define SC_WORLD_FILE_MAX_MOD_BYTES (32u * 1024u * 1024u)
+#define SC_WOBJ_MAX_CUSTOM_BYTES   512u
+#define SC_WOBJ_MAX_PER_MOD        4096u
+#define SC_SIDECAR_MAX_META_BYTES  8192u
 
 /* Opaque fixed-width handles (safe across 32-bit/64-bit and isolated DLL heaps). */
 typedef uint32_t ScModHandle;
@@ -457,6 +466,12 @@ typedef enum ScHookId {
     SC_HOOK_CHAT_MESSAGE      = 59,
     SC_HOOK_SAVE_STRIP_OBJ    = 60,
     SC_HOOK_SAVE_STRIP_KEY    = 61,
+
+    /* SDK v1.1 Total-Conversion Hooks (62..65) */
+    SC_HOOK_CREATURE_ACTION   = 62,
+    SC_HOOK_PLAY_ANIMATION    = 63,
+    SC_HOOK_PUPPET_POSE       = 64,
+    SC_HOOK_D3D_RESET         = 65,
 
     SC_HOOK_COUNT
 } ScHookId;
@@ -1122,6 +1137,58 @@ typedef struct ScEvSaveStripKey {
     uint8_t       _pad[3];
 } ScEvSaveStripKey;
 
+/* ---- SDK v1.1 Total-Conversion Event Payloads ---- */
+
+/* Wraps App::cCreatureModeStrategy::ExecuteAction; supports SC_HOOK_BLOCK. */
+typedef struct ScEvCreatureAction {
+    uint32_t       struct_size;
+    uint32_t       action_id;
+    uint32_t       game_mode;
+    uint8_t        is_host;
+    uint8_t        _pad[3];
+    ScEntityHandle actor;
+    uintptr_t      data_ptr;
+} ScEvCreatureAction;
+
+/* Wraps Anim::AnimatedCreature::PlayAnimation; supports SC_HOOK_MODIFIED & SC_HOOK_BLOCK. */
+typedef struct ScEvPlayAnimation {
+    uint32_t       struct_size;
+    uint32_t       net_id;
+    uint32_t       anim_id;   /* Mutable */
+    uint8_t        loop;      /* Mutable: 0 or 1 */
+    uint8_t        is_local;  /* 0 or 1 */
+    uint8_t        is_puppet; /* 0 or 1 */
+    uint8_t        is_host;   /* 0 or 1 */
+    ScEntityHandle creature;
+} ScEvPlayAnimation;
+
+/* Fires in puppets.cpp right before driving a remote partner's puppet. */
+typedef struct ScEvPuppetPose {
+    uint32_t       struct_size;
+    uint32_t       peer_id;
+    ScEntityHandle puppet;
+    float          pos[3];            /* Mutable */
+    float          quat[4];           /* Mutable */
+    float          scale;             /* Mutable */
+    uint32_t       anim_id;           /* Mutable */
+    uint32_t       custom_flags;      /* Read-only from peer ext state */
+    float          ext_f[3];          /* Read-only from peer ext state */
+    uint8_t        override_pos;      /* Mutable: set 1 to apply mutated pos */
+    uint8_t        override_quat;     /* Mutable: set 1 to apply mutated quat */
+    uint8_t        override_anim;     /* Mutable: set 1 to apply mutated anim_id */
+    uint8_t        skip_ground_clamp; /* Mutable: set 1 to skip terrain clamp (flight/dive) */
+} ScEvPuppetPose;
+
+/* Notifies graphics/shader mods cleanly on D3D9 device lost/reset. */
+typedef struct ScEvD3dReset {
+    uint32_t  struct_size;
+    uint32_t  width;
+    uint32_t  height;
+    uint8_t   phase;   /* 0=before_reset, 1=after_reset */
+    uint8_t   _pad[3];
+    uintptr_t device;  /* IDirect3DDevice9* */
+} ScEvD3dReset;
+
 /* =========================================================================
  * 6 & 7. Domain 7: DBPF, PropertyList & Part Fallback Types
  * ========================================================================= */
@@ -1241,6 +1308,87 @@ typedef struct ScMemoryStatus {
 } ScMemoryStatus;
 
 typedef const char* (SC_CDECL *ScDiagContextFn)(void* user);
+
+/* =========================================================================
+ * 9b. SDK v1.1 Subsystems: Blobs, Puppet Ext, World Objects & Creation Sidecars
+ * ========================================================================= */
+
+/* Content-addressed binary blobs (up to SC_BLOB_MAX_BYTES = 8 MiB). */
+typedef enum ScBlobStatus {
+    SC_BLOB_OK        = 0,
+    SC_BLOB_PROGRESS  = 1,
+    SC_BLOB_NOT_FOUND = 2,
+    SC_BLOB_ERROR     = 3,
+    SC_BLOB_TOO_LARGE = 4
+} ScBlobStatus;
+
+typedef void (SC_CDECL *ScBlobCallbackFn)(
+    void*          user,
+    uint64_t       blob_hash64,
+    int32_t        status,
+    uint32_t       received_bytes,
+    uint32_t       total_bytes,
+    const uint8_t* data);
+
+/* Puppet extended state piggybacked on the 20 Hz pose stream. */
+typedef struct ScPuppetExtState {
+    uint32_t struct_size;  /* Caller initializes to sizeof(ScPuppetExtState) */
+    uint32_t peer_id;
+    uint32_t custom_flags;
+    uint32_t seq;
+    float    ext_f[3];
+    uint8_t  valid;        /* 0 or 1 */
+    uint8_t  _pad[3];
+} ScPuppetExtState;
+
+/* Replicated custom world objects (Build mode props, Space fauna, dropped food). */
+typedef enum ScWorldObjEvent {
+    SC_WOBJ_SPAWN        = 1,
+    SC_WOBJ_UPDATE       = 2,
+    SC_WOBJ_REMOVE       = 3,
+    SC_WOBJ_SNAPSHOT_END = 4
+} ScWorldObjEvent;
+
+typedef struct ScWorldObjectState {
+    uint32_t struct_size;    /* Caller initializes to sizeof(ScWorldObjectState) */
+    uint32_t mod_id_hash;
+    uint64_t obj_id;         /* 8-byte aligned unique object ID within mod */
+    uint32_t type_id;
+    uint32_t model_instance;
+    uint32_t model_group;
+    uint32_t owner_peer;
+    uint32_t flags;
+    float    pos[3];
+    float    quat[4];
+    float    scale;
+    uint32_t planet_id;
+    uint32_t stage_mode;
+    uint32_t custom_len;
+} ScWorldObjectState;
+
+typedef void (SC_CDECL *ScWorldObjCallbackFn)(
+    void*                     user,
+    uint32_t                  event_kind,
+    const ScWorldObjectState* state,
+    const uint8_t*            custom_data,
+    uint32_t                  custom_len);
+
+/* Per-creation sidecar metadata (traits + content-addressed paint DDS blob hash). */
+typedef struct ScCreationSidecarInfo {
+    uint32_t      struct_size;  /* Caller initializes to sizeof(ScCreationSidecarInfo) */
+    uint32_t      mod_id_hash;
+    ScResourceKey creation_key;
+    uint32_t      _pad0;
+    uint64_t      blob_hash64;  /* Optional linked content-addressed blob (0 if none) */
+    uint32_t      owner_peer;
+    uint32_t      meta_len;
+} ScCreationSidecarInfo;
+
+typedef void (SC_CDECL *ScCreationSidecarCallbackFn)(
+    void*                        user,
+    const ScCreationSidecarInfo* info,
+    const uint8_t*               meta_bytes,
+    uint32_t                     meta_len);
 
 /* =========================================================================
  * 10. Master API Function Table (Append-Only)
@@ -1368,6 +1516,40 @@ typedef struct ScModApi {
     double      (SC_CDECL *time_seconds)(void);
     uint64_t    (SC_CDECL *frame_index)(void);
     const char* (SC_CDECL *get_coop_version)(void);
+
+    /* ---- 10. SDK v1.1: Blobs, World Files, Puppet Ext, World Objects, Sidecars & D3D9 ---- */
+    int32_t  (SC_CDECL *blob_publish)(ScModHandle self, const uint8_t* bytes, uint32_t len, uint32_t flags,
+                                      uint64_t* out_hash64);
+    int32_t  (SC_CDECL *blob_request)(ScModHandle self, uint32_t peer_id, uint64_t blob_hash64,
+                                      ScBlobCallbackFn cb, void* user, ScDestroyFn destroy);
+    uint8_t  (SC_CDECL *blob_has)(ScModHandle self, uint64_t blob_hash64);
+    int32_t  (SC_CDECL *blob_read)(ScModHandle self, uint64_t blob_hash64, uint8_t* out_buf, uint32_t cap,
+                                   uint32_t* out_len);
+    int32_t  (SC_CDECL *world_file_put)(ScModHandle self, const char* key, const uint8_t* bytes, uint32_t len);
+    int32_t  (SC_CDECL *world_file_get)(ScModHandle self, const char* key, uint8_t* out_buf, uint32_t cap,
+                                        uint32_t* out_len);
+    int32_t  (SC_CDECL *world_file_delete)(ScModHandle self, const char* key);
+    int32_t  (SC_CDECL *puppet_set_local_ext)(ScModHandle self, uint32_t custom_flags, float f0, float f1, float f2);
+    int32_t  (SC_CDECL *puppet_get_peer_ext)(ScModHandle self, uint32_t peer_id, ScPuppetExtState* out_ext);
+    int32_t  (SC_CDECL *world_obj_upsert)(ScModHandle self, const ScWorldObjectState* state,
+                                          const uint8_t* custom_data, uint32_t custom_len);
+    int32_t  (SC_CDECL *world_obj_remove)(ScModHandle self, uint64_t obj_id);
+    int32_t  (SC_CDECL *world_obj_get)(ScModHandle self, uint64_t obj_id, ScWorldObjectState* out_state,
+                                       uint8_t* out_custom, uint32_t custom_cap, uint32_t* out_custom_len);
+    int32_t  (SC_CDECL *world_obj_list)(ScModHandle self, uint32_t planet_id, uint64_t* out_ids, uint32_t cap,
+                                        uint32_t* out_count);
+    uint64_t (SC_CDECL *world_obj_subscribe)(ScModHandle self, ScWorldObjCallbackFn cb, void* user,
+                                             ScDestroyFn destroy);
+    int32_t  (SC_CDECL *world_obj_unsubscribe)(ScModHandle self, uint64_t sub_handle);
+    int32_t  (SC_CDECL *creation_sidecar_set)(ScModHandle self, const ScResourceKey* creation_key,
+                                              uint64_t blob_hash64, const uint8_t* meta_bytes, uint32_t meta_len);
+    int32_t  (SC_CDECL *creation_sidecar_get)(ScModHandle self, const ScResourceKey* creation_key,
+                                              ScCreationSidecarInfo* out_info, uint8_t* out_meta,
+                                              uint32_t meta_cap, uint32_t* out_meta_len);
+    uint64_t (SC_CDECL *creation_sidecar_subscribe)(ScModHandle self, ScCreationSidecarCallbackFn cb, void* user,
+                                                    ScDestroyFn destroy);
+    int32_t  (SC_CDECL *creation_sidecar_unsubscribe)(ScModHandle self, uint64_t sub_handle);
+    uint8_t  (SC_CDECL *d3d_inside_overlay)(void);
 } ScModApi;
 
 /* =========================================================================

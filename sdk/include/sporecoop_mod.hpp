@@ -24,7 +24,7 @@
 namespace sc {
 
 // =========================================================================
-// 1. Compile-Time Event-Struct -> ScHookId Traits (all 61 hooks)
+// 1. Compile-Time Event-Struct -> ScHookId Traits (all 65 hooks)
 // =========================================================================
 
 template <typename EventT>
@@ -115,6 +115,12 @@ SC_DEFINE_EVENT_TRAIT(ScEvChatMessage,         SC_HOOK_CHAT_MESSAGE);
 SC_DEFINE_EVENT_TRAIT(ScEvSaveStripObj,        SC_HOOK_SAVE_STRIP_OBJ);
 SC_DEFINE_EVENT_TRAIT(ScEvSaveStripKey,        SC_HOOK_SAVE_STRIP_KEY);
 
+// SDK v1.1 Total-Conversion Hooks
+SC_DEFINE_EVENT_TRAIT(ScEvCreatureAction,      SC_HOOK_CREATURE_ACTION);
+SC_DEFINE_EVENT_TRAIT(ScEvPlayAnimation,       SC_HOOK_PLAY_ANIMATION);
+SC_DEFINE_EVENT_TRAIT(ScEvPuppetPose,          SC_HOOK_PUPPET_POSE);
+SC_DEFINE_EVENT_TRAIT(ScEvD3dReset,            SC_HOOK_D3D_RESET);
+
 #undef SC_DEFINE_EVENT_TRAIT
 
 namespace detail {
@@ -181,6 +187,30 @@ void SC_CDECL invoke_ext_state(void* user, uint32_t net_id, const char* key, con
 {
     if (user)
         (*static_cast<Fn*>(user))(net_id, key ? std::string_view(key) : std::string_view{}, data, len);
+}
+
+template <typename Fn>
+void SC_CDECL invoke_blob_cb(void* user, uint64_t blob_hash64, int32_t status, uint32_t received_bytes,
+                             uint32_t total_bytes, const uint8_t* data)
+{
+    if (user)
+        (*static_cast<Fn*>(user))(blob_hash64, status, received_bytes, total_bytes, data);
+}
+
+template <typename Fn>
+void SC_CDECL invoke_world_obj_cb(void* user, uint32_t event_kind, const ScWorldObjectState* state,
+                                  const uint8_t* custom_data, uint32_t custom_len)
+{
+    if (user)
+        (*static_cast<Fn*>(user))(event_kind, state, custom_data, custom_len);
+}
+
+template <typename Fn>
+void SC_CDECL invoke_sidecar_cb(void* user, const ScCreationSidecarInfo* info,
+                                const uint8_t* meta_bytes, uint32_t meta_len)
+{
+    if (user)
+        (*static_cast<Fn*>(user))(info, meta_bytes, meta_len);
 }
 
 } // namespace detail
@@ -444,6 +474,112 @@ private:
     const ScModApi* api_ = nullptr;
     ScSubHandle     handle_ = SC_SUB_HANDLE_INVALID;
     Kind            kind_ = Kind::None;
+};
+
+class ScopedWorldObjSub {
+public:
+    ScopedWorldObjSub() = default;
+    ScopedWorldObjSub(const ScModApi* api, ScModHandle mod, uint64_t handle) noexcept
+        : api_(api), mod_(mod), handle_(handle) {}
+
+    ScopedWorldObjSub(const ScopedWorldObjSub&) = delete;
+    ScopedWorldObjSub& operator=(const ScopedWorldObjSub&) = delete;
+
+    ScopedWorldObjSub(ScopedWorldObjSub&& other) noexcept
+        : api_(std::exchange(other.api_, nullptr)),
+          mod_(std::exchange(other.mod_, SC_MOD_HANDLE_INVALID)),
+          handle_(std::exchange(other.handle_, SC_WOBJ_SUB_INVALID)) {}
+
+    ScopedWorldObjSub& operator=(ScopedWorldObjSub&& other) noexcept
+    {
+        if (this != &other) {
+            reset();
+            api_ = std::exchange(other.api_, nullptr);
+            mod_ = std::exchange(other.mod_, SC_MOD_HANDLE_INVALID);
+            handle_ = std::exchange(other.handle_, SC_WOBJ_SUB_INVALID);
+        }
+        return *this;
+    }
+
+    ~ScopedWorldObjSub() { reset(); }
+
+    void reset() noexcept
+    {
+        if (handle_ != SC_WOBJ_SUB_INVALID && SC_SDK_HAS(api_, world_obj_unsubscribe))
+            api_->world_obj_unsubscribe(mod_, handle_);
+        api_ = nullptr;
+        mod_ = SC_MOD_HANDLE_INVALID;
+        handle_ = SC_WOBJ_SUB_INVALID;
+    }
+
+    uint64_t release() noexcept
+    {
+        api_ = nullptr;
+        mod_ = SC_MOD_HANDLE_INVALID;
+        return std::exchange(handle_, SC_WOBJ_SUB_INVALID);
+    }
+
+    bool valid() const noexcept { return handle_ != SC_WOBJ_SUB_INVALID; }
+    explicit operator bool() const noexcept { return valid(); }
+    uint64_t handle() const noexcept { return handle_; }
+
+private:
+    const ScModApi* api_ = nullptr;
+    ScModHandle     mod_ = SC_MOD_HANDLE_INVALID;
+    uint64_t        handle_ = SC_WOBJ_SUB_INVALID;
+};
+
+class ScopedSidecarSub {
+public:
+    ScopedSidecarSub() = default;
+    ScopedSidecarSub(const ScModApi* api, ScModHandle mod, uint64_t handle) noexcept
+        : api_(api), mod_(mod), handle_(handle) {}
+
+    ScopedSidecarSub(const ScopedSidecarSub&) = delete;
+    ScopedSidecarSub& operator=(const ScopedSidecarSub&) = delete;
+
+    ScopedSidecarSub(ScopedSidecarSub&& other) noexcept
+        : api_(std::exchange(other.api_, nullptr)),
+          mod_(std::exchange(other.mod_, SC_MOD_HANDLE_INVALID)),
+          handle_(std::exchange(other.handle_, SC_SIDECAR_SUB_INVALID)) {}
+
+    ScopedSidecarSub& operator=(ScopedSidecarSub&& other) noexcept
+    {
+        if (this != &other) {
+            reset();
+            api_ = std::exchange(other.api_, nullptr);
+            mod_ = std::exchange(other.mod_, SC_MOD_HANDLE_INVALID);
+            handle_ = std::exchange(other.handle_, SC_SIDECAR_SUB_INVALID);
+        }
+        return *this;
+    }
+
+    ~ScopedSidecarSub() { reset(); }
+
+    void reset() noexcept
+    {
+        if (handle_ != SC_SIDECAR_SUB_INVALID && SC_SDK_HAS(api_, creation_sidecar_unsubscribe))
+            api_->creation_sidecar_unsubscribe(mod_, handle_);
+        api_ = nullptr;
+        mod_ = SC_MOD_HANDLE_INVALID;
+        handle_ = SC_SIDECAR_SUB_INVALID;
+    }
+
+    uint64_t release() noexcept
+    {
+        api_ = nullptr;
+        mod_ = SC_MOD_HANDLE_INVALID;
+        return std::exchange(handle_, SC_SIDECAR_SUB_INVALID);
+    }
+
+    bool valid() const noexcept { return handle_ != SC_SIDECAR_SUB_INVALID; }
+    explicit operator bool() const noexcept { return valid(); }
+    uint64_t handle() const noexcept { return handle_; }
+
+private:
+    const ScModApi* api_ = nullptr;
+    ScModHandle     mod_ = SC_MOD_HANDLE_INVALID;
+    uint64_t        handle_ = SC_SIDECAR_SUB_INVALID;
 };
 
 // =========================================================================
@@ -839,6 +975,306 @@ public:
         return api_->part_register_fallback_hint(self_, &hint);
     }
 
+    // ---- SDK v1.1: Content-Addressed Blobs & Per-World Binary Files ----
+
+    int32_t blob_publish(const uint8_t* bytes, uint32_t len, uint32_t flags, uint64_t* out_hash64) const
+    {
+        if (!SC_SDK_HAS(api_, blob_publish))
+            return SC_ERR_UNSUPPORTED;
+        return api_->blob_publish(self_, bytes, len, flags, out_hash64);
+    }
+
+    int32_t blob_publish(const std::vector<uint8_t>& bytes, uint64_t& out_hash64, uint32_t flags = 0u) const
+    {
+        return blob_publish(bytes.empty() ? nullptr : bytes.data(),
+                            static_cast<uint32_t>(bytes.size()), flags, &out_hash64);
+    }
+
+    // Callback signature: void(uint64_t blob_hash64, int32_t status, uint32_t received_bytes,
+    //                          uint32_t total_bytes, const uint8_t* data)
+    template <typename Callable>
+    int32_t blob_request(uint32_t peer_id, uint64_t blob_hash64, Callable&& fn) const
+    {
+        if (!SC_SDK_HAS(api_, blob_request))
+            return SC_ERR_UNSUPPORTED;
+        using Fn = std::decay_t<Callable>;
+        auto* box = new Fn(std::forward<Callable>(fn));
+        int32_t rc = api_->blob_request(
+            self_, peer_id, blob_hash64, &detail::invoke_blob_cb<Fn>, box, &detail::delete_box<Fn>);
+        if (rc != SC_OK)
+            delete box;
+        return rc;
+    }
+
+    bool blob_has(uint64_t blob_hash64) const noexcept
+    {
+        return SC_SDK_HAS(api_, blob_has) && api_->blob_has(self_, blob_hash64) != 0u;
+    }
+
+    int32_t blob_read(uint64_t blob_hash64, uint8_t* out_buf, uint32_t cap, uint32_t* out_len) const
+    {
+        if (!SC_SDK_HAS(api_, blob_read))
+            return SC_ERR_UNSUPPORTED;
+        return api_->blob_read(self_, blob_hash64, out_buf, cap, out_len);
+    }
+
+    bool blob_read(uint64_t blob_hash64, std::vector<uint8_t>& out) const
+    {
+        out.clear();
+        if (!SC_SDK_HAS(api_, blob_read))
+            return false;
+        uint32_t needed = 0u;
+        uint8_t probe[256];
+        int32_t rc = api_->blob_read(self_, blob_hash64, probe, static_cast<uint32_t>(sizeof(probe)), &needed);
+        if (rc == SC_OK) {
+            out.assign(probe, probe + needed);
+            return true;
+        }
+        if (rc == SC_ERR_BUFFER_TOO_SMALL && needed > 0u) {
+            out.resize(needed);
+            uint32_t got = 0u;
+            if (api_->blob_read(self_, blob_hash64, out.data(), needed, &got) == SC_OK) {
+                out.resize(got);
+                return true;
+            }
+            out.clear();
+        }
+        return false;
+    }
+
+    int32_t world_file_put(const char* key, const uint8_t* bytes, uint32_t len) const
+    {
+        if (!SC_SDK_HAS(api_, world_file_put))
+            return SC_ERR_UNSUPPORTED;
+        return api_->world_file_put(self_, key, bytes, len);
+    }
+
+    int32_t world_file_put(const char* key, const std::vector<uint8_t>& bytes) const
+    {
+        return world_file_put(key, bytes.empty() ? nullptr : bytes.data(), static_cast<uint32_t>(bytes.size()));
+    }
+
+    int32_t world_file_get(const char* key, uint8_t* out_buf, uint32_t cap, uint32_t* out_len) const
+    {
+        if (!SC_SDK_HAS(api_, world_file_get))
+            return SC_ERR_UNSUPPORTED;
+        return api_->world_file_get(self_, key, out_buf, cap, out_len);
+    }
+
+    bool world_file_get(const char* key, std::vector<uint8_t>& out) const
+    {
+        out.clear();
+        if (!SC_SDK_HAS(api_, world_file_get))
+            return false;
+        uint32_t needed = 0u;
+        uint8_t probe[256];
+        int32_t rc = api_->world_file_get(self_, key, probe, static_cast<uint32_t>(sizeof(probe)), &needed);
+        if (rc == SC_OK) {
+            out.assign(probe, probe + needed);
+            return true;
+        }
+        if (rc == SC_ERR_BUFFER_TOO_SMALL && needed > 0u) {
+            out.resize(needed);
+            uint32_t got = 0u;
+            if (api_->world_file_get(self_, key, out.data(), needed, &got) == SC_OK) {
+                out.resize(got);
+                return true;
+            }
+            out.clear();
+        }
+        return false;
+    }
+
+    int32_t world_file_delete(const char* key) const
+    {
+        if (!SC_SDK_HAS(api_, world_file_delete))
+            return SC_ERR_UNSUPPORTED;
+        return api_->world_file_delete(self_, key);
+    }
+
+    // ---- SDK v1.1: Puppet Extended State (20 Hz Pose Stream) ----
+
+    int32_t puppet_set_local_ext(uint32_t custom_flags, float f0 = 0.0f, float f1 = 0.0f, float f2 = 0.0f) const
+    {
+        if (!SC_SDK_HAS(api_, puppet_set_local_ext))
+            return SC_ERR_UNSUPPORTED;
+        return api_->puppet_set_local_ext(self_, custom_flags, f0, f1, f2);
+    }
+
+    bool puppet_get_peer_ext(uint32_t peer_id, ScPuppetExtState& out_ext) const noexcept
+    {
+        std::memset(&out_ext, 0, sizeof(out_ext));
+        out_ext.struct_size = static_cast<uint32_t>(sizeof(out_ext));
+        return SC_SDK_HAS(api_, puppet_get_peer_ext) && api_->puppet_get_peer_ext(self_, peer_id, &out_ext) == SC_OK;
+    }
+
+    // ---- SDK v1.1: Custom Replicated World Objects ----
+
+    int32_t world_obj_upsert(const ScWorldObjectState& state,
+                             const uint8_t* custom_data = nullptr, uint32_t custom_len = 0u) const
+    {
+        if (!SC_SDK_HAS(api_, world_obj_upsert))
+            return SC_ERR_UNSUPPORTED;
+        ScWorldObjectState copy = state;
+        copy.struct_size = static_cast<uint32_t>(sizeof(copy));
+        copy.custom_len = custom_len;
+        return api_->world_obj_upsert(self_, &copy, custom_data, custom_len);
+    }
+
+    int32_t world_obj_remove(uint64_t obj_id) const
+    {
+        if (!SC_SDK_HAS(api_, world_obj_remove))
+            return SC_ERR_UNSUPPORTED;
+        return api_->world_obj_remove(self_, obj_id);
+    }
+
+    bool world_obj_get(uint64_t obj_id, ScWorldObjectState& out_state, std::vector<uint8_t>* out_custom = nullptr) const
+    {
+        std::memset(&out_state, 0, sizeof(out_state));
+        out_state.struct_size = static_cast<uint32_t>(sizeof(out_state));
+        if (out_custom)
+            out_custom->clear();
+        if (!SC_SDK_HAS(api_, world_obj_get))
+            return false;
+        uint8_t probe[SC_WOBJ_MAX_CUSTOM_BYTES];
+        uint32_t needed = 0u;
+        int32_t rc = api_->world_obj_get(
+            self_, obj_id, &out_state, probe, static_cast<uint32_t>(sizeof(probe)), &needed);
+        if (rc == SC_OK) {
+            if (out_custom && needed > 0u)
+                out_custom->assign(probe, probe + needed);
+            return true;
+        }
+        if (rc == SC_ERR_BUFFER_TOO_SMALL) {
+            if (!out_custom)
+                return true;
+            if (needed > 0u) {
+                out_custom->resize(needed);
+                uint32_t got = 0u;
+                out_state.struct_size = static_cast<uint32_t>(sizeof(out_state));
+                if (api_->world_obj_get(self_, obj_id, &out_state, out_custom->data(), needed, &got) == SC_OK) {
+                    out_custom->resize(got);
+                    return true;
+                }
+                out_custom->clear();
+            }
+        }
+        return false;
+    }
+
+    bool world_obj_list(uint32_t planet_id, std::vector<uint64_t>& out_ids) const
+    {
+        out_ids.clear();
+        if (!SC_SDK_HAS(api_, world_obj_list))
+            return false;
+        uint64_t probe[64];
+        uint32_t needed = 0u;
+        int32_t rc = api_->world_obj_list(
+            self_, planet_id, probe, static_cast<uint32_t>(sizeof(probe) / sizeof(probe[0])), &needed);
+        if (rc == SC_OK) {
+            out_ids.assign(probe, probe + needed);
+            return true;
+        }
+        if (rc == SC_ERR_BUFFER_TOO_SMALL && needed > 0u) {
+            out_ids.resize(needed);
+            uint32_t got = 0u;
+            if (api_->world_obj_list(self_, planet_id, out_ids.data(), needed, &got) == SC_OK) {
+                out_ids.resize(got);
+                return true;
+            }
+            out_ids.clear();
+        }
+        return false;
+    }
+
+    // Callback signature: void(uint32_t event_kind, const ScWorldObjectState* state,
+    //                          const uint8_t* custom_data, uint32_t custom_len)
+    template <typename Callable>
+    ScopedWorldObjSub world_obj_subscribe(Callable&& fn) const
+    {
+        if (!SC_SDK_HAS(api_, world_obj_subscribe))
+            return {};
+        using Fn = std::decay_t<Callable>;
+        auto* box = new Fn(std::forward<Callable>(fn));
+        uint64_t h = api_->world_obj_subscribe(
+            self_, &detail::invoke_world_obj_cb<Fn>, box, &detail::delete_box<Fn>);
+        if (h == SC_WOBJ_SUB_INVALID) {
+            delete box;
+            return {};
+        }
+        return ScopedWorldObjSub(api_, self_, h);
+    }
+
+    // ---- SDK v1.1: Creation Sidecar Metadata ----
+
+    int32_t creation_sidecar_set(const ScResourceKey& creation_key, uint64_t blob_hash64,
+                                 const uint8_t* meta_bytes = nullptr, uint32_t meta_len = 0u) const
+    {
+        if (!SC_SDK_HAS(api_, creation_sidecar_set))
+            return SC_ERR_UNSUPPORTED;
+        return api_->creation_sidecar_set(self_, &creation_key, blob_hash64, meta_bytes, meta_len);
+    }
+
+    bool creation_sidecar_get(const ScResourceKey& creation_key, ScCreationSidecarInfo& out_info,
+                              std::vector<uint8_t>* out_meta = nullptr) const
+    {
+        std::memset(&out_info, 0, sizeof(out_info));
+        out_info.struct_size = static_cast<uint32_t>(sizeof(out_info));
+        if (out_meta)
+            out_meta->clear();
+        if (!SC_SDK_HAS(api_, creation_sidecar_get))
+            return false;
+        uint8_t probe[256];
+        uint32_t needed = 0u;
+        int32_t rc = api_->creation_sidecar_get(
+            self_, &creation_key, &out_info, probe, static_cast<uint32_t>(sizeof(probe)), &needed);
+        if (rc == SC_OK) {
+            if (out_meta && needed > 0u)
+                out_meta->assign(probe, probe + needed);
+            return true;
+        }
+        if (rc == SC_ERR_BUFFER_TOO_SMALL) {
+            if (!out_meta)
+                return true;
+            if (needed > 0u) {
+                out_meta->resize(needed);
+                uint32_t got = 0u;
+                out_info.struct_size = static_cast<uint32_t>(sizeof(out_info));
+                if (api_->creation_sidecar_get(
+                        self_, &creation_key, &out_info, out_meta->data(), needed, &got) == SC_OK) {
+                    out_meta->resize(got);
+                    return true;
+                }
+                out_meta->clear();
+            }
+        }
+        return false;
+    }
+
+    // Callback signature: void(const ScCreationSidecarInfo* info, const uint8_t* meta_bytes, uint32_t meta_len)
+    template <typename Callable>
+    ScopedSidecarSub creation_sidecar_subscribe(Callable&& fn) const
+    {
+        if (!SC_SDK_HAS(api_, creation_sidecar_subscribe))
+            return {};
+        using Fn = std::decay_t<Callable>;
+        auto* box = new Fn(std::forward<Callable>(fn));
+        uint64_t h = api_->creation_sidecar_subscribe(
+            self_, &detail::invoke_sidecar_cb<Fn>, box, &detail::delete_box<Fn>);
+        if (h == SC_SIDECAR_SUB_INVALID) {
+            delete box;
+            return {};
+        }
+        return ScopedSidecarSub(api_, self_, h);
+    }
+
+    // ---- SDK v1.1: D3D9 Overlay Depth Coexistence ----
+
+    bool d3d_inside_overlay() const noexcept
+    {
+        return SC_SDK_HAS(api_, d3d_inside_overlay) && api_->d3d_inside_overlay() != 0u;
+    }
+
 private:
     const ScModApi* api_ = nullptr;
     ScModHandle     self_ = SC_MOD_HANDLE_INVALID;
@@ -995,9 +1431,13 @@ protected:
 
     void track_hotkey(ScopedHotkey hk) { hotkeys_.push_back(std::move(hk)); }
     void track_sub(ScopedSub sub) { subs_.push_back(std::move(sub)); }
+    void track_world_obj_sub(ScopedWorldObjSub sub) { wobj_subs_.push_back(std::move(sub)); }
+    void track_sidecar_sub(ScopedSidecarSub sub) { sidecar_subs_.push_back(std::move(sub)); }
 
     void reset_handles() noexcept
     {
+        sidecar_subs_.clear();
+        wobj_subs_.clear();
         subs_.clear();
         hotkeys_.clear();
         channels_.clear();
@@ -1005,11 +1445,13 @@ protected:
     }
 
 private:
-    Bridge                     bridge_;
-    std::vector<ScopedHook>    hooks_;
-    std::deque<ScopedChannel>  channels_;
-    std::vector<ScopedHotkey>  hotkeys_;
-    std::vector<ScopedSub>     subs_;
+    Bridge                         bridge_;
+    std::vector<ScopedHook>        hooks_;
+    std::deque<ScopedChannel>      channels_;
+    std::vector<ScopedHotkey>      hotkeys_;
+    std::vector<ScopedSub>         subs_;
+    std::vector<ScopedWorldObjSub> wobj_subs_;
+    std::vector<ScopedSidecarSub>  sidecar_subs_;
 };
 
 } // namespace sc
