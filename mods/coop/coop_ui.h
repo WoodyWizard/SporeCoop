@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "typed_text.h"
+#include "ui_mods_layout.h"
 
 namespace coop_ui {
 
@@ -806,6 +807,14 @@ struct Api {
     std::function<void(int kind, uint32_t& inst, uint32_t& group)> creation_thumb;
     std::function<std::vector<ModelEntry>(int cat, int sub_slot)> model_gallery;
     std::function<bool(int cat, int sub_slot, uint32_t inst, uint32_t type, uint32_t group, std::string& err)> model_pick;
+    // Modding SDK & F9 Mod Manager (mods/coop/ui_mods_layout.h)
+    std::function<mods_layout::ModsSnapshot()> mods_snapshot;
+    std::function<bool(const std::string& id, bool enable, std::string& err)> mod_toggle;
+    std::function<bool(int policy, std::string& err)> mod_set_policy;
+    std::function<bool(const std::string& id, const std::string& key, int value, std::string& err)> mod_set_option;
+    std::function<void()> mod_rescan;
+    std::function<std::string()> mod_copy_list;
+    std::function<void()> mod_open_folder;
     uint16_t default_port = 0;
 };
 
