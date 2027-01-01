@@ -38,15 +38,14 @@ def coop_icon(size=62):
     return img
 
 
-TOAST_W, TOAST_H = 560, 58
 TOASTS = {
-    'info': ((90, 170, 255), 'i'),
-    'join': ((96, 214, 120), 'plus'),
-    'leave': ((240, 160, 64), 'minus'),
-    'danger': ((255, 76, 76), 'bang'),
-    'good': ((80, 226, 178), 'heart'),
-    'vote': ((245, 197, 66), 'star'),
-    'chat': ((150, 200, 255), 'bubble'),
+    'info': ((92, 186, 255), 'i'),
+    'join': ((88, 222, 142), 'plus'),
+    'leave': ((244, 174, 78), 'minus'),
+    'danger': ((255, 92, 96), 'bang'),
+    'good': ((78, 228, 184), 'heart'),
+    'vote': ((250, 206, 86), 'star'),
+    'chat': ((146, 204, 255), 'bubble'),
 }
 
 
@@ -150,42 +149,130 @@ def glass_rect(w, h, rad, top_rgba, bot_rgba, border_rgba, inner_rgba=None,
     return img.resize((w, h), Image.LANCZOS)
 
 
+def dock_glass_card(accent_rgba, border_rgba=None, top_rgba=(8, 19, 38, 166), bot_rgba=(4, 11, 24, 184),
+                    size=64, rad=10, accent_w=3.5, left_wash_alpha=22):
+    """9-slice Cosmic Glass dock/notification card (64x64, 0.25 border slices = 16 px).
+    The thin left accent bar and subtle ambient tint stay cleanly inside the 16 px left border slice so
+    9-slice scaling preserves razor-sharp corners and bar thickness at any card width or height."""
+    s = SS
+    W = H = size * s
+    img = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    pad = int(round(1.0 * s))
+    box = [pad, pad, W - pad - 1, H - pad - 1]
+    r_px = int(round(rad * s))
+
+    mask = Image.new('L', (W, H), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(box, radius=r_px, fill=255)
+    fill = vgrad(W, H, top_rgba, bot_rgba)
+    panel = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    panel.paste(fill, (0, 0), mask)
+    img.alpha_composite(panel)
+
+    # Whisper-light top glass sheen (top 36% only, never milky over dark Space)
+    sheen_h = max(1, int(H * 0.36))
+    sheen = vgrad(W, sheen_h, (200, 236, 255, 11), (200, 236, 255, 0))
+    sheen_full = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    sheen_full.paste(sheen, (0, 0))
+    sheen_masked = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    sheen_masked.paste(sheen_full, (0, 0), mask)
+    img.alpha_composite(sheen_masked)
+
+    # Soft semantic ambient tint fading to 0 within the 16 px left slice (never stretches across center)
+    ar, ag, ab, aa = accent_rgba
+    if left_wash_alpha > 0:
+        wash_w = int(round(15.0 * s))
+        wash_row = Image.new('RGBA', (wash_w, 1))
+        for x in range(wash_w):
+            t = 1.0 - (x / max(1, wash_w - 1))
+            a = int(round(left_wash_alpha * (t ** 1.8)))
+            wash_row.putpixel((x, 0), (ar, ag, ab, a))
+        wash_strip = wash_row.resize((wash_w, H), Image.NEAREST)
+        wash_full = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+        wash_full.paste(wash_strip, (pad, 0))
+        wash_masked = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+        wash_masked.paste(wash_full, (0, 0), mask)
+        img.alpha_composite(wash_masked)
+
+    # Crisp left rounded accent stripe clipped to the glass silhouette
+    if accent_w > 0 and aa > 0:
+        bar_full = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+        bx1 = pad + int(round(accent_w * s))
+        ImageDraw.Draw(bar_full).rectangle([pad, pad, bx1, H - pad - 1], fill=(ar, ag, ab, aa))
+        bar_masked = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+        bar_masked.paste(bar_full, (0, 0), mask)
+        img.alpha_composite(bar_masked)
+
+    d = ImageDraw.Draw(img)
+    in_pad = pad + int(round(1.5 * s))
+    d.rounded_rectangle([in_pad, in_pad, W - in_pad - 1, H - in_pad - 1],
+                        radius=max(2, r_px - int(1.0 * s)),
+                        outline=(198, 235, 255, 14), width=max(1, int(0.8 * s)))
+    rim = border_rgba if border_rgba is not None else (112, 188, 246, 76)
+    d.rounded_rectangle(box, radius=r_px, outline=rim, width=max(1, int(round(1.05 * s))))
+    return img.resize((size, size), Image.LANCZOS)
+
+
 def toast(kind):
+    (ar, ag, ab), _ = TOASTS[kind]
+    if kind == 'danger':
+        rim = (255, 112, 118, 138)
+        top = (26, 13, 22, 180)
+        bot = (15, 7, 14, 196)
+        wash = 30
+    elif kind == 'vote':
+        rim = (248, 206, 94, 128)
+        top = (20, 24, 42, 176)
+        bot = (11, 14, 28, 192)
+        wash = 26
+    else:
+        rim = (112, 188, 246, 78)
+        top = (8, 19, 38, 166)
+        bot = (4, 11, 24, 184)
+        wash = 20
+    return dock_glass_card((ar, ag, ab, 232), border_rgba=rim, top_rgba=top, bot_rgba=bot,
+                           size=64, rad=10, accent_w=3.5, left_wash_alpha=wash)
+
+
+def toast_icon(kind, size=22):
+    """Crisp frosted micro-badge icon rendered separately from the 9-slice background so it never stretches."""
     (ar, ag, ab), g = TOASTS[kind]
     s = SS
-    W, H = TOAST_W, TOAST_H
-    img = Image.new('RGBA', (W * s, H * s), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    rad = 14
-    panel = Image.new('RGBA', (W * s, H * s), (0, 0, 0, 0))
-    grad = Image.new('RGBA', (1, H * s))
-    for y in range(H * s):
-        t = y / (H * s)
-        grad.putpixel((0, y), (int(22 + 10 * (1 - t)), int(34 + 14 * (1 - t)), int(58 + 18 * (1 - t)), 222))
-    grad = grad.resize((W * s, H * s))
-    mask = Image.new('L', (W * s, H * s), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, W * s - 1, H * s - 1], radius=rad * s, fill=255)
-    panel.paste(grad, (0, 0), mask)
-    img.alpha_composite(panel)
-    d.rounded_rectangle([s, s, W * s - s - 1, H * s - s - 1], radius=(rad - 1) * s,
-                        outline=(150, 190, 235, 110), width=int(1.5 * s))
-    edge = Image.new('L', (W * s, H * s), 0)
-    ImageDraw.Draw(edge).rounded_rectangle([0, 0, W * s - 1, H * s - 1], radius=rad * s, fill=255)
-    bar = Image.new('L', (W * s, H * s), 0)
-    ImageDraw.Draw(bar).rectangle([0, 0, 6 * s, H * s], fill=255)
-    bar = ImageChops.multiply(bar, edge)
-    img.paste(Image.new('RGBA', (W * s, H * s), (ar, ag, ab, 255)), (0, 0), bar)
-    cx, cy, r = 36, H / 2, 19
-    glow = Image.new('RGBA', (W * s, H * s), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).ellipse([(cx - r - 3) * s, (cy - r - 3) * s, (cx + r + 3) * s, (cy + r + 3) * s],
-                                 fill=(ar, ag, ab, 70))
+    W = H = size * s
+    img = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    cx = cy = size / 2.0
+    r = size * 0.42
+    glow = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse([(cx - r - 1.2) * s, (cy - r - 1.2) * s, (cx + r + 1.2) * s, (cy + r + 1.2) * s],
+                                 fill=(ar, ag, ab, 55))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=1.1 * s))
     img.alpha_composite(glow)
     d = ImageDraw.Draw(img)
-    d.ellipse([(cx - r) * s, (cy - r) * s, (cx + r) * s, (cy + r) * s], fill=(ar, ag, ab, 255))
-    d.ellipse([(cx - r + 2) * s, (cy - r + 2) * s, (cx + r - 2) * s, (cy - 1) * s],
-              fill=(min(255, ar + 40), min(255, ag + 40), min(255, ab + 40), 90))
-    glyph(d, g, cx, cy, r, s, (255, 255, 255, 255))
-    return img.resize((W, H), Image.LANCZOS)
+    d.ellipse([(cx - r) * s, (cy - r) * s, (cx + r) * s, (cy + r) * s],
+              fill=(ar, ag, ab, 64), outline=(ar, ag, ab, 215), width=max(1, int(round(1.3 * s))))
+    glyph(d, g, cx, cy, r * 0.88, s, (245, 250, 255, 250))
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def hud_dot(size=18):
+    """Crisp white glowing status pip tinted dynamically via IWindow::SetShadeColor."""
+    s = SS
+    W = H = size * s
+    img = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    cx = cy = size / 2.0
+    halo = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    hr = size * 0.44
+    ImageDraw.Draw(halo).ellipse([(cx - hr) * s, (cy - hr) * s, (cx + hr) * s, (cy + hr) * s],
+                                 fill=(255, 255, 255, 130))
+    halo = halo.filter(ImageFilter.GaussianBlur(radius=1.4 * s))
+    img.alpha_composite(halo)
+    d = ImageDraw.Draw(img)
+    r = size * 0.30
+    d.ellipse([(cx - r) * s, (cy - r) * s, (cx + r) * s, (cy + r) * s], fill=(255, 255, 255, 255))
+    # Subtle bright core highlight so darker player colors (blue/purple) stay legible over dark sapphire glass
+    cr = size * 0.14
+    d.ellipse([(cx - cr - 0.5) * s, (cy - cr - 0.6) * s, (cx + cr - 0.5) * s, (cy + cr - 0.6) * s],
+              fill=(255, 255, 255, 150))
+    return img.resize((size, size), Image.LANCZOS)
 
 
 def tooltip_bg(size=48):
@@ -387,6 +474,16 @@ def build_all():
     assets['tooltip_bg.png'] = tooltip_bg()
     for k in TOASTS:
         assets[f'toast_{k}.png'] = toast(k)
+        assets[f'toast_icon_{k}.png'] = toast_icon(k)
+    assets['hud_dock_host.png'] = dock_glass_card(
+        (246, 202, 86, 228), border_rgba=(114, 190, 248, 82),
+        top_rgba=(8, 19, 38, 166), bot_rgba=(4, 11, 24, 184),
+        size=64, rad=10, accent_w=3.5, left_wash_alpha=20)
+    assets['hud_dock_guest.png'] = dock_glass_card(
+        (92, 198, 255, 228), border_rgba=(114, 190, 248, 82),
+        top_rgba=(8, 19, 38, 166), bot_rgba=(4, 11, 24, 184),
+        size=64, rad=10, accent_w=3.5, left_wash_alpha=20)
+    assets['hud_dot.png'] = hud_dot()
 
     # Fullscreen Cosmic Glass chrome
     assets['glass_scrim.png'] = glass_scrim(256)

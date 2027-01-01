@@ -14,12 +14,13 @@
 #include <string_view>
 #include <vector>
 
+#include "hud_dock.h"
 #include "notify_text.h"
 
 namespace notify {
 
 constexpr double kIn = 0.25, kOut = 0.35, kDedupWindow = 2.5;
-constexpr size_t kMaxVisible = 5, kMaxRecent = 32;
+constexpr size_t kMaxVisible = 4, kMaxRecent = 32;
 
 struct Pending {
     std::string text;
@@ -65,6 +66,8 @@ struct QueueState {
                 return false;
         }
         const uint64_t seq = next_seq++;
+        const std::string eff_kind = effective_kind(text, given);
+        const std::string grp = notify_text::replace_group(text, eff_kind);
         recent.erase(std::remove_if(recent.begin(), recent.end(),
                                     [now](const RecentEntry& e) {
                                         return now - e.shown_at >= kDedupWindow || now < e.shown_at;
@@ -77,14 +80,14 @@ struct QueueState {
                     e.seq = seq;
                     if (!given.empty())
                         e.kind = given;
-                    const std::string& eff_kind = !given.empty() ? given : e.kind;
+                    const std::string& ref_kind = !given.empty() ? given : e.kind;
                     auto it = std::find_if(refresh.begin(), refresh.end(),
                                            [&](const Pending& p) { return p.text == text; });
                     if (it != refresh.end()) {
-                        it->kind = eff_kind;
+                        it->kind = ref_kind;
                         it->seq = seq;
                     } else {
-                        refresh.push_back({text, eff_kind, seq});
+                        refresh.push_back({text, ref_kind, seq});
                         while (refresh.size() > kMaxVisible)
                             refresh.pop_front();
                     }
@@ -94,6 +97,17 @@ struct QueueState {
             if (recent.size() >= kMaxRecent)
                 recent.erase(recent.begin());
             recent.push_back({text, now, given, seq});
+        }
+        // Coalesce transient routine notices of the same logical group in-place instead of stacking.
+        if (!grp.empty()) {
+            for (auto& item : queue) {
+                if (notify_text::replace_group(item.text, effective_kind(item.text, item.kind)) == grp) {
+                    item.text = text;
+                    item.kind = given;
+                    item.seq = seq;
+                    return true;
+                }
+            }
         }
         queue.push_back({text, given, seq});
         while (queue.size() > kMaxVisible)
@@ -246,7 +260,13 @@ struct ToastTiming {
 namespace notify {
 
 // font: the dialog text font of the co-op window (0 until it is known)
-void init(const SkHost* host, SkMod* mod, std::function<uint32_t()> font);
+// glass_opacity: optional callback returning 0=Light, 1=Medium, 2=Deep (defaults to 1=Medium)
+void init(const SkHost* host, SkMod* mod, std::function<uint32_t()> font,
+          std::function<int()> glass_opacity = {});
+// update the unified top-right Cosmic Glass Co-op HUD card (rendered outside-frame only on change)
+void set_hud(const hud_dock::HudSnapshot& snap);
+// last effective UTFWin viewport width reconciled with backbuffer (falls back to `fallback` until known)
+float screen_width_or(float fallback);
 // queue a notification (any thread, inside or outside the frame); kind: "chat", "join", "leave",
 // "danger", "good", "vote", "info", "social_prompt", or null: guessed from the (English, system) text
 void show(const std::string& text, const char* kind = nullptr);

@@ -1269,6 +1269,123 @@ static void test_bug2262_modal_history_yield_and_editor_labels()
     }
 }
 
+static void test_unified_hud_dock_and_coalescing()
+{
+    printf("unified Cosmic Glass HUD dock geometry, shade presets, and toast coalescing\n");
+    // 1. Solo HUD card is compact (<= 60 px tall), stays <= y 120, and leaves room for docked toasts.
+    {
+        hud_dock::HudSnapshot s;
+        s.visible = true;
+        s.is_host = true;
+        s.title = "CO-OP - Host 1/4";
+        s.hint = "F9";
+        s.players.push_back({0, "BoBoSpore", "Creature", 0xFFFF5FC8u, true, false});
+        auto r1440 = hud_dock::compute_rect(s, 1440.f);
+        CHECK(r1440.w == hud_dock::kDockW);
+        CHECK(r1440.y == hud_dock::kTopY && r1440.y <= 120.f);
+        CHECK(r1440.h > 40.f && r1440.h <= 60.f);
+        CHECK(r1440.right() <= 1440.f - hud_dock::kRightMargin + 0.5f);
+
+        // At 1280x720 (coop_window_layout), HUD bottom > 720 * 0.15 (108) so --old overlaps, while docked toast clears it.
+        auto r720 = hud_dock::compute_rect(s, 1280.f);
+        CHECK(r720.bottom() > 108.f);
+        CHECK(r720.bottom() + hud_dock::kDockGap > r720.bottom());
+    }
+
+    // 2. 2-player Creature HUD with Pack footer: height > 60 (coop_status_edge), y0 <= 120, docked toast > 120 (coop_find_layout).
+    {
+        hud_dock::HudSnapshot s;
+        s.visible = true;
+        s.is_host = true;
+        s.title = "CO-OP - Host 2/4";
+        s.hint = "F9";
+        s.players.push_back({0, "Alice", "Creature", 0xFFFF5FC8u, true, false});
+        s.players.push_back({1, "Bob", "Creature", 0xFF5CE05Cu, false, false});
+        s.footer.push_back({"Pack: Bob close (regen) | rescue ready", 0xFF8CE8B8u});
+        auto r = hud_dock::compute_rect(s, 1440.f);
+        CHECK(r.h > 60.f && r.h < 130.f);
+        CHECK(r.y <= 120.f);
+        CHECK(r.bottom() + hud_dock::kDockGap > 120.f);
+        CHECK(r.bottom() + hud_dock::kDockGap < 300.f);
+        CHECK(r.w > 300.f && r.right() <= 1440.f);
+
+        // Civ vehicle rail right inset shifts the entire unified dock cleanly left.
+        s.right_inset = 88.f;
+        auto rciv = hud_dock::compute_rect(s, 1440.f);
+        CHECK(rciv.right() <= 1440.f - 88.f - hud_dock::kRightMargin + 0.5f);
+        CHECK(rciv.w == hud_dock::kDockW);
+    }
+
+    // 3. Cosmic Glass HUD & toast opacity presets scale monotonically (Light < Medium < Deep).
+    {
+        uint32_t hl = ui_layout::hud_shade(0, 1.f) >> 24;
+        uint32_t hm = ui_layout::hud_shade(1, 1.f) >> 24;
+        uint32_t hd = ui_layout::hud_shade(2, 1.f) >> 24;
+        CHECK(hl < hm && hm < hd);
+        CHECK((ui_layout::hud_shade(1, 0.f) >> 24) == 0);
+        uint32_t tl = ui_layout::toast_shade(0, 1.f) >> 24;
+        uint32_t tm = ui_layout::toast_shade(1, 1.f) >> 24;
+        uint32_t td = ui_layout::toast_shade(2, 1.f) >> 24;
+        CHECK(tl < tm && tm < td);
+        CHECK((ui_layout::toast_shade(1, 0.f) >> 24) == 0);
+    }
+
+    // 4. Routine notice coalescing groups (EN/RU) & critical non-coalescing guarantees.
+    {
+        CHECK(notify_text::replace_group("Autosave completed", "info") == "autosave");
+        CHECK(notify_text::replace_group("Автосохранение выполнено", "info") == "autosave");
+        CHECK(notify_text::replace_group("+12 DNA from Bob's hunt", "good") == "dna");
+        CHECK(notify_text::replace_group("+10 еды (+5 ДНК) от трапезы Bob", "good") == "dna");
+        CHECK(notify_text::replace_group("Alice earned 250 money (shared)", "info") == "resource");
+        CHECK(notify_text::replace_group("Alice (host) is back", "info") == "host_busy");
+        CHECK(notify_text::replace_group("Alice (хост) вернулся", "info") == "host_busy");
+        CHECK(notify_text::replace_group("Alice's game stands: yours waits until Alice goes on", "info") == "host_busy");
+        CHECK(notify_text::replace_group("pincer attack: +50% damage", "info") == "combat_tip");
+        CHECK(notify_text::replace_group("Bob unlocked part: Claw", "info") == "parts");
+        CHECK(notify_text::replace_group("Your partner found 2 new cell parts", "info") == "parts");
+        CHECK(notify_text::replace_group("Bob found 3 new parts (in the editor)", "info") == "parts");
+        CHECK(notify_text::replace_group("Your evolution bar is full.", "info") == "own_progress");
+        // Joins, revives, chat, danger, vote, social_prompt NEVER coalesce.
+        CHECK(notify_text::replace_group("Bob joined the pack", "join").empty());
+        CHECK(notify_text::replace_group("Alice revived Bob", "good").empty());
+        CHECK(notify_text::replace_group("<Bob> +12 DNA", "chat").empty());
+        CHECK(notify_text::replace_group("Autosave completed", "danger").empty());
+        CHECK(notify_text::replace_group("Autosave completed", "vote").empty());
+        CHECK(notify_text::replace_group("Move closer to socialize", "social_prompt").empty());
+        CHECK(notify_text::life_of("info", "autosave") < notify_text::life_of("info"));
+        CHECK(notify_text::life_of("danger") == 10.0);
+        CHECK(notify_text::life_of("vote") == 10.0);
+    }
+
+    // 5. Dynamic row width allocation preserves ", other world" and long localized editor/connecting tags untruncated.
+    {
+        for (const char* stage : {"Creature, other world", "Civilization, other world", "Существо, другой мир",
+                                  "Цивилизация, другой мир", "Редактор приключений", "Civilización, otro mundo"}) {
+            float name_room = 0.f, stage_room = 0.f;
+            const float n_px = tooltip_wrap::measure("Bob");
+            const float s_px = tooltip_wrap::measure(stage);
+            hud_dock::row_budgets(hud_dock::kDockW, n_px, s_px, name_room, stage_room);
+            CHECK(name_room >= n_px);
+            CHECK(stage_room >= s_px);
+        }
+        // Compact HUD headers fit comfortably inside title budget in all 5 languages (zero truncation).
+        const i18n::Lang langs[5] = {
+            i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh
+        };
+        for (const char* key : {"CO-OP - Host", "CO-OP - Guest", "CO-OP - connecting...", "Pack: %s | rescue %s"}) {
+            CHECK(i18n::string_map().count(key) == 1);
+            for (i18n::Lang l : langs) {
+                const char* tr = i18n::tr_lang(l, key);
+                CHECK(tr && *tr);
+                if (l != i18n::Lang::En)
+                    CHECK(std::string(tr) != key);
+                if (std::string(key).rfind("CO-OP - ", 0) == 0)
+                    CHECK(tooltip_wrap::measure(std::string(tr) + " 4/4") <= 270.f);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1281,6 +1398,7 @@ int main()
     test_bug2260_vote_notices_and_dismiss_kind();
     test_bug2261_no_double_player_label();
     test_bug2262_modal_history_yield_and_editor_labels();
+    test_unified_hud_dock_and_coalescing();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

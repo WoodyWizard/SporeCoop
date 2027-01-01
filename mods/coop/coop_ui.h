@@ -864,6 +864,8 @@ std::string test_nudge(const std::string& name, float dx, float dy, bool hide, f
 
 // the dialog text font (0 until the co-op window was built once)
 uint32_t text_font();
+// Cosmic Glass opacity preset (0=Light, 1=Medium, 2=Deep), shared with the unified HUD + notification dock
+int glass_opacity();
 // the window speaks Russian (ui lang = ru, or auto on a Russian system)
 bool russian();
 void set_russian(bool ru); // tests (coop.uistate lang): the texts set from now on

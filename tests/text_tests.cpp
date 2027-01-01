@@ -137,14 +137,18 @@ static void test_notify_lines()
             CHECK(notify_text::text_width_px(l) <= 480.f);
         }
     }
-    // Wide uppercase Cyrillic lines must never overflow past the toast label box
+    // Wide uppercase Cyrillic lines must never overflow past the slim 400 px toast label box (330 px wrap budget)
     auto wide_cyr = notify_text::lines_of(rep("\xD0\x96", 40)); // 40 x "Ж"
-    CHECK(wide_cyr.size() == 2);
+    CHECK(wide_cyr.size() >= 2 && wide_cyr.size() <= 3);
+    size_t cyr_chars = 0;
     for (const auto& l : wide_cyr) {
         CHECK(utf8::valid(l));
+        CHECK(l.find("...") == std::string::npos);
         CHECK(tooltip_wrap::measure(l) <= notify_text::kLinePx);
-        CHECK(notify_text::text_width_px(l) <= 480.f);
+        CHECK(notify_text::text_width_px(l) <= 362.f);
+        cyr_chars += utf8::count(l);
     }
+    CHECK(cyr_chars == 40);
 }
 
 // the support log's rate limit (trace.h): a burst in full, the rest counted, summed up per window
@@ -279,14 +283,14 @@ static void test_v087_toast_and_ellipsis()
         CHECK(ru_cut.substr(0, ru_cut.size() - 3) == "\xD0\x94\xD1\x80\xD0\xB0\xD1\x84\xD1\x82 \xD0\xBD\xD0\xB0\xD1\x87\xD0\xB0\xD0\xBB\xD1\x81\xD1\x8F");
     }
 
-    // 3-line adaptive toast wrapping and card height
+    // 3-line adaptive toast wrapping and slim Cosmic Glass card height (36/52/68 px)
     {
         std::string long_msg = "DERMOGEN proposed an alliance to you: open F9 -> Rivals to accept or decline before the catch-up timer finishes for everyone";
         auto ls = notify_text::lines_of(long_msg);
         CHECK(ls.size() == 3);
-        CHECK(notify_text::card_height_px(1) == 58.f);
-        CHECK(notify_text::card_height_px(2) == 58.f);
-        CHECK(notify_text::card_height_px(3) == 78.f);
+        CHECK(notify_text::card_height_px(1) == 36.f);
+        CHECK(notify_text::card_height_px(2) == 52.f);
+        CHECK(notify_text::card_height_px(3) == 68.f);
         for (const auto& ln : ls) {
             CHECK(utf8::valid(ln));
             CHECK(tooltip_wrap::measure(ln) <= notify_text::kLinePx);

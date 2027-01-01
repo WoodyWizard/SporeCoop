@@ -57,16 +57,21 @@ inline std::vector<std::string> wrap(const std::string& s, size_t cols, size_t m
     return out;
 }
 
-// The panel: 560 px wide minus 68 px left icon, 12 px right pad, 30 px label caption borders, 4 px slack = 446 px.
+// The unified Cosmic Glass dock card: 400 px wide minus 38 px left accent/icon, 10 px right pad,
+// and 22 px UTFWin label margin slack = 330 px wrap budget.
 // Pixel-aware wrapping uses measured Spore dialog font glyph advances (tooltip_wrap.h) so wide uppercase and
 // Cyrillic lines never overflow past the toast card or the right screen edge.
-constexpr float kLinePx = 446.f;
+constexpr float kLinePx = 330.f;
 constexpr size_t kLine = 42;
 constexpr int kMaxLines = 3; // BUG-1694: allow up to 3 lines with adaptive toast card height
 
 inline float card_height_px(size_t line_count)
 {
-    return line_count <= 2 ? 58.f : 78.f;
+    if (line_count <= 1)
+        return 36.f;
+    if (line_count == 2)
+        return 52.f;
+    return 68.f;
 }
 
 inline float text_width_px(const std::string& s)
@@ -193,14 +198,76 @@ inline const char* kind_of(const std::string& s)
     return "info";
 }
 
+// Transient routine notice families that coalesce in-place instead of stacking duplicate cards.
+// Critical notices (chat, danger, vote, social_prompt) and joins/leaves/revives never coalesce.
+inline std::string replace_group(const std::string& s, const std::string& kind)
+{
+    if (kind == "chat" || kind == "danger" || kind == "vote" || kind == "social_prompt")
+        return {};
+    auto has = [&](const char* w) { return s.find(w) != std::string::npos; };
+    auto any = [&](std::initializer_list<const char*> ws) {
+        for (const char* w : ws)
+            if (has(w))
+                return true;
+        return false;
+    };
+    if (any({"Autosave completed", "Автосохранение выполнено", "Automatikus mentés kész",
+             "Autoguardado completado", "自动保存完成"}))
+        return "autosave";
+    if ((!s.empty() && s[0] == '+' &&
+         any({" DNA", " ДНК", " DNS", " ADN", " food", " еды", " étel", " comida", " 食物"})) ||
+        any({"Queued DNA credited:", "DNA your partners earned meanwhile:",
+             "Начислена накопленная ДНК:", "ДНК, заработанная напарниками",
+             "Függőben lévő DNS", "ADN acumulado acreditado:", "已补发累计 DNA"}))
+        return "dna";
+    if (any({" (shared)", " (общее)", " (общая)", " (общий)", " (közös)", " (compartid", " (共享)"}) &&
+        any({"earned ", "spent ", "заработал", "потратил", "keresett", "költött",
+             "ganó", "gastó", "获得了", "花费了"}))
+        return "resource";
+    if (any({"(host) ", "(хост) ", "(szerver) ", "(anfitrión) ", "(房主)",
+             "paused the game", "приостановил игру", "szüneteltette", "pausó el juego", "暂停了游戏",
+             "opened City Planner", "открыл редактор города", "megnyitotta a Várostervezőt",
+             "abrió el Editor de ciudad", "打开了城市规划器",
+             "'s game stands:", "игра на паузе:", "игра ждёт", "játéka áll:",
+             "juego está detenido:", "的游戏暂停:"}))
+        return "host_busy";
+    if (any({"unlocked part:", "unlocked parts:", "открыл часть:", "открыл части:",
+             "feloldott egy részt:", "feloldott részeket:", "desbloqueó pieza:", "desbloqueó piezas:",
+             "解锁了部件:", "found a new ", "нашёл новую ", "нашел новую ", " talált új ",
+             "encontró una nueva ", "发现了新",
+             "new parts", "new cell parts", "новые части", "новых частей",
+             "új rész", "nuevas piezas", "新部件"}))
+        return "parts";
+    if (any({"pincer attack:", "duet:", "Move closer to socialize",
+             "клещи:", "дуэт:", "Подойдите ближе", "harapófogó:", "duett:",
+             "Menj közelebb", "ataque en pinza:", "dúo:", "Acércate para socializar",
+             "夹击:", "二重奏:", "靠近以进行社交"}))
+        return "combat_tip";
+    if (any({"Your evolution bar is full", "Your bar is full:",
+             "Ваша шкала эволюции заполнена", "Ваша шкала заполнена:",
+             "A fejlődési sávod megtelt", "A sávod megtelt:",
+             "Tu barra de evolución está llena", "Tu barra está llena:",
+             "你的进化条已满", "你的进度条已满:"}))
+        return "own_progress";
+    return {};
+}
+
 inline bool expired(const std::string& kind, bool can_answer, double age = 0., double lifetime = 0.)
 {
     return age > lifetime || (!can_answer && kind == "social_prompt");
 }
 
-inline double life_of(const std::string& kind)
+inline double life_of(const std::string& kind, const std::string& group = "")
 {
-    return kind == "danger" ? 10 : kind == "vote" ? 10 : kind == "chat" ? 8 : 6;
+    if (kind == "danger" || kind == "vote")
+        return 10.0;
+    if (kind == "chat")
+        return 7.0;
+    if (group == "autosave" || group == "combat_tip")
+        return 3.8;
+    if (group == "dna" || group == "resource" || group == "parts")
+        return 4.5;
+    return 5.0;
 }
 
 } // namespace notify_text

@@ -2031,12 +2031,12 @@ static void notify_repeat_after_eviction_bug2194()
         }
     };
 
-    // 1) Adjacent control: 4 newer notices leave "flock busy" in the 5-card window; 6 retries spaced 2 s apart
+    // 1) Adjacent control: kMaxVisible - 1 newer notices leave "flock busy" in the window; 6 retries spaced 2 s apart
     //    refresh the live card (no duplicates, visible 6/6).
     {
         Harness h;
         h.show("flock busy", "danger", 1.0);
-        for (int i = 0; i < 4; ++i)
+        for (size_t i = 0; i + 1 < notify::kMaxVisible; ++i)
             h.show("other " + std::to_string(i), "info", 1.0);
         h.flush_build(1.0);
         CHECK(h.count_visible("flock busy") == 1);
@@ -2055,13 +2055,13 @@ static void notify_repeat_after_eviction_bug2194()
         CHECK(c && c->kind == "danger" && std::fabs(c->t0 - (13.0 - notify::kIn)) < 1e-6);
     }
 
-    // 2) Regression: 5 newer notices evict "flock busy" from the waiting queue before build;
+    // 2) Regression: kMaxVisible newer notices evict "flock busy" from the waiting queue before build;
     //    retrying every 2 s (< 2.5 s dedup window) MUST return the warning once with preserved kind,
-    //    then refresh in place on subsequent retries while keeping visible <= 5.
+    //    then refresh in place on subsequent retries while keeping visible <= kMaxVisible.
     {
         Harness h;
         h.show("flock busy", "danger", 1.0);
-        for (int i = 0; i < 5; ++i)
+        for (size_t i = 0; i < notify::kMaxVisible; ++i)
             h.show("other " + std::to_string(i), "info", 1.0);
         h.flush_build(1.0);
         CHECK(h.count_visible("flock busy") == 0);
@@ -2096,8 +2096,8 @@ static void notify_repeat_after_eviction_bug2194()
         const Card* c = h.find_visible("retry after alloc fail");
         CHECK(c && c->kind == "vote");
 
-        // Now evict the visible card with 5 newer notices, then retry 1 s later (< 2.5 s).
-        for (int i = 0; i < 5; ++i)
+        // Now evict the visible card with kMaxVisible newer notices, then retry 1 s later (< 2.5 s).
+        for (size_t i = 0; i < notify::kMaxVisible; ++i)
             h.show("newer " + std::to_string(i), "info", 11.5);
         h.flush_build(11.5);
         CHECK(h.count_visible("retry after alloc fail") == 0);
@@ -2124,7 +2124,7 @@ static void notify_repeat_after_eviction_bug2194()
         CHECK(h.count_visible("Partner invites you to sing") == 0);
         // Even if text was previously in recent as info, a social_prompt retry while !can_answer cannot return.
         h.show("Same text", "info", 32.0);
-        for (int i = 0; i < 5; ++i)
+        for (size_t i = 0; i < notify::kMaxVisible; ++i)
             h.show("flood " + std::to_string(i), "info", 32.0);
         h.flush_build(32.0);
         h.show("Same text", "social_prompt", 33.0);
@@ -2137,7 +2137,7 @@ static void notify_repeat_after_eviction_bug2194()
         CHECK(h.count_visible("Partner invites you to sing") == 1);
     }
 
-    // 5) Refresh flood respects waiting and visible kMaxVisible (5) limits.
+    // 5) Refresh flood respects waiting and visible kMaxVisible limits.
     {
         Harness h;
         for (int i = 0; i < 10; ++i)
@@ -2150,6 +2150,24 @@ static void notify_repeat_after_eviction_bug2194()
         CHECK(h.pending.refresh.size() <= notify::kMaxVisible);
         h.flush_build(51.0);
         CHECK(h.visible.size() == notify::kMaxVisible);
+    }
+
+    // 6) In-place category coalescing in QueueState prevents routine spam from flooding the queue.
+    {
+        notify::QueueState qs;
+        qs.enqueue("+10 DNA from Bob's hunt", "good", 1.0);
+        qs.enqueue("+15 DNA from your hunt", "good", 1.2);
+        qs.enqueue("+8 DNA shared by Alice's pack", "good", 1.4);
+        CHECK(qs.queue.size() == 1);
+        CHECK(qs.queue.front().text == "+8 DNA shared by Alice's pack");
+        qs.enqueue("Alice (host) paused the game", "info", 2.0);
+        qs.enqueue("Alice (host) is back", "info", 2.2);
+        CHECK(qs.queue.size() == 2);
+        CHECK(qs.queue.back().text == "Alice (host) is back");
+        // Critical kinds (chat, danger, vote) NEVER coalesce.
+        qs.enqueue("<Alice> +10 DNA", "chat", 2.4);
+        qs.enqueue("<Bob> +20 DNA", "chat", 2.5);
+        CHECK(qs.queue.size() == 4);
     }
 }
 
@@ -2224,6 +2242,7 @@ static void notify_covered_gap_bug2195()
 
     // 1) Regression + adjacent control: 8 s covered gap vs eighty 100 ms steps -> identical survival
     //    and equal remaining lifetime after uncover.
+    const double info_life = notify_text::life_of("info");
     auto run_covered_8s = [](bool one_gap) -> double {
         AnimHarness h;
         h.set_covered(true, 20.0);
@@ -2242,12 +2261,12 @@ static void notify_covered_gap_bug2195()
     };
     const double rem_steps = run_covered_8s(false);
     const double rem_gap = run_covered_8s(true);
-    CHECK(rem_steps > 5.0 && rem_steps < 6.0);
-    CHECK(rem_gap > 5.0 && rem_gap < 6.0);
+    CHECK(rem_steps > info_life - 1.0 && rem_steps < info_life);
+    CHECK(rem_gap > info_life - 1.0 && rem_gap < info_life);
     CHECK(std::fabs(rem_steps - rem_gap) < 1e-6);
 
     // 2) Card created BEFORE coverage (ages 2 s), then covered 8 s in one gap vs 80 steps ->
-    //    retains exact 4.0 s remaining lifetime upon uncover, and expires right after 4.0 + kOut s.
+    //    retains exact (info_life - 2.1) s remaining lifetime upon uncover.
     auto run_precover = [](bool one_gap) -> double {
         AnimHarness h;
         h.add_card("pre", "info", 10.0);
@@ -2261,13 +2280,13 @@ static void notify_covered_gap_bug2195()
                 h.animate(12.0 + 0.1 * i);
         }
         h.set_covered(false, 20.0);
-        h.animate(20.1); // uncovered for 0.1 s -> age = 2.1, remaining = 3.9 s
+        h.animate(20.1); // uncovered for 0.1 s -> age = 2.1, remaining = info_life - 2.1
         return h.remaining_life("pre", 20.1);
     };
     const double pre_steps = run_precover(false);
     const double pre_gap = run_precover(true);
-    CHECK(std::fabs(pre_steps - 3.9) < 1e-6);
-    CHECK(std::fabs(pre_gap - 3.9) < 1e-6);
+    CHECK(std::fabs(pre_steps - (info_life - 2.1)) < 1e-6);
+    CHECK(std::fabs(pre_gap - (info_life - 2.1)) < 1e-6);
 
     // 3) Card created MID-COVERAGE only pauses the interval in which it existed (never gains lifetime
     //    from coverage before its creation), even with no animate() until after an 8 s covered gap.
@@ -2280,13 +2299,13 @@ static void notify_covered_gap_bug2195()
         h.add_card("mid", "info", 105.0);
         h.animate(108.0);
         h.set_covered(false, 108.0);
-        h.animate(108.5); // uncovered 0.5 s -> both early and mid must have 5.5 s left (NOT > 6 s!)
+        h.animate(108.5); // uncovered 0.5 s -> both early and mid must have info_life - 0.5 left
         const double rem_early = h.remaining_life("early", 108.5);
         const double rem_mid = h.remaining_life("mid", 108.5);
-        CHECK(std::fabs(rem_early - 5.5) < 1e-6);
-        CHECK(std::fabs(rem_mid - 5.5) < 1e-6);
-        // After 5.5 + 0.35 + 0.05 = 5.9 s more uncovered, both expire normally.
-        h.animate(114.4);
+        CHECK(std::fabs(rem_early - (info_life - 0.5)) < 1e-6);
+        CHECK(std::fabs(rem_mid - (info_life - 0.5)) < 1e-6);
+        // After remaining + kOut + 0.05 s more uncovered, both expire normally.
+        h.animate(108.5 + (info_life - 0.5) + notify::kOut + 0.05);
         CHECK(h.toasts.empty());
     }
 
@@ -2297,8 +2316,8 @@ static void notify_covered_gap_bug2195()
         h.animate(51.0); // age = 1.0
         h.set_covered(true, 51.0);
         h.set_covered(false, 59.0); // 8 s covered with zero animate calls in between
-        h.animate(59.5);            // uncovered 0.5 s -> total uncovered age = 1.5 s -> 4.5 s left
-        CHECK(std::fabs(h.remaining_life("covered_unseen", 59.5) - 4.5) < 1e-6);
+        h.animate(59.5);            // uncovered 0.5 s -> total uncovered age = 1.5 s
+        CHECK(std::fabs(h.remaining_life("covered_unseen", 59.5) - (info_life - 1.5)) < 1e-6);
     }
 
     // 5) Social prompt invalidation stays independent of visual lifetime pause while covered.
@@ -2315,16 +2334,16 @@ static void notify_covered_gap_bug2195()
         CHECK(h.toasts.size() == 1 && h.toasts[0].text == "Keep info");
     }
 
-    // 6) Uncovered stall control: an 8 s uncovered gap expires a 6 s card that was already slid in,
+    // 6) Uncovered stall control: an 8 s uncovered gap expires a card that was already slid in,
     //    and snaps a fresh un-slid card to kIn rather than keeping it stuck off-screen.
     {
         AnimHarness h;
         h.add_card("old_slid", "info", 300.0);
         h.animate(301.0); // age = 1.0, slid_in = true
         h.add_card("fresh", "info", 301.0);
-        h.animate(309.0); // 8 s uncovered gap: old_slid expires (age 9 > 6.35), fresh snaps to kIn (5.75 left)
+        h.animate(309.0); // 8 s uncovered gap: old_slid expires, fresh snaps to kIn
         CHECK(h.toasts.size() == 1 && h.toasts[0].text == "fresh");
-        CHECK(std::fabs(h.remaining_life("fresh", 309.0) - (6.0 - notify::kIn)) < 1e-6);
+        CHECK(std::fabs(h.remaining_life("fresh", 309.0) - (info_life - notify::kIn)) < 1e-6);
     }
 }
 

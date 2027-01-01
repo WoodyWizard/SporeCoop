@@ -319,6 +319,9 @@ static void apply_shell_layout();
 static void apply_fade_shade(double now);
 static void place_window(Win root)
 {
+    int iw = 0, ih = 0;
+    if (H)
+        H->screen_size(&iw, &ih);
     float sw_f = 0.f, sh_f = 0.f;
     if (Win main = sui::main_window()) {
         Rect mr = sui::real_area(main);
@@ -329,9 +332,12 @@ static void place_window(Win root)
             sh_f = mr.h();
         }
     }
-    if (sw_f < 100.f || sh_f < 100.f) {
-        int iw = 0, ih = 0;
-        H->screen_size(&iw, &ih);
+    if (sw_f >= 100.f && sh_f >= 100.f && iw >= 100 && ih >= 100) {
+        // BUG-0113 / BUG-1759: honor whichever is smaller so both virtual-UI narrow views and
+        // Renderer_SetVideoMode downscales (where UTFWin real_area lags behind) fit inside the screen.
+        sw_f = std::min(sw_f, (float)iw);
+        sh_f = std::min(sh_f, (float)ih);
+    } else if (sw_f < 100.f || sh_f < 100.f) {
         sw_f = (float)iw;
         sh_f = (float)ih;
     }
@@ -6742,6 +6748,7 @@ std::string debug_state()
 }
 
 uint32_t text_font() { return g_text_font; }
+int glass_opacity() { return g_glass_opacity; }
 
 bool russian() { return i18n::is_ru(); }
 

@@ -2145,8 +2145,13 @@ void on_overlay(void*, int, void*)
     skg::ReadRegionScope readable_scope(g_readable_cache_fix); // BUG-1800 / BUG-1821: reuse App::cAppSystem::Update cache when nested
     game::LiveScope live_scope;          // avoid duplicate for_each_object walks in draw_*_tags + find_targets
     modes::CellScope cell_scope;         // BUG-0271
-    if (!g_diag_ui.overlay)
+    if (!g_diag_ui.overlay) {
+        notify::set_hud({});
+        g_diag_ui.status_block = {0, 0, 0, 0};
+        pfind::set_status_rect(0, 0, 0, 0);
+        notify::set_top_min(0);
         return;
+    }
     int sw = 0, sh = 0;
     H->screen_size(&sw, &sh);
     // BUG-1693: unified overlay suppression gate (menus, F9 UI, game modals, Civ planner, loading screens, cutscenes)
@@ -2176,6 +2181,10 @@ void on_overlay(void*, int, void*)
         (g_mode == modes::kCell && (!g_local || cellsync::screen_faded_or_transitioning()))) {
         labels = false;
     }
+    // Propagate F9 open state immediately into toast cover so AlwaysInFront toasts never linger 200 ms over F9.
+    if (g_overlay_clip_screens_fix)
+        notify::set_covered(g_guide_up || g_history_up || coop_ui::is_open() || g_menu_up || comm_now ||
+                            civ::planner_open() || pause_guard::any_planner_open());
     notify::set_right_inset(g_mode == modes::kCiv ? 88.f : 0.f); // BUG-1693: clear Civ right-side vehicle rail
     // F3 (BUG-0768) / B10.1: respect all.name_tags live across all stages including Rivals.
     bool tags = labels && settings::on(settings::kNameTags);
@@ -2273,81 +2282,102 @@ void on_overlay(void*, int, void*)
                 pfind::tag("player", g.id, g.name, sc[0], sc[1], w, 0);
         }
     pfind::labels_flush(); // BUG-0949: the tags and arrows of this pass, apart and off the HUD
-    std::string head;
-    if (g_sess.role() == net::Role::Host)
-        head = coop_ui::demo_text(std::string(i18n::tr("CO-OP host :")) + std::to_string(g_sess.port())) + "  " +
-               std::to_string(g_sess.players().size()) + "/" + std::to_string(g_sess.max_players);
-    else if (g_sess.role() == net::Role::Client)
-        head = std::string(i18n::tr("CO-OP guest  ")) +
-               (g_sess.connected() ? i18n::tr("connected") : i18n::tr("connecting..."));
-    else if (g_diag_ui.echo)
-        head = i18n::tr("CO-OP echo test");
-    // BUG-0155 / C8: the block is not drawn over the co-op window, a menu, or Editors/Sporepedia Paint Mode
-    // (the lobby shows the same), and the notification panels start below it; `coop.fix core.status_block off` = the old way
-    // (g_menu_up is only refreshed in a game: in the main menu the window's own flag counts)
-    // BUG-0155 / C8 / BUG-1693: keep HUD off F9 UI, pause/modal dialogs, Civ planner, loading screens, cutscenes, and editors
+    const float sw_f = notify::screen_width_or(sw > 0 ? (float)sw : 1440.f);
+    hud_dock::HudSnapshot hud;
+    hud.hint = "F9";
+    hud.glass_opacity = coop_ui::glass_opacity();
+    hud.screen_w = (int)std::lround(sw_f);
+    const float civ_inset = g_mode == modes::kCiv ? 88.f : 0.f; // BUG-1693: leave room for Civ's right-side vehicle rail
+    hud.right_inset = civ_inset;
+    if (g_sess.role() == net::Role::Host) {
+        hud.role = 1;
+        hud.is_host = true;
+        hud.connected = true;
+        hud.status_dot = 0xFF5CE6A0u;
+        hud.title = std::string(i18n::tr("CO-OP - Host")) + " " +
+                    std::to_string(g_sess.players().size()) + "/" + std::to_string(g_sess.max_players);
+    } else if (g_sess.role() == net::Role::Client) {
+        hud.role = 2;
+        hud.is_host = false;
+        hud.connected = g_sess.connected();
+        hud.status_dot = hud.connected ? 0xFF5CE6A0u : 0xFFF5C542u;
+        if (hud.connected) {
+            hud.title = std::string(i18n::tr("CO-OP - Guest")) + " " +
+                        std::to_string(g_sess.players().size()) + "/" + std::to_string(g_sess.max_players);
+        } else {
+            hud.title = i18n::tr("CO-OP - connecting...");
+        }
+    } else if (g_diag_ui.echo) {
+        hud.role = 0;
+        hud.is_host = false;
+        hud.connected = true;
+        hud.status_dot = 0xFF70C8FFu;
+        hud.title = i18n::tr("CO-OP echo test");
+    }
+    // BUG-0155 / C8 / BUG-1693: keep HUD off F9 UI, pause/modal dialogs, Guide/History, Civ planner, loading screens, cutscenes, and editors
     extern bool g_hud_overlay;
-    bool covered = !g_hud_overlay || coop_ui::is_open() || loading_now || civ::planner_open() || pause_guard::any_planner_open() ||
-                   coop_ui::game_modal_up() || comm_now ||
+    bool covered = !g_hud_overlay || ui_or_modal || loading_now ||
                    (g_overlay_clip_screens_fix && g_mode == modes::kScenario && !ga_play_live) ||
                    (covered_by_ui_or_cine && g_local) || in_editor;
-    if (head.empty() || (covered && g_status_block_fix)) {
+    if (hud.title.empty() || (covered && g_status_block_fix)) {
+        hud.visible = false;
+        notify::set_hud(hud);
         g_diag_ui.status_block = {0, 0, 0, 0};
         pfind::set_status_rect(0, 0, 0, 0);
         notify::set_top_min(0);
         return;
     }
-    struct HudLine {
-        int y;
-        uint32_t col;
-        std::string text;
-    };
-    std::vector<HudLine> hud_lines;
-    const int civ_inset = g_mode == modes::kCiv ? 88 : 0; // BUG-1693: leave room for Civ's right-side vehicle rail
-    int x = sw > 0 ? std::max(8, sw - 480 - civ_inset) : 900, y = 70, wmax = utf8::overlay_width(head);
-    hud_lines.push_back({y, 0xFFFFD040, head});
-    y += 22;
-    g_diag_ui.status_drawn_right = x + wmax;
-    if (g_sess.connected() && g_mode == modes::kCreature) {
-        std::string t = teamplay::status();
-        if (!t.empty()) {
-            // BUG-1219: the line (~100 letters) is wider than the block's 480 px: cut between its fields into lines that
-            // end before the screen's edge. Old: one line, cut off by the edge (and outside the block's rect).
-            int room = (sw > 0 ? (sw - civ_inset) : x + 480) - x - 12;
-            std::vector<std::string> lines = g_status_wrap_fix ? utf8::wrap_fields(t, "  |  ", room) : std::vector<std::string>{t};
-            for (auto& l : lines) {
-                hud_lines.push_back({y, 0xFF8CF08C, l});
-                g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(l));
-                if (g_status_wrap_fix)
-                    wmax = std::max(wmax, utf8::overlay_width(l));
-                y += 20;
+    hud.visible = true;
+    sync_last_stage_modes();
+    for (const auto& p : g_sess.players()) {
+        hud_dock::PlayerItem pi;
+        pi.id = p.id;
+        pi.name = p.name;
+        pi.me = (p.id == g_sess.my_id());
+        pi.dot_color = pfind::color_of(p.id);
+        auto it = g_remotes.find(p.id);
+        if (pi.me) {
+            // BUG-1693 / BUG-2262 (W1B1-13): show stage-specific stage/editor tag on the local player
+            if (g_mode != 0) {
+                pi.stage = hud_mode_name_for(g_mode, g_last_stage_mode);
+                pi.highlight_stage = (g_mode == modes::kEditor || g_mode == modes::kEdit);
             }
+        } else if (it != g_remotes.end() && !it->second.buf.empty()) {
+            const auto& ls = it->second.buf.latest();
+            const bool other_w = other_world_label(p.id, ls);
+            pi.stage = hud_mode_name_for(ls.mode, remote_last_stage_mode(p.id)) +
+                       (other_w ? std::string(i18n::tr(", other world")) : std::string());
+            pi.highlight_stage = other_w || ls.mode == modes::kEditor || ls.mode == modes::kEdit;
         }
-        if (int rcd = revive::local_cooldown_seconds(); rcd > 0) {
-            std::string cdline = std::string(i18n::tr("Revive CD: ")) +
-                                 std::to_string(rcd) + i18n::tr(" s");
-            hud_lines.push_back({y, 0xFFF2C85B, cdline});
-            wmax = std::max(wmax, utf8::overlay_width(cdline));
-            g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(cdline));
-            y += 20;
+        hud.players.push_back(std::move(pi));
+    }
+
+    const float card_w = hud_dock::dock_width(sw_f, civ_inset);
+    const float foot_wrap_w = std::max(120.f, card_w - 36.f);
+    std::string legacy_pack_unwrapped;
+    const bool has_partner = g_sess.players().size() > 1;
+    if (g_sess.connected() && g_mode == modes::kCreature) {
+        // Test seam (`SPORE_FIX_OFF=core.status_wrap`): preserve unwrapped legacy Pack width check (BUG-1219).
+        if (!g_status_wrap_fix)
+            legacy_pack_unwrapped = teamplay::status();
+        std::string t = teamplay::hud_status(has_partner);
+        if (!t.empty()) {
+            for (const auto& l : tooltip_wrap::wrap(t, foot_wrap_w, (int)hud_dock::kMaxFooterLines))
+                hud.footer.push_back({l, 0xFF8CE8B8u});
+        }
+        if (int rcd = revive::local_cooldown_seconds(); rcd > 0 && hud.footer.size() < hud_dock::kMaxFooterLines) {
+            hud.footer.push_back({std::string(i18n::tr("Revive CD: ")) + std::to_string(rcd) + i18n::tr(" s"),
+                                  0xFFF2C85Bu});
         }
     } else if (g_sess.connected() && g_mode == modes::kCell) {
         if (int kcd = cellsync::ko_cooldown_seconds(); kcd > 0) {
-            std::string cdline = std::string(i18n::tr("Revive CD: ")) +
-                                 std::to_string(kcd) + i18n::tr(" s");
-            hud_lines.push_back({y, 0xFFF2C85B, cdline});
-            wmax = std::max(wmax, utf8::overlay_width(cdline));
-            g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(cdline));
-            y += 20;
+            hud.footer.push_back({std::string(i18n::tr("Revive CD: ")) + std::to_string(kcd) + i18n::tr(" s"),
+                                  0xFFF2C85Bu});
         }
     } else if (g_sess.connected() && g_mode == modes::kSpace) {
         if (int scd = spacecoop::disable_cooldown_seconds(); scd > 0) {
-            std::string cdline = std::string(i18n::tr("Repair CD: ")) +
-                                 std::to_string(scd) + i18n::tr(" s");
-            hud_lines.push_back({y, 0xFFF2C85B, cdline});
-            wmax = std::max(wmax, utf8::overlay_width(cdline));
-            g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(cdline));
-            y += 20;
+            hud.footer.push_back({std::string(i18n::tr("Repair CD: ")) + std::to_string(scd) + i18n::tr(" s"),
+                                  0xFFF2C85Bu});
         }
     } else if (g_sess.connected() && g_mode == modes::kScenario) {
         int lives_rem = 0, lives_max = 0;
@@ -2356,7 +2386,7 @@ void on_overlay(void*, int, void*)
                                 std::to_string(lives_max);
             float rem_s = 0.f, rev_pct = 0.f;
             bool can_rev = false;
-            uint32_t lcol = lives_rem <= 1 ? 0xFFFF7A6Au : 0xFF8CF08Cu;
+            uint32_t lcol = lives_rem <= 1 ? 0xFFFF7A6Au : 0xFF8CE8B8u;
             if (adventure::local_downed_hud(rem_s, rev_pct, can_rev)) {
                 lline += rev_pct > 0.f
                              ? std::string(i18n::tr("  |  REVIVING ")) +
@@ -2365,46 +2395,24 @@ void on_overlay(void*, int, void*)
                                    std::to_string((int)std::ceil(rem_s)) + i18n::tr("s");
                 lcol = rev_pct > 0.f ? 0xFF60FF60u : 0xFFFF6060u;
             }
-            hud_lines.push_back({y, lcol, lline});
-            wmax = std::max(wmax, utf8::overlay_width(lline));
-            g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(lline));
-            y += 20;
+            hud.footer.push_back({lline, lcol});
         }
     }
-    sync_last_stage_modes();
-    for (auto& p : g_sess.players()) {
-        std::string line = (p.id == g_sess.my_id() ? "> " : "  ") + p.name;
-        auto it = g_remotes.find(p.id);
-        if (p.id == g_sess.my_id()) {
-            // BUG-1693 / BUG-2262 (W1B1-13): show stage-specific [stage/editor] tag on the local player
-            if (g_mode != 0)
-                line += std::string("  [") + hud_mode_name_for(g_mode, g_last_stage_mode) + "]";
-        } else if (it != g_remotes.end() && !it->second.buf.empty()) {
-            const auto& ls = it->second.buf.latest();
-            line += std::string("  [") + hud_mode_name_for(ls.mode, remote_last_stage_mode(p.id)) +
-                    (other_world_label(p.id, ls) ? i18n::tr(", other world") : "") + "]";
-        }
-        hud_lines.push_back({y, 0xFFFFFFFF, line});
-        wmax = std::max(wmax, utf8::overlay_width(line));
-        g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(line));
-        y += 20;
-    }
-    // C8: subtle semi-transparent dark backdrop behind the HUD block so text stays crisp on snow/sky/shallow water
-    if (H->size >= offsetof(SkHost, overlay_tris) + sizeof(void*) && H->overlay_tris) {
-        float bx0 = (float)std::max(0, x - 8);
-        float by0 = 66.f;
-        int right_lim = sw > 0 ? (sw - civ_inset - 2) : (x + wmax + 8);
-        float bx1 = (float)(sw > 0 ? std::min(right_lim, x + wmax + 8) : x + wmax + 8);
-        float by1 = (float)(y + 4);
-        float quad[12] = {bx0, by0, bx1, by0, bx1, by1, bx0, by0, bx1, by1, bx0, by1};
-        H->overlay_tris(quad, 2, 0x88000000);
-    }
-    for (const auto& hl : hud_lines)
-        H->overlay_text(x, hl.y, hl.col, hl.text.c_str());
-    g_diag_ui.status_block = {x, 70, x + wmax, y};
-    pfind::set_status_rect(x, 70, x + wmax, y); // BUG-0949: the next pass keeps the labels off it
-    notify::set_top_min(g_status_block_fix ? (float)y + 8 : 0.f);
-    // notices are notification panels now (notify.cpp); the history is in the co-op window
+
+    notify::set_hud(hud);
+    const hud_dock::HudRect hr = hud_dock::compute_rect(hud, sw_f);
+    const int x0 = (int)std::lround(hr.x);
+    const int y0 = (int)std::lround(hr.y);
+    const int x1 = (int)std::lround(hr.right());
+    const int y1 = (int)std::lround(hr.bottom());
+    g_diag_ui.status_block = {x0, y0, x1, y1};
+    g_diag_ui.status_drawn_right =
+        (!g_status_wrap_fix && !legacy_pack_unwrapped.empty())
+            ? std::max(x1, x0 + utf8::overlay_width(legacy_pack_unwrapped))
+            : x1;
+    pfind::set_status_rect(x0, y0, x1, y1); // BUG-0949: the next pass keeps the labels off it
+    notify::set_top_min(g_status_block_fix ? hr.bottom() + hud_dock::kDockGap : 0.f);
+    // notices are docked directly below the unified Cosmic Glass HUD card (notify.cpp)
 }
 
 // BUG-0400: `coop.npc gopos` (tests) puts a point under the terrain onto it
@@ -4015,7 +4023,8 @@ static void init_tribe_and_creations()
     wobj::set_tool_layout_sync_fn(tribe::sync_tool_layout_for); // CORE-01 / TC-01: keep cTribe::mToolLayout synced
     drama::init(H, M, &g_sess); // BUG-0486
     cocoon::init(H, M);           // WP-K (BUG-1303)
-    notify::init(H, M, [] { return coop_ui::text_font(); });
+    notify::init(
+        H, M, [] { return coop_ui::text_font(); }, [] { return coop_ui::glass_opacity(); });
     creations::Ctx crc;
     crc.sess = &g_sess;
     crc.feed = feed;

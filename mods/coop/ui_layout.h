@@ -109,6 +109,26 @@ inline uint32_t shell_shade(int opacity_level, float fade = 1.f)
     return (a << 24) | 0x00FFFFFFu;
 }
 
+// Unified right-side Cosmic Glass HUD card backdrop & toast card shade multipliers (0=Light, 1=Medium, 2=Deep).
+// Calibrated so the HUD glass backdrop and docked toast glass match visually across all 3 opacity presets.
+inline uint32_t hud_shade(int opacity_level, float fade = 1.f)
+{
+    static constexpr uint8_t kBase[3] = {0xC4u, 0xE6u, 0xFAu};
+    const int idx = std::clamp(opacity_level, 0, 2);
+    const float clamped = std::clamp(fade, 0.f, 1.f);
+    const uint32_t a = (uint32_t)std::lround((float)kBase[idx] * clamped);
+    return (a << 24) | 0x00FFFFFFu;
+}
+
+inline uint32_t toast_shade(int opacity_level, float fade = 1.f)
+{
+    static constexpr uint8_t kBase[3] = {0xD0u, 0xE8u, 0xFCu};
+    const int idx = std::clamp(opacity_level, 0, 2);
+    const float clamped = std::clamp(fade, 0.f, 1.f);
+    const uint32_t a = (uint32_t)std::lround((float)kBase[idx] * clamped);
+    return (a << 24) | 0x00FFFFFFu;
+}
+
 // Smooth cubic ease-out open animation (instant when animations are disabled or snapped).
 struct FadeAnim {
     static constexpr double kOpenDur = 0.16;

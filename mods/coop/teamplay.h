@@ -30,7 +30,8 @@ float on_own_damage(void* avatar, float damage, int damage_type = -1);
 // the pack's one-off rescue alone: true = it saved us (damage lowered so that 40 % health is left)
 bool pack_rescue(void* avatar, float& damage);
 void tick(void* avatar, double now); // own avatar regen
-std::string status();                // overlay line, "" if nothing
+std::string status();                        // full CLI diagnostic line (`coop.team`), "" if off
+std::string hud_status(bool has_partner);    // compact gameplay HUD line (empty when solo)
 // the target's object was freed or is another creature now: its hits do not count any more
 void forget_target(void* target);
 void reset(bool clear_cooldown = true); // a world change clears cooldowns; same-world disconnect keeps rescue CD (GD-07)

@@ -242,11 +242,11 @@ void tick(void* avatar, double now)
         g_regen_active = false;
 }
 
-std::string status()
+static bool format_pack_fields(std::string& who_s, std::string& rsc_s)
 {
     if (!g_on || creature_rivals::active() ||
         (!settings::on(settings::kJointHunt) && !settings::on(settings::kPackRescue) && !settings::on(settings::kPackHeal)))
-        return "";
+        return false;
     void* av = game::avatar();
     float d = 0;
     std::string p = av ? nearest_partner(av, kRescueDist, &d) : std::string();
@@ -262,14 +262,12 @@ std::string status()
         }
     }
     double now = H->time_seconds();
-    char b[320];
     int cd = (int)(kRescueCooldown - (now - g_last_rescue));
     const bool heal_on = settings::on(settings::kPackHeal);
     const bool rescue_on = settings::on(settings::kPackRescue);
-    std::string who_s = p.empty() ? std::string(i18n::tr("alone"))
-                                  : (p + ((heal_on && d <= kRegenDist) ? i18n::tr(" close (regen)") : i18n::tr(" near")));
+    who_s = p.empty() ? std::string(i18n::tr("alone"))
+                      : (p + ((heal_on && d <= kRegenDist) ? i18n::tr(" close (regen)") : i18n::tr(" near")));
     // BUG-2026 / BUG-2258: report actual Pack Rescue readiness (15 m kRescueDist range, NoPartner, Editor).
-    std::string rsc_s;
     const auto rd = revive::rescue_readiness(rescue_on, cd, !any_p.empty(), any_d, partner_in_ed, kRescueDist);
     switch (rd) {
     case revive::RescueReadiness::Off:
@@ -292,9 +290,30 @@ std::string status()
         rsc_s = i18n::tr(revive::rescue_readiness_label(rd));
         break;
     }
+    return true;
+}
+
+std::string status()
+{
+    std::string who_s, rsc_s;
+    if (!format_pack_fields(who_s, rsc_s))
+        return "";
+    char b[320];
     snprintf(b, sizeof b,
              i18n::tr("Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u"),
              who_s.c_str(), rsc_s.c_str(), g_joint_hits, g_rescues + g_revives, g_hits_host, g_hits_partners);
+    return b;
+}
+
+std::string hud_status(bool has_partner)
+{
+    if (!has_partner)
+        return "";
+    std::string who_s, rsc_s;
+    if (!format_pack_fields(who_s, rsc_s))
+        return "";
+    char b[220];
+    snprintf(b, sizeof b, i18n::tr("Pack: %s | rescue %s"), who_s.c_str(), rsc_s.c_str());
     return b;
 }
 
