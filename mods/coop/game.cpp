@@ -849,9 +849,59 @@ static PlayAnimTo_t o_PlayAnimTo;
 
 static void bhv_report(void* self, uint32_t id, int how, int a, int b);
 static thread_local bool t_in_play_anim_to = false; // BUG-1855: prevent double K_START when PlayAnimTo calls PlayAnimation
+static thread_local bool t_in_play_anim_hook = false;
+
+struct PlayAnimHookScope {
+    bool prev;
+    PlayAnimHookScope() noexcept : prev(t_in_play_anim_hook) { t_in_play_anim_hook = true; }
+    ~PlayAnimHookScope() noexcept { t_in_play_anim_hook = prev; }
+};
+
+static ScHookResult dispatch_play_anim_sdk(void* creature_obj, uint32_t& anim_id, uint8_t& loop_flag)
+{
+    void* av = avatar();
+    const uint32_t nid = modsdk_hooks::net_id_of(creature_obj);
+    const bool is_local = (creature_obj != nullptr && av != nullptr && creature_obj == av);
+    const bool is_pup = (creature_obj != nullptr && !is_local && is_puppet(creature_obj) && nid == 0xFFFFFFFFu);
+
+    ScEvPlayAnimation ev{};
+    ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+    ev.net_id = nid;
+    ev.anim_id = anim_id;
+    ev.loop = loop_flag;
+    ev.is_local = is_local ? 1u : 0u;
+    ev.is_puppet = is_pup ? 1u : 0u;
+    ev.is_host = modsdk_hooks::is_host_now() ? 1u : 0u;
+    ev.creature = modsdk_entity_handle(creature_obj, 0x18EB45Eu);
+
+    const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_PLAY_ANIMATION, &ev);
+    if (rc == SC_HOOK_MODIFIED) {
+        anim_id = ev.anim_id;
+        loop_flag = ev.loop ? 1u : 0u;
+    }
+    return rc;
+}
 
 static int SK_THISCALL h_PlayAnim(void* self, uint32_t id, int block, int disable)
 {
+    if (modsdk_hooks::has_hooks(SC_HOOK_PLAY_ANIMATION) && on_main() && !t_in_play_anim_hook && !t_in_play_anim_to) {
+        PlayAnimHookScope scope;
+        const uint8_t orig_loop = (block < 0) ? 1u : 0u;
+        uint8_t loop_flag = orig_loop;
+        const ScHookResult rc = dispatch_play_anim_sdk(self, id, loop_flag);
+        if (rc == SC_HOOK_BLOCK)
+            return 0;
+        if (rc == SC_HOOK_MODIFIED && loop_flag != orig_loop)
+            block = loop_flag ? -1 : 0;
+        if (g_anim_listener && !g_in_puppet_anim)
+            g_anim_listener(self, id, block, (disable & 0xFF) != 0, false);
+        int r = o_PlayAnim(self, id, block, disable);
+        if (!g_air.empty())
+            air_reassert(self, 1);
+        if (r)
+            bhv_report(self, id, 1, disable & 0xFF, block);
+        return r;
+    }
     if (g_anim_listener && !g_in_puppet_anim && !t_in_play_anim_to)
         g_anim_listener(self, id, block, (disable & 0xFF) != 0, false);
     int r = o_PlayAnim(self, id, block, disable);
@@ -864,6 +914,27 @@ static int SK_THISCALL h_PlayAnim(void* self, uint32_t id, int block, int disabl
 
 static int SK_THISCALL h_PlayAnimTo(void* self, uint32_t id, void* other, int a, int block)
 {
+    if (modsdk_hooks::has_hooks(SC_HOOK_PLAY_ANIMATION) && on_main() && !t_in_play_anim_hook) {
+        PlayAnimHookScope scope;
+        const uint8_t orig_loop = (block < 0) ? 1u : 0u;
+        uint8_t loop_flag = orig_loop;
+        const ScHookResult rc = dispatch_play_anim_sdk(self, id, loop_flag);
+        if (rc == SC_HOOK_BLOCK)
+            return 0;
+        if (rc == SC_HOOK_MODIFIED && loop_flag != orig_loop)
+            block = loop_flag ? -1 : 0;
+        if (g_anim_listener && !g_in_puppet_anim)
+            g_anim_listener(self, id, block, false, true);
+        bool prev = t_in_play_anim_to;
+        t_in_play_anim_to = true;
+        int r = o_PlayAnimTo(self, id, other, a, block);
+        t_in_play_anim_to = prev;
+        if (!g_air.empty())
+            air_reassert(self, 1);
+        if (r)
+            bhv_report(self, id, 2, 0, block);
+        return r;
+    }
     if (g_anim_listener && !g_in_puppet_anim)
         g_anim_listener(self, id, block, false, true);
     bool prev = t_in_play_anim_to;
@@ -883,6 +954,18 @@ int play_animation(void* c, uint32_t anim_id, int block, bool disable_blend)
 {
     if (!c || !o_PlayAnim)
         return 0;
+    if (modsdk_hooks::has_hooks(SC_HOOK_PLAY_ANIMATION) && on_main() && !t_in_play_anim_hook) {
+        PlayAnimHookScope scope;
+        const uint8_t orig_loop = (block < 0) ? 1u : 0u;
+        uint8_t loop_flag = orig_loop;
+        const ScHookResult rc = dispatch_play_anim_sdk(c, anim_id, loop_flag);
+        if (rc == SC_HOOK_BLOCK)
+            return 0;
+        if (rc == SC_HOOK_MODIFIED && loop_flag != orig_loop)
+            block = loop_flag ? -1 : 0;
+        callguard::Hold puppet(g_in_puppet_anim);
+        return o_PlayAnim(c, anim_id, block, disable_blend ? 1 : 0);
+    }
     callguard::Hold puppet(g_in_puppet_anim);
     return o_PlayAnim(c, anim_id, block, disable_blend ? 1 : 0);
 }
@@ -925,6 +1008,22 @@ void set_own_behaviour_anim_listener(OwnBehaviourAnimListener fn) { g_own_bhv_li
 
 static int SK_THISCALL h_CreaturePlayAnim(void* self, uint32_t id, int a, int b)
 {
+    if (modsdk_hooks::has_hooks(SC_HOOK_PLAY_ANIMATION) && on_main() && !t_in_play_anim_hook) {
+        PlayAnimHookScope scope;
+        const uint8_t orig_loop = (b < 0) ? 1u : 0u;
+        uint8_t loop_flag = orig_loop;
+        const ScHookResult rc = dispatch_play_anim_sdk(self, id, loop_flag);
+        if (rc == SC_HOOK_BLOCK)
+            return 0;
+        if (rc == SC_HOOK_MODIFIED && loop_flag != orig_loop)
+            b = loop_flag ? -1 : 0;
+        int r = o_CreaturePlayAnim(self, id, a, b);
+        if (!g_air.empty())
+            air_reassert(self, 3);
+        if (r)
+            bhv_report(self, id, 0, a, b);
+        return r;
+    }
     int r = o_CreaturePlayAnim(self, id, a, b);
     if (!g_air.empty())
         air_reassert(self, 3);
@@ -1000,6 +1099,25 @@ bool play_behaviour_anim(void* c, uint32_t anim_id, int how, int a, int b)
 {
     if (!c)
         return false;
+    if (modsdk_hooks::has_hooks(SC_HOOK_PLAY_ANIMATION) && on_main() && !t_in_play_anim_hook) {
+        PlayAnimHookScope scope;
+        const uint8_t orig_loop = (b < 0) ? 1u : 0u;
+        uint8_t loop_flag = orig_loop;
+        const ScHookResult rc = dispatch_play_anim_sdk(c, anim_id, loop_flag);
+        if (rc == SC_HOOK_BLOCK)
+            return false;
+        if (rc == SC_HOOK_MODIFIED && loop_flag != orig_loop)
+            b = loop_flag ? -1 : 0;
+        int r = 0;
+        {
+            callguard::Hold puppet(g_in_puppet_anim);
+            if (how == 0 && o_CreaturePlayAnim)
+                r = o_CreaturePlayAnim(c, anim_id, a, b);
+            else if (how != 0 && o_PlayAnim) // (PlayAnimationTo's target is the host's object: played without one)
+                r = o_PlayAnim(c, anim_id, b, a);
+        }
+        return r != 0;
+    }
     int r = 0;
     {
         callguard::Hold puppet(g_in_puppet_anim);
@@ -1888,6 +2006,8 @@ static bool SK_THISCALL h_AcquireCombatSlot(void* node_data, bool force)
 
 using CreatureExecuteAction_t = void(SK_THISCALL*)(void*, uint32_t, void*);
 static CreatureExecuteAction_t o_CreatureExecuteAction = nullptr;
+static thread_local bool t_in_creature_action_hook = false;
+
 static void SK_THISCALL h_CreatureExecuteAction(void* self, uint32_t msg_id, void* msg)
 {
     // BUG-1985: Guard [cCreatureModeStrategy + 0x24] against signed/unsigned underflow (0 -> 0xFFFFFFFF -> infight=4.29e9).
@@ -1904,6 +2024,30 @@ static void SK_THISCALL h_CreatureExecuteAction(void* self, uint32_t msg_id, voi
         } else if (cur < 0) {
             field<uint32_t>(self, 0x24) = 0u;
         }
+    }
+    if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_ACTION) && on_main() && !t_in_creature_action_hook) {
+        struct ScopedActionGuard {
+            bool prev;
+            ScopedActionGuard() noexcept : prev(t_in_creature_action_hook) { t_in_creature_action_hook = true; }
+            ~ScopedActionGuard() noexcept { t_in_creature_action_hook = prev; }
+        } action_guard;
+        void* actor_obj = nullptr;
+        if (msg && skg::readable(msg, sizeof(void*))) {
+            void* cand = *reinterpret_cast<void* const*>(msg);
+            if (reinterpret_cast<uintptr_t>(cand) >= 0x10000u && creature_listed(cand))
+                actor_obj = cand;
+        }
+        if (!actor_obj)
+            actor_obj = avatar();
+        ScEvCreatureAction ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.action_id = msg_id;
+        ev.game_mode = mode_id();
+        ev.is_host = modsdk_hooks::is_host_now() ? 1u : 0u;
+        ev.actor = modsdk_entity_handle(actor_obj, 0x18EB45Eu);
+        ev.data_ptr = reinterpret_cast<uintptr_t>(msg);
+        if (modsdk_hooks::dispatch(SC_HOOK_CREATURE_ACTION, &ev) == SC_HOOK_BLOCK)
+            return;
     }
     o_CreatureExecuteAction(self, msg_id, msg);
 }
@@ -2995,6 +3139,8 @@ void place(void* c, const net::Vec3& pos, const net::Quat& rot)
 
 void air_hold(void* c, bool on, const net::Vec3& pos, const net::Quat& rot, const net::Vec3& vel)
 {
+    if (on && c && !g_mound.empty())
+        std::erase_if(g_mound, [c](const MoundHold& m) { return m.c == c; });
     for (size_t i = 0; i < g_air.size(); i++)
         if (g_air[i].c == c) {
             if (on) { // BUG-1754: refresh serial on update so address reuse does not leave a stale serial
@@ -3044,10 +3190,63 @@ static void air_reassert(void* c, int where)
         }
 }
 
+static void* find_creature_for_ac(void* ac)
+{
+    if (!ac)
+        return nullptr;
+    if (void* av = avatar(); av && skg::readable(av, 0xB58) && field<void*>(av, 0xB54) == ac)
+        return av;
+    for (const LiveRef& r : g_puppets) {
+        if (r.p && skg::readable(r.p, 0xB58) && field<void*>(r.p, 0xB54) == ac && puppet_matches(r, false))
+            return r.p;
+    }
+    for (const AirHold& h : g_air) {
+        if (h.ac == ac && air_hold_live(h))
+            return h.c;
+    }
+    if (!g_ready)
+        return nullptr;
+    struct FindAcCtx {
+        void* ac;
+        void* found;
+    } ctx{ac, nullptr};
+    for_each_live_object(
+        [](void* obj, uint32_t noun, void* u) {
+            auto* c = static_cast<FindAcCtx*>(u);
+            if (noun == 0x18EB45Eu && skg::readable(obj, 0xB58) && field<void*>(obj, 0xB54) == c->ac) {
+                c->found = obj;
+                return false;
+            }
+            return true;
+        },
+        &ctx);
+    return ctx.found;
+}
+
 // the animation system's own start (Anim::AnimatedCreature::PlayAnimation 0xA0C5D0, a vtable slot every start
 // goes through, also the locomotion's: the walk start, fall -> idle)
 static int SK_THISCALL h_AcPlay(void* ac, uint32_t id, int a)
 {
+    if (modsdk_hooks::has_hooks(SC_HOOK_PLAY_ANIMATION) && on_main() && !t_in_play_anim_hook) {
+        PlayAnimHookScope scope;
+        void* creature_obj = find_creature_for_ac(ac);
+        uint8_t loop_flag = 0u;
+        if (a != 0 && skg::readable(reinterpret_cast<const void*>(static_cast<uintptr_t>(a)), sizeof(int))) {
+            const int choice = *reinterpret_cast<const int*>(static_cast<uintptr_t>(a));
+            loop_flag = (choice < 0) ? 1u : 0u;
+        }
+        const ScHookResult rc = dispatch_play_anim_sdk(creature_obj, id, loop_flag);
+        if (rc == SC_HOOK_BLOCK)
+            return 0;
+        int r = o_AcPlay(ac, id, a);
+        if (!g_air.empty())
+            for (auto& h : g_air)
+                if (h.ac == ac) {
+                    air_reassert(h.c, 4); // (may drop h: BUG-0995)
+                    break;
+                }
+        return r;
+    }
     int r = o_AcPlay(ac, id, a);
     if (!g_air.empty())
         for (auto& h : g_air)

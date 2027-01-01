@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d9.h>
 #include <iphlpapi.h>
 
 #include <algorithm>
@@ -2149,8 +2150,89 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
     return v;
 }
 
+using SporeKitOverlayBracketFn = void(__cdecl*)(int);
+using SporeKitSetOverlayBracketCbFn = void(__cdecl*)(SporeKitOverlayBracketFn);
+
+static void __cdecl on_sporekit_d3d_overlay_bracket(int active)
+{
+    modsdk_hooks::set_d3d_inside_overlay(active != 0);
+}
+
+static void set_sporekit_overlay_bracket_bridge(bool enable)
+{
+    HMODULE kit = GetModuleHandleA("sporekit.dll");
+    if (kit) {
+        FARPROC raw = GetProcAddress(kit, "sporekit_set_overlay_bracket_cb");
+        SporeKitSetOverlayBracketCbFn setter = nullptr;
+        if (raw)
+            memcpy(&setter, &raw, sizeof(setter));
+        if (setter)
+            setter(enable ? &on_sporekit_d3d_overlay_bracket : nullptr);
+    }
+    if (!enable)
+        modsdk_hooks::set_d3d_inside_overlay(false);
+}
+
+static void dispatch_d3d_reset(uint8_t phase, void* dev)
+{
+    if (!modsdk_hooks::has_hooks(SC_HOOK_D3D_RESET))
+        return;
+    int sw = 0, sh = 0;
+    if (H && H->screen_size)
+        H->screen_size(&sw, &sh);
+    if (phase == 1u && (sw <= 0 || sh <= 0) && dev) {
+        auto* d3d = static_cast<IDirect3DDevice9*>(dev);
+        IDirect3DSurface9* bb = nullptr;
+        if (SUCCEEDED(d3d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+            D3DSURFACE_DESC desc{};
+            if (SUCCEEDED(bb->GetDesc(&desc))) {
+                sw = static_cast<int>(desc.Width);
+                sh = static_cast<int>(desc.Height);
+            }
+            bb->Release();
+        }
+        if (sw <= 0 || sh <= 0) {
+            D3DVIEWPORT9 vp{};
+            if (SUCCEEDED(d3d->GetViewport(&vp))) {
+                sw = static_cast<int>(vp.Width);
+                sh = static_cast<int>(vp.Height);
+            }
+        }
+    }
+    ScEvD3dReset ev{};
+    ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+    ev.width = sw > 0 ? static_cast<uint32_t>(sw) : 0u;
+    ev.height = sh > 0 ? static_cast<uint32_t>(sh) : 0u;
+    ev.phase = phase;
+    ev.device = reinterpret_cast<uintptr_t>(dev);
+    modsdk_hooks::dispatch(SC_HOOK_D3D_RESET, &ev);
+}
+
+static void on_device_lost(void*, int, void* dev)
+{
+    dispatch_d3d_reset(0u, dev);
+}
+
+static void on_device_reset(void*, int, void* dev)
+{
+    dispatch_d3d_reset(1u, dev);
+}
+
 void on_overlay(void*, int, void* dev)
 {
+    struct OverlayFlagScope {
+        bool prev;
+        OverlayFlagScope() noexcept : prev(modsdk_hooks::is_d3d_inside_overlay())
+        {
+            if (!prev)
+                modsdk_hooks::set_d3d_inside_overlay(true);
+        }
+        ~OverlayFlagScope() noexcept
+        {
+            if (!prev)
+                modsdk_hooks::set_d3d_inside_overlay(false);
+        }
+    } overlay_flag_scope;
     SkFrameScope frame_scope;
     if (!gamefixes::sim_readable_cache_active())
         skg::reset_readable_cache_root();
@@ -3407,6 +3489,7 @@ void init_ui()
 
 void on_unload()
 {
+    set_sporekit_overlay_bracket_bridge(false);
     modsdk::shutdown();
     store::flush_pending(); // BUG-2005: flush any pending per-player store write synchronously before shutdown
     editor_depth::shutdown();
@@ -3987,6 +4070,9 @@ static void init_session()
     }
     keepalive_start();
     H->subscribe(M, SK_EV_OVERLAY, on_overlay, nullptr);
+    H->subscribe(M, SK_EV_DEVICE_LOST, on_device_lost, nullptr);
+    H->subscribe(M, SK_EV_DEVICE_RESET, on_device_reset, nullptr);
+    set_sporekit_overlay_bracket_bridge(true);
 }
 
 // sporekit_mod_main, phase: teamplay and the game hooks of the creature stage and its editors (vote.cpp, puppets.cpp)
