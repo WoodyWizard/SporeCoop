@@ -1,0 +1,2254 @@
+// Pure C++20 Modding SDK core engine implementation (modsdk_types.h).
+#include "modsdk_types.h"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <queue>
+#include <set>
+#include <tuple>
+#include <unordered_map>
+
+namespace modsdk {
+
+namespace {
+
+std::string ascii_lower(std::string_view s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s)
+        out.push_back((c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : (char)c);
+    return out;
+}
+
+std::string_view trim_ws(std::string_view s)
+{
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+        s.remove_suffix(1);
+    return s;
+}
+
+bool has_path_traversal(std::string_view path)
+{
+    if (path.empty())
+        return false;
+    if (path.front() == '/' || path.front() == '\\')
+        return true;
+    if (path.size() >= 2 && std::isalpha((unsigned char)path[0]) && path[1] == ':')
+        return true;
+    size_t i = 0;
+    while (i < path.size()) {
+        size_t j = path.find_first_of("/\\", i);
+        if (j == std::string_view::npos)
+            j = path.size();
+        std::string_view seg = path.substr(i, j - i);
+        if (seg == "..")
+            return true;
+        i = j + 1;
+    }
+    return false;
+}
+
+std::string_view path_basename(std::string_view p)
+{
+    while (!p.empty() && (p.back() == '/' || p.back() == '\\'))
+        p.remove_suffix(1);
+    size_t pos = p.find_last_of("/\\");
+    return pos == std::string_view::npos ? p : p.substr(pos + 1);
+}
+
+bool ends_with_ci(std::string_view s, std::string_view suffix)
+{
+    if (s.size() < suffix.size())
+        return false;
+    std::string_view tail = s.substr(s.size() - suffix.size());
+    for (size_t i = 0; i < suffix.size(); i++) {
+        unsigned char a = (unsigned char)tail[i];
+        unsigned char b = (unsigned char)suffix[i];
+        if (a >= 'A' && a <= 'Z')
+            a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (unsigned char)(b - 'A' + 'a');
+        if (a != b)
+            return false;
+    }
+    return true;
+}
+
+bool parse_int32_sv(std::string_view s, int32_t& out)
+{
+    if (s.empty())
+        return false;
+    int32_t v = 0;
+    auto r = std::from_chars(s.data(), s.data() + s.size(), v, 10);
+    if (r.ec != std::errc{} || r.ptr != s.data() + s.size())
+        return false;
+    out = v;
+    return true;
+}
+
+void fnv1a_64_u32(uint64_t& h, uint32_t v)
+{
+    uint8_t b[4] = {(uint8_t)(v & 0xFFu), (uint8_t)((v >> 8) & 0xFFu), (uint8_t)((v >> 16) & 0xFFu),
+                    (uint8_t)((v >> 24) & 0xFFu)};
+    h = fnv1a_64(b, 4, h);
+}
+
+void fnv1a_64_u64(uint64_t& h, uint64_t v)
+{
+    fnv1a_64_u32(h, (uint32_t)(v & 0xFFFFFFFFull));
+    fnv1a_64_u32(h, (uint32_t)(v >> 32));
+}
+
+void fnv1a_64_bytes(uint64_t& h, const uint8_t* p, size_t n)
+{
+    fnv1a_64_u64(h, (uint64_t)n);
+    if (n)
+        h = fnv1a_64(p, n, h);
+}
+
+void fnv1a_64_lenstr(uint64_t& h, std::string_view s)
+{
+    fnv1a_64_u32(h, (uint32_t)s.size());
+    if (!s.empty())
+        h = fnv1a_64(reinterpret_cast<const uint8_t*>(s.data()), s.size(), h);
+}
+
+// ---------------------------------------------------------------- Minimal Zero-Dependency JSON Parser
+
+struct JsonVal {
+    enum class Type : uint8_t { Null, Bool, Int, Double, String, Array, Object };
+    Type type = Type::Null;
+    bool bval = false;
+    int64_t ival = 0;
+    double dval = 0.0;
+    std::string sval;
+    std::vector<JsonVal> arr;
+    std::vector<std::string> obj_keys;
+    std::vector<JsonVal> obj_vals;
+
+    const JsonVal* find(std::string_view key) const
+    {
+        if (type != Type::Object)
+            return nullptr;
+        for (size_t i = 0; i < obj_keys.size(); i++)
+            if (obj_keys[i] == key)
+                return &obj_vals[i];
+        return nullptr;
+    }
+};
+
+class JsonParser {
+public:
+    static constexpr int kMaxDepth = 32;
+    static constexpr size_t kMaxInputBytes = 1u << 20;
+
+    explicit JsonParser(std::string_view src) : src_(src)
+    {
+        if (src_.size() >= 3 && (unsigned char)src_[0] == 0xEF && (unsigned char)src_[1] == 0xBB &&
+            (unsigned char)src_[2] == 0xBF)
+            pos_ = 3;
+    }
+
+    bool parse(JsonVal& out, std::string& err)
+    {
+        if (src_.size() > kMaxInputBytes) {
+            err = "mod.json exceeds 1 MiB limit";
+            return false;
+        }
+        skip_ws();
+        if (!parse_value(out, 0, err))
+            return false;
+        skip_ws();
+        if (pos_ != src_.size()) {
+            err = "unexpected trailing data in JSON";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    std::string_view src_;
+    size_t pos_ = 0;
+
+    void skip_ws()
+    {
+        while (pos_ < src_.size()) {
+            char c = src_[pos_];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+                pos_++;
+            else
+                break;
+        }
+    }
+
+    bool eof() const { return pos_ >= src_.size(); }
+    char peek() const { return eof() ? '\0' : src_[pos_]; }
+
+    static void append_utf8(std::string& out, uint32_t cp)
+    {
+        if (cp <= 0x7Fu) {
+            out.push_back((char)cp);
+        } else if (cp <= 0x7FFu) {
+            out.push_back((char)(0xC0u | (cp >> 6)));
+            out.push_back((char)(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back((char)(0xE0u | (cp >> 12)));
+            out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back((char)(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            out.push_back((char)(0xF0u | (cp >> 18)));
+            out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back((char)(0x80u | (cp & 0x3Fu)));
+        }
+    }
+
+    bool parse_hex4(uint32_t& out)
+    {
+        if (pos_ + 4 > src_.size())
+            return false;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; i++) {
+            char c = src_[pos_ + i];
+            uint32_t d = 0;
+            if (c >= '0' && c <= '9')
+                d = (uint32_t)(c - '0');
+            else if (c >= 'a' && c <= 'f')
+                d = (uint32_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F')
+                d = (uint32_t)(c - 'A' + 10);
+            else
+                return false;
+            v = (v << 4) | d;
+        }
+        pos_ += 4;
+        out = v;
+        return true;
+    }
+
+    bool parse_string(std::string& out, std::string& err)
+    {
+        if (eof() || src_[pos_] != '"') {
+            err = "expected '\"' starting string";
+            return false;
+        }
+        pos_++;
+        out.clear();
+        while (!eof()) {
+            unsigned char c = (unsigned char)src_[pos_++];
+            if (c == '"')
+                return true;
+            if (c < 0x20u) {
+                err = "unescaped control character in JSON string";
+                return false;
+            }
+            if (c != '\\') {
+                out.push_back((char)c);
+                continue;
+            }
+            if (eof()) {
+                err = "unterminated escape sequence in JSON string";
+                return false;
+            }
+            char esc = src_[pos_++];
+            switch (esc) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            case 'u': {
+                uint32_t u1 = 0;
+                if (!parse_hex4(u1)) {
+                    err = "invalid \\uXXXX escape in JSON string";
+                    return false;
+                }
+                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                    if (pos_ + 2 > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u') {
+                        err = "missing low surrogate after high surrogate in JSON string";
+                        return false;
+                    }
+                    pos_ += 2;
+                    uint32_t u2 = 0;
+                    if (!parse_hex4(u2) || u2 < 0xDC00u || u2 > 0xDFFFu) {
+                        err = "invalid low surrogate in JSON string";
+                        return false;
+                    }
+                    uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                    append_utf8(out, cp);
+                } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                    err = "unexpected lone low surrogate in JSON string";
+                    return false;
+                } else {
+                    append_utf8(out, u1);
+                }
+                break;
+            }
+            default:
+                err = "unknown escape sequence in JSON string";
+                return false;
+            }
+        }
+        err = "unterminated JSON string";
+        return false;
+    }
+
+    bool parse_number(JsonVal& out, std::string& err)
+    {
+        size_t start = pos_;
+        if (!eof() && src_[pos_] == '-')
+            pos_++;
+        if (eof()) {
+            err = "incomplete JSON number";
+            return false;
+        }
+        if (src_[pos_] == '0') {
+            pos_++;
+        } else if (src_[pos_] >= '1' && src_[pos_] <= '9') {
+            while (!eof() && src_[pos_] >= '0' && src_[pos_] <= '9')
+                pos_++;
+        } else {
+            err = "invalid JSON number";
+            return false;
+        }
+        bool is_float = false;
+        if (!eof() && src_[pos_] == '.') {
+            is_float = true;
+            pos_++;
+            if (eof() || src_[pos_] < '0' || src_[pos_] > '9') {
+                err = "invalid fractional JSON number";
+                return false;
+            }
+            while (!eof() && src_[pos_] >= '0' && src_[pos_] <= '9')
+                pos_++;
+        }
+        if (!eof() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
+            is_float = true;
+            pos_++;
+            if (!eof() && (src_[pos_] == '+' || src_[pos_] == '-'))
+                pos_++;
+            if (eof() || src_[pos_] < '0' || src_[pos_] > '9') {
+                err = "invalid exponent in JSON number";
+                return false;
+            }
+            while (!eof() && src_[pos_] >= '0' && src_[pos_] <= '9')
+                pos_++;
+        }
+        std::string_view tok = src_.substr(start, pos_ - start);
+        if (!is_float) {
+            int64_t iv = 0;
+            auto r = std::from_chars(tok.data(), tok.data() + tok.size(), iv, 10);
+            if (r.ec == std::errc{} && r.ptr == tok.data() + tok.size()) {
+                out.type = JsonVal::Type::Int;
+                out.ival = iv;
+                out.dval = (double)iv;
+                return true;
+            }
+        }
+        std::string tmp(tok);
+        char* endp = nullptr;
+        double dv = std::strtod(tmp.c_str(), &endp);
+        if (!endp || *endp != '\0' || !std::isfinite(dv)) {
+            err = "JSON number out of range";
+            return false;
+        }
+        out.type = JsonVal::Type::Double;
+        out.dval = dv;
+        return true;
+    }
+
+    bool parse_value(JsonVal& out, int depth, std::string& err)
+    {
+        if (depth > kMaxDepth) {
+            err = "JSON nesting depth exceeded";
+            return false;
+        }
+        skip_ws();
+        if (eof()) {
+            err = "unexpected end of JSON input";
+            return false;
+        }
+        char c = peek();
+        if (c == '{')
+            return parse_object(out, depth + 1, err);
+        if (c == '[')
+            return parse_array(out, depth + 1, err);
+        if (c == '"') {
+            out.type = JsonVal::Type::String;
+            return parse_string(out.sval, err);
+        }
+        if (c == '-' || (c >= '0' && c <= '9'))
+            return parse_number(out, err);
+        if (src_.substr(pos_).starts_with("true")) {
+            pos_ += 4;
+            out.type = JsonVal::Type::Bool;
+            out.bval = true;
+            return true;
+        }
+        if (src_.substr(pos_).starts_with("false")) {
+            pos_ += 5;
+            out.type = JsonVal::Type::Bool;
+            out.bval = false;
+            return true;
+        }
+        if (src_.substr(pos_).starts_with("null")) {
+            pos_ += 4;
+            out.type = JsonVal::Type::Null;
+            return true;
+        }
+        err = "unexpected token in JSON";
+        return false;
+    }
+
+    bool parse_array(JsonVal& out, int depth, std::string& err)
+    {
+        pos_++; // '['
+        out.type = JsonVal::Type::Array;
+        out.arr.clear();
+        skip_ws();
+        if (!eof() && peek() == ']') {
+            pos_++;
+            return true;
+        }
+        while (true) {
+            JsonVal elem;
+            if (!parse_value(elem, depth, err))
+                return false;
+            out.arr.push_back(std::move(elem));
+            skip_ws();
+            if (eof()) {
+                err = "unterminated JSON array";
+                return false;
+            }
+            if (peek() == ']') {
+                pos_++;
+                return true;
+            }
+            if (peek() != ',') {
+                err = "expected ',' or ']' in JSON array";
+                return false;
+            }
+            pos_++;
+        }
+    }
+
+    bool parse_object(JsonVal& out, int depth, std::string& err)
+    {
+        pos_++; // '{'
+        out.type = JsonVal::Type::Object;
+        out.obj_keys.clear();
+        out.obj_vals.clear();
+        skip_ws();
+        if (!eof() && peek() == '}') {
+            pos_++;
+            return true;
+        }
+        while (true) {
+            skip_ws();
+            std::string key;
+            if (!parse_string(key, err))
+                return false;
+            skip_ws();
+            if (eof() || peek() != ':') {
+                err = "expected ':' after JSON object key";
+                return false;
+            }
+            pos_++;
+            JsonVal val;
+            if (!parse_value(val, depth, err))
+                return false;
+            out.obj_keys.push_back(std::move(key));
+            out.obj_vals.push_back(std::move(val));
+            skip_ws();
+            if (eof()) {
+                err = "unterminated JSON object";
+                return false;
+            }
+            if (peek() == '}') {
+                pos_++;
+                return true;
+            }
+            if (peek() != ',') {
+                err = "expected ',' or '}' in JSON object";
+                return false;
+            }
+            pos_++;
+        }
+    }
+};
+
+// ---------------------------------------------------------------- Lightweight XML Helpers (for ModInfo.xml)
+
+std::string decode_xml_entities(std::string_view s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] != '&') {
+            out.push_back(s[i++]);
+            continue;
+        }
+        size_t semi = s.find(';', i + 1);
+        if (semi == std::string_view::npos || semi - i > 12) {
+            out.push_back(s[i++]);
+            continue;
+        }
+        std::string_view ent = s.substr(i + 1, semi - i - 1);
+        if (ent == "amp") {
+            out.push_back('&');
+        } else if (ent == "lt") {
+            out.push_back('<');
+        } else if (ent == "gt") {
+            out.push_back('>');
+        } else if (ent == "quot") {
+            out.push_back('"');
+        } else if (ent == "apos") {
+            out.push_back('\'');
+        } else if (!ent.empty() && ent[0] == '#') {
+            uint32_t cp = 0;
+            bool ok = false;
+            if (ent.size() > 2 && (ent[1] == 'x' || ent[1] == 'X')) {
+                auto sub = ent.substr(2);
+                auto r = std::from_chars(sub.data(), sub.data() + sub.size(), cp, 16);
+                ok = r.ec == std::errc{} && r.ptr == sub.data() + sub.size();
+            } else if (ent.size() > 1) {
+                auto sub = ent.substr(1);
+                auto r = std::from_chars(sub.data(), sub.data() + sub.size(), cp, 10);
+                ok = r.ec == std::errc{} && r.ptr == sub.data() + sub.size();
+            }
+            if (ok && cp > 0 && cp <= 0x10FFFFu) {
+                if (cp <= 0x7Fu) {
+                    out.push_back((char)cp);
+                } else if (cp <= 0x7FFu) {
+                    out.push_back((char)(0xC0u | (cp >> 6)));
+                    out.push_back((char)(0x80u | (cp & 0x3Fu)));
+                } else if (cp <= 0xFFFFu) {
+                    out.push_back((char)(0xE0u | (cp >> 12)));
+                    out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out.push_back((char)(0x80u | (cp & 0x3Fu)));
+                } else {
+                    out.push_back((char)(0xF0u | (cp >> 18)));
+                    out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+                    out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out.push_back((char)(0x80u | (cp & 0x3Fu)));
+                }
+            } else {
+                out.append(s.substr(i, semi - i + 1));
+            }
+        } else {
+            out.append(s.substr(i, semi - i + 1));
+        }
+        i = semi + 1;
+    }
+    return out;
+}
+
+bool parse_xml_attrs(std::string_view attr_text, std::map<std::string, std::string>& attrs, std::string& err)
+{
+    attrs.clear();
+    size_t i = 0;
+    const size_t n = attr_text.size();
+    while (i < n) {
+        while (i < n && std::isspace((unsigned char)attr_text[i]))
+            i++;
+        if (i >= n)
+            break;
+        size_t ks = i;
+        while (i < n && !std::isspace((unsigned char)attr_text[i]) && attr_text[i] != '=')
+            i++;
+        std::string key(attr_text.substr(ks, i - ks));
+        while (i < n && std::isspace((unsigned char)attr_text[i]))
+            i++;
+        if (i >= n || attr_text[i] != '=') {
+            err = "malformed XML attribute in ModInfo.xml";
+            return false;
+        }
+        i++;
+        while (i < n && std::isspace((unsigned char)attr_text[i]))
+            i++;
+        if (i >= n || (attr_text[i] != '"' && attr_text[i] != '\'')) {
+            err = "missing quoted XML attribute value in ModInfo.xml";
+            return false;
+        }
+        char q = attr_text[i++];
+        size_t vs = i;
+        while (i < n && attr_text[i] != q)
+            i++;
+        if (i >= n) {
+            err = "unterminated XML attribute quote in ModInfo.xml";
+            return false;
+        }
+        attrs[ascii_lower(key)] = decode_xml_entities(attr_text.substr(vs, i - vs));
+        i++;
+    }
+    return true;
+}
+
+void split_sporemod_files(std::string_view text, std::vector<std::string>& out)
+{
+    // SporeModAPI Easy Installer separates multi-file entries with '?' (or commas/newlines).
+    size_t i = 0;
+    while (i < text.size()) {
+        size_t j = text.find_first_of("?,\r\n", i);
+        if (j == std::string_view::npos)
+            j = text.size();
+        std::string_view tok = trim_ws(text.substr(i, j - i));
+        if (!tok.empty()) {
+            std::string dec = decode_xml_entities(tok);
+            if (std::find(out.begin(), out.end(), dec) == out.end())
+                out.push_back(std::move(dec));
+        }
+        i = j + 1;
+    }
+}
+
+void append_unique(std::vector<std::string>& vec, const std::string& val)
+{
+    if (!val.empty() && std::find(vec.begin(), vec.end(), val) == vec.end())
+        vec.push_back(val);
+}
+
+bool read_string_array(const JsonVal& arr_val, std::vector<std::string>& out, bool forbid_traversal, std::string& err,
+                       const char* field_name)
+{
+    if (arr_val.type != JsonVal::Type::Array) {
+        err = std::string("'") + field_name + "' must be an array of strings";
+        return false;
+    }
+    out.clear();
+    for (const auto& elem : arr_val.arr) {
+        if (elem.type != JsonVal::Type::String || elem.sval.empty()) {
+            err = std::string("'") + field_name + "' elements must be non-empty strings";
+            return false;
+        }
+        if (forbid_traversal && has_path_traversal(elem.sval)) {
+            err = std::string("'") + field_name + "' contains unsafe path: " + elem.sval;
+            return false;
+        }
+        out.push_back(elem.sval);
+    }
+    return true;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- Enum Helpers
+
+const char* mod_kind_name(ModKind k)
+{
+    switch (k) {
+    case ModKind::Unknown: return "unknown";
+    case ModKind::SdkDll: return "sdk_dll";
+    case ModKind::ModApiBridge: return "modapi_bridge";
+    case ModKind::Package: return "package";
+    case ModKind::Hybrid: return "hybrid";
+    case ModKind::ExternalLoader: return "external_loader";
+    }
+    return "unknown";
+}
+
+bool parse_mod_kind(std::string_view s, ModKind& out)
+{
+    std::string l = ascii_lower(trim_ws(s));
+    if (l == "sdk_dll" || l == "sdk" || l == "dll") {
+        out = ModKind::SdkDll;
+        return true;
+    }
+    if (l == "modapi_bridge" || l == "modapi") {
+        out = ModKind::ModApiBridge;
+        return true;
+    }
+    if (l == "package" || l == "pkg" || l == "dbpf") {
+        out = ModKind::Package;
+        return true;
+    }
+    if (l == "hybrid" || l == "sporemod") {
+        out = ModKind::Hybrid;
+        return true;
+    }
+    if (l == "external_loader" || l == "external" || l == "loader") {
+        out = ModKind::ExternalLoader;
+        return true;
+    }
+    if (l == "unknown") {
+        out = ModKind::Unknown;
+        return true;
+    }
+    return false;
+}
+
+const char* mod_tier_name(ModTier t)
+{
+    switch (t) {
+    case ModTier::ClientOnly: return "client_only";
+    case ModTier::AssetCompat: return "asset_compat";
+    case ModTier::GameplaySync: return "gameplay_sync";
+    }
+    return "client_only";
+}
+
+bool parse_mod_tier(std::string_view s, ModTier& out)
+{
+    std::string l = ascii_lower(trim_ws(s));
+    if (l == "client_only" || l == "client" || l == "cosmetic") {
+        out = ModTier::ClientOnly;
+        return true;
+    }
+    if (l == "asset_compat" || l == "asset" || l == "parts" || l == "optional") {
+        out = ModTier::AssetCompat;
+        return true;
+    }
+    if (l == "gameplay_sync" || l == "gameplay" || l == "synced" || l == "required") {
+        out = ModTier::GameplaySync;
+        return true;
+    }
+    return false;
+}
+
+const char* mismatch_policy_name(MismatchPolicy p)
+{
+    switch (p) {
+    case MismatchPolicy::Warn: return "warn";
+    case MismatchPolicy::Strict: return "strict";
+    case MismatchPolicy::Allow: return "allow";
+    }
+    return "warn";
+}
+
+bool parse_mismatch_policy(std::string_view s, MismatchPolicy& out)
+{
+    std::string l = ascii_lower(trim_ws(s));
+    if (l == "warn") {
+        out = MismatchPolicy::Warn;
+        return true;
+    }
+    if (l == "strict") {
+        out = MismatchPolicy::Strict;
+        return true;
+    }
+    if (l == "allow" || l == "permissive") {
+        out = MismatchPolicy::Allow;
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- Hashing, Validation & SemVer
+
+uint32_t mod_id_hash_sv(std::string_view id)
+{
+    uint32_t h = 0x811C9DC5u;
+    for (unsigned char c : id) {
+        h ^= c;
+        h *= 0x01000193u;
+    }
+    return h;
+}
+
+uint32_t mod_id_hash(const std::string& id) { return mod_id_hash_sv(id); }
+
+uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed)
+{
+    uint64_t h = seed;
+    for (size_t i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 0x100000001B3ull;
+    }
+    return h;
+}
+
+uint64_t fnv1a_64_str(std::string_view s, uint64_t seed)
+{
+    return fnv1a_64(reinterpret_cast<const uint8_t*>(s.data()), s.size(), seed);
+}
+
+bool is_valid_mod_id(std::string_view id)
+{
+    // Matches ^[a-z0-9][a-z0-9._-]{1,35}$ (total 2..36 chars so "mod." + id <= 40 chars).
+    if (id.size() < 2 || id.size() > 36)
+        return false;
+    auto is_alnum_lower = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+    if (!is_alnum_lower(id.front()))
+        return false;
+    for (size_t i = 0; i < id.size(); i++) {
+        char c = id[i];
+        if (!is_alnum_lower(c) && c != '.' && c != '_' && c != '-')
+            return false;
+        if (c == '.' && i + 1 < id.size() && id[i + 1] == '.')
+            return false;
+    }
+    return true;
+}
+
+bool is_valid_store_feature(std::string_view feature)
+{
+    if (feature.empty() || feature.size() > 40)
+        return false;
+    for (char c : feature) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+std::string store_feature_name(std::string_view id)
+{
+    std::string body;
+    body.reserve(std::min<size_t>(id.size(), 36));
+    bool prev_dot = false;
+    for (unsigned char uc : id) {
+        char c = (uc >= 'A' && uc <= 'Z') ? (char)(uc - 'A' + 'a') : (char)uc;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok)
+            c = '_';
+        if (c == '.' && (body.empty() || prev_dot))
+            continue;
+        prev_dot = (c == '.');
+        body.push_back(c);
+        if (body.size() >= 36)
+            break;
+    }
+    while (!body.empty() && body.back() == '.')
+        body.pop_back();
+    bool has_alnum = false;
+    for (char c : body)
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+            has_alnum = true;
+    if (!has_alnum)
+        return "";
+    std::string out = "mod." + body;
+    return is_valid_store_feature(out) ? out : "";
+}
+
+SemVer parse_semver(std::string_view s)
+{
+    SemVer v;
+    s = trim_ws(s);
+    if (s.empty())
+        return v;
+    if (s.front() == 'v' || s.front() == 'V')
+        s.remove_prefix(1);
+    if (s.empty())
+        return v;
+    // Strip build metadata "+..."
+    size_t plus = s.find('+');
+    if (plus != std::string_view::npos)
+        s = s.substr(0, plus);
+    // Split prerelease "-..."
+    size_t dash = s.find('-');
+    if (dash != std::string_view::npos) {
+        v.prerelease = std::string(s.substr(dash + 1));
+        s = s.substr(0, dash);
+    }
+    if (s.empty())
+        return v;
+    int parts[3] = {0, 0, 0};
+    int count = 0;
+    size_t i = 0;
+    while (i <= s.size()) {
+        if (count >= 3)
+            return SemVer{};
+        size_t dot = s.find('.', i);
+        std::string_view tok = (dot == std::string_view::npos) ? s.substr(i) : s.substr(i, dot - i);
+        if (tok.empty())
+            return SemVer{};
+        for (char c : tok)
+            if (c < '0' || c > '9')
+                return SemVer{};
+        int32_t num = 0;
+        if (!parse_int32_sv(tok, num) || num < 0)
+            return SemVer{};
+        parts[count++] = num;
+        if (dot == std::string_view::npos)
+            break;
+        i = dot + 1;
+    }
+    if (count < 1)
+        return SemVer{};
+    v.major = parts[0];
+    v.minor = parts[1];
+    v.patch = parts[2];
+    v.valid = true;
+    return v;
+}
+
+int compare_semver(const SemVer& a, const SemVer& b)
+{
+    if (a.major != b.major)
+        return a.major < b.major ? -1 : 1;
+    if (a.minor != b.minor)
+        return a.minor < b.minor ? -1 : 1;
+    if (a.patch != b.patch)
+        return a.patch < b.patch ? -1 : 1;
+    // Release (empty prerelease) is newer than any prerelease of same major.minor.patch.
+    if (a.prerelease.empty() != b.prerelease.empty())
+        return a.prerelease.empty() ? 1 : -1;
+    if (a.prerelease != b.prerelease)
+        return a.prerelease < b.prerelease ? -1 : 1;
+    return 0;
+}
+
+bool version_satisfies(std::string_view actual, std::string_view min_required)
+{
+    min_required = trim_ws(min_required);
+    if (min_required.empty())
+        return true;
+    SemVer a = parse_semver(actual);
+    SemVer m = parse_semver(min_required);
+    if (!a.valid || !m.valid)
+        return false;
+    return compare_semver(a, m) >= 0;
+}
+
+// ---------------------------------------------------------------- mod.json Parser
+
+bool parse_mod_json(std::string_view json_text, ModManifest& out, std::string* err)
+{
+    out = ModManifest{};
+    std::string local_err;
+    auto fail = [&](const std::string& msg) {
+        out = ModManifest{};
+        if (err)
+            *err = msg;
+        return false;
+    };
+
+    JsonVal root;
+    JsonParser parser(json_text);
+    if (!parser.parse(root, local_err))
+        return fail(local_err);
+    if (root.type != JsonVal::Type::Object)
+        return fail("mod.json root must be a JSON object");
+
+    auto req_str = [&](const char* k, std::string& dst) -> bool {
+        const JsonVal* v = root.find(k);
+        if (!v || v->type != JsonVal::Type::String || v->sval.empty()) {
+            local_err = std::string("missing or invalid required string field '") + k + "'";
+            return false;
+        }
+        dst = v->sval;
+        return true;
+    };
+
+    if (!req_str("id", out.id))
+        return fail(local_err);
+    if (!is_valid_mod_id(out.id))
+        return fail("invalid mod id '" + out.id + "' (must match ^[a-z0-9][a-z0-9._-]{1,35}$)");
+    if (!req_str("name", out.name))
+        return fail(local_err);
+    if (!req_str("version", out.version))
+        return fail(local_err);
+    if (!parse_semver(out.version).valid)
+        return fail("invalid semver version '" + out.version + "'");
+
+    if (const JsonVal* v = root.find("author")) {
+        if (v->type != JsonVal::Type::String)
+            return fail("'author' must be a string");
+        out.author = v->sval;
+    } else if (const JsonVal* va = root.find("authors")) {
+        std::vector<std::string> authors;
+        if (!read_string_array(*va, authors, false, local_err, "authors"))
+            return fail(local_err);
+        for (size_t i = 0; i < authors.size(); i++)
+            out.author += (i ? ", " : "") + authors[i];
+    }
+
+    if (const JsonVal* v = root.find("description")) {
+        if (v->type != JsonVal::Type::String)
+            return fail("'description' must be a string");
+        out.description = v->sval;
+    }
+
+    if (const JsonVal* v = root.find("entry")) {
+        if (v->type != JsonVal::Type::String)
+            return fail("'entry' must be a string");
+        if (has_path_traversal(v->sval))
+            return fail("'entry' contains unsafe path traversal");
+        out.entry = v->sval;
+    }
+
+    if (const JsonVal* v = root.find("packages")) {
+        if (!read_string_array(*v, out.packages, true, local_err, "packages"))
+            return fail(local_err);
+    }
+
+    if (const JsonVal* v = root.find("min_coop_version")) {
+        if (v->type != JsonVal::Type::String)
+            return fail("'min_coop_version' must be a string");
+        if (!v->sval.empty() && !parse_semver(v->sval).valid)
+            return fail("invalid 'min_coop_version': " + v->sval);
+        out.min_coop_version = v->sval;
+    }
+
+    bool kind_set = false;
+    if (const JsonVal* v = root.find("kind")) {
+        if (v->type == JsonVal::Type::String) {
+            if (!parse_mod_kind(v->sval, out.kind))
+                return fail("unknown mod kind '" + v->sval + "'");
+            kind_set = true;
+        } else if (v->type == JsonVal::Type::Int && v->ival >= 0 && v->ival <= 5) {
+            out.kind = static_cast<ModKind>(v->ival);
+            kind_set = true;
+        } else {
+            return fail("'kind' must be a valid kind string or integer 0..5");
+        }
+    }
+    if (!kind_set) {
+        if (!out.entry.empty() && !out.packages.empty())
+            out.kind = ModKind::Hybrid;
+        else if (!out.packages.empty())
+            out.kind = ModKind::Package;
+        else
+            out.kind = ModKind::SdkDll;
+    }
+
+    bool tier_set = false;
+    if (const JsonVal* v = root.find("tier")) {
+        if (v->type == JsonVal::Type::String) {
+            if (!parse_mod_tier(v->sval, out.tier))
+                return fail("unknown mod tier '" + v->sval + "'");
+            tier_set = true;
+        } else if (v->type == JsonVal::Type::Int && v->ival >= 0 && v->ival <= 2) {
+            out.tier = static_cast<ModTier>(v->ival);
+            tier_set = true;
+        } else {
+            return fail("'tier' must be a valid tier string or integer 0..2");
+        }
+    }
+    if (!tier_set) {
+        if (out.kind == ModKind::Package)
+            out.tier = ModTier::AssetCompat;
+        else if (out.kind == ModKind::ExternalLoader)
+            out.tier = ModTier::ClientOnly;
+        else
+            out.tier = ModTier::GameplaySync;
+    }
+
+    if (const JsonVal* v = root.find("dependencies")) {
+        if (v->type != JsonVal::Type::Array)
+            return fail("'dependencies' must be an array");
+        for (const auto& elem : v->arr) {
+            ModDependency dep;
+            if (elem.type == JsonVal::Type::String) {
+                dep.id = elem.sval;
+            } else if (elem.type == JsonVal::Type::Object) {
+                const JsonVal* did = elem.find("id");
+                if (!did || did->type != JsonVal::Type::String || did->sval.empty())
+                    return fail("dependency entry missing string 'id'");
+                dep.id = did->sval;
+                if (const JsonVal* mv = elem.find("min_version")) {
+                    if (mv->type != JsonVal::Type::String)
+                        return fail("dependency 'min_version' must be a string");
+                    if (!mv->sval.empty() && !parse_semver(mv->sval).valid)
+                        return fail("dependency '" + dep.id + "' has invalid min_version '" + mv->sval + "'");
+                    dep.min_version = mv->sval;
+                }
+                if (const JsonVal* opt = elem.find("optional")) {
+                    if (opt->type != JsonVal::Type::Bool)
+                        return fail("dependency 'optional' must be a boolean");
+                    dep.optional = opt->bval;
+                }
+            } else {
+                return fail("dependency entry must be an object or string");
+            }
+            if (!is_valid_mod_id(dep.id))
+                return fail("dependency has invalid id '" + dep.id + "'");
+            out.dependencies.push_back(std::move(dep));
+        }
+    }
+
+    if (const JsonVal* v = root.find("load_after")) {
+        if (!read_string_array(*v, out.load_after, false, local_err, "load_after"))
+            return fail(local_err);
+    } else if (const JsonVal* vc = root.find("loadAfter")) {
+        if (!read_string_array(*vc, out.load_after, false, local_err, "loadAfter"))
+            return fail(local_err);
+    }
+
+    if (const JsonVal* v = root.find("load_before")) {
+        if (!read_string_array(*v, out.load_before, false, local_err, "load_before"))
+            return fail(local_err);
+    } else if (const JsonVal* vc = root.find("loadBefore")) {
+        if (!read_string_array(*vc, out.load_before, false, local_err, "loadBefore"))
+            return fail(local_err);
+    }
+
+    if (const JsonVal* v = root.find("claims")) {
+        if (!read_string_array(*v, out.claims, false, local_err, "claims"))
+            return fail(local_err);
+    }
+
+    if (const JsonVal* v = root.find("channels")) {
+        if (!read_string_array(*v, out.channels, false, local_err, "channels"))
+            return fail(local_err);
+    }
+
+    if (const JsonVal* v = root.find("options")) {
+        if (v->type != JsonVal::Type::Array)
+            return fail("'options' must be an array");
+        std::set<std::string> seen_keys;
+        for (const auto& elem : v->arr) {
+            if (elem.type != JsonVal::Type::Object)
+                return fail("each entry in 'options' must be an object");
+            ModOptionDecl opt;
+            const JsonVal* ok = elem.find("key");
+            if (!ok || ok->type != JsonVal::Type::String || ok->sval.empty())
+                return fail("option missing non-empty string 'key'");
+            opt.key = ok->sval;
+            if (!seen_keys.insert(opt.key).second)
+                return fail("duplicate option key '" + opt.key + "'");
+            if (const JsonVal* ol = elem.find("label")) {
+                if (ol->type != JsonVal::Type::String)
+                    return fail("option 'label' must be a string");
+                opt.label = ol->sval;
+            } else {
+                opt.label = opt.key;
+            }
+            if (const JsonVal* okind = elem.find("kind")) {
+                if (okind->type == JsonVal::Type::String) {
+                    std::string kl = ascii_lower(okind->sval);
+                    if (kl == "toggle" || kl == "bool")
+                        opt.kind = ModOptionKind::Toggle;
+                    else if (kl == "choice" || kl == "enum")
+                        opt.kind = ModOptionKind::Choice;
+                    else if (kl == "int" || kl == "int_range" || kl == "range" || kl == "integer")
+                        opt.kind = ModOptionKind::IntRange;
+                    else
+                        return fail("unknown option kind '" + okind->sval + "'");
+                } else if (okind->type == JsonVal::Type::Int && okind->ival >= 0 && okind->ival <= 2) {
+                    opt.kind = static_cast<ModOptionKind>(okind->ival);
+                } else {
+                    return fail("option 'kind' must be toggle, choice, or int");
+                }
+            }
+            if (const JsonVal* ch = elem.find("choices")) {
+                if (!read_string_array(*ch, opt.choices, false, local_err, "choices"))
+                    return fail(local_err);
+            }
+            if (opt.kind == ModOptionKind::Toggle) {
+                opt.min_val = 0;
+                opt.max_val = 1;
+            } else if (opt.kind == ModOptionKind::Choice) {
+                if (opt.choices.empty())
+                    return fail("choice option '" + opt.key + "' requires non-empty 'choices'");
+                opt.min_val = 0;
+                opt.max_val = (int32_t)opt.choices.size() - 1;
+            }
+            if (const JsonVal* mn = elem.find("min_val")) {
+                if (mn->type != JsonVal::Type::Int)
+                    return fail("option 'min_val' must be an integer");
+                opt.min_val = (int32_t)mn->ival;
+            }
+            if (const JsonVal* mx = elem.find("max_val")) {
+                if (mx->type != JsonVal::Type::Int)
+                    return fail("option 'max_val' must be an integer");
+                opt.max_val = (int32_t)mx->ival;
+            }
+            if (opt.min_val > opt.max_val)
+                return fail("option '" + opt.key + "' has min_val > max_val");
+
+            const JsonVal* dv = elem.find("default_val");
+            if (!dv)
+                dv = elem.find("default");
+            if (dv) {
+                if (dv->type == JsonVal::Type::Bool) {
+                    opt.default_val = dv->bval ? 1 : 0;
+                } else if (dv->type == JsonVal::Type::Int) {
+                    opt.default_val = (int32_t)dv->ival;
+                } else if (dv->type == JsonVal::Type::String && opt.kind == ModOptionKind::Choice) {
+                    auto it = std::find(opt.choices.begin(), opt.choices.end(), dv->sval);
+                    if (it == opt.choices.end())
+                        return fail("choice option '" + opt.key + "' default_val not found in choices");
+                    opt.default_val = (int32_t)std::distance(opt.choices.begin(), it);
+                } else {
+                    return fail("option '" + opt.key + "' has invalid 'default_val'");
+                }
+            } else {
+                opt.default_val = opt.min_val;
+            }
+            if (opt.default_val < opt.min_val || opt.default_val > opt.max_val)
+                return fail("option '" + opt.key + "' default_val out of [min_val, max_val]");
+
+            if (const JsonVal* hs = elem.find("host_synced")) {
+                if (hs->type != JsonVal::Type::Bool)
+                    return fail("option 'host_synced' must be a boolean");
+                opt.host_synced = hs->bval;
+            }
+            out.options.push_back(std::move(opt));
+        }
+    }
+
+    return true;
+}
+
+// ---------------------------------------------------------------- ModInfo.xml Parser
+
+bool parse_modinfo_xml(std::string_view xml_text, SporeModXmlInfo& out, std::string* err)
+{
+    out = SporeModXmlInfo{};
+    auto fail = [&](const std::string& msg) {
+        out = SporeModXmlInfo{};
+        if (err)
+            *err = msg;
+        return false;
+    };
+
+    if (xml_text.size() >= 3 && (unsigned char)xml_text[0] == 0xEF && (unsigned char)xml_text[1] == 0xBB &&
+        (unsigned char)xml_text[2] == 0xBF)
+        xml_text.remove_prefix(3);
+
+    bool found_mod_root = false;
+    size_t i = 0;
+    const size_t n = xml_text.size();
+
+    while (i < n) {
+        size_t lt = xml_text.find('<', i);
+        if (lt == std::string_view::npos)
+            break;
+        i = lt;
+        if (xml_text.substr(i).starts_with("<!--")) {
+            size_t end = xml_text.find("-->", i + 4);
+            if (end == std::string_view::npos)
+                return fail("unterminated XML comment in ModInfo.xml");
+            i = end + 3;
+            continue;
+        }
+        if (xml_text.substr(i).starts_with("<?")) {
+            size_t end = xml_text.find("?>", i + 2);
+            if (end == std::string_view::npos)
+                return fail("unterminated XML processing instruction in ModInfo.xml");
+            i = end + 2;
+            continue;
+        }
+        if (xml_text.substr(i).starts_with("<![CDATA[")) {
+            size_t end = xml_text.find("]]>", i + 9);
+            if (end == std::string_view::npos)
+                return fail("unterminated CDATA in ModInfo.xml");
+            i = end + 3;
+            continue;
+        }
+        // Find matching '>' outside quotes.
+        size_t gt = i + 1;
+        char quote = 0;
+        while (gt < n) {
+            char c = xml_text[gt];
+            if (quote) {
+                if (c == quote)
+                    quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '>') {
+                break;
+            }
+            gt++;
+        }
+        if (gt >= n)
+            return fail("unterminated XML tag in ModInfo.xml");
+
+        std::string_view tag_body = trim_ws(xml_text.substr(i + 1, gt - (i + 1)));
+        i = gt + 1;
+        if (tag_body.empty() || tag_body.front() == '/' || tag_body.front() == '!')
+            continue;
+
+        bool self_closing = false;
+        if (!tag_body.empty() && tag_body.back() == '/') {
+            self_closing = true;
+            tag_body.remove_suffix(1);
+            tag_body = trim_ws(tag_body);
+        }
+
+        size_t sp = 0;
+        while (sp < tag_body.size() && !std::isspace((unsigned char)tag_body[sp]))
+            sp++;
+        std::string tag = ascii_lower(tag_body.substr(0, sp));
+        std::string_view attr_part = sp < tag_body.size() ? tag_body.substr(sp) : std::string_view{};
+
+        std::map<std::string, std::string> attrs;
+        std::string attr_err;
+        if (!parse_xml_attrs(attr_part, attrs, attr_err))
+            return fail(attr_err);
+
+        auto read_inner_text = [&](std::string_view close_tag_lower) -> std::string_view {
+            if (self_closing)
+                return {};
+            size_t scan = i;
+            while (scan < n) {
+                size_t next_lt = xml_text.find('<', scan);
+                if (next_lt == std::string_view::npos)
+                    break;
+                if (next_lt + 2 < n && xml_text[next_lt + 1] == '/') {
+                    size_t end_gt = xml_text.find('>', next_lt + 2);
+                    if (end_gt == std::string_view::npos)
+                        break;
+                    std::string cname = ascii_lower(trim_ws(xml_text.substr(next_lt + 2, end_gt - (next_lt + 2))));
+                    if (cname == close_tag_lower) {
+                        std::string_view inner = xml_text.substr(i, next_lt - i);
+                        i = end_gt + 1;
+                        return inner;
+                    }
+                    scan = end_gt + 1;
+                } else {
+                    break; // nested element; don't consume past inner tag
+                }
+            }
+            return {};
+        };
+
+        if (tag == "mod") {
+            found_mod_root = true;
+            if (auto it = attrs.find("displayname"); it != attrs.end())
+                out.display_name = it->second;
+            if (auto it = attrs.find("unique"); it != attrs.end())
+                out.unique_id = it->second;
+            if (auto it = attrs.find("version"); it != attrs.end())
+                out.version = it->second;
+            if (auto it = attrs.find("dllsbuild"); it != attrs.end())
+                out.dlls_build = it->second;
+            if (auto it = attrs.find("installersystemversion"); it != attrs.end())
+                out.installer_system_version = it->second;
+            if (auto it = attrs.find("description"); it != attrs.end())
+                out.description = it->second;
+        } else if (tag == "prerequisite") {
+            std::string_view inner = read_inner_text("prerequisite");
+            split_sporemod_files(inner, out.prerequisites);
+        } else if (tag == "component") {
+            std::string comp_label;
+            if (auto it = attrs.find("displayname"); it != attrs.end() && !it->second.empty())
+                comp_label = it->second;
+            else if (auto it2 = attrs.find("unique"); it2 != attrs.end() && !it2->second.empty())
+                comp_label = it2->second;
+            std::string_view inner = read_inner_text("component");
+            if (!comp_label.empty()) {
+                append_unique(out.components, comp_label);
+            } else {
+                split_sporemod_files(inner, out.components);
+            }
+        } else if (tag == "compatfile") {
+            if (auto it = attrs.find("compattargetfilename"); it != attrs.end() && !it->second.empty())
+                append_unique(out.compat_files, it->second);
+            std::string_view inner = read_inner_text("compatfile");
+            split_sporemod_files(inner, out.compat_files);
+        }
+    }
+
+    if (!found_mod_root)
+        return fail("ModInfo.xml missing root <mod> element");
+    if (out.unique_id.empty() && out.display_name.empty())
+        return fail("ModInfo.xml missing both unique and displayName attributes");
+    return true;
+}
+
+ModManifest modinfo_to_manifest(const SporeModXmlInfo& xml)
+{
+    ModManifest m;
+    std::string raw_id = !xml.unique_id.empty() ? xml.unique_id : xml.display_name;
+    // Sanitize into a valid modsdk id (max 36 chars, [a-z0-9._-]).
+    std::string sid;
+    for (unsigned char uc : raw_id) {
+        char c = (uc >= 'A' && uc <= 'Z') ? (char)(uc - 'A' + 'a') : (char)uc;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok)
+            c = '_';
+        if (sid.empty() && !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')))
+            continue;
+        if (c == '.' && !sid.empty() && sid.back() == '.')
+            continue;
+        sid.push_back(c);
+        if (sid.size() >= 36)
+            break;
+    }
+    if (sid.size() < 2)
+        sid = "sporemod_pkg";
+    m.id = sid;
+    m.name = !xml.display_name.empty() ? xml.display_name : xml.unique_id;
+    m.version = parse_semver(xml.version).valid ? xml.version : "1.0.0";
+    m.description = xml.description;
+
+    bool has_dll = !xml.dlls_build.empty();
+    bool has_pkg = false;
+    for (const auto& f : xml.prerequisites) {
+        if (ends_with_ci(f, ".dll")) {
+            has_dll = true;
+            if (m.entry.empty())
+                m.entry = f;
+        } else if (ends_with_ci(f, ".package")) {
+            has_pkg = true;
+            m.packages.push_back(f);
+        }
+    }
+    if (has_dll && has_pkg) {
+        m.kind = ModKind::Hybrid;
+        m.tier = ModTier::GameplaySync;
+    } else if (has_dll) {
+        m.kind = ModKind::ModApiBridge;
+        m.tier = ModTier::GameplaySync;
+    } else {
+        m.kind = ModKind::Package;
+        m.tier = ModTier::AssetCompat;
+    }
+    return m;
+}
+
+// ---------------------------------------------------------------- Dependency & Load-Order Engine
+
+LoadOrderResult resolve_load_order(const std::vector<ModManifest>& mods, std::string_view coop_version)
+{
+    LoadOrderResult res;
+    std::map<std::string, const ModManifest*> by_id;
+    std::set<std::string> blocked_set;
+
+    // 1. Validate IDs, detect duplicates, and check optional min_coop_version.
+    for (const auto& m : mods) {
+        if (!is_valid_mod_id(m.id)) {
+            res.issues.push_back({LoadIssueKind::InvalidId, m.id, "", "", "invalid mod id: " + m.id});
+            if (!m.id.empty())
+                blocked_set.insert(m.id);
+            continue;
+        }
+        if (by_id.count(m.id)) {
+            res.issues.push_back({LoadIssueKind::DuplicateId, m.id, m.id, "", "duplicate mod id: " + m.id});
+            blocked_set.insert(m.id);
+            continue;
+        }
+        by_id[m.id] = &m;
+        if (!coop_version.empty() && !m.min_coop_version.empty() &&
+            !version_satisfies(coop_version, m.min_coop_version)) {
+            res.issues.push_back({LoadIssueKind::CoopVersionTooOld, m.id, "", "",
+                                  "requires SporeCoop >= " + m.min_coop_version + " (running " +
+                                      std::string(coop_version) + ")"});
+            blocked_set.insert(m.id);
+        }
+    }
+
+    // 2. Detect exclusive claims conflicts (Ribosome discipline: neither conflicting mod loads).
+    std::map<std::string, std::vector<std::string>> claim_owners;
+    for (const auto& [id, mp] : by_id) {
+        if (blocked_set.count(id))
+            continue;
+        std::set<std::string> seen_claims;
+        for (const auto& c : mp->claims) {
+            std::string cl = ascii_lower(trim_ws(c));
+            if (!cl.empty() && seen_claims.insert(cl).second)
+                claim_owners[cl].push_back(id);
+        }
+    }
+    for (auto& [claim, owners] : claim_owners) {
+        if (owners.size() <= 1)
+            continue;
+        std::sort(owners.begin(), owners.end());
+        for (size_t i = 0; i < owners.size(); i++) {
+            const std::string& a = owners[i];
+            const std::string& other = owners[i == 0 ? 1 : 0];
+            res.issues.push_back({LoadIssueKind::ClaimsConflict, a, other, claim,
+                                  "exclusive claim '" + claim + "' conflicts with " + other});
+            blocked_set.insert(a);
+        }
+    }
+
+    // 3. Check direct dependencies (missing or version mismatch) and propagate transitive blockage.
+    for (const auto& [id, mp] : by_id) {
+        if (blocked_set.count(id))
+            continue;
+        for (const auto& dep : mp->dependencies) {
+            if (dep.optional)
+                continue;
+            auto it = by_id.find(dep.id);
+            if (it == by_id.end()) {
+                res.issues.push_back({LoadIssueKind::MissingDependency, id, dep.id, "",
+                                      "missing required dependency '" + dep.id + "'"});
+                blocked_set.insert(id);
+            } else if (!dep.min_version.empty() && !version_satisfies(it->second->version, dep.min_version)) {
+                res.issues.push_back({LoadIssueKind::VersionMismatch, id, dep.id, "",
+                                      "dependency '" + dep.id + "' version " + it->second->version +
+                                          " does not satisfy >= " + dep.min_version});
+                blocked_set.insert(id);
+            }
+        }
+    }
+
+    // Propagate blockage if a required dependency itself was blocked (e.g. claims conflict / bad dep).
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& [id, mp] : by_id) {
+            if (blocked_set.count(id))
+                continue;
+            for (const auto& dep : mp->dependencies) {
+                if (dep.optional)
+                    continue;
+                if (blocked_set.count(dep.id)) {
+                    res.issues.push_back({LoadIssueKind::MissingDependency, id, dep.id, "",
+                                          "required dependency '" + dep.id + "' is blocked"});
+                    blocked_set.insert(id);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. Build DAG over active (non-blocked) mods.
+    std::vector<std::string> active;
+    active.reserve(by_id.size());
+    for (const auto& [id, _] : by_id)
+        if (!blocked_set.count(id))
+            active.push_back(id);
+    std::set<std::string> active_set(active.begin(), active.end());
+
+    std::map<std::string, std::set<std::string>> adj;
+    std::map<std::string, size_t> indeg;
+    for (const auto& id : active)
+        indeg[id] = 0;
+
+    auto add_edge = [&](const std::string& before, const std::string& after) {
+        if (!active_set.count(before) || !active_set.count(after))
+            return;
+        if (adj[before].insert(after).second)
+            indeg[after]++;
+    };
+
+    for (const auto& id : active) {
+        const ModManifest& m = *by_id[id];
+        for (const auto& dep : m.dependencies) {
+            if (active_set.count(dep.id))
+                add_edge(dep.id, id);
+        }
+        for (const auto& after_id : m.load_after) {
+            if (active_set.count(after_id))
+                add_edge(after_id, id);
+        }
+        for (const auto& before_id : m.load_before) {
+            if (active_set.count(before_id))
+                add_edge(id, before_id);
+        }
+    }
+
+    // 5. Kahn's topological sort with alphabetical min-heap tie-breaking on mod id.
+    std::priority_queue<std::string, std::vector<std::string>, std::greater<std::string>> ready;
+    for (const auto& [id, deg] : indeg)
+        if (deg == 0)
+            ready.push(id);
+
+    while (!ready.empty()) {
+        std::string cur = ready.top();
+        ready.pop();
+        res.order.push_back(cur);
+        for (const auto& nxt : adj[cur]) {
+            if (--indeg[nxt] == 0)
+                ready.push(nxt);
+        }
+    }
+
+    // 6. Any remaining active nodes with indeg > 0 participate in (or depend on) a cycle.
+    if (res.order.size() < active.size()) {
+        std::vector<std::string> cyc;
+        for (const auto& id : active)
+            if (indeg[id] > 0)
+                cyc.push_back(id);
+        std::string list;
+        for (size_t i = 0; i < cyc.size(); i++)
+            list += (i ? ", " : "") + cyc[i];
+        for (const auto& id : cyc) {
+            blocked_set.insert(id);
+            res.issues.push_back({LoadIssueKind::DependencyCycle, id, cyc.front(), "",
+                                  "dependency/load-order cycle involving: " + list});
+        }
+    }
+
+    res.blocked.assign(blocked_set.begin(), blocked_set.end());
+    return res;
+}
+
+// ---------------------------------------------------------------- 3-Tier File Classifier
+
+FileClassifyResult classify_file(std::string_view filename_or_path, bool in_sdk_mods_dir, bool in_mlibs_dir)
+{
+    FileClassifyResult r;
+    std::string base = ascii_lower(path_basename(filename_or_path));
+    if (base.empty())
+        return r;
+
+    // 13 vanilla/EP1/SporeCoop stock packages + user DBPF caches.
+    static constexpr const char* kStockPackages[] = {
+        "patchdata.package",         "spore_audio1.package",         "spore_audio2.package",
+        "spore_content.package",     "spore_game.package",           "spore_graphics.package",
+        "spore_pack_03.package",     "spore_ep1_content_01.package", "spore_ep1_content_02.package",
+        "spore_ep1_data.package",    "spore_ep1_locale_01.package",  "spore_ep1_locale_02.package",
+        "sporecoop.package",
+    };
+    static constexpr const char* kUserCachePackages[] = {
+        "editorsaves.package", "graphicscache.package", "planets.package",
+        "pollination.package", "rigblockinfo.package",
+    };
+    static constexpr const char* kBp1Packages[] = {
+        "boosterpack_01.package", "bp1_data.package", "spore_bp1_content.package", "bp1_content.package",
+    };
+    static constexpr const char* kBp2Packages[] = {
+        "bp2_data.package", "davosbp2_data.package", "boosterpack_02.package", "spore_bp2_data.package",
+    };
+
+    if (ends_with_ci(base, ".package")) {
+        for (const char* p : kStockPackages) {
+            if (base == p) {
+                r.cls = FileClassification::StockPackage;
+                r.suggested_kind = ModKind::Package;
+                r.suggested_tier = ModTier::ClientOnly;
+                r.is_stock = true;
+                r.label = "Stock Game Package";
+                return r;
+            }
+        }
+        for (const char* p : kUserCachePackages) {
+            if (base == p) {
+                r.cls = FileClassification::StockPackage;
+                r.suggested_kind = ModKind::Package;
+                r.suggested_tier = ModTier::ClientOnly;
+                r.is_stock = true;
+                r.label = "Spore User Database";
+                return r;
+            }
+        }
+        if (base.rfind("graphicscache", 0) == 0) {
+            r.cls = FileClassification::StockPackage;
+            r.suggested_kind = ModKind::Package;
+            r.suggested_tier = ModTier::ClientOnly;
+            r.is_stock = true;
+            r.label = "Spore Graphics Cache";
+            return r;
+        }
+        for (const char* p : kBp1Packages) {
+            if (base == p) {
+                r.cls = FileClassification::DlcCreepyCute;
+                r.suggested_kind = ModKind::Package;
+                r.suggested_tier = ModTier::AssetCompat;
+                r.is_stock = true;
+                r.label = "DLC: Creepy & Cute (BP1)";
+                return r;
+            }
+        }
+        for (const char* p : kBp2Packages) {
+            if (base == p) {
+                r.cls = FileClassification::DlcBotParts;
+                r.suggested_kind = ModKind::Package;
+                r.suggested_tier = ModTier::AssetCompat;
+                r.is_stock = false;
+                r.label = "DLC: Dr Pepper Bot Parts (BP2)";
+                return r;
+            }
+        }
+        r.cls = FileClassification::CustomPackage;
+        r.suggested_kind = ModKind::Package;
+        r.suggested_tier = ModTier::AssetCompat;
+        r.label = "Custom DBPF Package";
+        return r;
+    }
+
+    if (ends_with_ci(base, ".dll")) {
+        // Known crash hazards (RTSS overlay hook, Nahimic, Fraps).
+        if (base == "rtsshooks.dll" || base == "rtsshooks64.dll" || base.rfind("rtsshooks", 0) == 0 ||
+            base.rfind("nahimicosd", 0) == 0 || base == "fraps32.dll" || base == "fraps64.dll") {
+            r.cls = FileClassification::CrashHazard;
+            r.suggested_kind = ModKind::ExternalLoader;
+            r.suggested_tier = ModTier::ClientOnly;
+            r.is_hazard = true;
+            r.label = (base.rfind("rtss", 0) == 0) ? "Crash Hazard: RivaTuner / RTSS Hook"
+                                                   : "Crash Hazard: External Overlay Hook";
+            return r;
+        }
+        // Known external mod loaders (Ribosome, SporeModAPI, SporeModLoader).
+        if (base == "ribosome.dll" || base == "ribosome_core.dll") {
+            r.cls = FileClassification::ExternalLoader;
+            r.suggested_kind = ModKind::ExternalLoader;
+            r.suggested_tier = ModTier::ClientOnly;
+            r.label = "External Loader: Ribosome";
+            return r;
+        }
+        if (base == "sporemodapi.dll" || base.rfind("sporemodapi-", 0) == 0 || base == "sporemodloader.dll") {
+            r.cls = FileClassification::ExternalLoader;
+            r.suggested_kind = ModKind::ExternalLoader;
+            r.suggested_tier = ModTier::ClientOnly;
+            r.label = (base == "sporemodloader.dll") ? "External Loader: SporeModLoader"
+                                                     : "External Loader: Spore ModAPI";
+            return r;
+        }
+        if (in_sdk_mods_dir) {
+            r.cls = FileClassification::NativeSdkDll;
+            r.suggested_kind = ModKind::SdkDll;
+            r.suggested_tier = ModTier::GameplaySync;
+            r.label = "SporeCoop Native SDK Mod";
+            return r;
+        }
+        if (in_mlibs_dir || base == "dinput8.dll") {
+            r.cls = FileClassification::ModApiDll;
+            r.suggested_kind = ModKind::ModApiBridge;
+            r.suggested_tier = ModTier::GameplaySync;
+            r.label = "Spore ModAPI DLL";
+            return r;
+        }
+        r.cls = FileClassification::ExternalLoader;
+        r.suggested_kind = ModKind::ExternalLoader;
+        r.suggested_tier = ModTier::ClientOnly;
+        r.label = "External DLL";
+        return r;
+    }
+
+    return r;
+}
+
+// ---------------------------------------------------------------- DBPF Smart TGI Classifier & Hasher
+
+TgiCategory classify_tgi(uint32_t type, uint32_t group, uint32_t /*instance*/)
+{
+    using namespace tgi;
+    switch (type) {
+    case kTypeSpui:
+    case kTypeRw4:
+    case kTypeRaster:
+    case kTypeDds:
+    case kTypePng:
+    case kTypeSns:
+    case kTypeAudioBank:
+    case kTypeLocale:
+    case kTypeShader:
+        return TgiCategory::CosmeticClientOnly;
+
+    case kTypeProp:
+        switch (group) {
+        case kGroupUiStyle:
+        case kGroupUiLayout:
+        case kGroupCamera:
+        case kGroupGraphics:
+        case kGroupLighting:
+        case kGroupAudioProp:
+        case kGroupEditorBg:
+        case kGroupSkinPaints:
+        case kGroupCosmeticFx:
+            return TgiCategory::CosmeticClientOnly;
+        case kGroupCellParts:
+        case kGroupCreatureParts:
+        case kGroupBuildingParts:
+        case kGroupVehicleParts:
+        case kGroupOutfitterParts:
+            return TgiCategory::AssetPart;
+        default:
+            return TgiCategory::GameplayCritical;
+        }
+
+    case kTypeEffDir:
+        if (group == kGroupSkinPaints || group == kGroupCosmeticFx || group == kGroupUiStyle ||
+            group == kGroupEditorBg)
+            return TgiCategory::CosmeticClientOnly;
+        return TgiCategory::GameplayCritical;
+
+    case kTypeTuning:
+    case kTypeBehavior:
+    case kTypeXml:
+        return TgiCategory::GameplayCritical;
+
+    default:
+        return TgiCategory::CosmeticClientOnly;
+    }
+}
+
+static void fold_upe_audits(PackageHashSummary& out, uint64_t& gh, uint64_t& ah, uint64_t& ch,
+                            const std::vector<PropAuditEntry>& upe_audits, bool& has_g, bool& has_a, bool& has_c)
+{
+    if (upe_audits.empty())
+        return;
+    std::vector<const PropAuditEntry*> sorted;
+    sorted.reserve(upe_audits.size());
+    for (const auto& e : upe_audits)
+        sorted.push_back(&e);
+    std::sort(sorted.begin(), sorted.end(), [](const PropAuditEntry* a, const PropAuditEntry* b) {
+        return std::tie(a->group, a->instance, a->prop_id, a->value_bytes) <
+               std::tie(b->group, b->instance, b->prop_id, b->value_bytes);
+    });
+
+    for (const PropAuditEntry* e : sorted) {
+        TgiCategory cat = classify_tgi(tgi::kTypeProp, e->group, e->instance);
+        uint64_t* target = &ch;
+        if (cat == TgiCategory::GameplayCritical) {
+            target = &gh;
+            has_g = true;
+        } else if (cat == TgiCategory::AssetPart) {
+            target = &ah;
+            has_a = true;
+        } else {
+            has_c = true;
+        }
+        // Domain tag 'U' distinguishes UPE post-init entries from on-disk DBPF records.
+        const uint8_t tag = (uint8_t)'U';
+        *target = fnv1a_64(&tag, 1, *target);
+        fnv1a_64_u32(*target, e->group);
+        fnv1a_64_u32(*target, e->instance);
+        fnv1a_64_u32(*target, e->prop_id);
+        fnv1a_64_bytes(*target, e->value_bytes.data(), e->value_bytes.size());
+        out.upe_audit_entries++;
+    }
+}
+
+PackageHashSummary hash_tgi_records(const std::vector<dbpf::Record>& records,
+                                    const std::vector<PropAuditEntry>& upe_audits)
+{
+    PackageHashSummary out;
+    std::vector<const dbpf::Record*> sorted;
+    sorted.reserve(records.size());
+    for (const auto& r : records)
+        sorted.push_back(&r);
+    std::sort(sorted.begin(), sorted.end(), [](const dbpf::Record* a, const dbpf::Record* b) {
+        return std::tie(a->key.type, a->key.group, a->key.instance) <
+               std::tie(b->key.type, b->key.group, b->key.instance);
+    });
+
+    constexpr uint64_t kSeedGameplay = 0xCBF29CE484222325ull ^ 0x47414D45504C4159ull;
+    constexpr uint64_t kSeedAsset = 0xCBF29CE484222325ull ^ 0x4153534554504152ull;
+    constexpr uint64_t kSeedCosmetic = 0xCBF29CE484222325ull ^ 0x434F534D45544943ull;
+
+    uint64_t gh = kSeedGameplay, ah = kSeedAsset, ch = kSeedCosmetic;
+    bool has_g = false, has_a = false, has_c = false;
+
+    for (const dbpf::Record* r : sorted) {
+        TgiCategory cat = classify_tgi(r->key.type, r->key.group, r->key.instance);
+        uint64_t* target = &ch;
+        if (cat == TgiCategory::GameplayCritical) {
+            target = &gh;
+            has_g = true;
+            out.gameplay_records++;
+        } else if (cat == TgiCategory::AssetPart) {
+            target = &ah;
+            has_a = true;
+            out.asset_records++;
+        } else {
+            has_c = true;
+            out.cosmetic_records++;
+        }
+        const uint8_t tag = (uint8_t)'R';
+        *target = fnv1a_64(&tag, 1, *target);
+        fnv1a_64_u32(*target, r->key.type);
+        fnv1a_64_u32(*target, r->key.group);
+        fnv1a_64_u32(*target, r->key.instance);
+        fnv1a_64_bytes(*target, r->data.data(), r->data.size());
+    }
+
+    fold_upe_audits(out, gh, ah, ch, upe_audits, has_g, has_a, has_c);
+
+    out.gameplay_hash = has_g ? gh : 0;
+    out.asset_hash = has_a ? ah : 0;
+    out.cosmetic_hash = has_c ? ch : 0;
+    if (has_g)
+        out.inferred_tier = ModTier::GameplaySync;
+    else if (has_a)
+        out.inferred_tier = ModTier::AssetCompat;
+    else
+        out.inferred_tier = ModTier::ClientOnly;
+    return out;
+}
+
+bool hash_dbpf_package(const std::vector<uint8_t>& package_bytes, PackageHashSummary& out,
+                       const std::vector<PropAuditEntry>& upe_audits)
+{
+    out = PackageHashSummary{};
+    dbpf::Package pk;
+    if (!pk.load(package_bytes))
+        return false;
+    std::vector<dbpf::Record> recs;
+    recs.reserve(pk.entries().size());
+    for (const auto& en : pk.entries()) {
+        dbpf::Record rec;
+        rec.key = en.key;
+        if (!pk.read(en, rec.data))
+            return false;
+        recs.push_back(std::move(rec));
+    }
+    out = hash_tgi_records(recs, upe_audits);
+    return true;
+}
+
+uint64_t compute_required_set_hash(const std::vector<wire::mods::ModManifestEntry>& entries,
+                                   const std::vector<PropAuditEntry>& upe_audits)
+{
+    std::vector<const wire::mods::ModManifestEntry*> req;
+    for (const auto& e : entries) {
+        if ((e.flags & wire::mods::EF_ENABLED) && e.tier == (uint8_t)ModTier::GameplaySync)
+            req.push_back(&e);
+    }
+    std::sort(req.begin(), req.end(), [](const wire::mods::ModManifestEntry* a, const wire::mods::ModManifestEntry* b) {
+        return std::tie(a->id, a->version, a->kind, a->content_hash64) <
+               std::tie(b->id, b->version, b->kind, b->content_hash64);
+    });
+
+    std::vector<const PropAuditEntry*> gp_audits;
+    for (const auto& a : upe_audits) {
+        if (classify_tgi(tgi::kTypeProp, a.group, a.instance) == TgiCategory::GameplayCritical)
+            gp_audits.push_back(&a);
+    }
+    std::sort(gp_audits.begin(), gp_audits.end(), [](const PropAuditEntry* a, const PropAuditEntry* b) {
+        return std::tie(a->group, a->instance, a->prop_id, a->value_bytes) <
+               std::tie(b->group, b->instance, b->prop_id, b->value_bytes);
+    });
+
+    if (req.empty() && gp_audits.empty())
+        return 0;
+
+    uint64_t h = 0xCBF29CE484222325ull ^ 0x5245515345543634ull;
+    fnv1a_64_u32(h, (uint32_t)req.size());
+    for (const auto* e : req) {
+        const uint8_t tag = (uint8_t)'M';
+        h = fnv1a_64(&tag, 1, h);
+        fnv1a_64_lenstr(h, e->id);
+        fnv1a_64_lenstr(h, e->version);
+        h = fnv1a_64(&e->kind, 1, h);
+        fnv1a_64_u64(h, e->content_hash64);
+    }
+    fnv1a_64_u32(h, (uint32_t)gp_audits.size());
+    for (const auto* a : gp_audits) {
+        const uint8_t tag = (uint8_t)'U';
+        h = fnv1a_64(&tag, 1, h);
+        fnv1a_64_u32(h, a->group);
+        fnv1a_64_u32(h, a->instance);
+        fnv1a_64_u32(h, a->prop_id);
+        fnv1a_64_bytes(h, a->value_bytes.data(), a->value_bytes.size());
+    }
+    // Avoid colliding with the "no required mods" sentinel 0.
+    return h == 0 ? 1ull : h;
+}
+
+net::ModHandshakeDigest build_handshake_digest(const std::vector<wire::mods::ModManifestEntry>& entries,
+                                               MismatchPolicy policy,
+                                               const std::vector<PropAuditEntry>& upe_audits)
+{
+    net::ModHandshakeDigest d;
+    d.mod_proto_ver = net::ModHandshakeDigest::kCurrentProtoVer;
+    d.policy_flags = (uint16_t)policy;
+    uint32_t req = 0, opt = 0;
+    for (const auto& e : entries) {
+        if (!(e.flags & wire::mods::EF_ENABLED))
+            continue;
+        if (e.tier == (uint8_t)ModTier::GameplaySync)
+            req++;
+        else
+            opt++;
+    }
+    d.required_count = (uint16_t)std::min<uint32_t>(req, 0xFFFFu);
+    d.optional_count = (uint16_t)std::min<uint32_t>(opt, 0xFFFFu);
+    d.required_set_hash = compute_required_set_hash(entries, upe_audits);
+    return d;
+}
+
+// ---------------------------------------------------------------- Peer Compatibility Diff Engine
+
+const char* peer_mod_status_name(PeerModStatus s)
+{
+    switch (s) {
+    case PeerModStatus::Matched: return "Matched";
+    case PeerModStatus::Missing: return "Missing";
+    case PeerModStatus::Extra: return "Extra";
+    case PeerModStatus::VersionMismatch: return "VersionMismatch";
+    case PeerModStatus::HashMismatch: return "HashMismatch";
+    case PeerModStatus::ClientOnly: return "ClientOnly";
+    }
+    return "Unknown";
+}
+
+const char* overall_match_status_name(OverallMatchStatus s)
+{
+    switch (s) {
+    case OverallMatchStatus::Matched: return "Matched";
+    case OverallMatchStatus::ClientOnlyDiffs: return "ClientOnlyDiffs";
+    case OverallMatchStatus::OptionalDiffs: return "OptionalDiffs";
+    case OverallMatchStatus::Mismatch: return "Mismatch";
+    }
+    return "Unknown";
+}
+
+ModMatchReport compute_mod_diff(const std::vector<wire::mods::ModManifestEntry>& host_mods,
+                                const std::vector<wire::mods::ModManifestEntry>& peer_mods, MismatchPolicy policy)
+{
+    ModMatchReport rep;
+    rep.policy = policy;
+
+    std::map<std::string, const wire::mods::ModManifestEntry*> hmap, pmap;
+    std::set<std::string> all_ids;
+    for (const auto& e : host_mods) {
+        if (e.flags & wire::mods::EF_ENABLED) {
+            hmap[e.id] = &e;
+            all_ids.insert(e.id);
+        }
+    }
+    for (const auto& e : peer_mods) {
+        if (e.flags & wire::mods::EF_ENABLED) {
+            pmap[e.id] = &e;
+            all_ids.insert(e.id);
+        }
+    }
+
+    auto promote = [&](OverallMatchStatus st) {
+        if ((uint8_t)st > (uint8_t)rep.overall_status)
+            rep.overall_status = st;
+    };
+
+    for (const auto& id : all_ids) {
+        auto hit = hmap.find(id);
+        auto pit = pmap.find(id);
+        const wire::mods::ModManifestEntry* h = (hit != hmap.end()) ? hit->second : nullptr;
+        const wire::mods::ModManifestEntry* p = (pit != pmap.end()) ? pit->second : nullptr;
+
+        ModDiffEntry d;
+        d.id = id;
+        if (h && !p) {
+            d.kind = static_cast<ModKind>(h->kind);
+            d.tier = static_cast<ModTier>(h->tier);
+            d.host_version = h->version;
+            d.host_hash64 = h->content_hash64;
+            if (d.tier == ModTier::ClientOnly) {
+                d.status = PeerModStatus::ClientOnly;
+                rep.client_only_diff_count++;
+                promote(OverallMatchStatus::ClientOnlyDiffs);
+            } else if (d.tier == ModTier::AssetCompat) {
+                d.status = PeerModStatus::Missing;
+                rep.optional_diff_count++;
+                promote(OverallMatchStatus::OptionalDiffs);
+            } else {
+                d.status = PeerModStatus::Missing;
+                d.blocking = (policy == MismatchPolicy::Strict);
+                rep.mismatch_count++;
+                promote(OverallMatchStatus::Mismatch);
+            }
+        } else if (!h && p) {
+            d.kind = static_cast<ModKind>(p->kind);
+            d.tier = static_cast<ModTier>(p->tier);
+            d.peer_version = p->version;
+            d.peer_hash64 = p->content_hash64;
+            if (d.tier == ModTier::ClientOnly) {
+                d.status = PeerModStatus::ClientOnly;
+                rep.client_only_diff_count++;
+                promote(OverallMatchStatus::ClientOnlyDiffs);
+            } else if (d.tier == ModTier::AssetCompat) {
+                d.status = PeerModStatus::Extra;
+                rep.optional_diff_count++;
+                promote(OverallMatchStatus::OptionalDiffs);
+            } else {
+                d.status = PeerModStatus::Extra;
+                d.blocking = (policy == MismatchPolicy::Strict);
+                rep.mismatch_count++;
+                promote(OverallMatchStatus::Mismatch);
+            }
+        } else {
+            d.kind = static_cast<ModKind>(h->kind);
+            d.tier = (ModTier)std::max(h->tier, p->tier);
+            d.host_version = h->version;
+            d.peer_version = p->version;
+            d.host_hash64 = h->content_hash64;
+            d.peer_hash64 = p->content_hash64;
+
+            bool ver_diff = (h->version != p->version);
+            bool hash_diff = (h->content_hash64 != 0 && p->content_hash64 != 0 && h->content_hash64 != p->content_hash64);
+            if (!ver_diff && !hash_diff) {
+                d.status = PeerModStatus::Matched;
+                rep.matched_count++;
+            } else if (d.tier == ModTier::ClientOnly) {
+                d.status = PeerModStatus::ClientOnly;
+                rep.client_only_diff_count++;
+                promote(OverallMatchStatus::ClientOnlyDiffs);
+            } else {
+                d.status = ver_diff ? PeerModStatus::VersionMismatch : PeerModStatus::HashMismatch;
+                if (d.tier == ModTier::AssetCompat) {
+                    rep.optional_diff_count++;
+                    promote(OverallMatchStatus::OptionalDiffs);
+                } else {
+                    d.blocking = (policy == MismatchPolicy::Strict);
+                    rep.mismatch_count++;
+                    promote(OverallMatchStatus::Mismatch);
+                }
+            }
+        }
+        rep.entries.push_back(std::move(d));
+    }
+
+    rep.allow_join = !(policy == MismatchPolicy::Strict && rep.mismatch_count > 0);
+
+    char buf[160];
+    if (rep.overall_status == OverallMatchStatus::Matched) {
+        std::snprintf(buf, sizeof buf, "All %u mod(s) matched", rep.matched_count);
+    } else if (rep.overall_status == OverallMatchStatus::ClientOnlyDiffs) {
+        std::snprintf(buf, sizeof buf, "Matched (%u client-only diff(s))", rep.client_only_diff_count);
+    } else if (rep.overall_status == OverallMatchStatus::OptionalDiffs) {
+        std::snprintf(buf, sizeof buf, "%u optional asset diff(s) (fallback active)", rep.optional_diff_count);
+    } else {
+        std::snprintf(buf, sizeof buf, "%u required mod mismatch(es) (policy: %s, join: %s)", rep.mismatch_count,
+                      mismatch_policy_name(policy), rep.allow_join ? "allowed" : "blocked");
+    }
+    rep.summary = buf;
+    return rep;
+}
+
+std::string format_modlist_clipboard(const std::vector<wire::mods::ModManifestEntry>& mods,
+                                     std::string_view coop_version, const ModMatchReport* report)
+{
+    std::string out = "SporeCoop Modlist";
+    if (!coop_version.empty())
+        out += " (" + std::string(coop_version) + ")";
+    out += "\n";
+
+    std::vector<const wire::mods::ModManifestEntry*> enabled;
+    for (const auto& m : mods)
+        if (m.flags & wire::mods::EF_ENABLED)
+            enabled.push_back(&m);
+
+    std::sort(enabled.begin(), enabled.end(),
+              [](const wire::mods::ModManifestEntry* a, const wire::mods::ModManifestEntry* b) {
+                  if (a->tier != b->tier)
+                      return a->tier > b->tier; // GameplaySync first, then AssetCompat, then ClientOnly
+                  return a->id < b->id;
+              });
+
+    if (enabled.empty()) {
+        out += "- Vanilla (no active mods)\n";
+    } else {
+        for (const auto* m : enabled) {
+            char hbuf[24];
+            std::snprintf(hbuf, sizeof hbuf, "%08x", (uint32_t)(m->content_hash64 & 0xFFFFFFFFull));
+            out += "- " + m->id + " v" + (m->version.empty() ? std::string("0.0.0") : m->version) + " [" +
+                   mod_tier_name(static_cast<ModTier>(m->tier)) + " | " +
+                   mod_kind_name(static_cast<ModKind>(m->kind)) + " | #" + hbuf + "]\n";
+        }
+    }
+
+    if (report) {
+        out += "Status: " + report->summary + "\n";
+        for (const auto& e : report->entries) {
+            if (e.status == PeerModStatus::Matched)
+                continue;
+            out += "  * " + e.id + ": " + peer_mod_status_name(e.status);
+            if (!e.host_version.empty() || !e.peer_version.empty()) {
+                out += " (host=" + (e.host_version.empty() ? std::string("-") : e.host_version) +
+                       ", peer=" + (e.peer_version.empty() ? std::string("-") : e.peer_version) + ")";
+            }
+            out += "\n";
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- Per-Mod + Per-Peer Rate Limiter
+
+ModNetLimiter::ModNetLimiter(double bytes_per_sec, double burst_bytes, double packets_per_sec, double packet_burst)
+    : bytes_per_sec_(std::max(0.0, bytes_per_sec)),
+      burst_bytes_(std::max(0.0, burst_bytes)),
+      packets_per_sec_(std::max(0.0, packets_per_sec)),
+      packet_burst_(std::max(0.0, packet_burst))
+{
+}
+
+void ModNetLimiter::evict_oldest_if_full()
+{
+    if (buckets_.size() < kMaxBuckets)
+        return;
+    auto oldest = buckets_.begin();
+    for (auto it = buckets_.begin(); it != buckets_.end(); ++it) {
+        if (it->second.last_refill_sec < oldest->second.last_refill_sec)
+            oldest = it;
+    }
+    if (oldest != buckets_.end())
+        buckets_.erase(oldest);
+}
+
+bool ModNetLimiter::allow(uint8_t peer_id, uint32_t mod_id_hash, size_t packet_bytes, double now_sec)
+{
+    if (!std::isfinite(now_sec))
+        now_sec = 0.0;
+    BucketKey key{peer_id, mod_id_hash};
+    auto it = buckets_.find(key);
+    if (it == buckets_.end()) {
+        evict_oldest_if_full();
+        Bucket fresh;
+        fresh.byte_tokens = burst_bytes_;
+        fresh.pkt_tokens = packet_burst_;
+        fresh.last_refill_sec = now_sec;
+        fresh.initialized = true;
+        it = buckets_.emplace(key, fresh).first;
+    }
+    Bucket& b = it->second;
+    if (now_sec > b.last_refill_sec) {
+        double dt = now_sec - b.last_refill_sec;
+        b.byte_tokens = std::min(burst_bytes_, b.byte_tokens + dt * bytes_per_sec_);
+        b.pkt_tokens = std::min(packet_burst_, b.pkt_tokens + dt * packets_per_sec_);
+        b.last_refill_sec = now_sec;
+    }
+
+    const double need_bytes = (double)packet_bytes;
+    if (need_bytes > burst_bytes_ || b.byte_tokens + 1e-9 < need_bytes || b.pkt_tokens + 1e-9 < 1.0) {
+        b.dropped_packets++;
+        b.dropped_bytes += packet_bytes;
+        total_dropped_packets_++;
+        total_dropped_bytes_ += packet_bytes;
+        return false;
+    }
+
+    b.byte_tokens = std::max(0.0, b.byte_tokens - need_bytes);
+    b.pkt_tokens = std::max(0.0, b.pkt_tokens - 1.0);
+    b.accepted_packets++;
+    b.accepted_bytes += packet_bytes;
+    total_accepted_packets_++;
+    total_accepted_bytes_ += packet_bytes;
+    return true;
+}
+
+void ModNetLimiter::forget_peer(uint8_t peer_id)
+{
+    for (auto it = buckets_.begin(); it != buckets_.end();) {
+        if (it->first.peer_id == peer_id)
+            it = buckets_.erase(it);
+        else
+            ++it;
+    }
+}
+
+void ModNetLimiter::forget_mod(uint32_t mod_id_hash)
+{
+    for (auto it = buckets_.begin(); it != buckets_.end();) {
+        if (it->first.mod_id_hash == mod_id_hash)
+            it = buckets_.erase(it);
+        else
+            ++it;
+    }
+}
+
+void ModNetLimiter::clear()
+{
+    buckets_.clear();
+    total_accepted_packets_ = 0;
+    total_accepted_bytes_ = 0;
+    total_dropped_packets_ = 0;
+    total_dropped_bytes_ = 0;
+}
+
+ModNetLimiter::Stats ModNetLimiter::stats() const
+{
+    return {total_accepted_packets_, total_accepted_bytes_, total_dropped_packets_, total_dropped_bytes_,
+            buckets_.size()};
+}
+
+bool ModNetLimiter::bucket_stats(uint8_t peer_id, uint32_t mod_id_hash, Stats& out) const
+{
+    auto it = buckets_.find({peer_id, mod_id_hash});
+    if (it == buckets_.end())
+        return false;
+    out = {it->second.accepted_packets, it->second.accepted_bytes, it->second.dropped_packets,
+           it->second.dropped_bytes, 1};
+    return true;
+}
+
+} // namespace modsdk

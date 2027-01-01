@@ -1,0 +1,426 @@
+// Pure C++20 Modding SDK core engine (portable: compiles on Linux ASan/UBSan and Windows MinGW-32).
+// Zero Windows or SporeKit dependencies. Provides:
+//   - Canonical FNV-1a mod_id_hash() and pstore-validated store_feature_name() ("mod.<id>")
+//   - Zero-dependency parsers for mod.json and Spore ModAPI .sporemod ModInfo.xml
+//   - Deterministic dependency & load-order resolver (topological sort, cycles, version checks, claims conflicts)
+//   - 3-tier mod/file classifier (13 vanilla/EP1 stock + BP1 + BP2_Data + ModAPI/Ribosome/RTSS detection)
+//   - Smart DBPF TGI classifier & post-init PropertyList (UPE) gameplay/asset/required-set hasher
+//   - Peer compatibility diff engine (Warn / Strict / Allow) & Discord clipboard formatter
+//   - Per-mod + per-peer token-bucket rate limiter (64 KiB/s, 128 KiB burst, 120 pkt/s)
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "net/dbpf.h"
+#include "net/protocol.h"
+#include "net/wire/mods.h"
+
+namespace modsdk {
+
+// ---------------------------------------------------------------- Canonical Enums (aligned with sdk/include/sporecoop_mod_sdk.h)
+
+enum class ModKind : uint8_t {
+    Unknown = 0,
+    SdkDll = 1,
+    ModApiBridge = 2,
+    Package = 3,
+    Hybrid = 4,
+    ExternalLoader = 5,
+};
+
+enum class ModTier : uint8_t {
+    ClientOnly = 0,
+    AssetCompat = 1,
+    GameplaySync = 2,
+};
+
+enum class MismatchPolicy : uint8_t {
+    Warn = 0,
+    Strict = 1,
+    Allow = 2,
+};
+
+enum class ModOptionKind : uint8_t {
+    Toggle = 0,
+    Choice = 1,
+    IntRange = 2,
+};
+
+const char* mod_kind_name(ModKind k);
+bool parse_mod_kind(std::string_view s, ModKind& out);
+
+const char* mod_tier_name(ModTier t);
+bool parse_mod_tier(std::string_view s, ModTier& out);
+
+const char* mismatch_policy_name(MismatchPolicy p);
+bool parse_mismatch_policy(std::string_view s, MismatchPolicy& out);
+
+// ---------------------------------------------------------------- Hashing, Validation & SemVer
+
+// Canonical FNV-1a 32-bit hash of a mod ID (used on the wire in MSG_MOD_NET / MSG_MOD_SYNC).
+uint32_t mod_id_hash(const std::string& id);
+uint32_t mod_id_hash_sv(std::string_view id);
+
+// Canonical FNV-1a 64-bit hash helper.
+uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 0xCBF29CE484222325ull);
+uint64_t fnv1a_64_str(std::string_view s, uint64_t seed = 0xCBF29CE484222325ull);
+
+// Validates mod ID against ^[a-z0-9][a-z0-9._-]{1,35}$ (and rejects ".." path segments).
+bool is_valid_mod_id(std::string_view id);
+
+// Validates pstore feature name against ^[a-z0-9._-]{1,40}$ (mirrors pstore::feature_ok).
+bool is_valid_store_feature(std::string_view feature);
+
+// Returns "mod." + sanitized_id, guaranteed to pass ^[a-z0-9._-]{1,40}$ (or "" if unsanitizable).
+std::string store_feature_name(std::string_view id);
+
+struct SemVer {
+    int major = 0;
+    int minor = 0;
+    int patch = 0;
+    std::string prerelease;
+    bool valid = false;
+
+    bool operator==(const SemVer& o) const
+    {
+        return valid == o.valid && major == o.major && minor == o.minor && patch == o.patch &&
+               prerelease == o.prerelease;
+    }
+};
+
+SemVer parse_semver(std::string_view s);
+int compare_semver(const SemVer& a, const SemVer& b); // -1, 0, +1
+bool version_satisfies(std::string_view actual, std::string_view min_required);
+
+// ---------------------------------------------------------------- Manifest Models & Parsers
+
+struct ModDependency {
+    std::string id;
+    std::string min_version;
+    bool optional = false;
+
+    bool operator==(const ModDependency&) const = default;
+};
+
+struct ModOptionDecl {
+    std::string key;
+    std::string label;
+    ModOptionKind kind = ModOptionKind::Toggle;
+    int32_t default_val = 0;
+    int32_t min_val = 0;
+    int32_t max_val = 1;
+    std::vector<std::string> choices;
+    bool host_synced = false;
+
+    bool operator==(const ModOptionDecl&) const = default;
+};
+
+struct ModManifest {
+    std::string id;
+    std::string name;
+    std::string version;
+    std::string author;
+    std::string description;
+    ModKind kind = ModKind::Unknown;
+    ModTier tier = ModTier::ClientOnly;
+    std::string entry;
+    std::vector<std::string> packages;
+    std::string min_coop_version;
+    std::vector<ModDependency> dependencies;
+    std::vector<std::string> load_after;
+    std::vector<std::string> load_before;
+    std::vector<std::string> claims;
+    std::vector<ModOptionDecl> options;
+    std::vector<std::string> channels;
+};
+
+// Zero-external-dependency recursive-descent parser for SporeCoop mod.json manifests.
+bool parse_mod_json(std::string_view json_text, ModManifest& out, std::string* err = nullptr);
+
+// Metadata extracted from Spore ModAPI .sporemod ModInfo.xml.
+struct SporeModXmlInfo {
+    std::string display_name;
+    std::string unique_id;
+    std::string version;
+    std::string dlls_build;
+    std::string installer_system_version;
+    std::string description;
+    std::vector<std::string> prerequisites;
+    std::vector<std::string> components;
+    std::vector<std::string> compat_files;
+};
+
+// Lightweight zero-dependency parser for Spore ModAPI ModInfo.xml.
+bool parse_modinfo_xml(std::string_view xml_text, SporeModXmlInfo& out, std::string* err = nullptr);
+
+// Converts parsed ModInfo.xml metadata into a normalized ModManifest for registry/UI display.
+ModManifest modinfo_to_manifest(const SporeModXmlInfo& xml);
+
+// ---------------------------------------------------------------- Dependency & Load-Order Engine
+
+enum class LoadIssueKind : uint8_t {
+    MissingDependency = 0,
+    VersionMismatch = 1,
+    DependencyCycle = 2,
+    ClaimsConflict = 3,
+    DuplicateId = 4,
+    InvalidId = 5,
+    CoopVersionTooOld = 6,
+};
+
+struct LoadIssue {
+    LoadIssueKind kind = LoadIssueKind::MissingDependency;
+    std::string mod_id;
+    std::string related_id;
+    std::string claim_key;
+    std::string detail;
+};
+
+struct LoadOrderResult {
+    std::vector<std::string> order;
+    std::vector<std::string> blocked;
+    std::vector<LoadIssue> issues;
+
+    bool ok() const { return issues.empty(); }
+};
+
+// Deterministic topological sort honoring dependencies, load_after, load_before, and alphabetical tie-break on id.
+// Reports missing dependencies, version mismatches, dependency cycles, duplicate/invalid ids, and claims conflicts.
+LoadOrderResult resolve_load_order(const std::vector<ModManifest>& mods, std::string_view coop_version = "");
+
+// ---------------------------------------------------------------- 3-Tier File Classifier & DBPF Smart TGI Hasher
+
+enum class FileClassification : uint8_t {
+    Unknown = 0,
+    StockPackage = 1,
+    DlcCreepyCute = 2,
+    DlcBotParts = 3,
+    CustomPackage = 4,
+    NativeSdkDll = 5,
+    ModApiDll = 6,
+    ExternalLoader = 7,
+    CrashHazard = 8,
+};
+
+struct FileClassifyResult {
+    FileClassification cls = FileClassification::Unknown;
+    ModKind suggested_kind = ModKind::Unknown;
+    ModTier suggested_tier = ModTier::ClientOnly;
+    bool is_stock = false;
+    bool is_hazard = false;
+    std::string label;
+};
+
+// Classifies a filename or path (stock packages, BP1 C&C, BP2_Data Bot Parts, custom .package,
+// native SDK DLLs, ModAPI DLLs, external loaders like ribosome.dll/SporeModAPI/SporeModLoader,
+// and crash hazards like RTSSHooks.dll).
+FileClassifyResult classify_file(std::string_view filename_or_path, bool in_sdk_mods_dir = false,
+                                 bool in_mlibs_dir = false);
+
+// Well-known Spore DBPF Type IDs & Group IDs for TGI classification.
+namespace tgi {
+constexpr uint32_t kTypeProp = 0x00B1B104u;        // .prop PropertyList
+constexpr uint32_t kTypeEffDir = 0xEA5118B0u;      // .effdir effect / gameplay trigger directory
+constexpr uint32_t kTypeTuning = 0x0248E873u;      // tuning / trigger table
+constexpr uint32_t kTypeBehavior = 0x02AE0C7Eu;    // behavior tree / state tuning
+constexpr uint32_t kTypeXml = 0x029E333Bu;         // gameplay config XML
+constexpr uint32_t kTypeSpui = 0x02DC343Fu;        // .spui UTFWin UI layout (cosmetic)
+constexpr uint32_t kTypeRw4 = 0x2F4E681Bu;         // .rw4 RenderWare4 mesh/texture (cosmetic)
+constexpr uint32_t kTypeRaster = 0x2F4E681Cu;      // .raster texture (cosmetic)
+constexpr uint32_t kTypeDds = 0x00B2D882u;         // .dds texture (cosmetic)
+constexpr uint32_t kTypePng = 0x2F7D0004u;         // .png texture/icon (cosmetic)
+constexpr uint32_t kTypeSns = 0x01EEF63Au;         // .sns audio stream (cosmetic)
+constexpr uint32_t kTypeAudioBank = 0x02B9F662u;   // .abnk audio bank (cosmetic)
+constexpr uint32_t kTypeLocale = 0x02FABF01u;      // .locale localized text (cosmetic)
+constexpr uint32_t kTypeShader = 0x469A3F7Du;      // .smt compiled shader (cosmetic)
+
+// Known cosmetic / UI / camera / graphics / paint .prop groups (excluded from gameplay hash).
+constexpr uint32_t kGroupUiStyle = 0x02DC343Fu;
+constexpr uint32_t kGroupUiLayout = 0x04073000u;
+constexpr uint32_t kGroupCamera = 0x40410100u;
+constexpr uint32_t kGroupGraphics = 0x40410200u;
+constexpr uint32_t kGroupLighting = 0x02B1E100u;
+constexpr uint32_t kGroupAudioProp = 0x40410300u;
+constexpr uint32_t kGroupEditorBg = 0x40606000u;
+constexpr uint32_t kGroupSkinPaints = 0x406A0200u;
+constexpr uint32_t kGroupCosmeticFx = 0x406A0300u;
+
+// Rigblock / creation part .prop groups (classified as AssetPart -> Tier AssetCompat).
+constexpr uint32_t kGroupCellParts = 0x40616000u;
+constexpr uint32_t kGroupCreatureParts = 0x40626000u;
+constexpr uint32_t kGroupBuildingParts = 0x40636000u;
+constexpr uint32_t kGroupVehicleParts = 0x40646000u;
+constexpr uint32_t kGroupOutfitterParts = 0x40656000u;
+} // namespace tgi
+
+enum class TgiCategory : uint8_t {
+    CosmeticClientOnly = 0,
+    AssetPart = 1,
+    GameplayCritical = 2,
+};
+
+TgiCategory classify_tgi(uint32_t type, uint32_t group, uint32_t instance = 0);
+
+// Post-init App::PropertyList override audit entry (for Universal Property Enhancer / UPE compatibility).
+struct PropAuditEntry {
+    uint32_t group = 0;
+    uint32_t instance = 0;
+    uint32_t prop_id = 0;
+    std::vector<uint8_t> value_bytes;
+
+    bool operator==(const PropAuditEntry&) const = default;
+};
+
+struct PackageHashSummary {
+    uint64_t gameplay_hash = 0;
+    uint64_t asset_hash = 0;
+    uint64_t cosmetic_hash = 0;
+    uint32_t gameplay_records = 0;
+    uint32_t asset_records = 0;
+    uint32_t cosmetic_records = 0;
+    uint32_t upe_audit_entries = 0;
+    ModTier inferred_tier = ModTier::ClientOnly;
+};
+
+// Parses a DBPF 3.0 / DBBF package in memory and computes separated gameplay/asset/cosmetic 64-bit hashes,
+// mixing in any post-init UPE PropertyList audit entries deterministically.
+bool hash_dbpf_package(const std::vector<uint8_t>& package_bytes, PackageHashSummary& out,
+                       const std::vector<PropAuditEntry>& upe_audits = {});
+
+// Directly hashes decoded DBPF records + optional UPE audit entries.
+PackageHashSummary hash_tgi_records(const std::vector<dbpf::Record>& records,
+                                    const std::vector<PropAuditEntry>& upe_audits = {});
+
+// Computes canonical 64-bit required_set_hash over enabled GameplaySync entries + gameplay-critical UPE audits.
+uint64_t compute_required_set_hash(const std::vector<wire::mods::ModManifestEntry>& entries,
+                                   const std::vector<PropAuditEntry>& upe_audits = {});
+
+// Builds the 16-byte HELLO/WELCOME CAP_MODS digest from the local manifest entries, policy, and UPE audits.
+net::ModHandshakeDigest build_handshake_digest(const std::vector<wire::mods::ModManifestEntry>& entries,
+                                               MismatchPolicy policy,
+                                               const std::vector<PropAuditEntry>& upe_audits = {});
+
+// ---------------------------------------------------------------- Peer Compatibility Diff Engine
+
+enum class PeerModStatus : uint8_t {
+    Matched = 0,
+    Missing = 1,
+    Extra = 2,
+    VersionMismatch = 3,
+    HashMismatch = 4,
+    ClientOnly = 5,
+};
+
+enum class OverallMatchStatus : uint8_t {
+    Matched = 0,
+    ClientOnlyDiffs = 1,
+    OptionalDiffs = 2,
+    Mismatch = 3,
+};
+
+const char* peer_mod_status_name(PeerModStatus s);
+const char* overall_match_status_name(OverallMatchStatus s);
+
+struct ModDiffEntry {
+    std::string id;
+    ModKind kind = ModKind::Unknown;
+    ModTier tier = ModTier::ClientOnly;
+    PeerModStatus status = PeerModStatus::Matched;
+    std::string host_version;
+    std::string peer_version;
+    uint64_t host_hash64 = 0;
+    uint64_t peer_hash64 = 0;
+    bool blocking = false;
+};
+
+struct ModMatchReport {
+    OverallMatchStatus overall_status = OverallMatchStatus::Matched;
+    MismatchPolicy policy = MismatchPolicy::Warn;
+    bool allow_join = true;
+    uint32_t matched_count = 0;
+    uint32_t client_only_diff_count = 0;
+    uint32_t optional_diff_count = 0;
+    uint32_t mismatch_count = 0;
+    std::vector<ModDiffEntry> entries;
+    std::string summary;
+};
+
+ModMatchReport compute_mod_diff(const std::vector<wire::mods::ModManifestEntry>& host_mods,
+                                const std::vector<wire::mods::ModManifestEntry>& peer_mods, MismatchPolicy policy);
+
+// Formats a clean, Discord-friendly plain-text modlist summary (zero U+2014 em dashes).
+std::string format_modlist_clipboard(const std::vector<wire::mods::ModManifestEntry>& mods,
+                                     std::string_view coop_version = "", const ModMatchReport* report = nullptr);
+
+// ---------------------------------------------------------------- Per-Mod + Per-Peer Rate Limiter
+
+class ModNetLimiter {
+public:
+    static constexpr double kDefaultBytesPerSec = 64.0 * 1024.0;  // 64 KiB/s sustained
+    static constexpr double kDefaultBurstBytes = 128.0 * 1024.0;  // 128 KiB burst
+    static constexpr double kDefaultPacketsPerSec = 120.0;        // 120 pkt/s sustained
+    static constexpr double kDefaultPacketBurst = 120.0;          // 120 pkt burst
+    static constexpr size_t kMaxBuckets = 1024;
+
+    struct Stats {
+        uint64_t accepted_packets = 0;
+        uint64_t accepted_bytes = 0;
+        uint64_t dropped_packets = 0;
+        uint64_t dropped_bytes = 0;
+        size_t active_buckets = 0;
+    };
+
+    explicit ModNetLimiter(double bytes_per_sec = kDefaultBytesPerSec, double burst_bytes = kDefaultBurstBytes,
+                           double packets_per_sec = kDefaultPacketsPerSec,
+                           double packet_burst = kDefaultPacketBurst);
+
+    // Returns true if the packet is within this (peer_id, mod_id_hash) bucket's byte and packet budgets.
+    bool allow(uint8_t peer_id, uint32_t mod_id_hash, size_t packet_bytes, double now_sec);
+
+    void forget_peer(uint8_t peer_id);
+    void forget_mod(uint32_t mod_id_hash);
+    void clear();
+
+    Stats stats() const;
+    bool bucket_stats(uint8_t peer_id, uint32_t mod_id_hash, Stats& out) const;
+
+private:
+    struct BucketKey {
+        uint8_t peer_id = 0;
+        uint32_t mod_id_hash = 0;
+        bool operator<(const BucketKey& o) const
+        {
+            return peer_id != o.peer_id ? peer_id < o.peer_id : mod_id_hash < o.mod_id_hash;
+        }
+    };
+    struct Bucket {
+        double byte_tokens = 0.0;
+        double pkt_tokens = 0.0;
+        double last_refill_sec = 0.0;
+        bool initialized = false;
+        uint64_t accepted_packets = 0;
+        uint64_t accepted_bytes = 0;
+        uint64_t dropped_packets = 0;
+        uint64_t dropped_bytes = 0;
+    };
+
+    double bytes_per_sec_;
+    double burst_bytes_;
+    double packets_per_sec_;
+    double packet_burst_;
+    std::map<BucketKey, Bucket> buckets_;
+    uint64_t total_accepted_packets_ = 0;
+    uint64_t total_accepted_bytes_ = 0;
+    uint64_t total_dropped_packets_ = 0;
+    uint64_t total_dropped_bytes_ = 0;
+
+    void evict_oldest_if_full();
+};
+
+} // namespace modsdk

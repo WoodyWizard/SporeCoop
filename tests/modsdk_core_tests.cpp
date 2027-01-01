@@ -1,0 +1,1134 @@
+// Native Linux ASan/UBSan unit tests for SporeCoop Modding SDK core engine and Family 11 wire protocol:
+//   - CAP_MODS (256) & 16-byte ModHandshakeDigest in Hello / Welcome + 0.8.18 backward compatibility
+//   - wire::mods codecs (MSG_MOD_MANIFEST 83, MSG_MOD_NET 84, MSG_MOD_SYNC 85) + fuzz / bounds checks
+//   - mod.json and Spore ModAPI ModInfo.xml parsers
+//   - Deterministic topological sort (dependencies, load_after, load_before, cycles, version checks, claims conflicts)
+//   - 3-tier classifier (13 stock packages, BP1, BP2_Data, custom .package, Ribosome, SporeModAPI, SporeModLoader, RTSSHooks)
+//   - DBPF smart cosmetic-vs-gameplay TGI split + post-init UPE PropertyList audit hashing
+//   - Peer compatibility diff engine across Warn / Strict / Allow policies + Discord clipboard formatter
+//   - Per-mod + per-peer ModNetLimiter token-bucket rate limiter
+//   - Canonical FNV-1a mod_id_hash and pstore-validated store_feature_name
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "modsdk_types.h"
+#include "net/compat.h"
+#include "net/connection.h"
+#include "net/dbpf.h"
+#include "net/manifest.h"
+#include "net/protocol.h"
+#include "net/wire/mods.h"
+
+static int g_fail = 0;
+#define CHECK(c)                                                  \
+    do {                                                          \
+        if (!(c)) {                                               \
+            printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+            g_fail++;                                             \
+        }                                                         \
+    } while (0)
+
+// Authentic 0.8.18 Hello/Welcome readers (pre-CAP_MODS): verify trailing CAP_MODS bytes are ignored cleanly.
+struct Hello0818 {
+    uint16_t proto = 0;
+    uint32_t build = 0;
+    std::string name;
+    uint32_t caps = 0;
+    bool has_token = false;
+    uint64_t token = 0;
+    std::string version;
+    bool has_families = false;
+    std::vector<net::FamilyRev> families;
+    bool has_join_proof = false;
+    std::string join_proof;
+    bool has_resume_receipt = false;
+    uint64_t resume_receipt = 0;
+
+    bool read(net::Reader& r)
+    {
+        proto = r.u16();
+        build = r.u32();
+        name = r.str8();
+        if (!r.ok())
+            return false;
+        caps = r.left() >= 4 ? r.u32() : 0;
+        if ((caps & net::CAP_TOKEN) && r.left() >= 8) {
+            r.raw(&token, 8);
+            has_token = true;
+        }
+        bool at_families = !(caps & net::CAP_VERSION);
+        if ((caps & net::CAP_VERSION) && r.left() >= 1) {
+            net::Reader v = r;
+            std::string s = v.str8();
+            if (v.ok()) {
+                version = s;
+                r = v;
+                at_families = true;
+            }
+        }
+        has_families = at_families && (caps & net::CAP_FAMILIES) && net::read_families(r, families);
+        bool at_proof = (caps & net::CAP_FAMILIES) ? has_families : at_families;
+        if (at_proof && (caps & net::CAP_JOIN_PROOF) && r.left() >= 1) {
+            net::Reader v = r;
+            std::string s = v.str8();
+            if (v.ok()) {
+                join_proof = std::move(s);
+                r = v;
+                has_join_proof = true;
+            }
+        }
+        bool at_resume = (caps & net::CAP_JOIN_PROOF) ? has_join_proof : at_proof;
+        if (at_resume && !(caps & 0x20u) && (caps & net::CAP_RESUME_WORLD) && r.left() >= 8) {
+            r.raw(&resume_receipt, 8);
+            has_resume_receipt = true;
+        }
+        return true;
+    }
+};
+
+struct Welcome0818 {
+    uint8_t your_id = 0;
+    uint32_t world = 0;
+    std::vector<net::PlayerInfo> players;
+    uint32_t caps = 0;
+    std::string host_version;
+    bool has_families = false;
+    std::vector<net::FamilyRev> families;
+
+    bool read(net::Reader& r)
+    {
+        your_id = r.u8();
+        world = r.u32();
+        uint8_t n = r.u8();
+        players.clear();
+        for (int i = 0; i < n && r.ok(); i++) {
+            net::PlayerInfo p;
+            p.id = r.u8();
+            p.name = r.str8();
+            players.push_back(p);
+        }
+        if (!r.ok())
+            return false;
+        caps = r.left() >= 4 ? r.u32() & ~((uint32_t)net::CAP_TOKEN | net::CAP_JOIN_PROOF | net::CAP_RESUME_WORLD) : 0;
+        bool at_families = !(caps & net::CAP_VERSION);
+        if ((caps & net::CAP_VERSION) && r.left() >= 1) {
+            net::Reader v = r;
+            std::string hv = v.str8();
+            int cnt = v.u8();
+            for (int i = 0; i < cnt && v.ok(); i++) {
+                (void)v.u8();
+                (void)v.str8();
+            }
+            if (v.ok()) {
+                r = v;
+                host_version = hv;
+                at_families = true;
+            }
+        }
+        has_families = at_families && (caps & net::CAP_FAMILIES) && net::read_families(r, families);
+        return true;
+    }
+};
+
+static void test_cap_mods_handshake()
+{
+    printf("CAP_MODS handshake digest & 0.8.18 backward compatibility\n");
+    // Protocol version and bit positions must remain exact.
+    CHECK(net::kProtoVersion == 7);
+    CHECK(net::CAP_SEQ32 == 128);
+    CHECK(net::CAP_MODS == 256);
+    CHECK((net::kMyCaps & 0x20u) == 0);
+    CHECK((net::kMyCaps & net::CAP_MODS) == 0);
+
+    // ModHandshakeDigest exact 16-byte wire format & validation.
+    {
+        net::ModHandshakeDigest d;
+        d.mod_proto_ver = 1;
+        d.policy_flags = (uint16_t)modsdk::MismatchPolicy::Strict;
+        d.required_count = 7;
+        d.optional_count = 14;
+        d.required_set_hash = 0xDEADBEEFCAFEBABEull;
+        net::Writer w;
+        d.write(w);
+        CHECK(w.size() == net::ModHandshakeDigest::kWireSize);
+        CHECK(w.size() == 16);
+
+        net::Reader r(w.data.data(), w.size());
+        net::ModHandshakeDigest got;
+        CHECK(got.read(r) && got == d && r.left() == 0);
+
+        // Truncated digest fails cleanly.
+        for (size_t cut = 0; cut < w.size(); cut++) {
+            net::Reader rc(w.data.data(), cut);
+            net::ModHandshakeDigest bad;
+            CHECK(!bad.read(rc));
+        }
+
+        // mod_proto_ver == 0 is rejected.
+        net::ModHandshakeDigest z;
+        z.mod_proto_ver = 0;
+        net::Writer wz;
+        z.write(wz);
+        net::Reader rz(wz.data.data(), wz.size());
+        net::ModHandshakeDigest gotz;
+        CHECK(!gotz.read(rz));
+    }
+
+    // Hello round-trip with CAP_MODS (both via has_mods and via caps |= CAP_MODS) + 0.8.18 peer compat.
+    {
+        net::Hello h;
+        h.build = 0xDC04AEE5u;
+        h.name = "Modder1";
+        h.has_token = true;
+        h.token = 0x1122334455667788ull;
+        h.version = "coop 0.9.0, SporeKit 0.9.0, GOG 2024 dc04aee5";
+        h.families = net::compat::my_families();
+        h.has_join_proof = true;
+        h.join_proof = "0123456789abcdef";
+        h.has_resume_receipt = true;
+        h.resume_receipt = 0x8877665544332211ull;
+        h.has_mods = true;
+        h.mods = {1, 1, 3, 5, 0xA1B2C3D4E5F60718ull};
+
+        net::Writer w;
+        h.write(w);
+        CHECK(w.size() < net::Connection::kMaxSingle); // must fit single UDP packet (< 1163 B)
+
+        net::Reader r(w.data.data(), w.size());
+        net::Hello g;
+        CHECK(g.read(r) && r.left() == 0);
+        CHECK((g.caps & net::CAP_MODS) != 0 && (g.caps & net::CAP_SEQ32) != 0);
+        CHECK(g.has_mods && g.mods == h.mods);
+        CHECK(g.has_token && g.token == h.token);
+        CHECK(g.has_join_proof && g.join_proof == h.join_proof);
+        CHECK(g.has_resume_receipt && g.resume_receipt == h.resume_receipt);
+        CHECK(g.has_families && g.families == h.families);
+
+        // Authentic 0.8.18 reader ignores CAP_MODS and reads all 0.8.18 fields identically!
+        net::Reader r18(w.data.data(), w.size());
+        Hello0818 old_h;
+        CHECK(old_h.read(r18));
+        CHECK(old_h.name == h.name && old_h.version == h.version && old_h.token == h.token);
+        CHECK(old_h.has_families && old_h.families == h.families);
+        CHECK(old_h.has_join_proof && old_h.join_proof == h.join_proof);
+        CHECK(old_h.has_resume_receipt && old_h.resume_receipt == h.resume_receipt);
+        CHECK(r18.left() == 16); // exactly the 16-byte ModHandshakeDigest left unconsumed
+
+        // Truncated CAP_MODS trailer still leaves Hello readable with has_mods == false.
+        for (size_t cut = 1; cut < 16; cut++) {
+            net::Reader rc(w.data.data(), w.size() - cut);
+            net::Hello gc;
+            CHECK(gc.read(rc) && !gc.has_mods && gc.name == h.name && gc.has_resume_receipt);
+        }
+
+        // Legacy 0.8.18 Hello (no CAP_MODS) reads cleanly with has_mods == false.
+        net::Hello leg = h;
+        leg.has_mods = false;
+        leg.caps &= ~(uint32_t)net::CAP_MODS;
+        net::Writer wl;
+        leg.write(wl);
+        CHECK(wl.size() + 16 == w.size());
+        net::Reader rl(wl.data.data(), wl.size());
+        net::Hello gl;
+        CHECK(gl.read(rl) && !gl.has_mods && (gl.caps & net::CAP_MODS) == 0 && gl.has_resume_receipt);
+
+        // Setting caps |= CAP_MODS directly also serializes ModHandshakeDigest.
+        net::Hello via_cap = leg;
+        via_cap.caps |= net::CAP_MODS;
+        via_cap.mods = h.mods;
+        net::Writer wvc;
+        via_cap.write(wvc);
+        CHECK(wvc.data == w.data);
+
+        // Bit 0x20 reserved (Lineages): prevents reading CAP_MODS past unknown payload.
+        net::Hello fork_h = h;
+        fork_h.caps |= 0x20u;
+        net::Writer wf;
+        fork_h.write(wf);
+        net::Reader rf(wf.data.data(), wf.size());
+        net::Hello gf;
+        CHECK(gf.read(rf) && !gf.has_mods && !gf.has_resume_receipt);
+    }
+
+    // Welcome round-trip with CAP_MODS + 0.8.18 backward compatibility.
+    {
+        net::Welcome wl;
+        wl.your_id = 2;
+        wl.world = 0xCAFEBABEu;
+        wl.players = {{0, "Host", "coop 0.9.0"}, {2, "Guest", "coop 0.9.0"}};
+        wl.host_version = "coop 0.9.0";
+        wl.families = net::compat::my_families();
+        wl.has_mods = true;
+        wl.mods = {1, 0, 2, 4, 0x123456789ABCDEF0ull};
+
+        net::Writer w;
+        wl.write(w);
+        CHECK(w.size() < net::Connection::kMaxSingle);
+
+        net::Reader r(w.data.data(), w.size());
+        net::Welcome got;
+        CHECK(got.read(r) && r.left() == 0);
+        CHECK((got.caps & net::CAP_MODS) != 0 && got.has_mods && got.mods == wl.mods);
+        CHECK(got.has_families && got.families == wl.families);
+
+        // Authentic 0.8.18 Welcome reader ignores CAP_MODS cleanly.
+        net::Reader r18(w.data.data(), w.size());
+        Welcome0818 old_w;
+        CHECK(old_w.read(r18));
+        CHECK(old_w.your_id == 2 && old_w.world == 0xCAFEBABEu && old_w.has_families && old_w.families == wl.families);
+        CHECK(r18.left() == 16);
+
+        // Legacy 0.8.18 Welcome (no CAP_MODS) reads cleanly with has_mods == false.
+        net::Welcome leg = wl;
+        leg.has_mods = false;
+        leg.caps &= ~(uint32_t)net::CAP_MODS;
+        net::Writer wleg;
+        leg.write(wleg);
+        CHECK(wleg.size() + 16 == w.size());
+        net::Reader rl(wleg.data.data(), wleg.size());
+        net::Welcome gl;
+        CHECK(gl.read(rl) && !gl.has_mods && (gl.caps & net::CAP_MODS) == 0);
+
+        // Truncated CAP_MODS in Welcome still leaves Welcome readable.
+        for (size_t cut = 1; cut < 16; cut++) {
+            net::Reader rc(w.data.data(), w.size() - cut);
+            net::Welcome gc;
+            CHECK(gc.read(rc) && !gc.has_mods && gc.your_id == 2 && gc.has_families);
+        }
+    }
+
+    // Verify manifest/family registration for Family 11 (mods) and MSG 83..85.
+    {
+        CHECK((uint8_t)net::Family::mods == 11);
+        const net::FamilyInfo* fi = net::family_info(11);
+        CHECK(fi != nullptr && std::string(fi->name) == "mods" && fi->rev == 1 && fi->minor == 0 &&
+              (fi->stages & net::STAGE_ALWAYS) != 0);
+        CHECK(net::MSG_MOD_MANIFEST == 83 && net::dispatch_route(83, true) == net::Route::ModManifest &&
+              net::dispatch_route(83, false) == net::Route::ModManifest);
+        CHECK(net::MSG_MOD_NET == 84 && net::dispatch_route(84, true) == net::Route::ModNet &&
+              net::dispatch_route(84, false) == net::Route::ModNet);
+        CHECK(net::MSG_MOD_SYNC == 85 && net::dispatch_route(85, true) == net::Route::ModSync &&
+              net::dispatch_route(85, false) == net::Route::ModSync);
+        // Legacy 0.8.18 peer (10 families, no Family 11) has zero compatibility conflict with our 11 families!
+        auto mine = net::compat::my_families();
+        auto legacy = net::compat::base_families();
+        CHECK(!net::compat::conflict(mine, legacy, true, 0x1654C01, true).any);
+        CHECK(!net::compat::conflict(mine, {}, false, 0x1654C01, true).any);
+    }
+}
+
+static void test_wire_mods_codecs_and_fuzz()
+{
+    printf("wire::mods codecs (MSG_MOD_MANIFEST, MSG_MOD_NET, MSG_MOD_SYNC) + fuzz bounds\n");
+    using namespace wire::mods;
+
+    // 1. MSG_MOD_MANIFEST round-trip + negative bounds.
+    {
+        ModManifestMsg msg;
+        msg.msg_flags = MF_IS_ACK | MF_HAS_DIFF | MF_COMPAT_OK;
+        msg.sender_peer = 0;
+        msg.mismatch_policy = (uint8_t)modsdk::MismatchPolicy::Warn;
+        msg.diff_status = (uint8_t)modsdk::OverallMatchStatus::OptionalDiffs;
+        msg.mod_proto_ver = 1;
+        msg.required_count = 1;
+        msg.optional_count = 1;
+        msg.required_set_hash = 0xCAFE0123456789ABull;
+        msg.status_text = "1 optional asset pack diff";
+
+        ModManifestEntry e1;
+        e1.id = "zilli.flora-editor";
+        e1.version = "1.2.3";
+        e1.kind = (uint8_t)modsdk::ModKind::SdkDll;
+        e1.tier = (uint8_t)modsdk::ModTier::GameplaySync;
+        e1.content_hash64 = 0x1122334455667788ull;
+        e1.flags = EF_ENABLED | EF_LOADED;
+        e1.channels = {{1, "flora_sync"}, {2, "editor_ops"}};
+
+        ModManifestEntry e2;
+        e2.id = "maxis.bp2-bot-parts";
+        e2.version = "1.0.6";
+        e2.kind = (uint8_t)modsdk::ModKind::Package;
+        e2.tier = (uint8_t)modsdk::ModTier::AssetCompat;
+        e2.content_hash64 = 0xAABBCCDDEEFF0011ull;
+        e2.flags = EF_ENABLED | EF_MISMATCH;
+
+        msg.entries = {e1, e2};
+        net::Writer w;
+        msg.write(w);
+
+        net::Reader r(w.data.data(), w.size());
+        ModManifestMsg got;
+        CHECK(got.read(r) && got == msg && r.left() == 0);
+
+        // Every truncation fails cleanly.
+        for (size_t cut = 0; cut < w.size(); cut++) {
+            net::Reader rc(w.data.data(), cut);
+            ModManifestMsg bad;
+            CHECK(!bad.read(rc) && bad.entries.empty());
+        }
+
+        // Oversized entry count (> 256) rejected immediately.
+        {
+            net::Writer wb;
+            wb.u8(MF_NONE);
+            wb.u8(0);
+            wb.u8(0);
+            wb.u8(0);
+            wb.u16(1);
+            wb.u16(0);
+            wb.u16(0);
+            put_u64(wb, 0);
+            wb.str8("");
+            wb.u16((uint16_t)(kMaxManifestEntries + 1));
+            net::Reader rb(wb.data.data(), wb.size());
+            ModManifestMsg bad;
+            CHECK(!bad.read(rb));
+        }
+
+        // Invalid kind / tier / policy / diff_status / unknown flags rejected.
+        {
+            ModManifestMsg bad_pol = msg;
+            bad_pol.mismatch_policy = 9;
+            net::Writer wb;
+            bad_pol.write(wb);
+            net::Reader rb(wb.data.data(), wb.size());
+            ModManifestMsg out;
+            CHECK(!out.read(rb));
+        }
+        {
+            ModManifestMsg bad_kind = msg;
+            bad_kind.entries[0].kind = 99;
+            net::Writer wb;
+            bad_kind.write(wb);
+            net::Reader rb(wb.data.data(), wb.size());
+            ModManifestMsg out;
+            CHECK(!out.read(rb));
+        }
+        {
+            ModManifestMsg empty_id = msg;
+            empty_id.entries[0].id = "";
+            net::Writer wb;
+            empty_id.write(wb);
+            net::Reader rb(wb.data.data(), wb.size());
+            ModManifestMsg out;
+            CHECK(!out.read(rb));
+        }
+    }
+
+    // 2. MSG_MOD_NET round-trip + reliable/unreliable size limits + routing validation.
+    {
+        // Reliable max payload (65535 bytes).
+        ModNetPacket rel;
+        rel.mod_id_hash = modsdk::mod_id_hash("author.big-mod");
+        rel.channel_id = 42;
+        rel.opcode = 0x1234;
+        rel.flags = NF_BROADCAST | NF_RELIABLE;
+        rel.target_peer = 0xFF;
+        rel.sender_peer = 0;
+        rel.payload.resize(kMaxReliablePayload);
+        for (size_t i = 0; i < rel.payload.size(); i++)
+            rel.payload[i] = (uint8_t)(i * 13 + 7);
+        CHECK(rel.valid_for_send());
+        net::Writer wr;
+        rel.write(wr);
+        net::Reader rr(wr.data.data(), wr.size());
+        ModNetPacket got_rel;
+        CHECK(got_rel.read(rr) && got_rel == rel && rr.left() == 0);
+
+        // Unreliable max payload (1140 bytes) fits inside kMaxSingle (1163 bytes).
+        ModNetPacket unrel;
+        unrel.mod_id_hash = modsdk::mod_id_hash("author.fast-mod");
+        unrel.channel_id = 3;
+        unrel.opcode = 9;
+        unrel.flags = NF_TO_PEER;
+        unrel.target_peer = 2;
+        unrel.sender_peer = 1;
+        unrel.payload.assign(kMaxUnreliablePayload, 0x5Au);
+        CHECK(unrel.valid_for_send());
+        net::Writer wu;
+        unrel.write(wu);
+        CHECK(wu.size() <= net::Connection::kMaxSingle);
+        net::Reader ru(wu.data.data(), wu.size());
+        ModNetPacket got_unrel;
+        CHECK(got_unrel.read(ru) && got_unrel == unrel && ru.left() == 0);
+
+        // Unreliable packet claiming 1141 bytes on wire MUST be rejected!
+        {
+            net::Writer wbad;
+            wbad.u32(unrel.mod_id_hash);
+            wbad.u16(3);
+            wbad.u16(9);
+            wbad.u8(NF_TO_HOST); // unreliable
+            wbad.u8(0);
+            wbad.u8(1);
+            wbad.u16((uint16_t)(kMaxUnreliablePayload + 1));
+            std::vector<uint8_t> junk(kMaxUnreliablePayload + 1, 0xEE);
+            wbad.raw(junk.data(), junk.size());
+            net::Reader rbad(wbad.data.data(), wbad.size());
+            ModNetPacket out;
+            CHECK(!out.read(rbad));
+        }
+
+        // Invalid routing flags: 0 route, conflicting routes, unknown upper bits, zero mod_id_hash.
+        for (uint8_t bad_flags : {(uint8_t)0, (uint8_t)NF_RELIABLE, (uint8_t)(NF_TO_HOST | NF_BROADCAST),
+                                  (uint8_t)(NF_TO_HOST | 0x80u)}) {
+            net::Writer wb;
+            wb.u32(0x12345678u);
+            wb.u16(1);
+            wb.u16(1);
+            wb.u8(bad_flags);
+            wb.u8(0);
+            wb.u8(1);
+            wb.u16(0);
+            net::Reader rb(wb.data.data(), wb.size());
+            ModNetPacket out;
+            CHECK(!out.read(rb));
+        }
+        {
+            ModNetPacket zero_id = unrel;
+            zero_id.mod_id_hash = 0;
+            CHECK(!zero_id.valid_for_send());
+            net::Writer wb;
+            zero_id.write(wb);
+            net::Reader rb(wb.data.data(), wb.size());
+            ModNetPacket out;
+            CHECK(!out.read(rb));
+        }
+        // Truncation check on unreliable packet.
+        for (size_t cut = 0; cut < wu.size(); cut++) {
+            net::Reader rc(wu.data.data(), cut);
+            ModNetPacket out;
+            CHECK(!out.read(rc));
+        }
+    }
+
+    // 3. MSG_MOD_SYNC round-trip across all 4 subkinds + negative bounds.
+    {
+        for (uint8_t sk = 0; sk <= SYNC_MAX; sk++) {
+            ModSyncMsg m;
+            m.subkind = sk;
+            m.mod_id_hash = modsdk::mod_id_hash("author.sync-mod");
+            m.target_net_id = 1000u + sk;
+            m.key = "option.key_" + std::to_string(sk);
+            m.value = {1, 2, 3, sk, 0xFF};
+            m.seq = 77u + sk;
+            CHECK(m.valid_for_send());
+
+            net::Writer w;
+            m.write(w);
+            net::Reader r(w.data.data(), w.size());
+            ModSyncMsg got;
+            CHECK(got.read(r) && got == m && r.left() == 0);
+
+            for (size_t cut = 0; cut < w.size(); cut++) {
+                net::Reader rc(w.data.data(), cut);
+                ModSyncMsg bad;
+                CHECK(!bad.read(rc));
+            }
+        }
+        // Invalid subkind (4), zero hash, empty key, oversized key.
+        {
+            net::Writer wb;
+            wb.u8(4);
+            wb.u32(12345u);
+            wb.u32(0);
+            wb.u32(1);
+            wb.str8("k");
+            wb.u16(0);
+            net::Reader rb(wb.data.data(), wb.size());
+            ModSyncMsg out;
+            CHECK(!out.read(rb));
+        }
+        {
+            net::Writer wb;
+            wb.u8(SYNC_OPTION);
+            wb.u32(12345u);
+            wb.u32(0);
+            wb.u32(1);
+            wb.str8("");
+            wb.u16(0);
+            net::Reader rb(wb.data.data(), wb.size());
+            ModSyncMsg out;
+            CHECK(!out.read(rb));
+        }
+        {
+            net::Writer wb;
+            wb.u8(SYNC_WORLD_STORE);
+            wb.u32(12345u);
+            wb.u32(0);
+            wb.u32(1);
+            wb.str8(std::string(kMaxSyncKeyLen + 1, 'a'));
+            wb.u16(0);
+            net::Reader rb(wb.data.data(), wb.size());
+            ModSyncMsg out;
+            CHECK(!out.read(rb));
+        }
+    }
+
+    // 4. Deterministic fuzz loop (2,000 adversarial random buffers across all 4 decoders).
+    {
+        std::mt19937 rng(0x50C0900Du);
+        for (int iter = 0; iter < 2000; iter++) {
+            size_t len = rng() % 256;
+            std::vector<uint8_t> buf(len);
+            for (auto& b : buf)
+                b = (uint8_t)(rng() & 0xFFu);
+
+            net::Reader r1(buf.data(), buf.size());
+            net::ModHandshakeDigest d;
+            (void)d.read(r1);
+
+            net::Reader r2(buf.data(), buf.size());
+            ModManifestMsg mf;
+            (void)mf.read(r2);
+
+            net::Reader r3(buf.data(), buf.size());
+            ModNetPacket np;
+            (void)np.read(r3);
+
+            net::Reader r4(buf.data(), buf.size());
+            ModSyncMsg sm;
+            (void)sm.read(r4);
+        }
+    }
+}
+
+static void test_mod_json_and_modinfo_xml()
+{
+    printf("mod.json and ModInfo.xml parsers\n");
+    using namespace modsdk;
+
+    // 1. Full valid mod.json with UTF-8 BOM, unicode escapes, options, dependencies, claims, load order.
+    const std::string json =
+        "\xEF\xBB\xBF{"
+        "  \"id\": \"zilli.flora-editor\","
+        "  \"name\": \"Flora Editor \\u2605 \\uD83C\\uDF31\","
+        "  \"version\": \"1.4.2\","
+        "  \"author\": \"Noah Peterson\","
+        "  \"description\": \"Restores the Flora Editor with co-op sync.\","
+        "  \"kind\": \"hybrid\","
+        "  \"tier\": \"gameplay_sync\","
+        "  \"entry\": \"flora_editor.dll\","
+        "  \"packages\": [\"flora_parts.package\", \"flora_ui.package\"],"
+        "  \"min_coop_version\": \"0.9.0\","
+        "  \"dependencies\": [{\"id\": \"coop.core-lib\", \"min_version\": \"1.0.0\"}],"
+        "  \"load_after\": [\"maxis.bp1-creepy-cute\"],"
+        "  \"load_before\": [\"author.theme-pack\"],"
+        "  \"claims\": [\"editor.flora\", \"world.flora-gen\"],"
+        "  \"channels\": [\"flora_sync\"],"
+        "  \"options\": ["
+        "    {\"key\": \"enabled\", \"label\": \"Enable Flora Sync\", \"kind\": \"toggle\", \"default_val\": true, \"host_synced\": true},"
+        "    {\"key\": \"density\", \"label\": \"Flora Density\", \"kind\": \"choice\", \"choices\": [\"Low\", \"Normal\", \"Lush\"], \"default_val\": \"Lush\", \"host_synced\": true},"
+        "    {\"key\": \"max_plants\", \"label\": \"Max Plants\", \"kind\": \"int\", \"min_val\": 10, \"max_val\": 500, \"default_val\": 120, \"host_synced\": false}"
+        "  ]"
+        "}";
+    ModManifest m;
+    std::string err;
+    CHECK(parse_mod_json(json, m, &err));
+    CHECK(m.id == "zilli.flora-editor");
+    CHECK(m.name.find("Flora Editor") == 0 && m.name.find("\xE2\x98\x85") != std::string::npos &&
+          m.name.find("\xF0\x9F\x8C\xB1") != std::string::npos);
+    CHECK(m.version == "1.4.2" && m.author == "Noah Peterson");
+    CHECK(m.kind == ModKind::Hybrid && m.tier == ModTier::GameplaySync);
+    CHECK(m.entry == "flora_editor.dll" && m.packages.size() == 2 && m.packages[0] == "flora_parts.package");
+    CHECK(m.min_coop_version == "0.9.0");
+    CHECK(m.dependencies.size() == 1 && m.dependencies[0].id == "coop.core-lib" &&
+          m.dependencies[0].min_version == "1.0.0");
+    CHECK(m.load_after.size() == 1 && m.load_after[0] == "maxis.bp1-creepy-cute");
+    CHECK(m.load_before.size() == 1 && m.load_before[0] == "author.theme-pack");
+    CHECK(m.claims.size() == 2 && m.claims[0] == "editor.flora");
+    CHECK(m.channels.size() == 1 && m.channels[0] == "flora_sync");
+    CHECK(m.options.size() == 3);
+    CHECK(m.options[0].kind == ModOptionKind::Toggle && m.options[0].default_val == 1 && m.options[0].host_synced);
+    CHECK(m.options[1].kind == ModOptionKind::Choice && m.options[1].default_val == 2 && m.options[1].choices.size() == 3);
+    CHECK(m.options[2].kind == ModOptionKind::IntRange && m.options[2].min_val == 10 && m.options[2].max_val == 500 &&
+          m.options[2].default_val == 120 && !m.options[2].host_synced);
+
+    // 2. Negative mod.json cases.
+    ModManifest bad;
+    CHECK(!parse_mod_json("{not valid json", bad, &err) && !err.empty());
+    CHECK(!parse_mod_json("{\"id\":\"ok.mod\",\"name\":\"N\",\"version\":\"1.0.0\"} trailing", bad, &err));
+    CHECK(!parse_mod_json("{\"id\":\"Bad_Caps\",\"name\":\"N\",\"version\":\"1.0.0\"}", bad, &err));
+    CHECK(!parse_mod_json("{\"id\":\"ok.mod\",\"name\":\"N\",\"version\":\"1.0.0\",\"entry\":\"../evil.dll\"}", bad, &err));
+    CHECK(!parse_mod_json("{\"id\":\"ok.mod\",\"name\":\"N\",\"version\":\"1.0.0\",\"packages\":[\"/abs.package\"]}", bad, &err));
+    CHECK(!parse_mod_json("{\"id\":\"ok.mod\",\"name\":\"N\",\"version\":\"1.0.0\",\"options\":[{\"key\":\"x\",\"kind\":\"int\",\"min_val\":10,\"max_val\":5,\"default_val\":7}]}", bad, &err));
+    CHECK(!parse_mod_json("{\"id\":\"ok.mod\",\"name\":\"N\",\"version\":\"1.0.0\",\"options\":[{\"key\":\"x\",\"kind\":\"int\",\"min_val\":0,\"max_val\":10,\"default_val\":99}]}", bad, &err));
+    CHECK(!parse_mod_json("{\"id\":\"ok.mod\",\"name\":\"N\",\"version\":\"1.0.0\",\"options\":[{\"key\":\"x\",\"kind\":\"choice\",\"choices\":[]}]}", bad, &err));
+    // Deep nesting guard.
+    std::string deep(64, '[');
+    deep += std::string(64, ']');
+    CHECK(!parse_mod_json(deep, bad, &err));
+
+    // 3. Spore ModAPI .sporemod ModInfo.xml parsing (Dark Injection / Hybrid style).
+    const std::string xml =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<!-- Spore ModAPI manifest -->\n"
+        "<mod displayName=\"Dark Injection &amp; Extras\" unique=\"DI_9r\" version=\"9.3.2\" "
+        "installerSystemVersion=\"1.0.1.2\" dllsBuild=\"2.5.120\" description=\"Darkspore parts &amp; hooks\">\n"
+        "  <prerequisite game=\"GalacticAdventures\">DI_Core.package?DI_ForceSave.dll</prerequisite>\n"
+        "  <component displayName=\"Dark UI\" unique=\"di_ui\" game=\"GalacticAdventures\">DI_UI.package</component>\n"
+        "  <component displayName=\"Flexible Camera\" unique=\"di_cam\">DI_Cam.package</component>\n"
+        "  <compatFile compatTargetFileName=\"BP1_Data.package\" compatTargetGame=\"GalacticAdventures\">DI_BP1Compat.package</compatFile>\n"
+        "</mod>\n";
+    SporeModXmlInfo xi;
+    CHECK(parse_modinfo_xml(xml, xi, &err));
+    CHECK(xi.display_name == "Dark Injection & Extras");
+    CHECK(xi.unique_id == "DI_9r");
+    CHECK(xi.version == "9.3.2");
+    CHECK(xi.dlls_build == "2.5.120");
+    CHECK(xi.prerequisites.size() == 2 && xi.prerequisites[0] == "DI_Core.package" &&
+          xi.prerequisites[1] == "DI_ForceSave.dll");
+    CHECK(xi.components.size() == 2 && xi.components[0] == "Dark UI" && xi.components[1] == "Flexible Camera");
+    CHECK(xi.compat_files.size() == 2 && xi.compat_files[0] == "BP1_Data.package");
+
+    ModManifest converted = modinfo_to_manifest(xi);
+    CHECK(converted.id == "di_9r" && is_valid_mod_id(converted.id));
+    CHECK(converted.kind == ModKind::Hybrid && converted.tier == ModTier::GameplaySync);
+    CHECK(converted.entry == "DI_ForceSave.dll" && converted.packages.size() == 1 &&
+          converted.packages[0] == "DI_Core.package");
+
+    // Malformed XML rejected.
+    SporeModXmlInfo bad_xml;
+    CHECK(!parse_modinfo_xml("<notmod unique=\"x\"/>", bad_xml, &err));
+    CHECK(!parse_modinfo_xml("<mod unique=\"unterminated>", bad_xml, &err));
+    CHECK(!parse_modinfo_xml("<!-- unterminated comment <mod unique=\"a\"/>", bad_xml, &err));
+}
+
+static void test_load_order_and_conflicts()
+{
+    printf("dependency & load-order resolver (toposort, tie-break, cycles, claims)\n");
+    using namespace modsdk;
+
+    auto mk = [](std::string id, std::string ver = "1.0.0") {
+        ModManifest m;
+        m.id = std::move(id);
+        m.name = m.id;
+        m.version = std::move(ver);
+        return m;
+    };
+
+    // 1. Deterministic topological sort with dependencies + load_after + load_before + alphabetical tie-break.
+    {
+        auto m_core = mk("core.base", "2.1.0");
+        auto m_alpha = mk("alpha.mod", "1.0.0");
+        m_alpha.dependencies.push_back({"core.base", "2.0.0", false});
+        auto m_beta = mk("beta.mod", "1.0.0");
+        m_beta.dependencies.push_back({"core.base", "1.5.0", false});
+        auto m_early = mk("zz.early", "1.0.0");
+        m_early.load_before.push_back("core.base");
+        auto m_late = mk("aa.late", "1.0.0");
+        m_late.load_after.push_back("beta.mod");
+
+        // Run in two opposite input permutations; order MUST be identical!
+        auto r1 = resolve_load_order({m_late, m_beta, m_alpha, m_core, m_early}, "0.9.0");
+        auto r2 = resolve_load_order({m_early, m_core, m_alpha, m_beta, m_late}, "0.9.0");
+        CHECK(r1.ok() && r2.ok());
+        CHECK(r1.order == r2.order);
+        const std::vector<std::string> expected = {"zz.early", "core.base", "alpha.mod", "beta.mod", "aa.late"};
+        CHECK(r1.order == expected);
+    }
+
+    // 2. Missing dependency + transitive blockage + version mismatch.
+    {
+        auto lib = mk("lib.old", "1.2.0");
+        auto bad_ver = mk("app.need-v2", "1.0.0");
+        bad_ver.dependencies.push_back({"lib.old", "2.0.0", false});
+        auto miss = mk("app.missing-dep", "1.0.0");
+        miss.dependencies.push_back({"nonexistent.lib", "", false});
+        auto downstream = mk("app.downstream", "1.0.0");
+        downstream.dependencies.push_back({"app.missing-dep", "", false});
+        auto healthy = mk("app.healthy", "1.0.0");
+
+        auto r = resolve_load_order({lib, bad_ver, miss, downstream, healthy});
+        CHECK(!r.ok());
+        CHECK((r.order == std::vector<std::string>{"app.healthy", "lib.old"}));
+        CHECK(r.blocked.size() == 3);
+        bool saw_missing = false, saw_ver = false;
+        for (const auto& iss : r.issues) {
+            if (iss.kind == LoadIssueKind::MissingDependency && iss.mod_id == "app.missing-dep")
+                saw_missing = true;
+            if (iss.kind == LoadIssueKind::VersionMismatch && iss.mod_id == "app.need-v2")
+                saw_ver = true;
+        }
+        CHECK(saw_missing && saw_ver);
+    }
+
+    // 3. Dependency / load_after cycle detection.
+    {
+        auto a = mk("cyc.a");
+        auto b = mk("cyc.b");
+        auto c = mk("cyc.c");
+        auto ok = mk("good.mod");
+        a.dependencies.push_back({"cyc.c", "", false});
+        b.dependencies.push_back({"cyc.a", "", false});
+        c.load_after.push_back("cyc.b");
+
+        auto r = resolve_load_order({a, b, c, ok});
+        CHECK(!r.ok());
+        CHECK((r.order == std::vector<std::string>{"good.mod"}));
+        CHECK(r.blocked.size() == 3);
+        int cyc_issues = 0;
+        for (const auto& iss : r.issues)
+            cyc_issues += (iss.kind == LoadIssueKind::DependencyCycle);
+        CHECK(cyc_issues == 3);
+    }
+
+    // 4. Exclusive claims conflict blocks both claimants while allowing unrelated mods.
+    {
+        auto a = mk("combat.overhaul-a");
+        a.claims = {"combat.damage", "ui.hud"};
+        auto b = mk("combat.overhaul-b");
+        b.claims = {"Combat.Damage"}; // case-insensitive match!
+        auto c = mk("cosmetic.stars");
+        c.claims = {"visual.skybox"};
+
+        auto r = resolve_load_order({a, b, c});
+        CHECK(!r.ok());
+        CHECK((r.order == std::vector<std::string>{"cosmetic.stars"}));
+        CHECK((r.blocked == std::vector<std::string>{"combat.overhaul-a", "combat.overhaul-b"}));
+        int claim_issues = 0;
+        for (const auto& iss : r.issues)
+            if (iss.kind == LoadIssueKind::ClaimsConflict && iss.claim_key == "combat.damage")
+                claim_issues++;
+        CHECK(claim_issues == 2);
+    }
+
+    // 5. min_coop_version gate.
+    {
+        auto future = mk("future.mod");
+        future.min_coop_version = "1.0.0";
+        auto now = mk("current.mod");
+        now.min_coop_version = "0.8.18";
+        auto r = resolve_load_order({future, now}, "0.8.18");
+        CHECK(!r.ok());
+        CHECK((r.order == std::vector<std::string>{"current.mod"}));
+        CHECK((r.blocked == std::vector<std::string>{"future.mod"}));
+        CHECK(r.issues.size() == 1 && r.issues[0].kind == LoadIssueKind::CoopVersionTooOld);
+    }
+}
+
+static void test_classifier_and_dbpf_hashing()
+{
+    printf("3-tier classifier (stock/BP1/BP2_Data/loaders/RTSSHooks) & DBPF TGI + UPE hashing\n");
+    using namespace modsdk;
+
+    // 1. File classifier checks (13 vanilla/EP1 stock + BP1 + BP2_Data + loaders + hazards).
+    const char* stock13[] = {
+        "Data\\PatchData.package",        "Data/Spore_Audio1.package",       "Data/Spore_Audio2.package",
+        "Data/Spore_Content.package",     "Data/Spore_Game.package",         "Data/Spore_Graphics.package",
+        "Data/Spore_Pack_03.package",     "DataEP1/Spore_EP1_Content_01.package",
+        "DataEP1/Spore_EP1_Content_02.package", "DataEP1/Spore_EP1_Data.package",
+        "DataEP1/Spore_EP1_Locale_01.package",  "DataEP1/Spore_EP1_Locale_02.package",
+        "Data/SporeCoop.package",
+    };
+    for (const char* p : stock13) {
+        auto c = classify_file(p);
+        CHECK(c.cls == FileClassification::StockPackage && c.is_stock && !c.is_hazard);
+    }
+    CHECK(classify_file("AppData\\Roaming\\Spore\\Pollination.package").cls == FileClassification::StockPackage);
+    CHECK(classify_file("GraphicsCache_01.package").cls == FileClassification::StockPackage);
+
+    auto bp1 = classify_file("BP1Content\\BoosterPack_01.package");
+    CHECK(bp1.cls == FileClassification::DlcCreepyCute && bp1.suggested_tier == ModTier::AssetCompat);
+
+    auto bp2 = classify_file("DataEP1\\BP2_Data.package");
+    CHECK(bp2.cls == FileClassification::DlcBotParts && bp2.suggested_tier == ModTier::AssetCompat &&
+          bp2.suggested_kind == ModKind::Package);
+    auto bp2_davo = classify_file("DavosBP2_Data.package");
+    CHECK(bp2_davo.cls == FileClassification::DlcBotParts);
+
+    auto custom = classify_file("DataEP1\\ExpandedVanillaParty_v10.1.package");
+    CHECK(custom.cls == FileClassification::CustomPackage && !custom.is_stock &&
+          custom.suggested_kind == ModKind::Package);
+
+    auto ribo = classify_file("ribosome\\ribosome.dll");
+    CHECK(ribo.cls == FileClassification::ExternalLoader && ribo.suggested_kind == ModKind::ExternalLoader);
+    auto mapi = classify_file("SporeModAPI-march2017.dll");
+    CHECK(mapi.cls == FileClassification::ExternalLoader);
+    auto sml = classify_file("SporeModLoader.dll");
+    CHECK(sml.cls == FileClassification::ExternalLoader);
+    auto rtss = classify_file("C:\\Program Files\\RTSS\\RTSSHooks.dll");
+    CHECK(rtss.cls == FileClassification::CrashHazard && rtss.is_hazard);
+    auto sdk = classify_file("mods/coop_mods/my.mod/my_mod.dll", /*in_sdk_mods_dir=*/true, false);
+    CHECK(sdk.cls == FileClassification::NativeSdkDll && sdk.suggested_kind == ModKind::SdkDll &&
+          sdk.suggested_tier == ModTier::GameplaySync);
+    auto mlib = classify_file("SporebinEP1\\mLibs\\SolarSpore.dll", false, /*in_mlibs_dir=*/true);
+    CHECK(mlib.cls == FileClassification::ModApiDll && mlib.suggested_kind == ModKind::ModApiBridge);
+
+    // 2. DBPF Smart TGI split: cosmetic vs asset vs gameplay + order independence + UPE post-init audit.
+    const dbpf::Record tex_rec = {{0x1001, tgi::kTypeDds, 0x00000000}, {1, 2, 3, 4, 5}};
+    const dbpf::Record ui_rec = {{0x1002, tgi::kTypeSpui, 0x02DC343F}, {9, 8, 7}};
+    const dbpf::Record cam_prop = {{0x1003, tgi::kTypeProp, tgi::kGroupCamera}, {0xAA, 0xBB}};
+    const dbpf::Record part_prop = {{0x2001, tgi::kTypeProp, tgi::kGroupCreatureParts}, {0x10, 0x20, 0x30}};
+    const dbpf::Record rule_prop = {{0x3001, tgi::kTypeProp, 0x40600100}, {0xDE, 0xAD, 0xBE, 0xEF}};
+    const dbpf::Record eff_trig = {{0x3002, tgi::kTypeEffDir, 0x40626200}, {0x42, 0x43}};
+
+    // Pure cosmetic package -> ClientOnly, gameplay_hash == 0, asset_hash == 0.
+    {
+        auto pkg = dbpf::write({tex_rec, ui_rec, cam_prop});
+        PackageHashSummary s;
+        CHECK(hash_dbpf_package(pkg, s));
+        CHECK(s.gameplay_hash == 0 && s.asset_hash == 0 && s.cosmetic_hash != 0);
+        CHECK(s.cosmetic_records == 3 && s.gameplay_records == 0 && s.asset_records == 0);
+        CHECK(s.inferred_tier == ModTier::ClientOnly);
+    }
+
+    // Parts pack (.prop in creature parts + .rw4/.dds textures) -> AssetCompat, gameplay_hash == 0.
+    {
+        auto pkg = dbpf::write({tex_rec, part_prop});
+        PackageHashSummary s;
+        CHECK(hash_dbpf_package(pkg, s));
+        CHECK(s.gameplay_hash == 0 && s.asset_hash != 0 && s.cosmetic_hash != 0);
+        CHECK(s.asset_records == 1 && s.cosmetic_records == 1 && s.inferred_tier == ModTier::AssetCompat);
+    }
+
+    // Gameplay package: changing cosmetic texture does NOT alter gameplay_hash; reordering records preserves all hashes!
+    {
+        auto pkg_a = dbpf::write({tex_rec, part_prop, rule_prop, eff_trig});
+        auto pkg_rev = dbpf::write({eff_trig, rule_prop, part_prop, tex_rec});
+        dbpf::Record tex_hd = tex_rec;
+        tex_hd.data = {99, 98, 97, 96, 95, 94};
+        auto pkg_hd = dbpf::write({tex_hd, part_prop, rule_prop, eff_trig});
+
+        PackageHashSummary sa, srev, shd;
+        CHECK(hash_dbpf_package(pkg_a, sa));
+        CHECK(hash_dbpf_package(pkg_rev, srev));
+        CHECK(hash_dbpf_package(pkg_hd, shd));
+        CHECK(sa.inferred_tier == ModTier::GameplaySync && sa.gameplay_records == 2 && sa.asset_records == 1 &&
+              sa.cosmetic_records == 1);
+        CHECK(sa.gameplay_hash == srev.gameplay_hash && sa.asset_hash == srev.asset_hash &&
+              sa.cosmetic_hash == srev.cosmetic_hash);
+        CHECK(sa.gameplay_hash == shd.gameplay_hash && sa.asset_hash == shd.asset_hash);
+        CHECK(sa.cosmetic_hash != shd.cosmetic_hash);
+
+        // UPE post-init PropertyList audit: cosmetic camera audit leaves gameplay_hash unchanged;
+        // gameplay UPE audit changes gameplay_hash deterministically (order-independent)!
+        PropAuditEntry upe_cam{tgi::kGroupCamera, 0x1111, 0x2222, {1, 2}};
+        PropAuditEntry upe_gp1{0x40600100, 0xAAAA, 0x10119203, {0x01, 0x00, 0x00, 0x00}};
+        PropAuditEntry upe_gp2{0x40600100, 0xBBBB, 0x10119204, {0x05}};
+
+        PackageHashSummary s_cam, s_upe1, s_upe2;
+        CHECK(hash_dbpf_package(pkg_a, s_cam, {upe_cam}));
+        CHECK(s_cam.gameplay_hash == sa.gameplay_hash && s_cam.cosmetic_hash != sa.cosmetic_hash);
+
+        CHECK(hash_dbpf_package(pkg_a, s_upe1, {upe_gp1, upe_gp2}));
+        CHECK(hash_dbpf_package(pkg_a, s_upe2, {upe_gp2, upe_gp1}));
+        CHECK(s_upe1.gameplay_hash != sa.gameplay_hash);
+        CHECK(s_upe1.gameplay_hash == s_upe2.gameplay_hash);
+        CHECK(s_upe1.upe_audit_entries == 2);
+
+        // Invalid DBPF bytes return false cleanly.
+        PackageHashSummary bad;
+        CHECK(!hash_dbpf_package({1, 2, 3, 4}, bad));
+    }
+
+    // 3. compute_required_set_hash & build_handshake_digest.
+    {
+        wire::mods::ModManifestEntry req1{"a.mod", "1.0.0", (uint8_t)ModKind::SdkDll, (uint8_t)ModTier::GameplaySync,
+                                          0x1111ull, wire::mods::EF_ENABLED, {}};
+        wire::mods::ModManifestEntry opt1{"b.parts", "1.0.0", (uint8_t)ModKind::Package, (uint8_t)ModTier::AssetCompat,
+                                          0x2222ull, wire::mods::EF_ENABLED, {}};
+        wire::mods::ModManifestEntry cli1{"c.ui", "1.0.0", (uint8_t)ModKind::Package, (uint8_t)ModTier::ClientOnly,
+                                          0x3333ull, wire::mods::EF_ENABLED, {}};
+        wire::mods::ModManifestEntry dis1{"d.off", "1.0.0", (uint8_t)ModKind::SdkDll, (uint8_t)ModTier::GameplaySync,
+                                          0x4444ull, wire::mods::EF_NONE, {}};
+
+        auto d_vanilla = build_handshake_digest({opt1, cli1, dis1}, MismatchPolicy::Warn);
+        CHECK(d_vanilla.required_count == 0 && d_vanilla.optional_count == 2 && d_vanilla.required_set_hash == 0);
+
+        auto d1 = build_handshake_digest({req1, opt1, cli1, dis1}, MismatchPolicy::Strict);
+        auto d2 = build_handshake_digest({cli1, dis1, opt1, req1}, MismatchPolicy::Strict);
+        CHECK(d1.required_count == 1 && d1.optional_count == 2 && d1.policy_flags == (uint16_t)MismatchPolicy::Strict);
+        CHECK(d1.required_set_hash != 0 && d1.required_set_hash == d2.required_set_hash);
+
+        // Adding a gameplay UPE audit entry changes required_set_hash.
+        PropAuditEntry upe{0x40600100, 0x1, 0x2, {7}};
+        auto d_upe = build_handshake_digest({req1, opt1}, MismatchPolicy::Strict, {upe});
+        CHECK(d_upe.required_set_hash != d1.required_set_hash);
+    }
+}
+
+static void test_mod_diff_and_clipboard()
+{
+    printf("compute_mod_diff across Warn / Strict / Allow + format_modlist_clipboard\n");
+    using namespace modsdk;
+    using Entry = wire::mods::ModManifestEntry;
+
+    Entry gp_ok{"mod.gameplay", "1.2.0", (uint8_t)ModKind::SdkDll, (uint8_t)ModTier::GameplaySync, 0xAAAAull,
+                wire::mods::EF_ENABLED, {}};
+    Entry gp_old_ver = gp_ok;
+    gp_old_ver.version = "1.1.0";
+    Entry gp_bad_hash = gp_ok;
+    gp_bad_hash.content_hash64 = 0xBBBBull;
+    Entry asset{"mod.botparts", "1.0.6", (uint8_t)ModKind::Package, (uint8_t)ModTier::AssetCompat, 0x1234ull,
+                wire::mods::EF_ENABLED, {}};
+    Entry client{"mod.hd-tex", "2.0.0", (uint8_t)ModKind::Package, (uint8_t)ModTier::ClientOnly, 0x5678ull,
+                 wire::mods::EF_ENABLED, {}};
+    Entry disabled{"mod.disabled", "1.0.0", (uint8_t)ModKind::SdkDll, (uint8_t)ModTier::GameplaySync, 0x9999ull,
+                   wire::mods::EF_NONE, {}};
+
+    // 1. Exact match (disabled mods ignored).
+    {
+        auto r = compute_mod_diff({gp_ok, asset, disabled}, {gp_ok, asset}, MismatchPolicy::Strict);
+        CHECK(r.overall_status == OverallMatchStatus::Matched && r.allow_join && r.matched_count == 2 &&
+              r.mismatch_count == 0);
+    }
+
+    // 2. Client-only difference never blocks under any policy.
+    for (auto pol : {MismatchPolicy::Warn, MismatchPolicy::Strict, MismatchPolicy::Allow}) {
+        auto r = compute_mod_diff({gp_ok}, {gp_ok, client}, pol);
+        CHECK(r.overall_status == OverallMatchStatus::ClientOnlyDiffs && r.allow_join &&
+              r.client_only_diff_count == 1 && r.mismatch_count == 0);
+        bool found_cli = false;
+        for (const auto& e : r.entries)
+            if (e.id == "mod.hd-tex" && e.status == PeerModStatus::ClientOnly && !e.blocking)
+                found_cli = true;
+        CHECK(found_cli);
+    }
+
+    // 3. Optional asset difference yields OptionalDiffs and stays joinable.
+    {
+        auto r = compute_mod_diff({gp_ok, asset}, {gp_ok}, MismatchPolicy::Strict);
+        CHECK(r.overall_status == OverallMatchStatus::OptionalDiffs && r.allow_join && r.optional_diff_count == 1);
+        CHECK(r.entries[0].id == "mod.botparts" && r.entries[0].status == PeerModStatus::Missing);
+    }
+
+    // 4. Required GameplaySync mismatch across all 3 policies (Missing, Extra, VersionMismatch, HashMismatch).
+    {
+        Entry extra{"mod.peer-extra", "1.0.0", (uint8_t)ModKind::SdkDll, (uint8_t)ModTier::GameplaySync, 0x7777ull,
+                    wire::mods::EF_ENABLED, {}};
+        Entry gp_hash_host{"mod.tuning", "1.0.0", (uint8_t)ModKind::Package, (uint8_t)ModTier::GameplaySync,
+                           0x1111ull, wire::mods::EF_ENABLED, {}};
+        Entry gp_hash_peer = gp_hash_host;
+        gp_hash_peer.content_hash64 = 0x2222ull;
+        Entry gp_miss{"mod.host-only", "1.0.0", (uint8_t)ModKind::SdkDll, (uint8_t)ModTier::GameplaySync, 0x3333ull,
+                      wire::mods::EF_ENABLED, {}};
+
+        auto r_strict = compute_mod_diff({gp_ok, gp_hash_host, gp_miss}, {gp_old_ver, gp_hash_peer, extra},
+                                         MismatchPolicy::Strict);
+        auto r_warn = compute_mod_diff({gp_ok, gp_hash_host, gp_miss}, {gp_old_ver, gp_hash_peer, extra},
+                                       MismatchPolicy::Warn);
+        auto r_allow = compute_mod_diff({gp_ok, gp_hash_host, gp_miss}, {gp_old_ver, gp_hash_peer, extra},
+                                        MismatchPolicy::Allow);
+
+        CHECK(r_strict.overall_status == OverallMatchStatus::Mismatch && !r_strict.allow_join &&
+              r_strict.mismatch_count == 4);
+        CHECK(r_warn.overall_status == OverallMatchStatus::Mismatch && r_warn.allow_join &&
+              r_warn.mismatch_count == 4);
+        CHECK(r_allow.overall_status == OverallMatchStatus::Mismatch && r_allow.allow_join &&
+              r_allow.mismatch_count == 4);
+
+        auto find_status = [&](const ModMatchReport& rep, const std::string& id) {
+            for (const auto& e : rep.entries)
+                if (e.id == id)
+                    return e.status;
+            return PeerModStatus::Matched;
+        };
+        CHECK(find_status(r_strict, "mod.gameplay") == PeerModStatus::VersionMismatch);
+        CHECK(find_status(r_strict, "mod.tuning") == PeerModStatus::HashMismatch);
+        CHECK(find_status(r_strict, "mod.host-only") == PeerModStatus::Missing);
+        CHECK(find_status(r_strict, "mod.peer-extra") == PeerModStatus::Extra);
+
+        // Clipboard formatting contains mod info, status, and zero U+2014 em dashes.
+        std::string clip = format_modlist_clipboard({gp_ok, asset, client}, "0.9.0", &r_strict);
+        CHECK(clip.find("SporeCoop Modlist (0.9.0)") != std::string::npos);
+        CHECK(clip.find("mod.gameplay v1.2.0") != std::string::npos);
+        CHECK(clip.find("VersionMismatch") != std::string::npos);
+        CHECK(clip.find("\xE2\x80\x94") == std::string::npos);
+    }
+}
+
+static void test_rate_limiter_and_store_feature()
+{
+    printf("ModNetLimiter, canonical FNV-1a mod_id_hash, and store_feature_name\n");
+    using namespace modsdk;
+
+    // 1. Canonical FNV-1a 32-bit test vectors.
+    CHECK(mod_id_hash("") == 0x811C9DC5u);
+    CHECK(mod_id_hash("a") == 0xE40C292Cu);
+    CHECK(mod_id_hash("foobar") == 0xBF9CF968u);
+    CHECK(mod_id_hash("zilli.flora-editor") == mod_id_hash_sv("zilli.flora-editor"));
+    CHECK(mod_id_hash("mod.a") != mod_id_hash("mod.b"));
+
+    // 2. store_feature_name sanitization and pstore regex ^[a-z0-9._-]{1,40}$.
+    CHECK(store_feature_name("zilli.flora-editor") == "mod.zilli.flora-editor");
+    CHECK(store_feature_name("Author/My Mod v2!") == "mod.author_my_mod_v2_");
+    CHECK(store_feature_name("..bad..dots..") == "mod.bad.dots");
+    CHECK(store_feature_name("!!!///...") == "");
+    std::string long_feat = store_feature_name("author.very-long-mod-identifier-exceeding-forty-characters-total");
+    CHECK(long_feat.size() == 40 && long_feat.rfind("mod.", 0) == 0 && is_valid_store_feature(long_feat));
+    for (const char* sample : {"a.b", "UPPER_CASE", "mod-123", "x..y", "space name"}) {
+        std::string f = store_feature_name(sample);
+        CHECK(!f.empty() && f.rfind("mod.", 0) == 0 && is_valid_store_feature(f));
+    }
+
+    // 3. ModNetLimiter: byte burst (128 KiB), sustained rate (64 KiB/s), packet cap (120 pkt/s), isolation.
+    {
+        ModNetLimiter lim;
+        const uint32_t m1 = mod_id_hash("mod.one");
+        const uint32_t m2 = mod_id_hash("mod.two");
+
+        // Consume full 128 KiB burst across two 64 KiB packets at t=10.0.
+        CHECK(lim.allow(1, m1, 65536, 10.0));
+        CHECK(lim.allow(1, m1, 65536, 10.0));
+        // Next byte at same timestamp is rejected!
+        CHECK(!lim.allow(1, m1, 1, 10.0));
+        // Independent mod m2 and peer 2 are unaffected!
+        CHECK(lim.allow(1, m2, 65536, 10.0));
+        CHECK(lim.allow(2, m1, 65536, 10.0));
+
+        // After 1.0 second, 64 KiB refills for (1, m1).
+        CHECK(lim.allow(1, m1, 65536, 11.0));
+        CHECK(!lim.allow(1, m1, 1, 11.0));
+
+        // Packet-rate cap: 120 tiny packets in burst at t=20.0 succeed, 121st fails!
+        int ok_pkts = 0;
+        for (int i = 0; i < 125; i++)
+            ok_pkts += lim.allow(3, m1, 16, 20.0) ? 1 : 0;
+        CHECK(ok_pkts == 120);
+        // After 0.5 s, 60 packet tokens refill.
+        int refill_pkts = 0;
+        for (int i = 0; i < 70; i++)
+            refill_pkts += lim.allow(3, m1, 16, 20.5) ? 1 : 0;
+        CHECK(refill_pkts == 60);
+
+        // Single packet larger than burst_bytes (128 KiB) is always rejected.
+        CHECK(!lim.allow(2, m2, 128 * 1024 + 1, 30.0));
+
+        // Backwards timestamp and NaN never crash or grant negative tokens.
+        CHECK(lim.allow(2, m2, 1024, 25.0));
+        CHECK(lim.allow(2, m2, 1024, std::numeric_limits<double>::quiet_NaN()));
+
+        // Per-bucket and aggregate stats + forget_peer cleanup.
+        ModNetLimiter::Stats bs{};
+        CHECK(lim.bucket_stats(1, m1, bs) && bs.accepted_packets == 3 && bs.dropped_packets == 2);
+        lim.forget_peer(1);
+        CHECK(!lim.bucket_stats(1, m1, bs) && !lim.bucket_stats(1, m2, bs));
+        CHECK(lim.bucket_stats(2, m1, bs));
+
+        // Bucket table stays bounded at kMaxBuckets under spoofed mod_id_hash flood.
+        lim.clear();
+        for (uint32_t h = 1; h <= ModNetLimiter::kMaxBuckets + 64; h++)
+            CHECK(lim.allow(1, h, 32, (double)h));
+        CHECK(lim.stats().active_buckets == ModNetLimiter::kMaxBuckets);
+    }
+}
+
+int main()
+{
+    test_cap_mods_handshake();
+    test_wire_mods_codecs_and_fuzz();
+    test_mod_json_and_modinfo_xml();
+    test_load_order_and_conflicts();
+    test_classifier_and_dbpf_hashing();
+    test_mod_diff_and_clipboard();
+    test_rate_limiter_and_store_feature();
+    printf("modsdk_core_tests: %s\n", g_fail ? "FAIL" : "OK");
+    return g_fail ? 1 : 0;
+}
