@@ -64,6 +64,7 @@ void on_peer_connected(uint8_t peer_id);
 void on_mod_manifest(uint8_t from, net::Reader& r);
 void on_mod_net(uint8_t from, net::Reader& r);
 void on_mod_sync(uint8_t from, net::Reader& r);
+void on_mod_blob(uint8_t from, net::Reader& r);
 
 // Autosave coordination, HUD extra lines & crash/support diagnostics
 bool autosave_inhibited();

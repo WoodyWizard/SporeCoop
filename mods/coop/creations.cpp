@@ -2951,6 +2951,26 @@ static void ufo_shadow_check()
     }
 }
 
+static inline void notify_sdk_creation_transfer(uint32_t direction, uint32_t peer_id, const Key& k) noexcept
+{
+    if (!k.instance)
+        return;
+    const ScResourceKey sc_key{k.instance, k.type, k.group};
+    modsdk_hooks::notify_creation_transfer(direction, peer_id, sc_key);
+}
+
+static inline Key peek_bundle_key(const std::vector<uint8_t>& data) noexcept
+{
+    if (data.size() < 12)
+        return {};
+    net::Reader r(data.data(), data.size());
+    Key k{};
+    k.instance = r.u32();
+    k.type = r.u32();
+    k.group = r.u32();
+    return r.ok() ? k : Key{};
+}
+
 // a bundle arrived (or is our own): store it here under a collision-free instance and register it
 static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>& data)
 {
@@ -3143,6 +3163,8 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
         H->log(M, SK_INFO, "creations: the host's %s changed %08X -> %08X: this game's world species follows it in place (BUG-0508)",
                kInfo[k].name, orig_before, b.key.instance);
     }
+    if (!unusable && (!C.sess || owner != C.sess->my_id()))
+        notify_sdk_creation_transfer(1u, static_cast<uint32_t>(owner), b.key.instance ? b.key : use);
     if (C.appearance_changed)
         C.appearance_changed(owner);
 }
@@ -3415,6 +3437,7 @@ static void serve_species(uint8_t guest, uint32_t instance)
     sent_map[instance] = now;
     std::vector<uint8_t> data = pack(b);
     queue_paced_bundle(guest, 0, (Kind)kWorldSpecies, instance, data);
+    notify_sdk_creation_transfer(0u, static_cast<uint32_t>(guest), b.key);
     g_species_sent++;
     H->log(M, SK_INFO, "creations: species %08X (%u records, %u bytes) to player %u", instance, (unsigned)b.recs.size(),
            (unsigned)data.size(), guest);
@@ -3447,6 +3470,7 @@ static void apply_species(const std::vector<uint8_t>& data)
     void* prof = game::species_by_key({b.key.instance, b.key.type, b.key.group});
     H->log(M, SK_INFO, "creations: species %08X of the host's world registered (%u records%s)", b.key.instance,
            (unsigned)b.recs.size(), prof ? "" : ", profile pending");
+    notify_sdk_creation_transfer(1u, 0u, b.key);
 }
 
 static bool serve_peer_species(int to, const Key& k)
@@ -3458,13 +3482,14 @@ static bool serve_peer_species(int to, const Key& k)
         return false;
     std::vector<uint8_t> data = pack(b);
     send_bundle(to, C.sess->my_id(), (Kind)kKindPeerSpecies, k.instance, data);
+    notify_sdk_creation_transfer(0u, to < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(to), k);
     g_peer_species_tx++;
     H->log(M, SK_INFO, "creations: peer species %08X (%u records, %u bytes) -> peer %d", k.instance,
            (unsigned)b.recs.size(), (unsigned)data.size(), to);
     return true;
 }
 
-static void apply_peer_species(const std::vector<uint8_t>& data)
+static void apply_peer_species(uint8_t from_peer, const std::vector<uint8_t>& data)
 {
     Bundle b;
     if (!unpack(data, b) || b.recs.empty() || !is_crt(b.key) || !find_paths())
@@ -3494,6 +3519,7 @@ static void apply_peer_species(const std::vector<uint8_t>& data)
     void* prof = game::species_by_key({b.key.instance, b.key.type, b.key.group});
     H->log(M, SK_INFO, "creations: peer species %08X registered (%u records%s)", b.key.instance,
            (unsigned)b.recs.size(), prof ? "" : ", profile pending");
+    notify_sdk_creation_transfer(1u, static_cast<uint32_t>(from_peer), b.key);
 }
 
 void share_world_species(const uint32_t key[3])
@@ -3615,6 +3641,7 @@ void host_species_out(uint8_t peer, const Key& k)
             sent.insert(k.instance);
             std::vector<uint8_t> data = pack(b);
             send_bundle(peer, 0, (Kind)kWorldSpecies, k.instance, data);
+            notify_sdk_creation_transfer(0u, static_cast<uint32_t>(peer), k);
             g_species_sent++;
             H->log(M, SK_INFO, "creations: world species %08X (%u records, %u bytes) to player %u", k.instance,
                    (unsigned)b.recs.size(), (unsigned)data.size(), peer);
@@ -3632,6 +3659,7 @@ void host_species_out(uint8_t peer, const Key& k)
     sent.insert(k.instance);
     std::vector<uint8_t> data = pack(b);
     send_bundle(peer, 0, (Kind)kOwnSpecies, k.instance, data);
+    notify_sdk_creation_transfer(0u, static_cast<uint32_t>(peer), k);
     g_own_out++;
     bool has_cd = false;
     for (const auto& r : b.recs)
@@ -3972,6 +4000,7 @@ static void apply_own_species(const std::vector<uint8_t>& data)
             dbpf::metadata_names(r.data, author, name);
     H->log(M, SK_INFO, "creations: the host's own creation %08X '%s' of its world is %08X here%s", b.key.instance,
            name.c_str(), ours, prof ? "" : " (no species profile yet)");
+    notify_sdk_creation_transfer(1u, 0u, b.key);
 }
 
 // ---- BUG-0647: the host's own designs (civ vehicles) on a guest ----
@@ -4088,6 +4117,7 @@ static void serve_design(uint8_t guest, uint32_t inst, uint32_t kind)
     g_design_sent[guest][dk] = now;
     std::vector<uint8_t> data = pack(b);
     queue_paced_bundle(guest, (uint8_t)kind, (Kind)kOwnDesign, inst, data);
+    notify_sdk_creation_transfer(0u, static_cast<uint32_t>(guest), k);
     g_design_out++;
     H->log(M, SK_INFO, "creations: own %s design %08X (%u records, %u bytes) to player %u", kModelInfo[kind].name, inst,
            (unsigned)b.recs.size(), (unsigned)data.size(), guest);
@@ -4148,6 +4178,7 @@ static void apply_own_design(uint8_t kind, const std::vector<uint8_t>& data)
     }
     H->log(M, SK_INFO, "creations: the host's own %s design %08X is %08X here (%u records)", kModelInfo[kind].name,
            b.key.instance, ours, (unsigned)recs.size());
+    notify_sdk_creation_transfer(1u, 0u, b.key);
 }
 
 std::string design_status()
@@ -4238,7 +4269,7 @@ static bool in_my_creations(const Key& k)
 static void apply_species(const std::vector<uint8_t>& data);
 static void apply_own_species(const std::vector<uint8_t>& data);
 static void apply_own_design(uint8_t kind, const std::vector<uint8_t>& data);
-static void apply_peer_species(const std::vector<uint8_t>& data);
+static void apply_peer_species(uint8_t from_peer, const std::vector<uint8_t>& data);
 
 // Defer DBPF package creation/registration out of Present() onto run_outside_frame in FIFO order.
 struct PendingApplyOp {
@@ -4279,7 +4310,7 @@ static void drain_apply_ops_task(void*)
             apply_own_design(op.owner, op.data);
             break;
         case PendingApplyOp::Type::PeerSpecies:
-            apply_peer_species(op.data);
+            apply_peer_species(op.owner, op.data);
             break;
         case PendingApplyOp::Type::Player:
             apply(op.owner, op.kind, op.id, op.data);
@@ -4382,8 +4413,11 @@ static void share_own(double now)
         if (is_host()) {
             g_store[{me, (uint8_t)k}] = data;
             send_bundle(-1, me, (Kind)k, id, data);
-        } else
+            notify_sdk_creation_transfer(0u, 0xFFFFFFFFu, b.key);
+        } else {
             send_bundle(0, me, (Kind)k, id, data);
+            notify_sdk_creation_transfer(0u, 0u, b.key);
+        }
         g_bundles_out++;
     }
 }
@@ -5916,6 +5950,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (owner != C.sess->my_id()) {
             PendingApplyOp op;
             op.type = PendingApplyOp::Type::PeerSpecies;
+            op.owner = owner;
             op.data = std::move(data);
             queue_apply_op(std::move(op));
         }
@@ -5964,8 +5999,10 @@ void on_player_join(uint8_t id)
     g_design_sent.erase(id);
     lineage_cells::on_player_join(id); // BUG-1477
     for (auto& [ok, data] : g_store)
-        if (ok.first != id)
+        if (ok.first != id) {
             queue_paced_bundle(id, ok.first, (Kind)ok.second, fnv(data.data(), data.size()), data);
+            notify_sdk_creation_transfer(0u, static_cast<uint32_t>(id), peek_bundle_key(data));
+        }
     captain_join(id); // BUG-1279, BUG-1262
     library_join(id); // BUG-0873
 }

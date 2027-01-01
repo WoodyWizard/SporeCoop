@@ -2161,6 +2161,7 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
     case net::Route::ModManifest:   modsdk::on_mod_manifest(from, r); return;
     case net::Route::ModNet:        modsdk::on_mod_net(from, r); return;
     case net::Route::ModSync:       modsdk::on_mod_sync(from, r); return;
+    case net::Route::ModBlob:       modsdk::on_mod_blob(from, r); return;
     }
 }
 

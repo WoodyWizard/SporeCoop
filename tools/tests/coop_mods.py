@@ -422,6 +422,91 @@ def run(mods_root):
     ck('usage' not in diag_out.lower() and bool(diag_out.strip()) and (MOD_ID in diag_out or 'mods=' in diag_out.lower() or 'va' in diag_out.lower()),
        f'host: `coop.mods diag` reported live SDK diagnostics ({diag_out.strip()[:160]!r})')
 
+    # ---- 3b. SDK v1.1 live Host<->Guest replication (MSG_MOD_BLOB, World Objects, Sidecars, Puppet Ext) ----
+    if os.path.isfile(host_log):
+        log_txt = open(host_log, encoding='utf-8', errors='replace').read()
+        ck('hello_coop_mod v1.1 probe ok (blob=1 wfile=1 wobj=1 sidecar=1 pext=1 overlay=0)' in log_txt,
+           'host: hello_coop_mod v1.1 startup probe succeeded')
+
+    # 3b-1: Multi-chunk content-addressed blob transfer (80 KiB = 3 chunks over MSG_MOD_BLOB)
+    blob_salt = int(time.time()) & 0xFFFF
+    pub_out = harness.out(hc, f'coop.mods v11 blob_pub 80000 {blob_salt}')
+    m_blob = re.search(r'rc=0\s+hash=([0-9a-fA-F]{16})\s+size=80000', pub_out)
+    ck(m_blob is not None, f'host: v1.1 blob_pub 80 KiB succeeded ({pub_out.strip()!r})')
+    blob_hash = m_blob.group(1) if m_blob else ''
+    if blob_hash:
+        req_out = harness.out(gc, f'coop.mods v11 blob_req 0 {blob_hash}')
+        ck('rc=0' in req_out, f'guest: v1.1 blob_req sent to host ({req_out.strip()!r})')
+        blob_done = harness.wait_until(
+            lambda: 'has=1 size=80000 cb_status=0' in harness.out(gc, f'coop.mods v11 blob_status {blob_hash}'),
+            20,
+            step=0.3,
+            what='v1.1 80 KiB MSG_MOD_BLOB Host->Guest transfer',
+        )
+        bst = harness.out(gc, f'coop.mods v11 blob_status {blob_hash}').strip()
+        ck(bool(blob_done), f'guest: received & verified 80 KiB blob over MSG_MOD_BLOB ({bst!r})')
+
+    # 3b-2: Custom replicated world objects (Host upsert -> Guest, Guest upsert -> Host, and removal sync)
+    wu_h = harness.out(hc, 'coop.mods v11 wobj_upsert 5001 42 1.75 host_prop')
+    ck('rc=0' in wu_h, f'host: v1.1 world_obj_upsert 5001 ({wu_h.strip()!r})')
+    wobj_g_seen = harness.wait_until(
+        lambda: 'rc=0 owner=0 planet=42 scale=1.75 custom=host_prop' in harness.out(gc, 'coop.mods v11 wobj_get 5001'),
+        15,
+        step=0.3,
+        what='v1.1 world object 5001 Host->Guest sync',
+    )
+    ck(bool(wobj_g_seen), f'guest: received replicated world object 5001 ({harness.out(gc, "coop.mods v11 wobj_get 5001").strip()!r})')
+
+    wu_g = harness.out(gc, 'coop.mods v11 wobj_upsert 5002 42 2.25 guest_prop')
+    ck('rc=0' in wu_g, f'guest: v1.1 world_obj_upsert 5002 ({wu_g.strip()!r})')
+    wobj_h_seen = harness.wait_until(
+        lambda: 'rc=0 owner=1 planet=42 scale=2.25 custom=guest_prop' in harness.out(hc, 'coop.mods v11 wobj_get 5002'),
+        15,
+        step=0.3,
+        what='v1.1 world object 5002 Guest->Host sync',
+    )
+    ck(bool(wobj_h_seen), f'host: received Guest world object 5002 with authoritative owner=1 ({harness.out(hc, "coop.mods v11 wobj_get 5002").strip()!r})')
+
+    hc.call('coop.mods v11 wobj_remove 5001')
+    gc.call('coop.mods v11 wobj_remove 5002')
+    wobj_rm_ok = harness.wait_until(
+        lambda: ('rc=-2' in harness.out(gc, 'coop.mods v11 wobj_get 5001') and
+                 'rc=-2' in harness.out(hc, 'coop.mods v11 wobj_get 5002')),
+        15,
+        step=0.3,
+        what='v1.1 world object removal sync',
+    )
+    ck(bool(wobj_rm_ok), 'host & guest: world_obj_remove replicated cleanly for both objects')
+
+    # 3b-3: Creation sidecar metadata sync (linked to 80 KiB blob hash)
+    sc_blob = blob_hash if blob_hash else '0123456789abcdef'
+    sc_set_out = harness.out(hc, f'coop.mods v11 sidecar_set 7F550001 40626200 {sc_blob} traits_v11_live')
+    ck('rc=0' in sc_set_out, f'host: v1.1 creation_sidecar_set ({sc_set_out.strip()!r})')
+    sc_g_seen = harness.wait_until(
+        lambda: (f'rc=0 owner=0 blob={sc_blob} meta=traits_v11_live' in
+                 harness.out(gc, 'coop.mods v11 sidecar_get 7F550001 40626200')),
+        15,
+        step=0.3,
+        what='v1.1 creation sidecar Host->Guest sync',
+    )
+    ck(bool(sc_g_seen),
+       f'guest: received creation sidecar with blob hash & metadata ({harness.out(gc, "coop.mods v11 sidecar_get 7F550001 40626200").strip()!r})')
+
+    # 3b-4: 20 Hz Puppet extended state bidirectional replication (SYNC_PUPPET_EXT)
+    hc.call('coop.mods v11 pext_set 5 1.25 -2.50 3.75')
+    gc.call('coop.mods v11 pext_set a -0.50 2.00 4.25')
+    pext_ok = harness.wait_until(
+        lambda: ('rc=0 valid=1 flags=0x5 f=1.25,-2.50,3.75' in harness.out(gc, 'coop.mods v11 pext_get 0') and
+                 'rc=0 valid=1 flags=0xa f=-0.50,2.00,4.25' in harness.out(hc, 'coop.mods v11 pext_get 1')),
+        15,
+        step=0.3,
+        what='v1.1 SYNC_PUPPET_EXT bidirectional 20 Hz sync',
+    )
+    ck(bool(pext_ok),
+       f'host & guest: 20 Hz puppet_ext replicated bidirectionally (guest_sees_host={harness.out(gc, "coop.mods v11 pext_get 0").strip()!r}, host_sees_guest={harness.out(hc, "coop.mods v11 pext_get 1").strip()!r})')
+    hc.call('coop.mods v11 pext_set 0 0 0 0')
+    gc.call('coop.mods v11 pext_set 0 0 0 0')
+
     # Mismatch detection: guest leaves, disables example.hello_coop locally, rejoins -> BOTH Host and Guest flag mismatch
     gc.call('coop.leave')
     harness.wait_until(lambda: 'players=1' in harness.out(hc, 'coop.status'), 15, step=0.5, what='guest left')
@@ -538,9 +623,10 @@ def run(mods_root):
     gc.call(f'coop.mods enable {MOD_ID}')
     gc.call('coop.uistate 0')
 
-    # ---- 4. Live runtime audit tests (P1-3 PropertyList, P2-3, P2-9, P2-10 loose .package / Hybrid / UPE, Gap #3) ----
+    # ---- 4. Live runtime audit tests (P1-3 PropertyList, P2-3, P2-9, P2-10, SDK v1.1 selftests, mLibs) ----
     st_out = harness.out(hc, 'coop.mods selftest')
-    ck('selftest: OK' in st_out, f'host: live `coop.mods selftest` passed (P1-3 stock, P2-3, P2-9, P2-10 UPE) ({st_out.strip()!r})')
+    ck('selftest: OK' in st_out,
+       f'host: live `coop.mods selftest` passed (v1.0 + v1.1 blobs/wfiles/pext/wobj/sidecars/manifest/overlay/auth) ({st_out.strip()!r})')
 
     def build_dbpf_package(dst_path, entries):
         """Write a minimal valid DBPF 3.0 .package with uncompressed (type, group, inst, bytes) entries."""
@@ -653,6 +739,27 @@ def run(mods_root):
     shutil.rmtree(bad_hyb_dir, ignore_errors=True)
     if os.path.exists(loose_pkg):
         os.remove(loose_pkg)
+
+    # 4d. SDK v1.1: mLibs/*.package discovery + hashing on rescan
+    mlibs_dir = os.path.join(lane.game_dir(), 'SporebinEP1', 'mLibs')
+    mlibs_existed = os.path.isdir(mlibs_dir)
+    mlibs_pkg = os.path.join(mlibs_dir, 'lab_mlibs_v11_test.package')
+    try:
+        os.makedirs(mlibs_dir, exist_ok=True)
+        build_dbpf_package(mlibs_pkg, [(0x00B1B104, 0x40626000, 0x7F100088, dummy_prop)])
+        hc.call('coop.mods rescan')
+        hc.call('wait.frames 15 5000')
+        ml_list = harness.out(hc, 'coop.mods list')
+        ck('pkg.lab_mlibs_v11_test' in ml_list,
+           f'host: v1.1 mLibs/*.package discovered and listed ({ml_list.strip()!r})')
+    finally:
+        if os.path.exists(mlibs_pkg):
+            os.remove(mlibs_pkg)
+        if not mlibs_existed and os.path.isdir(mlibs_dir):
+            try:
+                os.rmdir(mlibs_dir)
+            except OSError:
+                pass
 
     ck.faults(host=hc, guest=gc)
     return ck.result()
