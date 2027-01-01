@@ -72,7 +72,9 @@ constexpr size_t kMaxExtKeysPerEntity = 32u;
 constexpr int kManagedPkgBasePrio = 1100;
 constexpr uint16_t kPropTypeUInt32 = 0x000Au;
 constexpr uint16_t kPropTypeFloat = 0x000Du;
-constexpr uint16_t kPropFlagArrayOrHeapMask = 0x0030u; // Verified EP1 0x41E9C0/0x41EA30/0x542B80: heap/array storage
+// Verified EP1 0x41E9C0/0x41EA30/0x4280A0/0x542B80/0x93DAF0:
+// 0x10=array, 0x20=alloc, 0x04=cleanup(heap free), 0x08=deep-copy; inline scalars only use 0x00 or 0x02.
+constexpr uint16_t kPropFlagArrayOrHeapMask = 0x003Cu;
 
 // ---------------------------------------------------------------- UTF-8 / Win32 Path Helpers
 
@@ -668,6 +670,8 @@ ModRecord* find_mod_by_id_locked(std::string_view id);
 
 void mount_pending_managed_packages();
 void restore_props_for_mod(ScModHandle owner);
+void teardown_loaded_mod(ScModHandle handle, void(SC_CDECL *on_unload)(void), HMODULE module,
+                         const std::wstring& shadow_path, const std::string& id, bool clear_record_fields);
 
 // ---------------------------------------------------------------- Managed DBPF Mounting (Spore IResourceManager)
 
@@ -852,23 +856,45 @@ void mount_pending_managed_packages()
         }
         if (deferred)
             continue;
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (ModRecord* rec = find_mod_by_id_locked(w.id)) {
-            if (all_ok) {
-                if (w.is_pure_package) {
-                    rec->loaded = true;
-                    rec->restart_needed = false;
+        struct FailedHybridTeardown {
+            ScModHandle handle = SC_MOD_HANDLE_INVALID;
+            void(SC_CDECL *on_unload)(void) = nullptr;
+            HMODULE module = nullptr;
+            std::wstring shadow_path;
+            std::string id;
+        };
+        FailedHybridTeardown fail_td{};
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (ModRecord* rec = find_mod_by_id_locked(w.id)) {
+                if (all_ok) {
+                    if (w.is_pure_package) {
+                        rec->loaded = true;
+                        rec->restart_needed = false;
+                    }
+                } else {
+                    rec->load_failed = true;
+                    rec->load_error = first_err.empty() ? "Failed to mount managed .package" : first_err;
+                    rec->has_conflict = true;
+                    rec->conflict_reason = rec->load_error;
+                    rec->loaded = false;
+                    if (rec->handle != SC_MOD_HANDLE_INVALID || rec->module != nullptr) {
+                        fail_td.handle = rec->handle;
+                        fail_td.on_unload = rec->on_unload;
+                        fail_td.module = rec->module;
+                        fail_td.shadow_path = rec->shadow_dll_w;
+                        fail_td.id = rec->manifest.id;
+                    }
+                    if (g_H && g_M)
+                        g_H->log(g_M, SK_WARN, "modsdk: %s: %s", rec->manifest.id.c_str(), rec->load_error.c_str());
                 }
-            } else {
-                rec->load_failed = true;
-                rec->load_error = first_err.empty() ? "Failed to mount managed .package" : first_err;
-                rec->has_conflict = true;
-                rec->conflict_reason = rec->load_error;
-                rec->loaded = false;
-                if (g_H && g_M)
-                    g_H->log(g_M, SK_WARN, "modsdk: %s: %s", rec->manifest.id.c_str(), rec->load_error.c_str());
             }
         }
+        // If a Hybrid mod's DLL was already loaded before its deferred .package mount failed,
+        // tear down its hooks, tasks, property overrides, UPE audits, limits, and channels cleanly.
+        if (fail_td.handle != SC_MOD_HANDLE_INVALID || fail_td.module != nullptr)
+            teardown_loaded_mod(fail_td.handle, fail_td.on_unload, fail_td.module, fail_td.shadow_path, fail_td.id,
+                                true);
     }
     g_pending_pkg_mount.store(any_deferred, std::memory_order_release);
     if (any_newly_mounted && g_ctx.on_package_mounted)
@@ -1848,6 +1874,70 @@ void cleanup_mod_resources_locked(ScModHandle owner, DroppedCallbacks& dropped)
         rec->inhibit_autosave = false;
         rec->inhibit_reason.clear();
         rec->hud_lines.clear();
+    }
+}
+
+void teardown_loaded_mod(ScModHandle handle, void(SC_CDECL *on_unload)(void), HMODULE module,
+                         const std::wstring& shadow_path, const std::string& id, bool clear_record_fields)
+{
+    // P0-4: Query sporecoop_mod_can_unload BEFORE on_unload() (so C++ ModBase::can_unload()
+    // is still readable before detach/reset) AND again after on_unload().
+    ScModCanUnloadFn can_fn = nullptr;
+    bool allow_free = true;
+    if (module) {
+        can_fn = reinterpret_cast<ScModCanUnloadFn>(
+            reinterpret_cast<void*>(GetProcAddress(module, SC_MOD_CAN_UNLOAD_SYMBOL)));
+        if (can_fn && can_fn() == 0)
+            allow_free = false;
+    }
+
+    if (handle != SC_MOD_HANDLE_INVALID) {
+        cancel_tasks_for_mod(handle);
+        modsdk_hooks::clear_mod(handle);
+        restore_props_for_mod(handle);
+        {
+            DroppedCallbacks dropped;
+            std::lock_guard<std::mutex> lk(g_mu);
+            cleanup_mod_resources_locked(handle, dropped);
+        }
+    }
+    if (on_unload)
+        on_unload();
+    if (allow_free && can_fn && can_fn() == 0)
+        allow_free = false;
+
+    // Clean anything created or re-registered during on_unload().
+    if (handle != SC_MOD_HANDLE_INVALID) {
+        cancel_tasks_for_mod(handle);
+        modsdk_hooks::clear_mod(handle);
+        restore_props_for_mod(handle);
+        {
+            DroppedCallbacks dropped;
+            std::lock_guard<std::mutex> lk(g_mu);
+            cleanup_mod_resources_locked(handle, dropped);
+            if (clear_record_fields) {
+                if (ModRecord* rec = find_mod_by_handle_locked(handle)) {
+                    rec->handle = SC_MOD_HANDLE_INVALID;
+                    rec->on_unload = nullptr;
+                    rec->module = nullptr;
+                    rec->shadow_dll_w.clear();
+                    rec->img_base = 0;
+                    rec->img_size = 0;
+                    rec->loaded = false;
+                }
+            }
+        }
+    }
+    if (module) {
+        if (allow_free) {
+            FreeLibrary(module);
+            if (!shadow_path.empty())
+                DeleteFileW(shadow_path.c_str());
+        } else if (g_H && g_M) {
+            g_H->log(g_M, SK_INFO,
+                     "modsdk: skipping FreeLibrary for '%s' (sporecoop_mod_can_unload returned 0)",
+                     id.c_str());
+        }
     }
 }
 
@@ -3029,8 +3119,10 @@ int32_t SC_CDECL api_prop_override_audit_add(ScModHandle self, const ScResourceK
     std::lock_guard<std::mutex> lk(g_mu);
     if (!find_mod_by_handle_locked(self))
         return SC_ERR_NOT_FOUND;
-    if (!affects_gameplay)
+    if (!affects_gameplay) {
+        remove_upe_audit_locked(self, prop_key->group, prop_key->instance, prop_id);
         return SC_OK;
+    }
     std::vector<uint8_t> vb(8);
     memcpy(vb.data(), &value_hash, 8);
     upsert_upe_audit_locked(self, prop_key->group, prop_key->instance, prop_id, std::move(vb));
@@ -3047,6 +3139,15 @@ int32_t SC_CDECL api_prop_get_u32(const ScResourceKey* prop_key, uint32_t prop_i
     int32_t rc = open_spore_prop_list(*prop_key, pl);
     if (rc != SC_OK)
         return rc;
+    bool existed_local = false;
+    uint16_t orig_type = 0;
+    uint16_t orig_flags = 0;
+    uint32_t orig_bits = 0;
+    if (probe_local_prop(pl, prop_id, existed_local, orig_type, orig_flags, orig_bits) &&
+        (orig_type != kPropTypeUInt32 || (orig_flags & kPropFlagArrayOrHeapMask) != 0u)) {
+        release_spore_prop_list(pl);
+        return SC_ERR_INVALID_ARG; // Refuse array/heap or wrong-type properties (prevents empty-array NULL deref)
+    }
     uint32_t val = 0;
     bool ok = skg::cdecl_call<bool>(a_PropGetUInt32, pl, prop_id, &val);
     release_spore_prop_list(pl);
@@ -3113,6 +3214,15 @@ int32_t SC_CDECL api_prop_get_f32(const ScResourceKey* prop_key, uint32_t prop_i
     int32_t rc = open_spore_prop_list(*prop_key, pl);
     if (rc != SC_OK)
         return rc;
+    bool existed_local = false;
+    uint16_t orig_type = 0;
+    uint16_t orig_flags = 0;
+    uint32_t orig_bits = 0;
+    if (probe_local_prop(pl, prop_id, existed_local, orig_type, orig_flags, orig_bits) &&
+        (orig_type != kPropTypeFloat || (orig_flags & kPropFlagArrayOrHeapMask) != 0u)) {
+        release_spore_prop_list(pl);
+        return SC_ERR_INVALID_ARG; // Refuse array/heap or wrong-type properties (prevents empty-array NULL deref)
+    }
     float val = 0.0f;
     bool ok = skg::cdecl_call<bool>(a_PropGetFloat, pl, prop_id, &val);
     release_spore_prop_list(pl);
@@ -4224,10 +4334,11 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
     }
 
     if (!allow_load_dlls) {
-        // Mid-session rescans never LoadLibraryW live; mark enabled-but-unloaded disk mods as restart-required.
+        // Mid-session rescans never LoadLibraryW or mount managed packages live;
+        // mark enabled-vs-loaded disk mods and loose managed .packages as restart-required.
         std::lock_guard<std::mutex> lk(g_mu);
         for (auto& m : g_mods) {
-            if (m->from_disk && !m->has_conflict && m->enabled != m->loaded)
+            if ((m->from_disk || m->is_managed_pkg) && !m->has_conflict && m->enabled != m->loaded)
                 m->restart_needed = true;
         }
         return;
@@ -4611,6 +4722,24 @@ void deliver_local_mod_net(const wire::mods::ModNetPacket& pkt)
     }
 }
 
+bool apply_sync_option_locked(uint32_t mod_id_hash, const std::string& key, int32_t raw_val, int32_t& out_clamped,
+                              std::shared_ptr<CallbackBox<ScOptionChangedFn>>& out_cb)
+{
+    if (ModRecord* mod = find_mod_by_hash_locked(mod_id_hash)) {
+        for (auto& o : mod->options) {
+            if (o.decl.key == key) {
+                if (!o.decl.host_synced)
+                    return false; // Never let Host packets overwrite a Guest's local-only option
+                o.value = clamp_option_value(o.decl, raw_val);
+                out_clamped = o.value;
+                out_cb = o.cb;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------- `coop.mods` Console Command
 
 int cmd_coop_mods(void*, int argc, const char* const* argv, SkOut* out)
@@ -4759,6 +4888,169 @@ int cmd_coop_mods(void*, int argc, const char* const* argv, SkOut* out)
             say("test_rpc: solo loopback ok msg=" + msg);
         }
         return 0;
+    }
+    if (sub == "selftest") {
+        auto parse_hex = [](const char* s) -> uint32_t {
+            return (s && *s) ? (uint32_t)strtoul(s, nullptr, 16) : 0u;
+        };
+        if (argc >= 5 && to_lower_ascii(argv[2]) == "part") {
+            uint32_t grp = parse_hex(argv[3]);
+            uint32_t id = parse_hex(argv[4]);
+            bool known = g_ctx.probe_part_known ? g_ctx.probe_part_known(id, grp) : false;
+            say("selftest part: part_known=" + std::string(known ? "1" : "0"));
+            return 0;
+        }
+        std::vector<std::string> fails;
+        auto check = [&](bool cond, const std::string& what) {
+            if (!cond)
+                fails.push_back(what);
+        };
+
+        ScModInfo sinfo{};
+        sinfo.abi_version = SC_MOD_ABI_VERSION;
+        sinfo.struct_size = (uint32_t)sizeof(sinfo);
+        sinfo.id = "selftest.runtime_probe";
+        sinfo.name = "SelfTest Probe";
+        sinfo.version = "1.0.0";
+        sinfo.kind = SC_MOD_KIND_MODAPI_BRIDGE;
+        sinfo.tier = SC_MOD_TIER_CLIENT_ONLY;
+        ScModHandle sh = SC_MOD_HANDLE_INVALID;
+        check(api_register_mod(&sinfo, nullptr, &sh) == SC_OK && sh != SC_MOD_HANDLE_INVALID,
+              "register temp selftest bridge mod");
+
+        if (argc >= 11 && to_lower_ascii(argv[2]) == "prop") {
+            ScResourceKey pk{};
+            pk.group = parse_hex(argv[3]);
+            pk.instance = parse_hex(argv[4]);
+            pk.type = tgi::kTypeProp;
+            const uint32_t p_arr_u32 = parse_hex(argv[5]);
+            const uint32_t p_arr_f32 = parse_hex(argv[6]);
+            const uint32_t p_inh_f32 = parse_hex(argv[7]);
+            const uint32_t p_inh_arr = parse_hex(argv[8]);
+            const uint32_t p_sc_u32 = parse_hex(argv[9]);
+            const uint32_t p_sc_f32 = parse_hex(argv[10]);
+
+            uint32_t uval = 0;
+            float fval = 0.0f;
+            check(api_prop_set_u32(sh, &pk, p_arr_u32, 99u) == SC_ERR_INVALID_ARG,
+                  "P1-3 set_u32 rejects uint32 array (flags&0x30)");
+            check(api_prop_get_u32(&pk, p_arr_u32, &uval) == SC_ERR_INVALID_ARG,
+                  "P1-3 get_u32 rejects uint32 array (flags&0x30)");
+            check(api_prop_set_f32(sh, &pk, p_arr_f32, 9.5f) == SC_ERR_INVALID_ARG,
+                  "P1-3 set_f32 rejects float array (flags&0x30)");
+            check(api_prop_get_f32(&pk, p_arr_f32, &fval) == SC_ERR_INVALID_ARG,
+                  "P1-3 get_f32 rejects float array (flags&0x30)");
+            check(api_prop_set_u32(sh, &pk, p_inh_f32, 77u) == SC_ERR_INVALID_ARG,
+                  "P1-3 set_u32 rejects inherited mpParent float");
+            check(api_prop_set_u32(sh, &pk, p_inh_arr, 77u) == SC_ERR_INVALID_ARG,
+                  "P1-3 set_u32 rejects inherited mpParent uint32 array");
+
+            uint32_t orig_u = 0;
+            float orig_f = 0.0f;
+            check(api_prop_get_u32(&pk, p_sc_u32, &orig_u) == SC_OK && orig_u == 42u,
+                  "P1-3 get_u32 reads scalar uint32 (42)");
+            check(api_prop_get_f32(&pk, p_sc_f32, &orig_f) == SC_OK && orig_f > 3.4f && orig_f < 3.6f,
+                  "P1-3 get_f32 reads scalar float (3.5)");
+            check(api_prop_set_u32(sh, &pk, p_sc_u32, 1234u) == SC_OK, "P1-3 set_u32 updates scalar uint32");
+            check(api_prop_set_f32(sh, &pk, p_sc_f32, 7.25f) == SC_OK, "P1-3 set_f32 updates scalar float");
+            check(api_prop_get_u32(&pk, p_sc_u32, &uval) == SC_OK && uval == 1234u,
+                  "P1-3 get_u32 reads back 1234");
+            check(api_prop_get_f32(&pk, p_sc_f32, &fval) == SC_OK && fval > 7.2f && fval < 7.3f,
+                  "P1-3 get_f32 reads back 7.25");
+
+            check(api_unregister_mod(sh) == SC_OK, "unregister selftest prop mod");
+            sh = SC_MOD_HANDLE_INVALID;
+            check(api_prop_get_u32(&pk, p_sc_u32, &uval) == SC_OK && uval == 42u,
+                  "P1-3 unload restores original scalar uint32 (42)");
+            check(api_prop_get_f32(&pk, p_sc_f32, &fval) == SC_OK && fval > 3.4f && fval < 3.6f,
+                  "P1-3 unload restores original scalar float (3.5)");
+        } else {
+            // 1. P2-3: peer_id bounds check in api_peer_mod_status
+            ScPeerModInfo pmi{};
+            pmi.struct_size = (uint32_t)sizeof(pmi);
+            check(api_peer_mod_status(SC_MAX_PLAYERS, "example.hello_coop", &pmi) == SC_ERR_INVALID_ARG,
+                  "P2-3 api_peer_mod_status rejects SC_MAX_PLAYERS");
+            check(api_peer_mod_status(999u, "example.hello_coop", &pmi) == SC_ERR_INVALID_ARG,
+                  "P2-3 api_peer_mod_status rejects 999");
+
+            // 2. P2-10: UPE audit add, affects_gameplay=0 removal, and unload cleanup
+            uint64_t gp0 = 0, as0 = 0, gp1 = 0, gp2 = 0, gp3 = 0, gp4 = 0;
+            check(api_dbpf_gameplay_hash(&gp0, &as0) == SC_OK, "baseline gameplay hash");
+            ScResourceKey uk{0x12345678u, tgi::kTypeProp, 0x02B9F662u}; // GameplayCritical group
+            check(api_prop_override_audit_add(sh, &uk, 0x0A0B0C0Du, 0xDEADBEEFCAFEBABEull, 1u) == SC_OK,
+                  "UPE audit add affects_gameplay=1");
+            check(api_dbpf_gameplay_hash(&gp1, nullptr) == SC_OK && gp1 != gp0,
+                  "UPE audit changes gameplay hash");
+            check(api_prop_override_audit_add(sh, &uk, 0x0A0B0C0Du, 0ull, 0u) == SC_OK,
+                  "UPE audit clear affects_gameplay=0");
+            check(api_dbpf_gameplay_hash(&gp2, nullptr) == SC_OK && gp2 == gp0,
+                  "UPE audit clear restores baseline hash");
+            check(api_prop_override_audit_add(sh, &uk, 0x0A0B0C0Du, 0x1122334455667788ull, 1u) == SC_OK,
+                  "UPE audit re-add before unload");
+            check(api_dbpf_gameplay_hash(&gp3, nullptr) == SC_OK && gp3 != gp0,
+                  "UPE audit re-add changes hash");
+
+            // 3. P2-9: on_mod_sync SYNC_OPTION host_synced guard
+            ScModOptionDef loc_opt{};
+            loc_opt.struct_size = (uint32_t)sizeof(loc_opt);
+            loc_opt.key = "local_only";
+            loc_opt.label = "Local";
+            loc_opt.kind = SC_OPT_TOGGLE;
+            loc_opt.default_val = 1;
+            loc_opt.host_synced = 0;
+            ScModOptionDef syn_opt{};
+            syn_opt.struct_size = (uint32_t)sizeof(syn_opt);
+            syn_opt.key = "host_only";
+            syn_opt.label = "Synced";
+            syn_opt.kind = SC_OPT_TOGGLE;
+            syn_opt.default_val = 1;
+            syn_opt.host_synced = 1;
+            check(api_ui_register_option(sh, &loc_opt, nullptr, nullptr, nullptr) == SC_OK, "reg local_only");
+            check(api_ui_register_option(sh, &syn_opt, nullptr, nullptr, nullptr) == SC_OK, "reg host_only");
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                uint32_t mh = mod_id_hash(sinfo.id);
+                int32_t clamped = -1;
+                std::shared_ptr<CallbackBox<ScOptionChangedFn>> cb;
+                check(!apply_sync_option_locked(mh, "local_only", 0, clamped, cb),
+                      "P2-9 SYNC_OPTION rejects local-only option");
+                check(apply_sync_option_locked(mh, "host_only", 0, clamped, cb) && clamped == 0,
+                      "P2-9 SYNC_OPTION applies host_synced option");
+            }
+            int32_t lv = -1, sv = -1;
+            check(api_ui_get_option_int(sh, "local_only", &lv) == SC_OK && lv == 1,
+                  "P2-9 local_only value preserved (1)");
+            check(api_ui_get_option_int(sh, "host_only", &sv) == SC_OK && sv == 0,
+                  "P2-9 host_only value updated (0)");
+
+            // 4. P1-3: Stock SporeCoop.package PropertyList array & wrong-type rejection
+            ScResourceKey cat_key{0x11C77D4Cu, tgi::kTypeProp, 0x06B38241u};  // SporeCoop.package category.prop
+            ScResourceKey item_key{0x0BA43291u, tgi::kTypeProp, 0x4E5892EBu}; // SporeCoop.package item.prop
+            uint32_t tmp_u = 0;
+            float tmp_f = 0.0f;
+            check(api_prop_set_u32(sh, &cat_key, 0x744717C1u, 1u) == SC_ERR_INVALID_ARG,
+                  "P1-3 stock key-array set_u32 rejected");
+            check(api_prop_get_u32(&cat_key, 0x744717C1u, &tmp_u) == SC_ERR_INVALID_ARG,
+                  "P1-3 stock key-array get_u32 rejected");
+            check(api_prop_set_f32(sh, &item_key, 0x06397993u, 1.0f) == SC_ERR_INVALID_ARG,
+                  "P1-3 stock bool set_f32 rejected");
+            check(api_prop_get_f32(&item_key, 0x06397993u, &tmp_f) == SC_ERR_INVALID_ARG,
+                  "P1-3 stock bool get_f32 rejected");
+
+            check(api_unregister_mod(sh) == SC_OK, "unregister selftest mod");
+            sh = SC_MOD_HANDLE_INVALID;
+            check(api_dbpf_gameplay_hash(&gp4, nullptr) == SC_OK && gp4 == gp0,
+                  "P2-10 unregister cleans up UPE audits");
+        }
+        if (sh != SC_MOD_HANDLE_INVALID)
+            api_unregister_mod(sh);
+        if (fails.empty()) {
+            say("selftest: OK");
+            return 0;
+        }
+        for (const auto& f : fails)
+            say("selftest FAIL: " + f);
+        return 1;
     }
     say("usage: coop.mods [list | enable <id> | disable <id> | rescan | policy <warn|strict|allow> | diff | diag | test_rpc <msg>]");
     return 0;
@@ -5017,52 +5309,8 @@ void shutdown()
     std::sort(items.begin(), items.end(),
               [](const UnloadItem& a, const UnloadItem& b) { return a.load_order > b.load_order; });
 
-    for (const auto& it : items) {
-        // P0-4: Query sporecoop_mod_can_unload BEFORE on_unload() (so C++ ModBase::can_unload()
-        // is still readable before detach/reset) AND again after on_unload().
-        ScModCanUnloadFn can_fn = nullptr;
-        bool allow_free = true;
-        if (it.module) {
-            can_fn = reinterpret_cast<ScModCanUnloadFn>(
-                reinterpret_cast<void*>(GetProcAddress(it.module, SC_MOD_CAN_UNLOAD_SYMBOL)));
-            if (can_fn && can_fn() == 0)
-                allow_free = false;
-        }
-
-        cancel_tasks_for_mod(it.handle);
-        modsdk_hooks::clear_mod(it.handle);
-        restore_props_for_mod(it.handle);
-        {
-            DroppedCallbacks dropped;
-            std::lock_guard<std::mutex> lk(g_mu);
-            cleanup_mod_resources_locked(it.handle, dropped);
-        }
-        if (it.on_unload)
-            it.on_unload();
-        if (allow_free && can_fn && can_fn() == 0)
-            allow_free = false;
-
-        // Clean anything created or re-registered during on_unload().
-        cancel_tasks_for_mod(it.handle);
-        modsdk_hooks::clear_mod(it.handle);
-        restore_props_for_mod(it.handle);
-        {
-            DroppedCallbacks dropped;
-            std::lock_guard<std::mutex> lk(g_mu);
-            cleanup_mod_resources_locked(it.handle, dropped);
-        }
-        if (it.module) {
-            if (allow_free) {
-                FreeLibrary(it.module);
-                if (!it.shadow_path.empty())
-                    DeleteFileW(it.shadow_path.c_str());
-            } else if (g_H && g_M) {
-                g_H->log(g_M, SK_INFO,
-                         "modsdk: skipping FreeLibrary for '%s' (sporecoop_mod_can_unload returned 0)",
-                         it.id.c_str());
-            }
-        }
-    }
+    for (const auto& it : items)
+        teardown_loaded_mod(it.handle, it.on_unload, it.module, it.shadow_path, it.id, false);
 
     // Safely unregister any managed .package DBs from IResourceManager (never destroy in-flight DBs).
     std::vector<void*> dbs_to_unreg;
@@ -5387,22 +5635,12 @@ void on_mod_sync(uint8_t from, net::Reader& r)
         int32_t val = 0;
         memcpy(&val, msg.value.data(), 4);
         std::shared_ptr<CallbackBox<ScOptionChangedFn>> cb;
+        bool applied = false;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            if (ModRecord* mod = find_mod_by_hash_locked(msg.mod_id_hash)) {
-                for (auto& o : mod->options) {
-                    if (o.decl.key == msg.key) {
-                        if (!o.decl.host_synced)
-                            return; // Never let Host packets overwrite a Guest's local-only option
-                        o.value = clamp_option_value(o.decl, val);
-                        val = o.value;
-                        cb = o.cb;
-                        break;
-                    }
-                }
-            }
+            applied = apply_sync_option_locked(msg.mod_id_hash, msg.key, val, val, cb);
         }
-        if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+        if (applied && cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
             cb->fn(cb->user, msg.key.c_str(), val);
     } else if (msg.subkind == wire::mods::SYNC_ENTITY_EXT) {
         std::vector<std::shared_ptr<CallbackBox<ScExtStateFn>>> subs;

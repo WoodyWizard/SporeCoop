@@ -1285,6 +1285,18 @@ static void test_p0_p1_hardening_and_bem_strip()
         const LoadOrderResult hf_res = resolve_load_order({hotfix_ok, hotfix_too_new}, "0.8.18.1");
         CHECK(hf_res.order.size() == 1u && hf_res.order[0] == "test.hotfix_ok");
         CHECK(hf_res.blocked.size() == 1u && hf_res.blocked[0] == "test.hotfix_new");
+
+        // P2-1 schema parity: bool default only accepted for toggle, rejected for int_range / choice.
+        CHECK(parse_mod_json(
+            R"({"id":"a.b","name":"A","version":"1.0.0","kind":"package","tier":"asset_compat","packages":["ok.package"],"options":[{"key":"flag","label":"F","kind":"toggle","default":true}]})",
+            m, &err));
+        CHECK(m.options.size() == 1u && m.options[0].default_val == 1);
+        CHECK(!parse_mod_json(
+            R"({"id":"a.b","name":"A","version":"1.0.0","kind":"package","tier":"asset_compat","packages":["ok.package"],"options":[{"key":"num","label":"N","kind":"int_range","min_val":0,"max_val":10,"default":true}]})",
+            m, &err));
+        CHECK(!parse_mod_json(
+            R"({"id":"a.b","name":"A","version":"1.0.0","kind":"package","tier":"asset_compat","packages":["ok.package"],"options":[{"key":"ch","label":"C","kind":"choice","choices":["A","B"],"default":false}]})",
+            m, &err));
     }
 
     // P0-9: model_paint::strip_bem_blocks leaf stripping, ancestor/root protection, and index remapping.

@@ -239,7 +239,7 @@ def validate_manifest_dict(data: Any, label: str = "mod.json") -> list[str]:
     # min_coop_version
     if "min_coop_version" in data:
         mcv = data["min_coop_version"]
-        if not isinstance(mcv, str) or not COOP_VER_RE.match(mcv):
+        if not isinstance(mcv, str) or (mcv != "" and not COOP_VER_RE.match(mcv)):
             err("field 'min_coop_version' must match X.Y.Z or X.Y.Z.W")
 
     # dependencies
@@ -738,6 +738,8 @@ def run_self_test() -> int:
     }
     p_errs = validate_manifest_dict(parity_mod, "parity_mod")
     check(p_errs == [], f"parity_mod should pass, got {p_errs}")
+    check(validate_manifest_dict(dict(valid_pkg, min_coop_version=""), "empty_mcv") == [],
+          "empty min_coop_version should pass (parity with C++ parse_mod_json)")
     check(semver_gte("0.8.18.1", "0.8.18") and semver_gte("0.8.18.2", "0.8.18.1") and not semver_gte("0.8.18", "0.8.18.1"),
           "4-component hotfix semver_gte failed")
     p_col_errs, p_order = validate_collection([("sdk", valid_sdk), ("pkg", valid_pkg), ("par", parity_mod), ("hyb", valid_hybrid)])

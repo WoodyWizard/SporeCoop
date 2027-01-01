@@ -23,9 +23,11 @@ End-to-end verification across two Wine instances (Host & Guest):
 Usage:
   SPORE_LANE=2 python3 tools/tests/coop_mods.py [--no-restart]
 """
+import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -535,6 +537,123 @@ def run(mods_root):
     # Restore enabled state on guest & close F9 cleanly
     gc.call(f'coop.mods enable {MOD_ID}')
     gc.call('coop.uistate 0')
+
+    # ---- 4. Live runtime audit tests (P1-3 PropertyList, P2-3, P2-9, P2-10 loose .package / Hybrid / UPE, Gap #3) ----
+    st_out = harness.out(hc, 'coop.mods selftest')
+    ck('selftest: OK' in st_out, f'host: live `coop.mods selftest` passed (P1-3 stock, P2-3, P2-9, P2-10 UPE) ({st_out.strip()!r})')
+
+    def build_dbpf_package(dst_path, entries):
+        """Write a minimal valid DBPF 3.0 .package with uncompressed (type, group, inst, bytes) entries."""
+        body = bytearray(96)
+        offs = []
+        for t, g, i, data in entries:
+            offs.append(len(body))
+            body += data
+        index = bytearray(struct.pack('<II', 4, 0))
+        for (t, g, i, data), o in zip(entries, offs):
+            index += struct.pack('<IIIIIIHH', t, g, i, o, len(data) | 0x80000000, len(data), 0, 1)
+        index_off = len(body)
+        body += index
+        hdr = bytearray(96)
+        struct.pack_into('<4sII', hdr, 0, b'DBPF', 3, 0)
+        struct.pack_into('<I', hdr, 0x24, len(entries))
+        struct.pack_into('<I', hdr, 0x2C, len(index))
+        struct.pack_into('<I', hdr, 0x3C, 3)
+        struct.pack_into('<I', hdr, 0x40, index_off)
+        body[:96] = hdr
+        with open(dst_path, 'wb') as f:
+            f.write(body)
+
+    def pack_prop_list(items):
+        items = sorted(items, key=lambda kv: kv[0])
+        out = bytearray(struct.pack('>I', len(items)))
+        for _, raw in items:
+            out += raw
+        return bytes(out)
+
+    # 4a. Mid-session loose managed .package rescan must mark Restart (never falsely Active while unmounted)
+    mid_pkg = os.path.join(mods_root, 'lab_mid_session.package')
+    dummy_prop = pack_prop_list([(0x55555555, struct.pack('>IHHI', 0x55555555, 0x0A, 0x0000, 7))])
+    build_dbpf_package(mid_pkg, [(0x00B1B104, 0x40626000, 0x7F100099, dummy_prop)])
+    hc.call('coop.mods rescan')
+    hc.call('wait.frames 15 5000')
+    mid_list = harness.out(hc, 'coop.mods list')
+    ck('pkg.lab_mid_session' in mid_list and '[Restart req.]' in mid_list,
+       f'host: mid-session loose managed .package shows [Restart req.] rather than [Active] ({mid_list.strip()!r})')
+    os.remove(mid_pkg)
+
+    # Leave session so pre-session rescan mounts new test packages & exercises Hybrid failure cleanly
+    gc.call('coop.leave')
+    hc.call('coop.leave')
+    harness.wait_until(lambda: 'idle' in harness.out(hc, 'coop.status').lower() or 'disconnected' in harness.out(hc, 'coop.status').lower() or 'not connected' in harness.out(hc, 'coop.status').lower() or 'players=0' in harness.out(hc, 'coop.status').lower() or 'role=none' in harness.out(hc, 'coop.status').lower(),
+                       10, step=0.3, what='host left lobby')
+    hc.call('wait.frames 15 5000')
+
+    # 4b. Gap #3 + P1-3 + P2-10: Prime negative g_key_cache -> mount loose .package -> cache cleared + PropertyList tests + toggle
+    part_before = harness.out(hc, 'coop.mods selftest part 40626000 7F100002')
+    ck('part_known=0' in part_before, f'host: synthetic part key absent before mount (primed negative cache): {part_before.strip()!r}')
+
+    parent_prop = pack_prop_list([
+        (0x11111111, struct.pack('>IHHf', 0x11111111, 0x0D, 0x0000, 1.5)),
+        (0x22222222, struct.pack('>IHHII', 0x22222222, 0x0A, 0x001C, 2, 4) + struct.pack('>II', 10, 20)),
+    ])
+    child_prop = pack_prop_list([
+        (0x00B2CCCB, struct.pack('>IHH', 0x00B2CCCB, 0x20, 0x0000) + struct.pack('<IIII', 0x7F100001, 0x00B1B104, 0x40626000, 0)),
+        (0x33333333, struct.pack('>IHHII', 0x33333333, 0x0A, 0x001C, 2, 4) + struct.pack('>II', 1, 2)),
+        (0x44444444, struct.pack('>IHHII', 0x44444444, 0x0D, 0x001C, 2, 4) + struct.pack('>ff', 1.0, 2.0)),
+        (0x55555555, struct.pack('>IHHI', 0x55555555, 0x0A, 0x0000, 42)),
+        (0x66666666, struct.pack('>IHHf', 0x66666666, 0x0D, 0x0000, 3.5)),
+    ])
+    loose_pkg = os.path.join(mods_root, 'lab_loose_test.package')
+    build_dbpf_package(loose_pkg, [
+        (0x00B1B104, 0x40626000, 0x7F100001, parent_prop),
+        (0x00B1B104, 0x40626000, 0x7F100002, child_prop),
+    ])
+    hc.call('coop.mods rescan')
+    hc.call('wait.frames 20 5000')
+
+    part_after = harness.out(hc, 'coop.mods selftest part 40626000 7F100002')
+    ck('part_known=1' in part_after, f'host: Gap #3 clear_negative_key_cache() exposed newly mounted .package part: {part_after.strip()!r}')
+
+    prop_out = harness.out(hc, 'coop.mods selftest prop 40626000 7F100002 33333333 44444444 11111111 22222222 55555555 66666666')
+    ck('selftest: OK' in prop_out,
+       f'host: P1-3 live PropertyList array/mpParent/scalar-restore selftest passed ({prop_out.strip()!r})')
+
+    dis_out = harness.out(hc, 'coop.mods disable pkg.lab_loose_test')
+    ck('disabled' in dis_out.lower() and 'error' not in dis_out.lower(),
+       f'host: P2-10 loose managed .package is toggleable ({dis_out.strip()!r})')
+    coop_ini = os.path.join(lane.game_dir(), 'SporebinEP1', 'mods', 'coop.ini')
+    ini_txt = open(coop_ini, encoding='utf-8', errors='replace').read() if os.path.isfile(coop_ini) else ''
+    ck('pkg.lab_loose_test' in ini_txt, 'host: P2-10 disabled loose .package persisted in coop.ini')
+    hc.call('coop.mods enable pkg.lab_loose_test')
+
+    # 4c. P2-10: Corrupt Hybrid mod .package mount failure marks Conflict (never EF_LOADED / Active)
+    bad_hyb_dir = os.path.join(mods_root, 'lab.broken_hybrid')
+    os.makedirs(bad_hyb_dir, exist_ok=True)
+    dll_src, _ = find_hello_mod_artifacts()
+    if dll_src:
+        shutil.copy2(dll_src, os.path.join(bad_hyb_dir, 'broken_hybrid.dll'))
+    with open(os.path.join(bad_hyb_dir, 'corrupt.package'), 'wb') as f:
+        f.write(b'NOT_A_VALID_DBPF_ARCHIVE_AT_ALL')
+    with open(os.path.join(bad_hyb_dir, 'mod.json'), 'w', encoding='utf-8') as f:
+        json.dump({
+            'id': 'lab.broken_hybrid',
+            'name': 'Broken Hybrid Test',
+            'version': '1.0.0',
+            'kind': 'hybrid',
+            'tier': 'gameplay_sync',
+            'entry': 'broken_hybrid.dll',
+            'packages': ['corrupt.package'],
+        }, f)
+    hc.call('coop.mods rescan')
+    hc.call('wait.frames 20 5000')
+    hyb_list = harness.out(hc, 'coop.mods list')
+    ck('lab.broken_hybrid' in hyb_list and '[Conflict]' in hyb_list,
+       f'host: P2-10 Hybrid mod with corrupt .package marked [Conflict] (not Active/loaded) ({hyb_list.strip()!r})')
+    shutil.rmtree(bad_hyb_dir, ignore_errors=True)
+    if os.path.exists(loose_pkg):
+        os.remove(loose_pkg)
+
     ck.faults(host=hc, guest=gc)
     return ck.result()
 

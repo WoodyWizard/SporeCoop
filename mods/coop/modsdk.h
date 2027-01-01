@@ -45,6 +45,7 @@ struct Ctx {
     std::function<PeerLiveState(uint8_t peer_id)> peer_live_state;
     std::function<bool()> is_autosave_active;
     std::function<void()> on_package_mounted;
+    std::function<bool(uint32_t id, uint32_t group)> probe_part_known;
 };
 
 void init(const SkHost* host, SkMod* mod, Ctx ctx);

@@ -1213,7 +1213,7 @@ bool parse_mod_json(std::string_view json_text, ModManifest& out, std::string* e
             if (!dv)
                 dv = elem.find("default");
             if (dv) {
-                if (dv->type == JsonVal::Type::Bool) {
+                if (dv->type == JsonVal::Type::Bool && opt.kind == ModOptionKind::Toggle) {
                     opt.default_val = dv->bval ? 1 : 0;
                 } else if (dv->type == JsonVal::Type::Int) {
                     opt.default_val = (int32_t)dv->ival;

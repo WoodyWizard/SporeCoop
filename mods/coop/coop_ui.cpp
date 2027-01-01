@@ -148,7 +148,9 @@ static bool g_mods_compact_opts = false;
 static double g_mods_snap_at = -10.0;
 static bool g_mods_snap_have = false;
 static Win g_hidden_menu_notice = nullptr; // Visual P0-1: hides OK-only offline notice on Galaxy menu while F9 is open
-static double g_hidden_notice_probe_at = -10.0;
+static uintptr_t g_hidden_menu_notice_vt = 0;
+static uintptr_t g_menu_main_head = 0;
+static uintptr_t g_menu_main_tail = 0;
 static void* g_last_raised_modal = nullptr;
 static void invalidate_mods_snap()
 {
@@ -1461,13 +1463,15 @@ static Win find_menu_offline_notice_rec(Win w, int depth, int& budget)
 static void restore_hidden_menu_notice()
 {
     g_hidden_menu_notice = nullptr;
-    g_hidden_notice_probe_at = -10.0;
+    g_hidden_menu_notice_vt = 0;
+    g_menu_main_head = 0;
+    g_menu_main_tail = 0;
 }
 
 static void sync_menu_offline_notice(bool f9_vis)
 {
     if (!in_menu()) {
-        g_hidden_menu_notice = nullptr;
+        restore_hidden_menu_notice();
         return;
     }
     if (!f9_vis)
@@ -1479,6 +1483,7 @@ static void sync_menu_offline_notice(bool f9_vis)
         if (!window_in_subtree(g_hidden_menu_notice, main) ||
             sui::control_id(g_hidden_menu_notice) != kNativeConfirmBoxId) {
             g_hidden_menu_notice = nullptr;
+            g_hidden_menu_notice_vt = 0;
         } else if (sui::visible(g_hidden_menu_notice)) {
             sui::set_visible(g_hidden_menu_notice, false);
         }
@@ -1488,7 +1493,12 @@ static void sync_menu_offline_notice(bool f9_vis)
         if (Win box = find_menu_offline_notice_rec(main, 0, budget)) {
             sui::set_visible(box, false);
             g_hidden_menu_notice = box;
+            g_hidden_menu_notice_vt = skg::readable(box, 4) ? *(const uintptr_t*)box : 0u;
         }
+    }
+    if (skg::readable(main, 0x40)) {
+        g_menu_main_head = skg::field<uintptr_t>(main, 0x38);
+        g_menu_main_tail = skg::field<uintptr_t>(main, 0x3C);
     }
 }
 
@@ -8021,18 +8031,25 @@ void tick()
     }
     double now = H->time_seconds();
     // P1-2: Never mutate UTFWin or walk the window tree inside Present().
-    // Perform only a lightweight O(1) read-only check on the cached offline-notice handle
-    // (or throttled dirty trigger when no handle is cached yet) so all sui::set_visible()
-    // calls execute strictly inside refresh_task (run_outside_frame).
+    // Perform only O(1) read-only checks on the cached offline-notice handle (verified by exact
+    // vtable identity against heap reuse) or on main's child-list endpoints so all sui::set_visible()
+    // calls execute strictly inside refresh_task (run_outside_frame) without idle 12.5 Hz polling.
     if (g_dialog.open && D.root && sui::visible(D.root) && in_menu()) {
         if (g_hidden_menu_notice) {
-            if (!gamefixes::modal_alive(g_hidden_menu_notice) ||
+            if (!skg::readable(g_hidden_menu_notice, 4) ||
+                *(const uintptr_t*)g_hidden_menu_notice != g_hidden_menu_notice_vt ||
+                !gamefixes::modal_alive(g_hidden_menu_notice) ||
                 sui::control_id(g_hidden_menu_notice) != kNativeConfirmBoxId ||
                 sui::visible(g_hidden_menu_notice))
                 g_dirty = true;
-        } else if (now - g_hidden_notice_probe_at >= 0.08) {
-            g_hidden_notice_probe_at = now;
-            g_dirty = true;
+        } else {
+            Win main = sui::main_window();
+            if (main && skg::readable(main, 0x40)) {
+                const uintptr_t head = skg::field<uintptr_t>(main, 0x38);
+                const uintptr_t tail = skg::field<uintptr_t>(main, 0x3C);
+                if (head != g_menu_main_head || tail != g_menu_main_tail)
+                    g_dirty = true;
+            }
         }
     }
     tooltip_tick(now, mouse::g_fix && lb);
