@@ -148,6 +148,7 @@ static bool g_mods_compact_opts = false;
 static double g_mods_snap_at = -10.0;
 static bool g_mods_snap_have = false;
 static Win g_hidden_menu_notice = nullptr; // Visual P0-1: hides OK-only offline notice on Galaxy menu while F9 is open
+static double g_hidden_notice_probe_at = -10.0;
 static void* g_last_raised_modal = nullptr;
 static void invalidate_mods_snap()
 {
@@ -1460,6 +1461,7 @@ static Win find_menu_offline_notice_rec(Win w, int depth, int& budget)
 static void restore_hidden_menu_notice()
 {
     g_hidden_menu_notice = nullptr;
+    g_hidden_notice_probe_at = -10.0;
 }
 
 static void sync_menu_offline_notice(bool f9_vis)
@@ -8018,8 +8020,21 @@ void tick()
         }
     }
     double now = H->time_seconds();
-    if (g_dialog.open && D.root && sui::visible(D.root) && in_menu())
-        sync_menu_offline_notice(true);
+    // P1-2: Never mutate UTFWin or walk the window tree inside Present().
+    // Perform only a lightweight O(1) read-only check on the cached offline-notice handle
+    // (or throttled dirty trigger when no handle is cached yet) so all sui::set_visible()
+    // calls execute strictly inside refresh_task (run_outside_frame).
+    if (g_dialog.open && D.root && sui::visible(D.root) && in_menu()) {
+        if (g_hidden_menu_notice) {
+            if (!gamefixes::modal_alive(g_hidden_menu_notice) ||
+                sui::control_id(g_hidden_menu_notice) != kNativeConfirmBoxId ||
+                sui::visible(g_hidden_menu_notice))
+                g_dirty = true;
+        } else if (now - g_hidden_notice_probe_at >= 0.08) {
+            g_hidden_notice_probe_at = now;
+            g_dirty = true;
+        }
+    }
     tooltip_tick(now, mouse::g_fix && lb);
     shot_hide_tick(now);
     report_tick(now);

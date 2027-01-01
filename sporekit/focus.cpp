@@ -166,15 +166,24 @@ static LARGE_INTEGER g_qpc_freq{};
 
 static bool ribosome_present()
 {
-    static std::atomic<int> state{-1};
-    int cur = state.load(std::memory_order_acquire);
-    if (cur >= 0)
-        return cur != 0;
-    bool found = GetModuleHandleW(L"ribosome.dll") != nullptr;
-    state.store(found ? 1 : 0, std::memory_order_release);
-    if (found)
-        SKLOG(SK_INFO, "coexistence: ribosome.dll detected; deferring unmodified frame-limit and borderless settings");
-    return found;
+    static std::atomic<int> detected{0};
+    if (detected.load(std::memory_order_acquire) != 0)
+        return true;
+    // Do not permanently cache negative lookups: steam_api/sporekit initializes before version.dll
+    // finishes loading ribosome.dll. Re-check at most once per second until detected.
+    static std::atomic<uint64_t> last_check_ms{0};
+    const uint64_t now_ms = GetTickCount64() | 1ull;
+    uint64_t prev = last_check_ms.load(std::memory_order_relaxed);
+    if (prev != 0 && now_ms >= prev && now_ms - prev < 1000ull)
+        return false;
+    if (!last_check_ms.compare_exchange_strong(prev, now_ms, std::memory_order_acq_rel))
+        return detected.load(std::memory_order_acquire) != 0;
+    if (GetModuleHandleW(L"ribosome.dll") != nullptr) {
+        if (detected.exchange(1, std::memory_order_acq_rel) == 0)
+            SKLOG(SK_INFO, "coexistence: ribosome.dll detected; deferring unmodified frame-limit and borderless settings");
+        return true;
+    }
+    return false;
 }
 
 static void frame_target_ensure_loaded()

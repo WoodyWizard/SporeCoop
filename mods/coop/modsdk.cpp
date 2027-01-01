@@ -72,6 +72,7 @@ constexpr size_t kMaxExtKeysPerEntity = 32u;
 constexpr int kManagedPkgBasePrio = 1100;
 constexpr uint16_t kPropTypeUInt32 = 0x000Au;
 constexpr uint16_t kPropTypeFloat = 0x000Du;
+constexpr uint16_t kPropFlagArrayOrHeapMask = 0x0030u; // Verified EP1 0x41E9C0/0x41EA30/0x542B80: heap/array storage
 
 // ---------------------------------------------------------------- UTF-8 / Win32 Path Helpers
 
@@ -566,8 +567,14 @@ static_assert(sizeof(SporeInlineProperty) == 0x14, "App::Property layout mismatc
 struct SavedPropOverride {
     bool existed_locally = false;
     uint16_t orig_type = 0;
+    uint16_t orig_flags = 0;
     uint32_t orig_bits = 0;
     std::vector<ScModHandle> owners;
+};
+
+struct OwnedPropAudit {
+    ScModHandle owner = SC_MOD_HANDLE_INVALID;
+    PropAuditEntry entry;
 };
 
 struct SyncKvEntry {
@@ -635,9 +642,9 @@ uint32_t g_last_store_serial = 0;
 std::map<std::string, std::map<std::string, std::vector<uint8_t>>> g_world_store_cache;
 std::map<std::string, std::map<std::string, std::map<std::string, std::vector<uint8_t>>>> g_player_store_cache;
 
-// Saved original App::PropertyList entries (restored on mod unload) & UPE audit list
+// Saved original App::PropertyList entries (restored on mod unload) & owner-bound UPE audit list
 std::map<std::pair<ScResourceKey, uint32_t>, SavedPropOverride, PropKeyLess> g_prop_saved;
-std::vector<PropAuditEntry> g_upe_audits;
+std::vector<OwnedPropAudit> g_upe_audits;
 
 // Throttled 32-bit VA & 4GB/LAA status
 ScMemoryStatus g_mem_status{};
@@ -724,7 +731,7 @@ void release_unexposed_mod_db(void* db)
 }
 
 // Mounts a single .package file into Spore's IResourceManager at `priority` (> 1000).
-// Returns 1 on mounted (or already mounted), 0 if IResourceManager not ready yet (defer), -1 on failure.
+// Returns 2 on newly mounted, 1 if already mounted, 0 if IResourceManager not ready yet (defer), -1 on failure.
 int mount_managed_dbpf_file(const std::wstring& full_path, int priority, std::string& err)
 {
     if (full_path.empty()) {
@@ -780,7 +787,7 @@ int mount_managed_dbpf_file(const std::wstring& full_path, int priority, std::st
     if (g_H && g_M)
         g_H->log(g_M, SK_INFO, "modsdk: mounted managed package '%s' (prio %d)", narrow_utf8(full_path).c_str(),
                  priority);
-    return 1;
+    return 2;
 }
 
 ModRecord* find_mod_by_id_locked(std::string_view id);
@@ -817,6 +824,7 @@ void mount_pending_managed_packages()
     }
 
     bool any_deferred = false;
+    bool any_newly_mounted = false;
     for (const auto& w : work) {
         bool all_ok = true;
         bool deferred = false;
@@ -834,6 +842,8 @@ void mount_pending_managed_packages()
                 any_deferred = true;
                 break;
             }
+            if (rc == 2)
+                any_newly_mounted = true;
             if (rc < 0) {
                 all_ok = false;
                 if (first_err.empty())
@@ -854,14 +864,15 @@ void mount_pending_managed_packages()
                 rec->load_error = first_err.empty() ? "Failed to mount managed .package" : first_err;
                 rec->has_conflict = true;
                 rec->conflict_reason = rec->load_error;
-                if (w.is_pure_package)
-                    rec->loaded = false;
+                rec->loaded = false;
                 if (g_H && g_M)
                     g_H->log(g_M, SK_WARN, "modsdk: %s: %s", rec->manifest.id.c_str(), rec->load_error.c_str());
             }
         }
     }
     g_pending_pkg_mount.store(any_deferred, std::memory_order_release);
+    if (any_newly_mounted && g_ctx.on_package_mounted)
+        g_ctx.on_package_mounted();
 }
 
 void mount_pending_packages_task(void*)
@@ -897,11 +908,14 @@ void release_spore_prop_list(void* pl)
 }
 
 // Probes whether `prop_id` is stored directly in `pl`'s own property vector (+0x18..+0x1C)
-// as opposed to inherited from `mpParent` (+0x30) or absent.
-bool probe_local_prop(void* pl, uint32_t prop_id, bool& out_local, uint16_t& out_type, uint32_t& out_bits)
+// as opposed to inherited from `mpParent` (+0x30) or absent. Also returns the App::Property
+// storage flags (+0x10; bits 0x30 mark array/heap allocations) and type (+0x12).
+bool probe_local_prop(void* pl, uint32_t prop_id, bool& out_local, uint16_t& out_type, uint16_t& out_flags,
+                      uint32_t& out_bits)
 {
     out_local = false;
     out_type = 0;
+    out_flags = 0;
     out_bits = 0;
     if (!pl || !skg::readable(pl, 0x38))
         return false;
@@ -912,17 +926,37 @@ bool probe_local_prop(void* pl, uint32_t prop_id, bool& out_local, uint16_t& out
     const uintptr_t end = skg::field<uintptr_t>(pl, 0x1C);
     const uintptr_t addr = reinterpret_cast<uintptr_t>(prop_ptr);
     out_local = (begin != 0u && end > begin && addr >= begin && addr < end);
+    out_flags = *(const uint16_t*)((const uint8_t*)prop_ptr + 0x10);
     out_type = *(const uint16_t*)((const uint8_t*)prop_ptr + 0x12);
     out_bits = *(const uint32_t*)prop_ptr;
     return true;
 }
 
-void remove_upe_audit_locked(uint32_t group, uint32_t instance, uint32_t prop_id)
+std::vector<PropAuditEntry> collect_upe_audits_locked()
+{
+    std::vector<PropAuditEntry> out;
+    out.reserve(g_upe_audits.size());
+    for (const auto& oa : g_upe_audits)
+        out.push_back(oa.entry);
+    return out;
+}
+
+void remove_upe_audit_locked(ScModHandle owner, uint32_t group, uint32_t instance, uint32_t prop_id)
 {
     g_upe_audits.erase(std::remove_if(g_upe_audits.begin(), g_upe_audits.end(),
-                                      [&](const PropAuditEntry& e) {
-                                          return e.group == group && e.instance == instance && e.prop_id == prop_id;
+                                      [&](const OwnedPropAudit& oa) {
+                                          return oa.owner == owner && oa.entry.group == group &&
+                                                 oa.entry.instance == instance && oa.entry.prop_id == prop_id;
                                       }),
+                       g_upe_audits.end());
+}
+
+void remove_upe_audits_for_mod_locked(ScModHandle owner)
+{
+    if (owner == SC_MOD_HANDLE_INVALID)
+        return;
+    g_upe_audits.erase(std::remove_if(g_upe_audits.begin(), g_upe_audits.end(),
+                                      [owner](const OwnedPropAudit& oa) { return oa.owner == owner; }),
                        g_upe_audits.end());
 }
 
@@ -935,6 +969,7 @@ void restore_props_for_mod(ScModHandle owner)
         uint32_t prop_id = 0;
         bool existed_locally = false;
         uint16_t orig_type = 0;
+        uint16_t orig_flags = 0;
         uint32_t orig_bits = 0;
     };
     std::vector<RestoreItem> to_restore;
@@ -943,10 +978,10 @@ void restore_props_for_mod(ScModHandle owner)
         for (auto it = g_prop_saved.begin(); it != g_prop_saved.end();) {
             auto& owners = it->second.owners;
             owners.erase(std::remove(owners.begin(), owners.end(), owner), owners.end());
+            remove_upe_audit_locked(owner, it->first.first.group, it->first.first.instance, it->first.second);
             if (owners.empty()) {
                 to_restore.push_back({it->first.first, it->first.second, it->second.existed_locally,
-                                      it->second.orig_type, it->second.orig_bits});
-                remove_upe_audit_locked(it->first.first.group, it->first.first.instance, it->first.second);
+                                      it->second.orig_type, it->second.orig_flags, it->second.orig_bits});
                 it = g_prop_saved.erase(it);
             } else {
                 ++it;
@@ -957,7 +992,8 @@ void restore_props_for_mod(ScModHandle owner)
         void* pl = nullptr;
         if (open_spore_prop_list(item.key, pl) != SC_OK || !pl)
             continue;
-        if (item.existed_locally && (item.orig_type == kPropTypeUInt32 || item.orig_type == kPropTypeFloat)) {
+        if (item.existed_locally && (item.orig_type == kPropTypeUInt32 || item.orig_type == kPropTypeFloat) &&
+            (item.orig_flags & kPropFlagArrayOrHeapMask) == 0u) {
             SporeInlineProperty prop{};
             prop.data[0] = item.orig_bits;
             prop.flags = 0;
@@ -1797,6 +1833,7 @@ void cleanup_mod_resources_locked(ScModHandle owner, DroppedCallbacks& dropped)
         }
     }
     g_hotkey_count.store((uint32_t)g_hotkeys.size(), std::memory_order_release);
+    remove_upe_audits_for_mod_locked(owner);
     if (ModRecord* rec = find_mod_by_handle_locked(owner)) {
         for (auto& o : rec->options) {
             if (o.cb) {
@@ -1893,7 +1930,7 @@ int32_t SC_CDECL api_find_mod(const char* mod_id, ScModQueryInfo* out_info)
 
 int32_t SC_CDECL api_peer_mod_status(uint32_t peer_id, const char* mod_id, ScPeerModInfo* out_info)
 {
-    if (!mod_id || !out_info || out_info->struct_size < sizeof(ScPeerModInfo))
+    if (peer_id >= SC_MAX_PLAYERS || !mod_id || !out_info || out_info->struct_size < sizeof(ScPeerModInfo))
         return SC_ERR_INVALID_ARG;
     uint32_t sz = std::min<uint32_t>(out_info->struct_size, (uint32_t)sizeof(*out_info));
     memset(out_info, 0, sizeof(*out_info));
@@ -2927,7 +2964,7 @@ int32_t SC_CDECL api_dbpf_gameplay_hash(uint64_t* out_gameplay_hash, uint64_t* o
                 continue;
             pkg_hashes.emplace_back(p.info.gameplay_hash64, p.info.asset_hash64);
         }
-        audits = g_upe_audits;
+        audits = collect_upe_audits_locked();
     }
     uint64_t gp = 0ull;
     uint64_t as = 0ull;
@@ -2970,16 +3007,18 @@ int32_t SC_CDECL api_part_register_fallback_hint(ScModHandle self, const ScPartF
     return modsdk_hooks::part_hint_add(self, *hint) ? SC_OK : SC_ERR_INVALID_ARG;
 }
 
-void upsert_upe_audit_locked(uint32_t group, uint32_t instance, uint32_t prop_id, std::vector<uint8_t> val_bytes)
+void upsert_upe_audit_locked(ScModHandle owner, uint32_t group, uint32_t instance, uint32_t prop_id,
+                             std::vector<uint8_t> val_bytes)
 {
-    for (auto& e : g_upe_audits) {
-        if (e.group == group && e.instance == instance && e.prop_id == prop_id) {
-            e.value_bytes = std::move(val_bytes);
+    for (auto& oa : g_upe_audits) {
+        if (oa.owner == owner && oa.entry.group == group && oa.entry.instance == instance &&
+            oa.entry.prop_id == prop_id) {
+            oa.entry.value_bytes = std::move(val_bytes);
             return;
         }
     }
     if (g_upe_audits.size() < 4096u)
-        g_upe_audits.push_back({group, instance, prop_id, std::move(val_bytes)});
+        g_upe_audits.push_back({owner, {group, instance, prop_id, std::move(val_bytes)}});
 }
 
 int32_t SC_CDECL api_prop_override_audit_add(ScModHandle self, const ScResourceKey* prop_key, uint32_t prop_id,
@@ -2994,7 +3033,7 @@ int32_t SC_CDECL api_prop_override_audit_add(ScModHandle self, const ScResourceK
         return SC_OK;
     std::vector<uint8_t> vb(8);
     memcpy(vb.data(), &value_hash, 8);
-    upsert_upe_audit_locked(prop_key->group, prop_key->instance, prop_id, std::move(vb));
+    upsert_upe_audit_locked(self, prop_key->group, prop_key->instance, prop_id, std::move(vb));
     return SC_OK;
 }
 
@@ -3033,11 +3072,12 @@ int32_t SC_CDECL api_prop_set_u32(ScModHandle self, const ScResourceKey* prop_ke
 
     bool existed_local = false;
     uint16_t orig_type = 0;
+    uint16_t orig_flags = 0;
     uint32_t orig_bits = 0;
-    if (probe_local_prop(pl, prop_id, existed_local, orig_type, orig_bits) && existed_local &&
-        orig_type != kPropTypeUInt32) {
+    if (probe_local_prop(pl, prop_id, existed_local, orig_type, orig_flags, orig_bits) &&
+        (orig_type != kPropTypeUInt32 || (orig_flags & kPropFlagArrayOrHeapMask) != 0u)) {
         release_spore_prop_list(pl);
-        return SC_ERR_INVALID_ARG; // Refuse to overwrite a non-uint32 property (e.g. string/array)
+        return SC_ERR_INVALID_ARG; // Refuse to overwrite non-uint32 or array/heap property (local or inherited)
     }
 
     SporeInlineProperty prop{};
@@ -3052,13 +3092,14 @@ int32_t SC_CDECL api_prop_set_u32(ScModHandle self, const ScResourceKey* prop_ke
     if (saved.owners.empty()) {
         saved.existed_locally = existed_local;
         saved.orig_type = orig_type;
+        saved.orig_flags = orig_flags;
         saved.orig_bits = orig_bits;
     }
     if (std::find(saved.owners.begin(), saved.owners.end(), self) == saved.owners.end())
         saved.owners.push_back(self);
     std::vector<uint8_t> vb(4);
     memcpy(vb.data(), &val, 4);
-    upsert_upe_audit_locked(prop_key->group, prop_key->instance, prop_id, std::move(vb));
+    upsert_upe_audit_locked(self, prop_key->group, prop_key->instance, prop_id, std::move(vb));
     return SC_OK;
 }
 
@@ -3097,11 +3138,12 @@ int32_t SC_CDECL api_prop_set_f32(ScModHandle self, const ScResourceKey* prop_ke
 
     bool existed_local = false;
     uint16_t orig_type = 0;
+    uint16_t orig_flags = 0;
     uint32_t orig_bits = 0;
-    if (probe_local_prop(pl, prop_id, existed_local, orig_type, orig_bits) && existed_local &&
-        orig_type != kPropTypeFloat) {
+    if (probe_local_prop(pl, prop_id, existed_local, orig_type, orig_flags, orig_bits) &&
+        (orig_type != kPropTypeFloat || (orig_flags & kPropFlagArrayOrHeapMask) != 0u)) {
         release_spore_prop_list(pl);
-        return SC_ERR_INVALID_ARG; // Refuse to overwrite a non-float property (e.g. string/array)
+        return SC_ERR_INVALID_ARG; // Refuse to overwrite non-float or array/heap property (local or inherited)
     }
 
     uint32_t bits = 0;
@@ -3118,13 +3160,14 @@ int32_t SC_CDECL api_prop_set_f32(ScModHandle self, const ScResourceKey* prop_ke
     if (saved.owners.empty()) {
         saved.existed_locally = existed_local;
         saved.orig_type = orig_type;
+        saved.orig_flags = orig_flags;
         saved.orig_bits = orig_bits;
     }
     if (std::find(saved.owners.begin(), saved.owners.end(), self) == saved.owners.end())
         saved.owners.push_back(self);
     std::vector<uint8_t> vb(4);
     memcpy(vb.data(), &val, 4);
-    upsert_upe_audit_locked(prop_key->group, prop_key->instance, prop_id, std::move(vb));
+    upsert_upe_audit_locked(self, prop_key->group, prop_key->instance, prop_id, std::move(vb));
     return SC_OK;
 }
 
@@ -3784,6 +3827,8 @@ void scan_packages_in_dir(const std::wstring& dir, ScPackageSource src, const st
         std::string id = "pkg." + sanitize_id_part(stem, 30);
 
         std::lock_guard<std::mutex> lk(g_mu);
+        const bool enabled = !in_sdk_dir || g_disabled_ids.count(id) == 0;
+        pr.info.enabled = enabled ? 1u : 0u;
         g_packages.push_back(pr);
         if (find_mod_by_id_locked(id) != nullptr)
             continue;
@@ -3797,15 +3842,16 @@ void scan_packages_in_dir(const std::wstring& dir, ScPackageSource src, const st
         rec->id_hash = mod_id_hash(id);
         rec->is_package_entry = true;
         rec->is_managed_pkg = in_sdk_dir;
-        rec->enabled = true;
+        rec->enabled = enabled;
         if (in_sdk_dir) {
             rec->pkg_files_w.push_back(full);
             rec->loaded = g_mounted_mod_dbs.count(to_lower_w(full)) > 0;
+            rec->restart_needed = (!rec->enabled && rec->loaded);
         } else {
             // Packages in Data/, DataEP1/, and AppData\Spore are already mounted by Spore natively.
             rec->loaded = true;
         }
-        rec->toggleable = false;
+        rec->toggleable = in_sdk_dir;
         rec->path_hint = path_prefix + fname;
         rec->content_hash64 = sum.gameplay_hash ? sum.gameplay_hash : (sum.asset_hash ? sum.asset_hash : sum.cosmetic_hash);
         rec->asset_hash64 = sum.asset_hash;
@@ -4053,9 +4099,9 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
                         pr.info.gameplay_hash64 = sum.gameplay_hash;
                         pr.info.asset_hash64 = sum.asset_hash;
                         pr.info.is_stock = 0u;
-                        pr.info.enabled = g_disabled_ids.count(mf.id) == 0 ? 1u : 0u;
                         copy_str_trunc(pr.info.filename, sizeof(pr.info.filename), pkg_rel);
                         std::lock_guard<std::mutex> lk(g_mu);
+                        pr.info.enabled = g_disabled_ids.count(mf.id) == 0 ? 1u : 0u;
                         g_packages.push_back(std::move(pr));
                     }
                 }
@@ -4372,7 +4418,8 @@ void send_manifest_to_peer(uint8_t peer_id, uint8_t msg_flags, uint8_t diff_stat
         std::lock_guard<std::mutex> lk(g_mu);
         msg.mismatch_policy = (uint8_t)g_policy;
         msg.entries = build_local_manifest_entries_locked();
-        net::ModHandshakeDigest d = modsdk::build_handshake_digest(msg.entries, g_policy, g_upe_audits);
+        auto audits = collect_upe_audits_locked();
+        net::ModHandshakeDigest d = modsdk::build_handshake_digest(msg.entries, g_policy, audits);
         msg.mod_proto_ver = d.mod_proto_ver;
         msg.required_count = d.required_count;
         msg.optional_count = d.optional_count;
@@ -5097,7 +5144,8 @@ net::ModHandshakeDigest build_handshake_digest()
 {
     std::lock_guard<std::mutex> lk(g_mu);
     auto entries = build_local_manifest_entries_locked();
-    return modsdk::build_handshake_digest(entries, g_policy, g_upe_audits);
+    auto audits = collect_upe_audits_locked();
+    return modsdk::build_handshake_digest(entries, g_policy, audits);
 }
 
 bool check_incoming_handshake(const std::string& peer_name, bool peer_has_mods,
@@ -5344,6 +5392,8 @@ void on_mod_sync(uint8_t from, net::Reader& r)
             if (ModRecord* mod = find_mod_by_hash_locked(msg.mod_id_hash)) {
                 for (auto& o : mod->options) {
                     if (o.decl.key == msg.key) {
+                        if (!o.decl.host_synced)
+                            return; // Never let Host packets overwrite a Guest's local-only option
                         o.value = clamp_option_value(o.decl, val);
                         val = o.value;
                         cb = o.cb;
@@ -5589,6 +5639,11 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                 if (p.id == my_id)
                     continue;
                 const bool peer_is_host_from_guest = (!is_host && p.id == 0u);
+                auto rit = g_peer_reports.find(p.id);
+                // P2-8: On Guest in 3-4p sessions, manifests are exchanged star-wise with Host (peer 0),
+                // so skip other Guests unless we actually hold a comparison report for them.
+                if (!is_host && p.id != 0u && rit == g_peer_reports.end())
+                    continue;
                 // On Host or for active local mods, show every connected peer; for locally disabled/unloaded
                 // mods on Guest, still check whether Host requires this mod!
                 if (!m->enabled || !m->loaded) {
@@ -5597,7 +5652,6 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                 }
                 ModPeerEntry pe;
                 pe.peer_name = p.name;
-                auto rit = g_peer_reports.find(p.id);
                 if (rit == g_peer_reports.end()) {
                     if (!m->enabled || !m->loaded)
                         continue;

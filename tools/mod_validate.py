@@ -30,7 +30,7 @@ EM_DASH = chr(0x2014)
 
 MOD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,35}$")
 SEMVER_RE = re.compile(
-    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
@@ -40,13 +40,14 @@ OPT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 
 VALID_KINDS = frozenset({"sdk_dll", "modapi_bridge", "package", "hybrid", "external_loader"})
 VALID_TIERS = frozenset({"client_only", "asset_compat", "gameplay_sync"})
-VALID_OPTION_KINDS = frozenset({"toggle", "choice", "int", "int_range"})
+VALID_OPTION_KINDS = frozenset({"toggle", "bool", "choice", "enum", "int", "int_range", "range", "integer"})
 
 ALLOWED_TOP_KEYS = frozenset({
     "id",
     "name",
     "version",
     "author",
+    "authors",
     "description",
     "kind",
     "tier",
@@ -55,17 +56,21 @@ ALLOWED_TOP_KEYS = frozenset({
     "min_coop_version",
     "dependencies",
     "load_after",
+    "loadAfter",
     "load_before",
+    "loadBefore",
     "claims",
+    "channels",
     "options",
 })
 
-ALLOWED_DEP_KEYS = frozenset({"id", "min_version"})
+ALLOWED_DEP_KEYS = frozenset({"id", "min_version", "optional"})
 ALLOWED_OPT_KEYS = frozenset({
     "key",
     "label",
     "kind",
     "default_val",
+    "default",
     "min_val",
     "max_val",
     "choices",
@@ -78,22 +83,33 @@ def is_exact_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
-def parse_semver(ver: str) -> tuple[int, int, int, tuple[tuple[int, int | str], ...]] | None:
+def is_valid_mod_id(val: Any) -> bool:
+    if not isinstance(val, str) or not MOD_ID_RE.match(val):
+        return False
+    if ".." in val:
+        return False
+    if val == "sporecoop" or val.startswith("sporecoop."):
+        return False
+    return True
+
+
+def parse_semver(ver: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]] | None:
     m = SEMVER_RE.match(ver)
     if not m:
         return None
     major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    pre_raw = m.group(4)
+    hotfix = int(m.group(4)) if m.group(4) is not None else 0
+    pre_raw = m.group(5)
     if pre_raw is None:
         # Release sorts higher than any prerelease: use empty tuple sentinel handled in compare.
-        return (major, minor, patch, ())
+        return (major, minor, patch, hotfix, ())
     parts: list[tuple[int, int | str]] = []
     for token in pre_raw.split("."):
         if token.isdigit():
             parts.append((0, int(token)))
         else:
             parts.append((1, token))
-    return (major, minor, patch, tuple(parts))
+    return (major, minor, patch, hotfix, tuple(parts))
 
 
 def semver_gte(actual: str, required: str) -> bool:
@@ -101,9 +117,9 @@ def semver_gte(actual: str, required: str) -> bool:
     b = parse_semver(required)
     if a is None or b is None:
         return False
-    if a[:3] != b[:3]:
-        return a[:3] > b[:3]
-    a_pre, b_pre = a[3], b[3]
+    if a[:4] != b[:4]:
+        return a[:4] > b[:4]
+    a_pre, b_pre = a[4], b[4]
     if not a_pre and not b_pre:
         return True
     if not a_pre:
@@ -144,8 +160,8 @@ def validate_manifest_dict(data: Any, label: str = "mod.json") -> list[str]:
 
     # id
     mod_id = data.get("id")
-    if not isinstance(mod_id, str) or not MOD_ID_RE.match(mod_id):
-        err("field 'id' must match ^[a-z0-9][a-z0-9._-]{1,35}$")
+    if not is_valid_mod_id(mod_id):
+        err("field 'id' must match ^[a-z0-9][a-z0-9._-]{1,35}$ without '..' or reserved 'sporecoop.*'")
         mod_id = None
 
     # name
@@ -160,12 +176,16 @@ def validate_manifest_dict(data: Any, label: str = "mod.json") -> list[str]:
     if not isinstance(version, str) or parse_semver(version) is None:
         err("field 'version' must be valid semver (e.g. '1.0.0')")
 
-    # author / description (optional strings)
+    # author / authors / description (optional)
     if "author" in data:
         if not isinstance(data["author"], str) or not data["author"].strip():
             err("field 'author' must be a non-empty string when present")
         elif len(data["author"].encode("utf-8")) > 63:
             err("field 'author' exceeds 63 UTF-8 bytes")
+    if "authors" in data:
+        authors = data["authors"]
+        if not isinstance(authors, list) or not all(isinstance(a, str) and a.strip() for a in authors):
+            err("field 'authors' must be a list of non-empty strings")
     if "description" in data and not isinstance(data["description"], str):
         err("field 'description' must be a string when present")
 
@@ -230,14 +250,25 @@ def validate_manifest_dict(data: Any, label: str = "mod.json") -> list[str]:
         else:
             seen_deps: set[str] = set()
             for idx, dep in enumerate(deps):
+                if isinstance(dep, str):
+                    dep_id = dep
+                    if not is_valid_mod_id(dep_id):
+                        err(f"dependencies[{idx}] must be a valid mod id")
+                    else:
+                        if mod_id and dep_id == mod_id:
+                            err(f"dependencies[{idx}] cannot reference self '{mod_id}'")
+                        if dep_id in seen_deps:
+                            err(f"dependencies[{idx}] duplicates dependency '{dep_id}'")
+                        seen_deps.add(dep_id)
+                    continue
                 if not isinstance(dep, dict):
-                    err(f"dependencies[{idx}] must be an object")
+                    err(f"dependencies[{idx}] must be an object or mod id string")
                     continue
                 unk = sorted(set(dep.keys()) - ALLOWED_DEP_KEYS)
                 if unk:
                     err(f"dependencies[{idx}] has unknown key(s): {', '.join(unk)}")
                 dep_id = dep.get("id")
-                if not isinstance(dep_id, str) or not MOD_ID_RE.match(dep_id):
+                if not is_valid_mod_id(dep_id):
                     err(f"dependencies[{idx}].id must be a valid mod id")
                 else:
                     if mod_id and dep_id == mod_id:
@@ -247,11 +278,13 @@ def validate_manifest_dict(data: Any, label: str = "mod.json") -> list[str]:
                     seen_deps.add(dep_id)
                 if "min_version" in dep:
                     mv = dep["min_version"]
-                    if not isinstance(mv, str) or parse_semver(mv) is None:
+                    if not isinstance(mv, str) or (mv != "" and parse_semver(mv) is None):
                         err(f"dependencies[{idx}].min_version must be valid semver")
+                if "optional" in dep and not isinstance(dep["optional"], bool):
+                    err(f"dependencies[{idx}].optional must be a boolean")
 
-    # load_after / load_before
-    for order_field in ("load_after", "load_before"):
+    # load_after / loadAfter / load_before / loadBefore
+    for order_field in ("load_after", "loadAfter", "load_before", "loadBefore"):
         if order_field in data:
             arr = data[order_field]
             if not isinstance(arr, list):
@@ -259,7 +292,7 @@ def validate_manifest_dict(data: Any, label: str = "mod.json") -> list[str]:
             else:
                 seen_ids: set[str] = set()
                 for idx, ref_id in enumerate(arr):
-                    if not isinstance(ref_id, str) or not MOD_ID_RE.match(ref_id):
+                    if not is_valid_mod_id(ref_id):
                         err(f"{order_field}[{idx}] must be a valid mod id")
                     else:
                         if mod_id and ref_id == mod_id:
@@ -282,6 +315,23 @@ def validate_manifest_dict(data: Any, label: str = "mod.json") -> list[str]:
                     if cl in seen_claims:
                         err(f"claims[{idx}] duplicates claim '{cl}'")
                     seen_claims.add(cl)
+
+    # channels
+    if "channels" in data:
+        chans = data["channels"]
+        if not isinstance(chans, list):
+            err("field 'channels' must be a list of channel name strings")
+        else:
+            seen_chans: set[str] = set()
+            for idx, ch in enumerate(chans):
+                if not isinstance(ch, str) or not ch.strip():
+                    err(f"channels[{idx}] must be a non-empty string")
+                elif len(ch.encode("utf-8")) > 32:
+                    err(f"channels[{idx}] exceeds 32 UTF-8 bytes")
+                else:
+                    if ch in seen_chans:
+                        err(f"channels[{idx}] duplicates channel '{ch}'")
+                    seen_chans.add(ch)
 
     # options
     if "options" in data:
@@ -311,14 +361,19 @@ def validate_manifest_dict(data: Any, label: str = "mod.json") -> list[str]:
                 if not isinstance(okind, str) or okind not in VALID_OPTION_KINDS:
                     err(f"options[{idx}].kind must be one of {sorted(VALID_OPTION_KINDS)}")
                     continue
-                dval = opt.get("default_val")
-                if not is_exact_int(dval):
-                    err(f"options[{idx}].default_val must be an integer")
-                    dval = None
-                if okind == "toggle":
-                    if dval is not None and dval not in (0, 1):
-                        err(f"options[{idx}].default_val for toggle must be 0 or 1")
-                elif okind == "choice":
+                has_default = "default_val" in opt or "default" in opt
+                dkey = "default_val" if "default_val" in opt else "default"
+                dval = opt.get(dkey) if has_default else None
+                if okind in ("toggle", "bool"):
+                    if has_default:
+                        if isinstance(dval, bool):
+                            pass
+                        elif is_exact_int(dval):
+                            if dval not in (0, 1):
+                                err(f"options[{idx}].{dkey} for toggle must be 0, 1, or boolean")
+                        else:
+                            err(f"options[{idx}].{dkey} for toggle must be 0, 1, or boolean")
+                elif okind in ("choice", "enum"):
                     choices = opt.get("choices")
                     if (
                         not isinstance(choices, list)
@@ -326,17 +381,27 @@ def validate_manifest_dict(data: Any, label: str = "mod.json") -> list[str]:
                         or not all(isinstance(c, str) and c.strip() for c in choices)
                     ):
                         err(f"options[{idx}].choices must be a list of at least 2 non-empty strings")
-                    elif dval is not None and not (0 <= dval < len(choices)):
-                        err(f"options[{idx}].default_val ({dval}) out of range for {len(choices)} choices")
-                elif okind in ("int", "int_range"):
+                    elif has_default:
+                        if isinstance(dval, str):
+                            if dval not in choices:
+                                err(f"options[{idx}].{dkey} ('{dval}') not found in choices")
+                        elif is_exact_int(dval):
+                            if not (0 <= dval < len(choices)):
+                                err(f"options[{idx}].{dkey} ({dval}) out of range for {len(choices)} choices")
+                        else:
+                            err(f"options[{idx}].{dkey} for choice must be an index or choice name")
+                elif okind in ("int", "int_range", "range", "integer"):
                     min_v = opt.get("min_val")
                     max_v = opt.get("max_val")
                     if not is_exact_int(min_v) or not is_exact_int(max_v):
                         err(f"options[{idx}] requires integer min_val and max_val")
                     elif min_v > max_v:
                         err(f"options[{idx}] min_val ({min_v}) > max_val ({max_v})")
-                    elif dval is not None and not (min_v <= dval <= max_v):
-                        err(f"options[{idx}].default_val ({dval}) outside [{min_v}, {max_v}]")
+                    elif has_default:
+                        if not is_exact_int(dval):
+                            err(f"options[{idx}].{dkey} must be an integer")
+                        elif not (min_v <= dval <= max_v):
+                            err(f"options[{idx}].{dkey} ({dval}) outside [{min_v}, {max_v}]")
                 if "host_synced" in opt and not isinstance(opt["host_synced"], bool):
                     err(f"options[{idx}].host_synced must be a boolean")
                 if "tooltip" in opt and not isinstance(opt["tooltip"], str):
@@ -386,7 +451,7 @@ def validate_collection(manifests: list[tuple[str, dict[str, Any]]]) -> tuple[li
 
     for label, m in manifests:
         mid = m.get("id")
-        if not isinstance(mid, str) or not MOD_ID_RE.match(mid):
+        if not is_valid_mod_id(mid):
             continue
         if mid in by_id:
             errors.append(f"{label}: duplicate mod id '{mid}' (also defined in {by_id[mid][0]})")
@@ -414,18 +479,25 @@ def validate_collection(manifests: list[tuple[str, dict[str, Any]]]) -> tuple[li
                 indeg[after_id] += 1
 
     for mid, (label, m) in sorted(by_id.items()):
-        # Required dependencies.
+        # Dependencies (object or mod id string; optional dependencies do not fail when absent).
         for dep in m.get("dependencies", []) or []:
-            if not isinstance(dep, dict):
+            if isinstance(dep, str):
+                dep_id = dep
+                min_ver = None
+                is_opt = False
+            elif isinstance(dep, dict):
+                dep_id = dep.get("id")
+                min_ver = dep.get("min_version")
+                is_opt = bool(dep.get("optional", False))
+            else:
                 continue
-            dep_id = dep.get("id")
             if not isinstance(dep_id, str):
                 continue
             if dep_id not in by_id:
-                errors.append(f"{label} ({mid}): missing required dependency '{dep_id}'")
+                if not is_opt:
+                    errors.append(f"{label} ({mid}): missing required dependency '{dep_id}'")
                 continue
-            min_ver = dep.get("min_version")
-            if isinstance(min_ver, str):
+            if not is_opt and isinstance(min_ver, str) and min_ver:
                 dep_ver = by_id[dep_id][1].get("version", "")
                 if isinstance(dep_ver, str) and not semver_gte(dep_ver, min_ver):
                     errors.append(
@@ -434,12 +506,14 @@ def validate_collection(manifests: list[tuple[str, dict[str, Any]]]) -> tuple[li
             add_edge(dep_id, mid)
 
         # Soft ordering hints (only create edges if the peer mod is present).
-        for after_target in m.get("load_after", []) or []:
-            if isinstance(after_target, str):
-                add_edge(after_target, mid)
-        for before_target in m.get("load_before", []) or []:
-            if isinstance(before_target, str):
-                add_edge(mid, before_target)
+        for key in ("load_after", "loadAfter"):
+            for after_target in m.get(key, []) or []:
+                if isinstance(after_target, str):
+                    add_edge(after_target, mid)
+        for key in ("load_before", "loadBefore"):
+            for before_target in m.get(key, []) or []:
+                if isinstance(before_target, str):
+                    add_edge(mid, before_target)
 
     # Deterministic Kahn's topological sort (lexicographical tie-break by mod id).
     heap: list[str] = [mid for mid, d in indeg.items() if d == 0]
@@ -619,16 +693,59 @@ def run_self_test() -> int:
     bad_errs = validate_manifest_dict(bad_schema, "bad_schema")
     check(len(bad_errs) >= 8, f"bad_schema expected >= 8 errors, got {len(bad_errs)}: {bad_errs}")
 
-    # 5. Invalid options (bool default, out-of-range choice, inverted range, duplicate key)
+    # 5. Invalid options (bad toggle default, out-of-range choice, unknown choice name, bool int default, inverted range, duplicate key)
     bad_opts = dict(valid_pkg)
     bad_opts["options"] = [
-        {"key": "a", "label": "Toggle", "kind": "toggle", "default_val": True},
+        {"key": "a", "label": "Toggle", "kind": "toggle", "default_val": 2},
         {"key": "b", "label": "Choice", "kind": "choice", "default_val": 2, "choices": ["One", "Two"]},
+        {"key": "b2", "label": "ChoiceStr", "kind": "choice", "default": "Three", "choices": ["One", "Two"]},
         {"key": "c", "label": "Range", "kind": "int", "min_val": 10, "max_val": 5, "default_val": 7},
+        {"key": "d", "label": "RangeBool", "kind": "int_range", "min_val": 0, "max_val": 10, "default": True},
         {"key": "a", "label": "Dup", "kind": "toggle", "default_val": 0},
     ]
     opt_errs = validate_manifest_dict(bad_opts, "bad_opts")
-    check(len(opt_errs) >= 4, f"bad_opts expected >= 4 errors, got {len(opt_errs)}: {opt_errs}")
+    check(len(opt_errs) >= 6, f"bad_opts expected >= 6 errors, got {len(opt_errs)}: {opt_errs}")
+
+    # 5b. Reserved sporecoop.* namespace and '..' path-like segments rejected in mod IDs
+    for bad_id in ("sporecoop", "sporecoop.diag", "sporecoop.limits", "bad..id"):
+        res_m = dict(valid_pkg, id=bad_id)
+        res_errs = validate_manifest_dict(res_m, f"bad_id:{bad_id}")
+        check(len(res_errs) >= 1, f"bad id '{bad_id}' should be rejected")
+
+    # 5c. Schema parity with C++ parse_mod_json(): authors, channels, loadAfter/loadBefore, string/optional deps,
+    #     'default' alias, boolean toggle default, choice-name string default, 4-component hotfix versions.
+    parity_mod = {
+        "id": "demo.parity-test",
+        "name": "Parity Mod",
+        "version": "1.2.3.1",
+        "authors": ["Alice", "Bob"],
+        "kind": "sdk_dll",
+        "tier": "gameplay_sync",
+        "entry": "parity.dll",
+        "min_coop_version": "0.8.18.1",
+        "channels": ["sync", "events"],
+        "dependencies": [
+            "demo.combat-tuning",
+            {"id": "community.optional-addon", "min_version": "1.0.0.1", "optional": True},
+        ],
+        "loadAfter": ["community.bot-parts"],
+        "loadBefore": ["author.rattler-spore"],
+        "options": [
+            {"key": "flag", "label": "Flag", "kind": "toggle", "default": True},
+            {"key": "mode", "label": "Mode", "kind": "choice", "default_val": "Hard", "choices": ["Mild", "Hard"]},
+            {"key": "limit", "label": "Limit", "kind": "int_range", "min_val": 1, "max_val": 10, "default": 5},
+        ],
+    }
+    p_errs = validate_manifest_dict(parity_mod, "parity_mod")
+    check(p_errs == [], f"parity_mod should pass, got {p_errs}")
+    check(semver_gte("0.8.18.1", "0.8.18") and semver_gte("0.8.18.2", "0.8.18.1") and not semver_gte("0.8.18", "0.8.18.1"),
+          "4-component hotfix semver_gte failed")
+    p_col_errs, p_order = validate_collection([("sdk", valid_sdk), ("pkg", valid_pkg), ("par", parity_mod), ("hyb", valid_hybrid)])
+    check(p_col_errs == [], f"parity collection (missing optional dep) should pass, got {p_col_errs}")
+    check(
+        p_order.index("community.bot-parts") < p_order.index("demo.parity-test") < p_order.index("author.rattler-spore"),
+        f"loadAfter/loadBefore ordering violated: {p_order}",
+    )
 
     # 6. Collection: valid topological order
     errs, order = validate_collection([("a", valid_sdk), ("b", valid_pkg), ("c", valid_hybrid)])
@@ -683,7 +800,7 @@ def run_self_test() -> int:
         for f in failures:
             print(f"SELF-TEST FAIL: {f}")
         return 1
-    print("mod_validate self-test: ok (10 checks)")
+    print("mod_validate self-test: ok (13 checks)")
     return 0
 
 

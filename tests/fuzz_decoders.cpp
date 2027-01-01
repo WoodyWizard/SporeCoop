@@ -35,6 +35,7 @@
 #include "net/sreport.h"
 #include "net/utf8.h"
 #include "net/validate.h"
+#include "net/wire/mods.h"
 #include "fields_wire.h"
 #include "wire/adventure.h"
 #include "wire/adv_editor.h"
@@ -1271,6 +1272,8 @@ struct RivalsFactionHdr {
         adv_editor::read_snapshot_elevations_tail(r, n, el);
         return !el.empty();
     },
+    // net/wire/mods.h (Family 11: MSG_MOD_MANIFEST 83, MSG_MOD_NET 84, MSG_MOD_SYNC 85)
+    wire_dec<wire::mods::ModManifestMsg>, wire_dec<wire::mods::ModNetPacket>, wire_dec<wire::mods::ModSyncMsg>,
 };
 
 // fuzz_struct with a rule per prefix length instead of one base length (MSG_RES: the head alone is an older host's
@@ -2008,6 +2011,74 @@ static void fuzz_library(uint64_t seed, int iters)
     printf("  %d index (%d ok), %d list (%d ok), %d png (%d ok)\n", iters, idx_ok, iters, list_ok, iters, png_ok);
 }
 
+static void fuzz_wire_mods(Rng& R, int iters)
+{
+    auto ascii_str = [](Rng& R, size_t min_len, size_t max_len) {
+        size_t n = min_len + (max_len > min_len ? R.below((uint32_t)(max_len - min_len + 1)) : 0u);
+        std::string s(n, 'a');
+        for (char& c : s)
+            c = (char)('a' + R.below(26));
+        return s;
+    };
+    namespace wm = wire::mods;
+    fuzz_struct<wm::ModManifestMsg>("mods Manifest", R, iters, [&](Rng& R) {
+        wm::ModManifestMsg m;
+        m.msg_flags = (uint8_t)(R.u8() & wm::MF_VALID_MASK);
+        m.sender_peer = (uint8_t)R.below(8);
+        m.mismatch_policy = (uint8_t)R.below(wm::kMaxMismatchPolicy + 1u);
+        m.diff_status = (uint8_t)R.below(wm::kMaxDiffStatus + 1u);
+        m.mod_proto_ver = (uint16_t)(1u + R.below(4));
+        m.required_count = (uint16_t)R.below(16);
+        m.optional_count = (uint16_t)R.below(16);
+        m.required_set_hash = ((uint64_t)R.u32() << 32) | R.u32();
+        m.status_text = ascii_str(R, 0, 48);
+        int ne = (int)R.below(6);
+        for (int i = 0; i < ne; i++) {
+            wm::ModManifestEntry e;
+            e.id = ascii_str(R, 2, 24);
+            e.version = ascii_str(R, 1, 12);
+            e.kind = (uint8_t)R.below(wm::kMaxModKind + 1u);
+            e.tier = (uint8_t)R.below(wm::kMaxModTier + 1u);
+            e.content_hash64 = ((uint64_t)R.u32() << 32) | R.u32();
+            e.flags = (uint8_t)(R.u8() & wm::EF_VALID_MASK);
+            int nc = (int)R.below(4);
+            for (int c = 0; c < nc; c++)
+                e.channels.push_back({R.u16(), ascii_str(R, 1, 16)});
+            m.entries.push_back(std::move(e));
+        }
+        return m;
+    });
+    fuzz_struct<wm::ModNetPacket>("mods NetPkt", R, iters, [&](Rng& R) {
+        static const uint8_t kRoutes[3] = {wm::NF_TO_HOST, wm::NF_BROADCAST, wm::NF_TO_PEER};
+        wm::ModNetPacket p;
+        p.mod_id_hash = R.u32() | 1u;
+        p.channel_id = R.u16();
+        p.opcode = R.u16();
+        bool rel = R.below(2) != 0;
+        p.flags = (uint8_t)(kRoutes[R.below(3)] | (rel ? wm::NF_RELIABLE : 0u));
+        p.target_peer = (uint8_t)R.below(8);
+        p.sender_peer = (uint8_t)R.below(8);
+        size_t n = R.below(rel ? 512u : 128u);
+        p.payload.resize(n);
+        for (uint8_t& b : p.payload)
+            b = R.u8();
+        return p;
+    });
+    fuzz_struct<wm::ModSyncMsg>("mods Sync", R, iters, [&](Rng& R) {
+        wm::ModSyncMsg s;
+        s.subkind = (uint8_t)R.below(wm::SYNC_MAX + 1u);
+        s.mod_id_hash = R.u32() | 1u;
+        s.target_net_id = R.u32();
+        s.seq = R.u32();
+        s.key = ascii_str(R, 1, 32);
+        size_t n = R.below(128u);
+        s.value.resize(n);
+        for (uint8_t& b : s.value)
+            b = R.u8();
+        return s;
+    });
+}
+
 static void fuzz_wire(uint64_t seed, int iters)
 {
     printf("game module payloads, mods/coop/wire (%d mutations each)\n", iters);
@@ -2018,6 +2089,7 @@ static void fuzz_wire(uint64_t seed, int iters)
     fuzz_wire_space_rivalry(R, iters);
     fuzz_wire_modules(R, iters);
     fuzz_wire_adventure(R, iters);
+    fuzz_wire_mods(R, iters);
     {
         namespace ae = wire::adv_editor;
         auto hdr = [](Rng& R) {

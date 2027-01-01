@@ -509,11 +509,18 @@ static void test_limit_guards_and_part_hints()
     CHECK(modsdk_hooks::limit_effective(SC_LIMIT_CUSTOM_SPICES) == 6u);
     CHECK(modsdk_hooks::limit_effective(SC_LIMIT_GA_TEXT_BYTES) == 192u);
 
-    // Mod 1 requests 16 cities (Civ-Insanity); Mod 2 requests 24 cities; Mod 3 requests absurd 9999 -> clamped to ceiling (64).
+    // Mod 1 requests 16 cities (Civ-Insanity); Mod 2 requests 24 cities; Mod 3 requests absurd 9999 -> clamped to ceiling (256).
     CHECK(modsdk_hooks::limit_request(1u, SC_LIMIT_CITIES, 16u) == 16u);
     CHECK(modsdk_hooks::limit_request(2u, SC_LIMIT_CITIES, 24u) == 24u);
     CHECK(modsdk_hooks::limit_request(3u, SC_LIMIT_CITIES, 9999u) == modsdk_hooks::limit_ceiling(SC_LIMIT_CITIES));
-    CHECK(modsdk_hooks::limit_effective(SC_LIMIT_CITIES) == 64u);
+    CHECK(modsdk_hooks::limit_effective(SC_LIMIT_CITIES) == 256u);
+
+    // Colonies ceiling raised to 512 so requests above the baseline 64 take effect in spacecoop.cpp.
+    CHECK(modsdk_hooks::limit_request(4u, SC_LIMIT_COLONIES, 128u) == 128u);
+    CHECK(modsdk_hooks::limit_request(4u, SC_LIMIT_COLONIES, 9999u) == modsdk_hooks::limit_ceiling(SC_LIMIT_COLONIES));
+    CHECK(modsdk_hooks::limit_effective(SC_LIMIT_COLONIES) == 512u);
+    modsdk_hooks::limit_clear_for_mod(4u);
+    CHECK(modsdk_hooks::limit_effective(SC_LIMIT_COLONIES) == 3u);
 
     // Unloading mod 3 drops back to mod 2's 24.
     modsdk_hooks::limit_clear_for_mod(3u);

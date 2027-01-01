@@ -432,8 +432,8 @@ future fields with `SC_SDK_HAS(api, field)`.
 
 | `ScLimitKind` | Vanilla Default | Hard Safety Ceiling | Primary Mod Use Case |
 |---|---:|---:|---|
-| `SC_LIMIT_CITIES` | 10 | 64 | Civ-Insanity (#40) |
-| `SC_LIMIT_COLONIES` | 3 | 64 | UnlimitedColoniesOnPlanet (#44) |
+| `SC_LIMIT_CITIES` | 10 | 256 | Civ-Insanity (#40) |
+| `SC_LIMIT_COLONIES` | 3 | 512 | UnlimitedColoniesOnPlanet (#44) |
 | `SC_LIMIT_NESTS` | 16 | 128 | Davo's Creature Overhaul (#34) |
 | `SC_LIMIT_PACK_SIZE` | 3 | 32 | Creature Overhaul (#34), Play as Epic (#37) |
 | `SC_LIMIT_TRIBE_POP` | 12 | 64 | Challenging Tribal Stage (#39) |
@@ -441,6 +441,16 @@ future fields with `SC_SDK_HAS(api, field)`.
 | `SC_LIMIT_GA_TEXT_BYTES` | 192 | 4096 | AdventureTextLimitBreak (#50) |
 | `SC_LIMIT_PLANET_RADIUS_SCALE` | 100 (1.0x) | 1600 (16.0x) | 8x Planets / Spainter / 2x Civ |
 | `SC_LIMIT_CUSTOM_SPICES` | 6 | 256 | Interstellar Industries (#43), Simply Spice |
+
+> **Wire-format compatibility ceilings (GA & Civ):** To keep wire packets 100% compatible with
+> 0.8.x peers and golden wire snapshots, built-in `MSG_ADV_EDITOR` `K_SNAPSHOT` stays capped at
+> `wire::adv_editor::kMaxMarkers = 1024` (`kMaxChunks = 64` x `kMaxMarkersPerChunk = 16`),
+> `adv_editor_ext::AdventureMeta` stays capped at `kMaxDescUnits = 256` UTF-16 code units
+> (512 bytes; name/tags `128` units), and `civ.cpp` trade-route indices use `uint8_t` (max 256
+> cities). Raising `SC_LIMIT_GA_PROPS` or `SC_LIMIT_GA_TEXT_BYTES` lifts SporeCoop's local
+> editor scan/hook limits immediately; mods replicating >1024 markers or >256 UTF-16 description
+> code units across peers should carry the overflow payload on a mod `MSG_MOD_NET` reliable
+> channel or `MSG_MOD_SYNC`.
 
 ### Domain 5: Typed Stage and Subsystem Hooks
 * `hook_add(self, hook_id, priority, fn, user, destroy)` / `hook_remove(handle)`.

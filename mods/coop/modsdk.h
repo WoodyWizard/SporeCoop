@@ -44,6 +44,7 @@ struct Ctx {
     std::function<void*(uint32_t net_id)> entity_by_net_id;
     std::function<PeerLiveState(uint8_t peer_id)> peer_live_state;
     std::function<bool()> is_autosave_active;
+    std::function<void()> on_package_mounted;
 };
 
 void init(const SkHost* host, SkMod* mod, Ctx ctx);

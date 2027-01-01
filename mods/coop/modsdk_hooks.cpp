@@ -33,8 +33,8 @@ constexpr uint32_t kLimitDefaults[SC_LIMIT_COUNT] = {
 };
 
 constexpr uint32_t kLimitCeilings[SC_LIMIT_COUNT] = {
-    64u,   // SC_LIMIT_CITIES
-    64u,   // SC_LIMIT_COLONIES
+    256u,  // SC_LIMIT_CITIES (civ.cpp trade-route indices are uint8_t: max 256)
+    512u,  // SC_LIMIT_COLONIES (spacecoop.cpp colony vector sanity bound)
     128u,  // SC_LIMIT_NESTS
     32u,   // SC_LIMIT_PACK_SIZE
     64u,   // SC_LIMIT_TRIBE_POP

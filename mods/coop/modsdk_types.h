@@ -90,13 +90,14 @@ struct SemVer {
     int major = 0;
     int minor = 0;
     int patch = 0;
+    int hotfix = 0;
     std::string prerelease;
     bool valid = false;
 
     bool operator==(const SemVer& o) const
     {
         return valid == o.valid && major == o.major && minor == o.minor && patch == o.patch &&
-               prerelease == o.prerelease;
+               hotfix == o.hotfix && prerelease == o.prerelease;
     }
 };
 

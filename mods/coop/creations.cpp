@@ -776,6 +776,18 @@ bool part_known(uint32_t id, uint32_t group)
     return have;
 }
 
+void clear_negative_key_cache()
+{
+    for (auto it = g_key_cache.begin(); it != g_key_cache.end();) {
+        if (!it->second)
+            it = g_key_cache.erase(it);
+        else
+            ++it;
+    }
+    if (g_have_cc == 0)
+        g_have_cc = -1;
+}
+
 // the base game part written in place of a part this game does not have and whose kind is not known
 // here (content_packs.h kBasePartFallbacks), for an id of `fe` 0xFE bytes; 0: none
 static uint32_t part_fallback(ModelKind k, int fe)

@@ -1248,6 +1248,43 @@ static void test_p0_p1_hardening_and_bem_strip()
             R"({"id":"a.b","name":"A","version":"1.0.0","kind":"package","tier":"asset_compat","packages":["ok.package"],"options":[{"key":"opt_one","label":"Opt","kind":"toggle","tooltip":"Helpful tip"}]})",
             m, &err));
         CHECK(m.options.size() == 1u && m.options[0].tooltip == "Helpful tip");
+
+        // P1-1: 4-component hotfix SemVer support (e.g. SporeCoop 0.8.18.1 hotfix tags).
+        const SemVer v0818 = parse_semver("0.8.18");
+        const SemVer v08180 = parse_semver("0.8.18.0");
+        const SemVer v08181 = parse_semver("0.8.18.1");
+        const SemVer v08182 = parse_semver("0.8.18.2");
+        const SemVer v08181rc = parse_semver("v0.8.18.1-rc1+build42");
+        CHECK(v0818.valid && v0818.major == 0 && v0818.minor == 8 && v0818.patch == 18 && v0818.hotfix == 0);
+        CHECK(v08180.valid && v08180 == v0818);
+        CHECK(v08181.valid && v08181.hotfix == 1);
+        CHECK(v08182.valid && v08182.hotfix == 2);
+        CHECK(v08181rc.valid && v08181rc.hotfix == 1 && v08181rc.prerelease == "rc1");
+        CHECK(!parse_semver("0.8.18.1.2").valid);
+        CHECK(!parse_semver("0.8.18.").valid);
+        CHECK(compare_semver(v0818, v08180) == 0);
+        CHECK(compare_semver(v08181, v0818) > 0);
+        CHECK(compare_semver(v0818, v08181) < 0);
+        CHECK(compare_semver(v08182, v08181) > 0);
+        CHECK(compare_semver(v08181, v08181rc) > 0);
+        CHECK(version_satisfies("0.8.18.1", "0.8.18"));
+        CHECK(version_satisfies("0.8.18.1", "0.8.18.1"));
+        CHECK(version_satisfies("0.8.18.2", "0.8.18.1"));
+        CHECK(!version_satisfies("0.8.18", "0.8.18.1"));
+        CHECK(!version_satisfies("0.8.18.1", "0.8.18.2"));
+
+        // mod.json & resolve_load_order honor 4-component min_coop_version and hotfix coop_version.
+        ModManifest hotfix_ok{};
+        ModManifest hotfix_too_new{};
+        CHECK(parse_mod_json(
+            R"({"id":"test.hotfix_ok","name":"HF OK","version":"1.0.0.1","kind":"package","tier":"asset_compat","packages":["a.package"],"min_coop_version":"0.8.18.1"})",
+            hotfix_ok, &err));
+        CHECK(parse_mod_json(
+            R"({"id":"test.hotfix_new","name":"HF New","version":"1.0.0","kind":"package","tier":"asset_compat","packages":["b.package"],"min_coop_version":"0.8.18.2"})",
+            hotfix_too_new, &err));
+        const LoadOrderResult hf_res = resolve_load_order({hotfix_ok, hotfix_too_new}, "0.8.18.1");
+        CHECK(hf_res.order.size() == 1u && hf_res.order[0] == "test.hotfix_ok");
+        CHECK(hf_res.blocked.size() == 1u && hf_res.blocked[0] == "test.hotfix_new");
     }
 
     // P0-9: model_paint::strip_bem_blocks leaf stripping, ancestor/root protection, and index remapping.

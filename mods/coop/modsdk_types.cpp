@@ -886,11 +886,11 @@ SemVer parse_semver(std::string_view s)
     }
     if (s.empty())
         return v;
-    int parts[3] = {0, 0, 0};
+    int parts[4] = {0, 0, 0, 0};
     int count = 0;
     size_t i = 0;
     while (i <= s.size()) {
-        if (count >= 3)
+        if (count >= 4)
             return SemVer{};
         size_t dot = s.find('.', i);
         std::string_view tok = (dot == std::string_view::npos) ? s.substr(i) : s.substr(i, dot - i);
@@ -912,6 +912,7 @@ SemVer parse_semver(std::string_view s)
     v.major = parts[0];
     v.minor = parts[1];
     v.patch = parts[2];
+    v.hotfix = parts[3];
     v.valid = true;
     return v;
 }
@@ -924,7 +925,9 @@ int compare_semver(const SemVer& a, const SemVer& b)
         return a.minor < b.minor ? -1 : 1;
     if (a.patch != b.patch)
         return a.patch < b.patch ? -1 : 1;
-    // Release (empty prerelease) is newer than any prerelease of same major.minor.patch.
+    if (a.hotfix != b.hotfix)
+        return a.hotfix < b.hotfix ? -1 : 1;
+    // Release (empty prerelease) is newer than any prerelease of same major.minor.patch.hotfix.
     if (a.prerelease.empty() != b.prerelease.empty())
         return a.prerelease.empty() ? 1 : -1;
     if (a.prerelease != b.prerelease)

@@ -4353,6 +4353,7 @@ extern "C" SK_EXPORT const SkModInfo* sporekit_mod_main(const SkHost* host, SkMo
             return out;
         };
         mc.is_autosave_active = [] { return world::current_save_is_autosave(); };
+        mc.on_package_mounted = [] { creations::clear_negative_key_cache(); };
         modsdk_hooks::set_net_id_lookup([](void* raw) -> uint32_t {
             uint16_t nid = npc::id_of(raw);
             return nid != 0xFFFFu ? static_cast<uint32_t>(nid) : 0xFFFFFFFFu;

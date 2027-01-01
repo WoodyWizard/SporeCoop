@@ -9,6 +9,7 @@
 //     checkpoints and Space tool activations across all players.
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
