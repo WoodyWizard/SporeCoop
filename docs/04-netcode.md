@@ -140,10 +140,13 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 80 | `RIVALS` | R | any | Session | Rivals | session | u8 kind (wire/rivals.h): Rivals shared systems (stage modes, 4x4 relations + 60 s war notice, influence, race progress & catch-up timer, draft, chronicle; WP-R1, BUG-0794) |
 | 81 | `RIVALS_FACTION` | R | any | Module | RivalsFaction | npc | u8 stage, u8 subkind (wire/rivals_faction.h): per-stage Rivals faction ownership, base sites, per-player NPC relations, alliance gifts, PvP, Space emigration (WP-R2..R6, BUG-1546..1550) |
 | 82 | `ADV_EDITOR` | RU | any | Module | AdvEditor | creature | u8 kind (wire/adv_editor.h): shared Adventure Editor (hello/snapshot, op req/applied/reject, per-marker renewable leases, 10 Hz live drag preview, per-player Undo/Redo; WP-AE, BUG-0863) |
+| 83 | `MOD_MANIFEST` | R | any | Session | ModManifest | mods | peer mod inventory, handshake digest, mismatch policy, and diff/ack status (net/wire/mods.h) |
+| 84 | `MOD_NET` | RU | any | Session | ModNet | mods | multiplexed custom mod transport envelope with mod_id_hash, channel_id, opcode, routing flags, and bounded payload (net/wire/mods.h) |
+| 85 | `MOD_SYNC` | R | any | Session | ModSync | mods | mod synchronized state updates: OptionSync, EntityExtState, LimitGuardSync, WorldStoreDelta (net/wire/mods.h) |
 
 | Family | Id | Rev | Used in | Covers |
 |---|---|---|---|---|
-| session (session) | 1 | 1.6 | every stage and the menus | `HELLO`, `WELCOME`, `REJECT`, `PLAYER_JOIN`, `PLAYER_LEAVE`, `PLAYER_STATE`, `CHAT`, `PING`, `PONG`, `BYE`, `ABILITY`, `PING_MARK`, `READY`, `LOBBY`, `NOTICE`, `DIAG`, `SETTINGS`, `COLORS`, `REPORT`, `HOST_WORLD`, `HOST_BUSY`, `PLAYER_HISTORY`, `RIVALS` |
+| session (session) | 1 | 1.7 | every stage and the menus | `HELLO`, `WELCOME`, `REJECT`, `PLAYER_JOIN`, `PLAYER_LEAVE`, `PLAYER_STATE`, `CHAT`, `PING`, `PONG`, `BYE`, `ABILITY`, `PING_MARK`, `READY`, `LOBBY`, `NOTICE`, `DIAG`, `SETTINGS`, `COLORS`, `REPORT`, `HOST_WORLD`, `HOST_BUSY`, `PLAYER_HISTORY`, `RIVALS` |
 | world (world transfer) | 2 | 1.2 | every stage and the menus | `WORLD_OFFER`, `WORLD_FILE`, `WORLD_CHUNK`, `WORLD_DONE` |
 | creature (Creature) | 3 | 1.8 | Cell, Creature, Tribe, Civilization, Space | `ANIM`, `WORLD_TIME`, `DNA`, `DNA_ADD`, `VOTE`, `SPECIES`, `SOCIAL`, `NEST`, `PARTS`, `EFFECT`, `PROGRESS`, `RESCUE`, `ADVENTURE`, `ADV_EDITOR` |
 | npc (mirrored creature and world state) | 4 | 1.3 | Cell, Creature, Tribe, Civilization, Space | `DAMAGE`, `NPC_STATE`, `NPC_SPAWN`, `NPC_DESPAWN`, `DAMAGE_REQ`, `WOBJ`, `FIELDS`, `NPC_RESYNC`, `NPC_ANIM`, `WSTATE`, `PLAYER_RULE`, `MIRROR_FX`, `NPC_MEAT`, `RIVALS_FACTION` |
@@ -153,6 +156,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | space (Space) | 8 | 1.14 | Space | `UFO_STATE`, `UFO_HIT`, `UFO_DAMAGE`, `SPACE`, `UFO_LEAD` |
 | shared (shared resources) | 9 | 1.0 | Tribe, Civilization, Space | `RES`, `RES_ADD` |
 | creations (creations) | 10 | 1.3 | every stage and the menus | `CREATION`, `SPECIES_LINE` |
+| mods (mods) | 11 | 1.0 | every stage and the menus | `MOD_MANIFEST`, `MOD_NET`, `MOD_SYNC` |
 
 | `MSG_SPACE` kind | Feature | Name | Sent by |
 |---|---|---|---|
