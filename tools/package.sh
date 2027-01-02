@@ -13,6 +13,11 @@ cp "$ROOT/build/coop.dll" "$STAGE/SporeCoop/mods/coop.dll"
 cp "$ROOT"/data/symbols/*.sym "$STAGE/SporeCoop/mods/sporekit/symbols/"
 cp "$ROOT"/data/config/*.ini "$STAGE/SporeCoop/mods/"
 cp "$ROOT/build/SporeCoop.package" "$STAGE/SporeCoop/SporeCoop.package"  # menu icon (Spore loads Data\*.package)
+if [[ -f "$ROOT/build/coop_mods/sporecoop.compathub/compathub.dll" ]]; then
+    mkdir -p "$STAGE/SporeCoop/mods/coop_mods/sporecoop.compathub"
+    cp "$ROOT/build/coop_mods/sporecoop.compathub/compathub.dll" "$STAGE/SporeCoop/mods/coop_mods/sporecoop.compathub/compathub.dll"
+    cp "$ROOT/mods/compathub/mod.json" "$STAGE/SporeCoop/mods/coop_mods/sporecoop.compathub/mod.json"
+fi
 
 # install.bat / uninstall.bat (installer/): install.bat keeps the player's .ini files (BUG-0080)
 cp "$ROOT/installer/install.bat" "$ROOT/installer/uninstall.bat" "$STAGE/"
@@ -47,6 +52,9 @@ cp "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/THIRD_PARTY_NOTICES.txt"
 cp "$ROOT/third_party/minhook/LICENSE.txt" "$STAGE/SporeCoop/MinHook-LICENSE.txt"
 cp "$ROOT/docs/INSTALL.md" "$STAGE/INSTALL.txt"
 "$STRIP" "$STAGE/SporeCoop/sporekit.dll" "$STAGE/SporeCoop/mods/coop.dll" "$STAGE/SporeCoop/steam_api.sporekit.dll"
+if [[ -f "$STAGE/SporeCoop/mods/coop_mods/sporecoop.compathub/compathub.dll" ]]; then
+    "$STRIP" "$STAGE/SporeCoop/mods/coop_mods/sporecoop.compathub/compathub.dll"
+fi
 # the update pack (in-game updates and the setup) and the setup itself, also next to the zip
 python3 "$ROOT/tools/mkpack.py" "$STAGE" "$VER" "$STAGE/SporeCoop-$VER.pack" >/dev/null
 cp "$ROOT/build/SporeCoopSetup.exe" "$STAGE/SporeCoopSetup.exe"

@@ -24,6 +24,11 @@ def main():
         files.append(('SporebinEP1/mods/sporekit/symbols/' + os.path.basename(f), f, 0))
     for f in sorted(glob.glob(os.path.join(src, 'mods', '*.ini'))):  # the player's settings stay
         files.append(('SporebinEP1/mods/' + os.path.basename(f), f, ONLY_IF_MISSING))
+    compathub_dir = os.path.join(src, 'mods', 'coop_mods', 'sporecoop.compathub')
+    for fname in ('compathub.dll', 'mod.json'):
+        fpath = os.path.join(compathub_dir, fname)
+        if os.path.isfile(fpath):
+            files.append(('SporebinEP1/mods/coop_mods/sporecoop.compathub/' + fname, fpath, 0))
     entries = [(path, open(f, 'rb').read(), flags) for path, f, flags in files]
     entries.append(('SporebinEP1/mods/sporecoop.version', (version + '\n').encode(), 0))
     s16 = lambda b: struct.pack('<H', len(b)) + b  # noqa: E731

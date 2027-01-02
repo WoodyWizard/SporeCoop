@@ -47,6 +47,7 @@ from sporectl import Console  # noqa: E402
 from twoinst import Checks, shot, wait_up  # noqa: E402
 
 MOD_ID = 'example.hello_coop'
+COMPATHUB_ID = 'sporecoop.compathub'
 LANGS = ('en', 'ru', 'hu', 'es', 'zh')
 
 
@@ -161,6 +162,45 @@ def install_hello_mod(mods_root):
     shutil.copy2(dll, os.path.join(dst, os.path.basename(dll)))
     shutil.copy2(manifest, os.path.join(dst, 'mod.json'))
     return True, dst
+
+
+def find_compathub_artifacts():
+    """Locate built sporecoop.compathub DLL and mod.json inside the repo checkout."""
+    dll_candidates = [
+        os.path.join(ROOT, 'build', 'coop_mods', COMPATHUB_ID, 'compathub.dll'),
+        os.path.join(ROOT, 'build', 'compathub.dll'),
+    ]
+    json_candidates = [
+        os.path.join(ROOT, 'build', 'coop_mods', COMPATHUB_ID, 'mod.json'),
+        os.path.join(ROOT, 'mods', 'compathub', 'mod.json'),
+    ]
+    dll = next((p for p in dll_candidates if os.path.isfile(p)), None)
+    manifest = next((p for p in json_candidates if os.path.isfile(p)), None)
+    return dll, manifest
+
+
+def install_compathub_mod(mods_root):
+    """Install sporecoop.compathub into `<game>/SporebinEP1/mods/coop_mods/sporecoop.compathub/`."""
+    dst = os.path.join(mods_root, COMPATHUB_ID)
+    os.makedirs(dst, exist_ok=True)
+    dll, manifest = find_compathub_artifacts()
+    if not dll or not manifest:
+        return False, dst
+    shutil.copy2(dll, os.path.join(dst, 'compathub.dll'))
+    shutil.copy2(manifest, os.path.join(dst, 'mod.json'))
+    return True, dst
+
+
+def build_synthetic_dds_bytes(payload_size=4096):
+    """Build a valid 4+ KiB DDS-headered texture blob (128-byte DDS header + deterministic pixels)."""
+    hdr = bytearray(128)
+    hdr[0:4] = b'DDS '
+    struct.pack_into('<IIIIIII', hdr, 4, 124, 0x00001007, 32, 32, 32 * 4, 0, 1)
+    struct.pack_into('<II', hdr, 76, 32, 0x00000041)  # DDS_PIXELFORMAT size & RGBA flags
+    struct.pack_into('<IIIII', hdr, 88, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
+    struct.pack_into('<I', hdr, 108, 0x00001000)      # DDSCAPS_TEXTURE
+    pixels = bytes(((i * 37 + 13) & 0xFF) for i in range(payload_size))
+    return bytes(hdr) + pixels
 
 
 def wait_galaxy_menu(con, timeout=180):
@@ -766,6 +806,126 @@ def run(mods_root):
                 os.rmdir(mlibs_dir)
             except OSError:
                 pass
+
+    # ---- 5. CompatHub (sporecoop.compathub): Top-100 + SporeEat detection, limit caps & Spainter DDS sync ----
+    ch_dir = os.path.join(mods_root, COMPATHUB_ID)
+    local_appdata = os.path.join(os.path.dirname(lane.APPDATA), 'Local')
+    win_user = lane._user()
+    se_host_dir = os.path.join(local_appdata, f'SporeEat_lab_host_{lane.LANE}')
+    se_guest_dir = os.path.join(local_appdata, f'SporeEat_lab_guest_{lane.LANE}')
+    se_host_win = rf'C:\users\{win_user}\AppData\Local\SporeEat_lab_host_{lane.LANE}'
+    se_guest_win = rf'C:\users\{win_user}\AppData\Local\SporeEat_lab_guest_{lane.LANE}'
+    ch_fixtures = [
+        'DarkInjection_9r.package',
+        'Civ-Insanity.package',
+        'UnlimitedColoniesOnPlanet.package',
+        'BP2_Data.package',
+        'ExpandedVanillaParty_v10.1.package',
+        'SporeEat_Water.package',
+        'SporeEat_Parts.package',
+    ]
+    ch_created_pkgs = []
+    ch_mlibs_existed = os.path.isdir(mlibs_dir)
+    try:
+        ch_installed, ch_dst = install_compathub_mod(mods_root)
+        ck(ch_installed, f'installed {COMPATHUB_ID} artifacts into {ch_dst}')
+
+        os.makedirs(mlibs_dir, exist_ok=True)
+        for idx, pkg_name in enumerate(ch_fixtures, start=1):
+            p = os.path.join(mlibs_dir, pkg_name)
+            build_dbpf_package(p, [(0x00B1B104, 0x40626000, 0x7F200000 + idx, dummy_prop)])
+            ch_created_pkgs.append(p)
+
+        # Prepare isolated Host & Guest SporeEat directories + real 4+ KiB "DDS " sheet on Host only.
+        shutil.rmtree(se_host_dir, ignore_errors=True)
+        shutil.rmtree(se_guest_dir, ignore_errors=True)
+        os.makedirs(os.path.join(se_host_dir, 'dibujos'), exist_ok=True)
+        os.makedirs(os.path.join(se_guest_dir, 'dibujos'), exist_ok=True)
+        dds_expected = build_synthetic_dds_bytes(4096)
+        host_sheet_path = os.path.join(se_host_dir, 'dibujos', 'sheet_0A1B2C3D.dds')
+        guest_sheet_path = os.path.join(se_guest_dir, 'dibujos', 'sheet_0A1B2C3D.dds')
+        with open(host_sheet_path, 'wb') as f:
+            f.write(dds_expected)
+
+        for con in (hc, gc):
+            con.call('coop.mods rescan')
+            con.call('wait.frames 30 10000')
+
+        ch_list_h = harness.out(hc, 'coop.mods list')
+        ch_list_g = harness.out(gc, 'coop.mods list')
+        ck(COMPATHUB_ID in ch_list_h and COMPATHUB_ID in ch_list_g,
+           f'host & guest: {COMPATHUB_ID} auto-loaded and listed in `coop.mods list`')
+
+        # Point Host & Guest SporeEat shims at isolated test dirs and force catalog rescan + selftest.
+        hc.call(f'cheat compathub sporeeat_dir {se_host_win}')
+        gc.call(f'cheat compathub sporeeat_dir {se_guest_win}')
+        hc.call('cheat compathub rescan')
+        gc.call('cheat compathub rescan')
+        hc.call('cheat compathub selftest')
+        hc.call('wait.frames 15 5000')
+        gc.call('wait.frames 15 5000')
+
+        ch_diag_h = harness.out(hc, 'coop.mods diag')
+        m_matched = re.search(r'\[sporecoop\.compathub\][^\n]*catalog=103\s+matched=(\d+)\s+shims=0x([0-9a-fA-F]+)', ch_diag_h)
+        m_limits = re.search(
+            r'limits=cities:(\d+),colonies:(\d+),nests:(\d+),pack:(\d+),tribe:(\d+),gaprops:(\d+),gatext:(\d+),pradius:(\d+),spices:(\d+)',
+            ch_diag_h,
+        )
+        matched_n = int(m_matched.group(1)) if m_matched else 0
+        shims_mask = int(m_matched.group(2), 16) if m_matched else 0
+        ck(m_matched is not None and matched_n >= 6 and (shims_mask & 0x4000) != 0,
+           f'host: CompatHub detected Top-100 + SporeEat profiles (matched={matched_n}, shims=0x{shims_mask:X})')
+        ck(
+            m_limits is not None
+            and int(m_limits.group(1)) > 10
+            and int(m_limits.group(2)) > 3
+            and int(m_limits.group(8)) >= 800,
+            f'host: CompatHub raised SC_LIMIT_* caps (cities={m_limits.group(1) if m_limits else "?"}, '
+            f'colonies={m_limits.group(2) if m_limits else "?"}, pradius={m_limits.group(8) if m_limits else "?"})',
+        )
+        ck('selftest=PASS' in ch_diag_h,
+           f'host: `compathub selftest` passed ({ch_diag_h.strip()[-200:]!r})')
+
+        # Host & Guest connect in session -> replicate Spainter DDS sheet byte-for-byte via SDK v1.1 blobs + sidecars.
+        ck(twoinst.host_up(hc), 'host: started session for CompatHub Spainter DDS replication')
+        gc.call(f'coop.join 127.0.0.1:{lane.PORT}')
+        ch_joined = harness.wait_until(
+            lambda: 'players=2' in harness.out(hc, 'coop.status') and 'connected' in harness.out(gc, 'coop.status'),
+            30,
+            step=0.5,
+            what='guest joined host for CompatHub DDS sync',
+        )
+        ck(bool(ch_joined), 'guest: connected to host for CompatHub Spainter DDS replication')
+
+        hc.call('cheat compathub sporeeat_probe 0A1B2C3D')
+        dds_arrived = harness.wait_until(
+            lambda: os.path.isfile(guest_sheet_path) and os.path.getsize(guest_sheet_path) == len(dds_expected),
+            20,
+            step=0.3,
+            what='Spainter DDS sheet_0A1B2C3D.dds replicated Host -> Guest',
+        )
+        dds_actual = open(guest_sheet_path, 'rb').read() if os.path.isfile(guest_sheet_path) else b''
+        ck(bool(dds_arrived) and dds_actual == dds_expected and dds_actual[:4] == b'DDS ',
+           f'guest: Spainter sheet_0A1B2C3D.dds replicated byte-for-byte (got {len(dds_actual)}/{len(dds_expected)} B)')
+    finally:
+        gc.call('coop.leave')
+        hc.call('coop.leave')
+        for p in ch_created_pkgs:
+            if os.path.exists(p):
+                os.remove(p)
+        if not ch_mlibs_existed and os.path.isdir(mlibs_dir):
+            try:
+                os.rmdir(mlibs_dir)
+            except OSError:
+                pass
+        shutil.rmtree(se_host_dir, ignore_errors=True)
+        shutil.rmtree(se_guest_dir, ignore_errors=True)
+        for con in (hc, gc):
+            con.call('coop.mods rescan')
+            con.call('cheat compathub sporeeat_dir')
+            con.call('cheat compathub rescan')
+            con.call('wait.frames 15 5000')
+        shutil.rmtree(ch_dir, ignore_errors=True)
 
     ck.faults(host=hc, guest=gc)
     return ck.result()

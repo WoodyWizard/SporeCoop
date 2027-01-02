@@ -1,0 +1,1520 @@
+// SporeCoop CompatHub - SporeEat / Spainter / No Man's Spore Runtime Shim (#101)
+//
+// 100% standalone 32-bit SDK v1.1 translation unit (ZERO mods/coop/* includes).
+// Activates ONLY when (rt.opts.enabled && has_shim(summary, SHIM_SPOREEAT)).
+//
+// Capabilities:
+//   1. Spainter DDS texture sheet sync (%LOCALAPPDATA%\SporeEat\dibujos\sheet_%08X.dds)
+//      via SDK v1.1 blob_publish / blob_request + creation_sidecar + OP_SPOREEAT_DDS_ANNOUNCE.
+//   2. Per-world SporeEat file mirroring (strict allowlist, max 16 files, <= 4 MiB each)
+//      via SDK v1.1 world_file_put / world_file_get.
+//   3. Dive / 3 Flight styles / Sleep / Emote / Grab puppet pose sync via SC_HOOK_CREATURE_ACTION,
+//      SC_HOOK_PLAY_ANIMATION, puppet_set_local_ext, and SC_HOOK_PUPPET_POSE (skip_ground_clamp +
+//      bounded finite altitude/depth offset).
+//   4. Replicated custom world objects (Build mode props, Space on-foot fauna, dropped food)
+//      via SDK v1.1 world_obj_subscribe.
+//   5. EatDepth D3D9 coexistence via SC_HOOK_D3D_RESET and d3d_inside_overlay().
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shlobj.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwctype>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "compathub_shims.h"
+
+namespace compathub::shim_sporeeat {
+
+namespace {
+
+// SporeEat posture bitflags carried in ScPuppetExtState::custom_flags.
+constexpr uint32_t kSeFlagDive   = 1u << 0;
+constexpr uint32_t kSeFlagFlight = 1u << 1;
+constexpr uint32_t kSeFlagSleep  = 1u << 2;
+constexpr uint32_t kSeFlagEmote  = 1u << 3;
+constexpr uint32_t kSeFlagGrab   = 1u << 4;
+
+// Spainter sidecar / net-announcement magic tag ("SPNT").
+constexpr uint8_t  kSpntMagic[4]    = {'S', 'P', 'N', 'T'};
+constexpr uint32_t kSpntSidecarSize = 12u; // "SPNT" + u32 sheet_instance + u32 dds_size
+constexpr uint32_t kSpntNetSize     = 16u; // "SPNT" + u32 sheet_instance + u64 blob_hash64
+
+// Spore texture resource type/group used when publishing standalone Spainter sheet sidecars.
+constexpr uint32_t kSpainterCreationType  = 0x2F4E681Bu;
+constexpr uint32_t kSpainterCreationGroup = 0x40626200u;
+
+// Security & bounded-scan limits.
+constexpr size_t   kMaxDdsScanFiles     = 64u;
+constexpr size_t   kMaxWorldFiles       = 16u;
+constexpr double   kDdsPollIntervalSec  = 2.0;
+constexpr float    kMinAltOffset        = -200.0f;
+constexpr float    kMaxAltOffset        = 500.0f;
+constexpr uint32_t kMinDdsBytes         = 4u;
+
+struct KnownSheet {
+    uint64_t blob_hash64  = 0ull;
+    uint64_t last_write64 = 0ull;
+    uint32_t size_bytes   = 0u;
+    bool     published    = false;
+};
+
+struct TrackedWorldObj {
+    ScWorldObjectState   state{};
+    std::vector<uint8_t> custom;
+};
+
+struct ShimState {
+    CompatHubRuntime* rt           = nullptr;
+    bool              initialized  = false;
+    bool              alive        = false;
+    uint32_t          generation   = 1u;
+
+    // Active sub-feature gates.
+    bool active_dds    = false;
+    bool active_pose   = false;
+    bool active_wobj   = false;
+    bool active_wfiles = false;
+    bool active_d3d    = false;
+
+    // Registered SDK hooks & subscriptions (all released on disable or shutdown).
+    ScHookHandle h_creation_ser    = SC_HOOK_HANDLE_INVALID;
+    ScHookHandle h_creature_action = SC_HOOK_HANDLE_INVALID;
+    ScHookHandle h_play_anim       = SC_HOOK_HANDLE_INVALID;
+    ScHookHandle h_puppet_pose     = SC_HOOK_HANDLE_INVALID;
+    ScHookHandle h_d3d_reset       = SC_HOOK_HANDLE_INVALID;
+    ScHookHandle h_save_before     = SC_HOOK_HANDLE_INVALID;
+    uint64_t     sub_sidecar       = SC_SIDECAR_SUB_INVALID;
+    uint64_t     sub_wobj          = SC_WOBJ_SUB_INVALID;
+
+    // Base directory override (for isolated Wine testing without touching host %LOCALAPPDATA%).
+    std::wstring dir_override_w;
+
+    // Spainter DDS tracking.
+    double                                 last_dds_poll_sec = -10.0;
+    std::unordered_map<uint32_t, KnownSheet> known_sheets;
+    std::unordered_set<uint64_t>           inflight_blobs;
+    uint32_t                               dds_published     = 0u;
+    uint32_t                               dds_received      = 0u;
+    uint32_t                               dds_rejected      = 0u;
+
+    // World files tracking.
+    uint32_t wfiles_uploaded   = 0u;
+    uint32_t wfiles_downloaded = 0u;
+
+    // Local posture tracking for 20 Hz puppet_set_local_ext.
+    uint32_t local_posture_flags = 0u;
+    float    local_alt_offset    = 0.0f;
+    float    local_pitch         = 0.0f;
+    float    local_speed         = 0.0f;
+    bool     local_ext_pushed    = false;
+    uint32_t pose_overrides      = 0u;
+
+    // World objects cache.
+    std::unordered_map<uint64_t, TrackedWorldObj> world_objs;
+    uint32_t wobj_events = 0u;
+
+    // EatDepth D3D9 coexistence telemetry.
+    uint32_t d3d_resets_before = 0u;
+    uint32_t d3d_resets_after  = 0u;
+    uint32_t d3d_overlay_hits  = 0u;
+
+    std::string last_probe;
+};
+
+ShimState g;
+
+// -------------------------------------------------------------------------
+// Little-Endian & UTF-8/UTF-16 Helpers
+// -------------------------------------------------------------------------
+
+uint32_t read_u32_le(const uint8_t* p) noexcept
+{
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t read_u64_le(const uint8_t* p) noexcept
+{
+    return static_cast<uint64_t>(read_u32_le(p)) |
+           (static_cast<uint64_t>(read_u32_le(p + 4)) << 32);
+}
+
+void write_u32_le(uint8_t* p, uint32_t v) noexcept
+{
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+void write_u64_le(uint8_t* p, uint64_t v) noexcept
+{
+    write_u32_le(p, static_cast<uint32_t>(v & 0xFFFFFFFFull));
+    write_u32_le(p + 4, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFull));
+}
+
+std::wstring utf8_to_wide(const char* utf8)
+{
+    if (!utf8 || !*utf8)
+        return {};
+    int need = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+    if (need <= 1)
+        return {};
+    std::wstring out(static_cast<size_t>(need - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out.data(), need);
+    return out;
+}
+
+std::string wide_to_utf8(const std::wstring& w)
+{
+    if (w.empty())
+        return {};
+    int need = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                   nullptr, 0, nullptr, nullptr);
+    if (need <= 0)
+        return {};
+    std::string out(static_cast<size_t>(need), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                        out.data(), need, nullptr, nullptr);
+    return out;
+}
+
+std::string ascii_lower(std::string_view sv)
+{
+    std::string out;
+    out.reserve(sv.size());
+    for (char c : sv) {
+        if (c >= 'A' && c <= 'Z')
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        else
+            out.push_back(c);
+    }
+    return out;
+}
+
+bool is_hex_digit(wchar_t c, uint32_t& nibble) noexcept
+{
+    if (c >= L'0' && c <= L'9') {
+        nibble = static_cast<uint32_t>(c - L'0');
+        return true;
+    }
+    if (c >= L'a' && c <= L'f') {
+        nibble = static_cast<uint32_t>(c - L'a' + 10);
+        return true;
+    }
+    if (c >= L'A' && c <= L'F') {
+        nibble = static_cast<uint32_t>(c - L'A' + 10);
+        return true;
+    }
+    return false;
+}
+
+// -------------------------------------------------------------------------
+// Security Validators (Paths, DDS Filenames, DDS Magic, World-File Allowlist)
+// -------------------------------------------------------------------------
+
+bool is_safe_base_dir_w(const std::wstring& dir)
+{
+    if (dir.empty() || dir.size() > 240u)
+        return false;
+    // Reject any ".." path traversal segment or NUL/control characters.
+    for (wchar_t c : dir) {
+        if (c < 0x20)
+            return false;
+    }
+    size_t i = 0u;
+    while (i < dir.size()) {
+        while (i < dir.size() && (dir[i] == L'\\' || dir[i] == L'/'))
+            ++i;
+        size_t start = i;
+        while (i < dir.size() && dir[i] != L'\\' && dir[i] != L'/')
+            ++i;
+        const size_t seg_len = i - start;
+        if (seg_len == 2u && dir[start] == L'.' && dir[start + 1] == L'.')
+            return false;
+    }
+    return true;
+}
+
+// Strict filename validator: MUST be exact "sheet_<8 hex digits>.dds" (18 chars, zero separators).
+bool parse_strict_sheet_filename_w(const wchar_t* name, uint32_t& out_instance) noexcept
+{
+    if (!name)
+        return false;
+    const size_t len = wcslen(name);
+    if (len != 18u)
+        return false;
+    static constexpr wchar_t kPrefix[6] = {L's', L'h', L'e', L'e', L't', L'_'};
+    static constexpr wchar_t kSuffix[4] = {L'.', L'd', L'd', L's'};
+    for (size_t i = 0u; i < 6u; ++i) {
+        if (towlower(name[i]) != kPrefix[i])
+            return false;
+    }
+    uint32_t val = 0u;
+    for (size_t i = 0u; i < 8u; ++i) {
+        uint32_t nib = 0u;
+        if (!is_hex_digit(name[6u + i], nib))
+            return false;
+        val = (val << 4) | nib;
+    }
+    for (size_t i = 0u; i < 4u; ++i) {
+        if (towlower(name[14u + i]) != kSuffix[i])
+            return false;
+    }
+    if (val == 0u)
+        return false;
+    out_instance = val;
+    return true;
+}
+
+std::wstring format_sheet_filename_w(uint32_t instance)
+{
+    wchar_t buf[32] = {};
+    swprintf(buf, 32, L"sheet_%08X.dds", static_cast<unsigned>(instance));
+    return std::wstring(buf);
+}
+
+bool is_valid_dds_payload(const uint8_t* data, size_t len) noexcept
+{
+    if (!data || len < kMinDdsBytes || len > SC_BLOB_MAX_BYTES)
+        return false;
+    return data[0] == 'D' && data[1] == 'D' && data[2] == 'S' && data[3] == ' ';
+}
+
+bool is_windows_reserved_stem(std::string_view name_lower)
+{
+    size_t dot = name_lower.find('.');
+    std::string_view stem = (dot == std::string_view::npos) ? name_lower : name_lower.substr(0u, dot);
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul")
+        return true;
+    if (stem.size() == 4u && (stem.substr(0u, 3u) == "com" || stem.substr(0u, 3u) == "lpt") &&
+        stem[3] >= '1' && stem[3] <= '9') {
+        return true;
+    }
+    return false;
+}
+
+// Strict filename allowlist for SporeEat per-world files under <SporeEat>\ or <SporeEat>\saves\.
+bool is_allowlisted_world_filename(const std::string& filename)
+{
+    if (filename.empty() || filename.size() > 48u)
+        return false;
+    for (size_t i = 0u; i < filename.size(); ++i) {
+        const char c = filename[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok)
+            return false;
+        if (c == '.' && i + 1u < filename.size() && filename[i + 1u] == '.')
+            return false;
+    }
+    if (filename.front() == '.' || filename.back() == '.')
+        return false;
+
+    const std::string lo = ascii_lower(filename);
+    if (is_windows_reserved_stem(lo))
+        return false;
+
+    static constexpr const char* kAllowedPrefixes[] = {
+        "game_", "foods_", "creatures_", "world_", "props_", "fauna_", "species_", "env_", "spainter_"
+    };
+    bool prefix_ok = false;
+    for (const char* p : kAllowedPrefixes) {
+        const size_t plen = std::strlen(p);
+        if (lo.size() > plen && lo.compare(0u, plen, p) == 0) {
+            prefix_ok = true;
+            break;
+        }
+    }
+    if (!prefix_ok)
+        return false;
+
+    static constexpr const char* kAllowedExts[] = {".txt", ".dat", ".bin", ".json", ".cfg"};
+    for (const char* ext : kAllowedExts) {
+        const size_t elen = std::strlen(ext);
+        if (lo.size() > elen && lo.compare(lo.size() - elen, elen, ext) == 0)
+            return true;
+    }
+    return false;
+}
+
+bool make_world_file_key(bool in_saves_subdir, const std::string& filename, std::string& out_key)
+{
+    if (!is_allowlisted_world_filename(filename))
+        return false;
+    out_key = (in_saves_subdir ? "se_save_" : "se_root_") + filename;
+    return out_key.size() <= 64u;
+}
+
+bool parse_world_file_key(const std::string& key, bool& out_in_saves, std::string& out_filename)
+{
+    if (key.size() > 64u)
+        return false;
+    if (key.rfind("se_save_", 0u) == 0u) {
+        out_in_saves = true;
+        out_filename = key.substr(8u);
+    } else if (key.rfind("se_root_", 0u) == 0u) {
+        out_in_saves = false;
+        out_filename = key.substr(8u);
+    } else {
+        return false;
+    }
+    return is_allowlisted_world_filename(out_filename);
+}
+
+// -------------------------------------------------------------------------
+// Filesystem Helpers (Bounded Reads & Atomic Writes)
+// -------------------------------------------------------------------------
+
+std::wstring resolve_sporeeat_dir_w()
+{
+    if (!g.dir_override_w.empty() && is_safe_base_dir_w(g.dir_override_w))
+        return g.dir_override_w;
+
+    wchar_t env_buf[512] = {};
+    DWORD env_n = GetEnvironmentVariableW(L"SPORECOOP_COMPATHUB_SPOREEAT_DIR", env_buf, 512u);
+    if (env_n > 0u && env_n < 512u) {
+        std::wstring env_dir(env_buf, env_n);
+        for (wchar_t& c : env_dir) {
+            if (c == L'/')
+                c = L'\\';
+        }
+        while (!env_dir.empty() && env_dir.back() == L'\\')
+            env_dir.pop_back();
+        if (is_safe_base_dir_w(env_dir))
+            return env_dir;
+    }
+
+    wchar_t local_app[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local_app)) && local_app[0] != L'\0') {
+        std::wstring dir(local_app);
+        while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/'))
+            dir.pop_back();
+        return dir + L"\\SporeEat";
+    }
+
+    DWORD la_n = GetEnvironmentVariableW(L"LOCALAPPDATA", env_buf, 512u);
+    if (la_n > 0u && la_n < 512u) {
+        std::wstring dir(env_buf, la_n);
+        while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/'))
+            dir.pop_back();
+        if (is_safe_base_dir_w(dir))
+            return dir + L"\\SporeEat";
+    }
+    return {};
+}
+
+void ensure_dir_chain_w(const std::wstring& dir)
+{
+    if (dir.empty())
+        return;
+    for (size_t i = 0u; i < dir.size(); ++i) {
+        if ((dir[i] == L'\\' || dir[i] == L'/') && i > 0u) {
+            if (i == 2u && dir[1] == L':')
+                continue;
+            std::wstring sub = dir.substr(0u, i);
+            CreateDirectoryW(sub.c_str(), nullptr);
+        }
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+}
+
+bool read_file_bounded_w(const std::wstring& path, size_t max_bytes,
+                         std::vector<uint8_t>& out, uint64_t* out_mtime64 = nullptr)
+{
+    out.clear();
+    HANDLE fh = CreateFileW(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE)
+        return false;
+
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(fh, &fsz) || fsz.QuadPart < 0 ||
+        static_cast<uint64_t>(fsz.QuadPart) > static_cast<uint64_t>(max_bytes)) {
+        CloseHandle(fh);
+        return false;
+    }
+
+    if (out_mtime64) {
+        FILETIME ft_write{};
+        if (GetFileTime(fh, nullptr, nullptr, &ft_write)) {
+            *out_mtime64 = (static_cast<uint64_t>(ft_write.dwHighDateTime) << 32) |
+                           static_cast<uint64_t>(ft_write.dwLowDateTime);
+        }
+    }
+
+    const size_t total = static_cast<size_t>(fsz.QuadPart);
+    out.resize(total);
+    size_t got = 0u;
+    while (got < total) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(total - got, 1u << 20));
+        DWORD rd = 0u;
+        if (!ReadFile(fh, out.data() + got, chunk, &rd, nullptr) || rd == 0u) {
+            CloseHandle(fh);
+            out.clear();
+            return false;
+        }
+        got += rd;
+    }
+    CloseHandle(fh);
+    return true;
+}
+
+bool write_file_atomic_w(const std::wstring& dst, const uint8_t* data, size_t len,
+                         uint64_t* out_mtime64 = nullptr)
+{
+    if (dst.empty() || (len > 0u && !data))
+        return false;
+
+    const size_t slash = dst.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 0u)
+        ensure_dir_chain_w(dst.substr(0u, slash));
+
+    const std::wstring tmp = dst + L".tmp";
+    HANDLE fh = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0u, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE)
+        return false;
+
+    size_t written = 0u;
+    while (written < len) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - written, 1u << 20));
+        DWORD wr = 0u;
+        if (!WriteFile(fh, data + written, chunk, &wr, nullptr) || wr == 0u) {
+            CloseHandle(fh);
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+        written += wr;
+    }
+
+    FlushFileBuffers(fh);
+    if (out_mtime64) {
+        FILETIME ft_write{};
+        if (GetFileTime(fh, nullptr, nullptr, &ft_write)) {
+            *out_mtime64 = (static_cast<uint64_t>(ft_write.dwHighDateTime) << 32) |
+                           static_cast<uint64_t>(ft_write.dwLowDateTime);
+        }
+    }
+    CloseHandle(fh);
+
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+void update_diag(CompatHubRuntime& rt)
+{
+    char buf[256] = {};
+    std::snprintf(
+        buf, sizeof(buf),
+        "dds=%u/%u/%u wfile=%u/%u pose=%u(0x%X) wobj=%zu(%u) d3d=%u/%u%s%s",
+        static_cast<unsigned>(g.dds_published),
+        static_cast<unsigned>(g.dds_received),
+        static_cast<unsigned>(g.dds_rejected),
+        static_cast<unsigned>(g.wfiles_uploaded),
+        static_cast<unsigned>(g.wfiles_downloaded),
+        static_cast<unsigned>(g.pose_overrides),
+        static_cast<unsigned>(g.local_posture_flags),
+        g.world_objs.size(),
+        static_cast<unsigned>(g.wobj_events),
+        static_cast<unsigned>(g.d3d_resets_before),
+        static_cast<unsigned>(g.d3d_resets_after),
+        g.last_probe.empty() ? "" : " probe=",
+        g.last_probe.empty() ? "" : g.last_probe.c_str());
+    rt.diag_sporeeat = buf;
+}
+
+// -------------------------------------------------------------------------
+// Spainter DDS Texture Sheet Sync
+// -------------------------------------------------------------------------
+
+struct BlobFetchCtx {
+    uint32_t generation     = 0u;
+    uint32_t sheet_instance = 0u;
+    uint64_t blob_hash64    = 0ull;
+};
+
+void SC_CDECL destroy_blob_fetch_ctx(void* user)
+{
+    delete static_cast<BlobFetchCtx*>(user);
+}
+
+void SC_CDECL on_dds_blob_received(void* user, uint64_t blob_hash64, int32_t status,
+                                   uint32_t /*received_bytes*/, uint32_t total_bytes,
+                                   const uint8_t* data)
+{
+    auto* ctx = static_cast<BlobFetchCtx*>(user);
+    if (!ctx)
+        return;
+    if (status == SC_BLOB_PROGRESS)
+        return;
+
+    if (!g.alive || ctx->generation != g.generation || !g.rt || !g.rt->ready())
+        return;
+
+    g.inflight_blobs.erase(blob_hash64);
+
+    CompatHubRuntime& rt = *g.rt;
+    if (status != SC_BLOB_OK) {
+        if (SC_SDK_HAS(rt.api, log)) {
+            rt.api->log(rt.self, SC_LOG_WARN,
+                        "compathub.sporeeat: blob_request failed for sheet_%08X.dds hash=%016llX status=%d",
+                        static_cast<unsigned>(ctx->sheet_instance),
+                        static_cast<unsigned long long>(blob_hash64),
+                        static_cast<int>(status));
+        }
+        update_diag(rt);
+        return;
+    }
+
+    if (!is_valid_dds_payload(data, total_bytes)) {
+        g.dds_rejected++;
+        if (SC_SDK_HAS(rt.api, log)) {
+            rt.api->log(rt.self, SC_LOG_WARN,
+                        "compathub.sporeeat: rejected invalid DDS blob for sheet_%08X.dds (%u B)",
+                        static_cast<unsigned>(ctx->sheet_instance),
+                        static_cast<unsigned>(total_bytes));
+        }
+        update_diag(rt);
+        return;
+    }
+
+    const std::wstring base = resolve_sporeeat_dir_w();
+    if (base.empty())
+        return;
+    const std::wstring dst = base + L"\\dibujos\\" + format_sheet_filename_w(ctx->sheet_instance);
+    uint64_t mtime64 = 0ull;
+    if (write_file_atomic_w(dst, data, total_bytes, &mtime64)) {
+        KnownSheet& ks = g.known_sheets[ctx->sheet_instance];
+        ks.blob_hash64 = blob_hash64;
+        ks.last_write64 = mtime64;
+        ks.size_bytes = total_bytes;
+        ks.published = true;
+        g.dds_received++;
+        if (SC_SDK_HAS(rt.api, log)) {
+            rt.api->log(rt.self, SC_LOG_INFO,
+                        "compathub.sporeeat: wrote Spainter sheet_%08X.dds (%u B, hash=%016llX)",
+                        static_cast<unsigned>(ctx->sheet_instance),
+                        static_cast<unsigned>(total_bytes),
+                        static_cast<unsigned long long>(blob_hash64));
+        }
+    } else {
+        g.dds_rejected++;
+    }
+    update_diag(rt);
+}
+
+bool publish_sheet_file(CompatHubRuntime& rt, uint32_t sheet_instance,
+                        const ScResourceKey& creation_key, bool announce_net,
+                        uint64_t* out_hash = nullptr)
+{
+    if (!rt.ready() || sheet_instance == 0u || !SC_SDK_HAS(rt.api, blob_publish))
+        return false;
+
+    const std::wstring base = resolve_sporeeat_dir_w();
+    if (base.empty())
+        return false;
+
+    const std::wstring path = base + L"\\dibujos\\" + format_sheet_filename_w(sheet_instance);
+    std::vector<uint8_t> bytes;
+    uint64_t mtime64 = 0ull;
+    if (!read_file_bounded_w(path, SC_BLOB_MAX_BYTES, bytes, &mtime64))
+        return false;
+
+    if (!is_valid_dds_payload(bytes.data(), bytes.size())) {
+        g.dds_rejected++;
+        update_diag(rt);
+        return false;
+    }
+
+    uint64_t blob_hash64 = 0ull;
+    const int32_t pub_rc = rt.api->blob_publish(
+        rt.self, bytes.data(), static_cast<uint32_t>(bytes.size()), 0u, &blob_hash64);
+    if (pub_rc != SC_OK || blob_hash64 == 0ull)
+        return false;
+
+    if (out_hash)
+        *out_hash = blob_hash64;
+
+    KnownSheet& ks = g.known_sheets[sheet_instance];
+    ks.blob_hash64 = blob_hash64;
+    ks.last_write64 = mtime64;
+    ks.size_bytes = static_cast<uint32_t>(bytes.size());
+    ks.published = true;
+    g.dds_published++;
+
+    if (SC_SDK_HAS(rt.api, creation_sidecar_set)) {
+        uint8_t meta[kSpntSidecarSize] = {};
+        std::memcpy(meta, kSpntMagic, 4u);
+        write_u32_le(meta + 4u, sheet_instance);
+        write_u32_le(meta + 8u, static_cast<uint32_t>(bytes.size()));
+        rt.api->creation_sidecar_set(rt.self, &creation_key, blob_hash64, meta, kSpntSidecarSize);
+    }
+
+    if (announce_net && rt.in_session) {
+        uint8_t pkt[kSpntNetSize] = {};
+        std::memcpy(pkt, kSpntMagic, 4u);
+        write_u32_le(pkt + 4u, sheet_instance);
+        write_u64_le(pkt + 8u, blob_hash64);
+        if (rt.is_host)
+            rt.broadcast(OP_SPOREEAT_DDS_ANNOUNCE, pkt, kSpntNetSize, SC_NET_SEND_RELIABLE);
+        else
+            rt.send_to_host(OP_SPOREEAT_DDS_ANNOUNCE, pkt, kSpntNetSize, SC_NET_SEND_RELIABLE);
+    }
+
+    if (SC_SDK_HAS(rt.api, log)) {
+        rt.api->log(rt.self, SC_LOG_INFO,
+                    "compathub.sporeeat: published sheet_%08X.dds (%zu B, hash=%016llX)",
+                    static_cast<unsigned>(sheet_instance), bytes.size(),
+                    static_cast<unsigned long long>(blob_hash64));
+    }
+    update_diag(rt);
+    return true;
+}
+
+void request_sheet_if_needed(CompatHubRuntime& rt, uint32_t sheet_instance,
+                             uint64_t blob_hash64, uint32_t owner_peer)
+{
+    if (!g.active_dds || !rt.ready() || sheet_instance == 0u || blob_hash64 == 0ull)
+        return;
+    if (!SC_SDK_HAS(rt.api, blob_request))
+        return;
+
+    const std::wstring base = resolve_sporeeat_dir_w();
+    if (base.empty())
+        return;
+    const std::wstring dst = base + L"\\dibujos\\" + format_sheet_filename_w(sheet_instance);
+    const bool file_exists = (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+    auto it = g.known_sheets.find(sheet_instance);
+    if (file_exists && it != g.known_sheets.end() && it->second.blob_hash64 == blob_hash64)
+        return;
+    if (g.inflight_blobs.find(blob_hash64) != g.inflight_blobs.end())
+        return;
+
+    uint32_t target_peer = SC_PEER_HOST;
+    if (owner_peer != SC_PEER_INVALID && owner_peer != rt.local_peer_id)
+        target_peer = owner_peer;
+    else if (rt.is_host && owner_peer == rt.local_peer_id)
+        target_peer = SC_PEER_HOST; // local cache hit path when already published locally
+
+    g.inflight_blobs.insert(blob_hash64);
+    auto* ctx = new BlobFetchCtx{g.generation, sheet_instance, blob_hash64};
+    const int32_t rc = rt.api->blob_request(
+        rt.self, target_peer, blob_hash64, &on_dds_blob_received, ctx, &destroy_blob_fetch_ctx);
+    if (rc != SC_OK) {
+        g.inflight_blobs.erase(blob_hash64);
+        delete ctx;
+    }
+}
+
+void poll_dibujos_dir(CompatHubRuntime& rt, bool announce_net)
+{
+    if (!g.active_dds || !rt.ready())
+        return;
+    const std::wstring base = resolve_sporeeat_dir_w();
+    if (base.empty())
+        return;
+
+    const std::wstring pattern = base + L"\\dibujos\\sheet_*.dds";
+    WIN32_FIND_DATAW fd{};
+    HANDLE fh = FindFirstFileW(pattern.c_str(), &fd);
+    if (fh == INVALID_HANDLE_VALUE)
+        return;
+
+    size_t scanned = 0u;
+    do {
+        if (scanned >= kMaxDdsScanFiles)
+            break;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        ++scanned;
+
+        uint32_t inst = 0u;
+        if (!parse_strict_sheet_filename_w(fd.cFileName, inst))
+            continue;
+
+        const uint64_t fsize = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+        if (fsize < kMinDdsBytes || fsize > SC_BLOB_MAX_BYTES)
+            continue;
+
+        const uint64_t mtime64 = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                                 static_cast<uint64_t>(fd.ftLastWriteTime.dwLowDateTime);
+        auto it = g.known_sheets.find(inst);
+        if (it != g.known_sheets.end() && it->second.published &&
+            it->second.last_write64 == mtime64 && it->second.size_bytes == static_cast<uint32_t>(fsize)) {
+            continue;
+        }
+
+        ScResourceKey ck{inst, kSpainterCreationType, kSpainterCreationGroup};
+        publish_sheet_file(rt, inst, ck, announce_net);
+    } while (FindNextFileW(fh, &fd));
+    FindClose(fh);
+}
+
+void SC_CDECL on_creation_sidecar(void* /*user*/, const ScCreationSidecarInfo* info,
+                                  const uint8_t* meta_bytes, uint32_t meta_len)
+{
+    if (!g.alive || !g.active_dds || !g.rt || !info)
+        return;
+    if (!meta_bytes || meta_len < kSpntSidecarSize)
+        return;
+    if (std::memcmp(meta_bytes, kSpntMagic, 4u) != 0)
+        return;
+    if (info->blob_hash64 == 0ull)
+        return;
+
+    uint32_t sheet_inst = read_u32_le(meta_bytes + 4u);
+    if (sheet_inst == 0u)
+        sheet_inst = info->creation_key.instance;
+    if (sheet_inst == 0u)
+        return;
+
+    request_sheet_if_needed(*g.rt, sheet_inst, info->blob_hash64, info->owner_peer);
+}
+
+ScHookResult SC_CDECL on_creation_serialize(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev)
+{
+    if (!g.alive || !g.active_dds || !g.rt || !raw_ev)
+        return SC_HOOK_CONTINUE;
+    const auto* ev = static_cast<const ScEvCreationSerialize*>(raw_ev);
+    if (ev->struct_size < sizeof(ScEvCreationSerialize))
+        return SC_HOOK_CONTINUE;
+    if (ev->direction == 0u && ev->creation_key.instance != 0u)
+        publish_sheet_file(*g.rt, ev->creation_key.instance, ev->creation_key, true);
+    return SC_HOOK_CONTINUE;
+}
+
+// -------------------------------------------------------------------------
+// Per-World SporeEat File Mirroring
+// -------------------------------------------------------------------------
+
+void mirror_world_files_upload(CompatHubRuntime& rt)
+{
+    if (!g.active_wfiles || !rt.ready() || !SC_SDK_HAS(rt.api, world_file_put))
+        return;
+    const std::wstring base = resolve_sporeeat_dir_w();
+    if (base.empty())
+        return;
+
+    std::vector<std::string> manifest_keys;
+    auto scan_dir = [&](const std::wstring& dir, bool in_saves) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE fh = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (fh == INVALID_HANDLE_VALUE)
+            return;
+        do {
+            if (manifest_keys.size() >= kMaxWorldFiles)
+                break;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            const uint64_t fsize = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+            if (fsize > SC_WORLD_FILE_MAX_BYTES)
+                continue;
+            const std::string fname = wide_to_utf8(fd.cFileName);
+            std::string wf_key;
+            if (!make_world_file_key(in_saves, fname, wf_key))
+                continue;
+            std::vector<uint8_t> data;
+            if (!read_file_bounded_w(dir + L"\\" + fd.cFileName, SC_WORLD_FILE_MAX_BYTES, data))
+                continue;
+            if (rt.api->world_file_put(rt.self, wf_key.c_str(),
+                                       data.empty() ? nullptr : data.data(),
+                                       static_cast<uint32_t>(data.size())) == SC_OK) {
+                manifest_keys.push_back(wf_key);
+                g.wfiles_uploaded++;
+            }
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    };
+
+    scan_dir(base, false);
+    if (manifest_keys.size() < kMaxWorldFiles)
+        scan_dir(base + L"\\saves", true);
+
+    if (!manifest_keys.empty()) {
+        std::string manifest;
+        for (const auto& k : manifest_keys) {
+            manifest += k;
+            manifest.push_back('\n');
+        }
+        rt.api->world_file_put(rt.self, "se_manifest",
+                               reinterpret_cast<const uint8_t*>(manifest.data()),
+                               static_cast<uint32_t>(manifest.size()));
+    }
+    update_diag(rt);
+}
+
+bool read_world_file_vec(CompatHubRuntime& rt, const char* key, std::vector<uint8_t>& out)
+{
+    out.clear();
+    if (!rt.ready() || !SC_SDK_HAS(rt.api, world_file_get))
+        return false;
+    uint32_t needed = 0u;
+    uint8_t probe[256] = {};
+    int32_t rc = rt.api->world_file_get(rt.self, key, probe, static_cast<uint32_t>(sizeof(probe)), &needed);
+    if (rc == SC_OK) {
+        out.assign(probe, probe + needed);
+        return true;
+    }
+    if (rc == SC_ERR_BUFFER_TOO_SMALL && needed > 0u && needed <= SC_WORLD_FILE_MAX_BYTES) {
+        out.resize(needed);
+        uint32_t got = 0u;
+        if (rt.api->world_file_get(rt.self, key, out.data(), needed, &got) == SC_OK) {
+            out.resize(got);
+            return true;
+        }
+        out.clear();
+    }
+    return false;
+}
+
+void mirror_world_files_download(CompatHubRuntime& rt)
+{
+    if (!g.active_wfiles || !rt.ready() || !SC_SDK_HAS(rt.api, world_file_get))
+        return;
+    const std::wstring base = resolve_sporeeat_dir_w();
+    if (base.empty())
+        return;
+
+    std::vector<uint8_t> raw_manifest;
+    if (!read_world_file_vec(rt, "se_manifest", raw_manifest) || raw_manifest.empty())
+        return;
+
+    std::string text(reinterpret_cast<const char*>(raw_manifest.data()), raw_manifest.size());
+    size_t pos = 0u;
+    size_t count = 0u;
+    while (pos < text.size() && count < kMaxWorldFiles) {
+        size_t nl = text.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? text.size() : (nl + 1u);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+            line.pop_back();
+        if (line.empty())
+            continue;
+
+        bool in_saves = false;
+        std::string fname;
+        if (!parse_world_file_key(line, in_saves, fname))
+            continue;
+        ++count;
+
+        std::vector<uint8_t> payload;
+        if (!read_world_file_vec(rt, line.c_str(), payload))
+            continue;
+
+        std::wstring dst = base + (in_saves ? L"\\saves\\" : L"\\") + utf8_to_wide(fname.c_str());
+        if (write_file_atomic_w(dst, payload.empty() ? nullptr : payload.data(), payload.size()))
+            g.wfiles_downloaded++;
+    }
+    update_diag(rt);
+}
+
+ScHookResult SC_CDECL on_save_before(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev)
+{
+    if (!g.alive || !g.active_wfiles || !g.rt || !raw_ev)
+        return SC_HOOK_CONTINUE;
+    const auto* ev = static_cast<const ScEvSaveBefore*>(raw_ev);
+    if (ev->struct_size >= sizeof(ScEvSaveBefore) && (ev->is_host != 0u || g.rt->is_solo))
+        mirror_world_files_upload(*g.rt);
+    return SC_HOOK_CONTINUE;
+}
+
+// -------------------------------------------------------------------------
+// Puppet Pose Sync (Dive / 3 Flight Styles / Sleep / Emote / Grab)
+// -------------------------------------------------------------------------
+
+void push_local_posture(CompatHubRuntime& rt, uint32_t flags, float alt_offset, float pitch, float speed)
+{
+    if (!rt.ready() || !SC_SDK_HAS(rt.api, puppet_set_local_ext))
+        return;
+
+    const float safe_alt = std::isfinite(alt_offset) ? std::clamp(alt_offset, kMinAltOffset, kMaxAltOffset) : 0.0f;
+    const float safe_pitch = std::isfinite(pitch) ? std::clamp(pitch, -3.14159f, 3.14159f) : 0.0f;
+    const float safe_speed = std::isfinite(speed) ? std::clamp(speed, 0.0f, 200.0f) : 0.0f;
+
+    const bool changed = !g.local_ext_pushed ||
+                         g.local_posture_flags != flags ||
+                         std::fabs(g.local_alt_offset - safe_alt) > 0.01f ||
+                         std::fabs(g.local_pitch - safe_pitch) > 0.01f ||
+                         std::fabs(g.local_speed - safe_speed) > 0.01f;
+    if (!changed)
+        return;
+
+    g.local_posture_flags = flags;
+    g.local_alt_offset = safe_alt;
+    g.local_pitch = safe_pitch;
+    g.local_speed = safe_speed;
+    g.local_ext_pushed = (flags != 0u);
+    rt.api->puppet_set_local_ext(rt.self, flags, safe_alt, safe_pitch, safe_speed);
+    update_diag(rt);
+}
+
+void reset_local_posture(CompatHubRuntime& rt)
+{
+    if (g.local_ext_pushed || g.local_posture_flags != 0u) {
+        g.local_posture_flags = 0u;
+        g.local_alt_offset = 0.0f;
+        g.local_pitch = 0.0f;
+        g.local_speed = 0.0f;
+        g.local_ext_pushed = false;
+        if (rt.ready() && SC_SDK_HAS(rt.api, puppet_set_local_ext))
+            rt.api->puppet_set_local_ext(rt.self, 0u, 0.0f, 0.0f, 0.0f);
+        update_diag(rt);
+    }
+}
+
+// Classify well-known Spore / SporeEat animation IDs into posture flags.
+uint32_t classify_anim_posture(uint32_t anim_id, bool& is_normal_locomotion) noexcept
+{
+    is_normal_locomotion = false;
+    switch (anim_id) {
+    // Swim / Dive animations (Spore + EatDive)
+    case 0x052882B6u: // gen_swim_idle
+    case 0x052882B7u: // gen_swim_move
+    case 0x04D23C1Au: // swim_dive
+    case 0x0644E101u: // eat_dive
+        return kSeFlagDive;
+    // Flight / Glide animations (Spore + 3 EatFlight styles)
+    case 0x0546F15Au: // gen_glide
+    case 0x0546F15Bu: // gen_flap
+    case 0x0546F15Cu: // gen_fly_hover
+    case 0x0644E201u: // eat_flight_glide
+    case 0x0644E202u: // eat_flight_flap
+    case 0x0644E203u: // eat_flight_hover
+        return kSeFlagFlight;
+    // Sleep / Sit / Rest animations
+    case 0x042B9170u: // crg_sleep
+    case 0x042B9171u: // crg_sit
+    case 0x0644E301u: // eat_sleep
+        return kSeFlagSleep;
+    // Emote / Social dance animations
+    case 0x04E1A220u: // gen_emote_dance
+    case 0x0644E401u: // eat_emote
+        return kSeFlagEmote;
+    // Grab / Carry animations
+    case 0x039B1D50u: // crg_pickup
+    case 0x0644E501u: // eat_grab
+        return kSeFlagGrab;
+    // Normal locomotion / idle animations -> clear posture cleanly
+    case 0x01C41B30u: // gen_idle
+    case 0x01C41B31u: // gen_walk
+    case 0x01C41B32u: // gen_run
+    case 0x05B2C610u: // crg_idle
+        is_normal_locomotion = true;
+        return 0u;
+    default:
+        return 0u;
+    }
+}
+
+ScHookResult SC_CDECL on_creature_action(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev)
+{
+    if (!g.alive || !g.active_pose || !g.rt || !raw_ev)
+        return SC_HOOK_CONTINUE;
+    const auto* ev = static_cast<const ScEvCreatureAction*>(raw_ev);
+    if (ev->struct_size < sizeof(ScEvCreatureAction))
+        return SC_HOOK_CONTINUE;
+
+    // Detect SporeEat posture action messages (dive, flight, sleep, emote, grab, normal walk).
+    switch (ev->action_id) {
+    case 0x0644E100u:
+        push_local_posture(*g.rt, kSeFlagDive, -2.0f, 0.0f, 1.0f);
+        break;
+    case 0x0644E200u:
+        push_local_posture(*g.rt, kSeFlagFlight, 4.0f, 0.0f, 1.5f);
+        break;
+    case 0x0644E300u:
+        push_local_posture(*g.rt, kSeFlagSleep, 0.0f, 0.0f, 0.0f);
+        break;
+    case 0x0644E400u:
+        push_local_posture(*g.rt, kSeFlagEmote, 0.0f, 0.0f, 0.0f);
+        break;
+    case 0x0644E500u:
+        push_local_posture(*g.rt, kSeFlagGrab, 0.0f, 0.0f, 0.0f);
+        break;
+    case 0x0644E000u:
+        reset_local_posture(*g.rt);
+        break;
+    default:
+        break;
+    }
+    return SC_HOOK_CONTINUE;
+}
+
+ScHookResult SC_CDECL on_play_animation(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev)
+{
+    if (!g.alive || !g.active_pose || !g.rt || !raw_ev)
+        return SC_HOOK_CONTINUE;
+    const auto* ev = static_cast<const ScEvPlayAnimation*>(raw_ev);
+    if (ev->struct_size < sizeof(ScEvPlayAnimation))
+        return SC_HOOK_CONTINUE;
+    if (ev->is_local == 0u || ev->is_puppet != 0u)
+        return SC_HOOK_CONTINUE;
+
+    bool normal_loco = false;
+    const uint32_t posture = classify_anim_posture(ev->anim_id, normal_loco);
+    if (posture != 0u) {
+        const float default_alt = (posture & kSeFlagDive) ? -1.5f : ((posture & kSeFlagFlight) ? 3.0f : 0.0f);
+        push_local_posture(*g.rt, posture, default_alt, 0.0f, 1.0f);
+    } else if (normal_loco) {
+        reset_local_posture(*g.rt);
+    }
+    return SC_HOOK_CONTINUE;
+}
+
+ScHookResult SC_CDECL on_puppet_pose(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev)
+{
+    if (!g.alive || !g.active_pose || !raw_ev)
+        return SC_HOOK_CONTINUE;
+    auto* ev = static_cast<ScEvPuppetPose*>(raw_ev);
+    if (ev->struct_size < sizeof(ScEvPuppetPose))
+        return SC_HOOK_CONTINUE;
+
+    if ((ev->custom_flags & (kSeFlagDive | kSeFlagFlight)) != 0u) {
+        ev->skip_ground_clamp = 1u;
+        if (std::isfinite(ev->ext_f[0]) && std::isfinite(ev->pos[2])) {
+            const float dz = std::clamp(ev->ext_f[0], kMinAltOffset, kMaxAltOffset);
+            if (std::fabs(dz) > 1e-4f) {
+                ev->pos[2] += dz;
+                ev->override_pos = 1u;
+            }
+        }
+        g.pose_overrides++;
+        return SC_HOOK_MODIFIED;
+    }
+    return SC_HOOK_CONTINUE;
+}
+
+// -------------------------------------------------------------------------
+// World Objects Replication Subscriber
+// -------------------------------------------------------------------------
+
+void SC_CDECL on_world_obj_event(void* /*user*/, uint32_t event_kind,
+                                 const ScWorldObjectState* state,
+                                 const uint8_t* custom_data, uint32_t custom_len)
+{
+    if (!g.alive || !g.active_wobj)
+        return;
+    g.wobj_events++;
+    if (event_kind == SC_WOBJ_SNAPSHOT_END || !state) {
+        if (g.rt)
+            update_diag(*g.rt);
+        return;
+    }
+    if (event_kind == SC_WOBJ_REMOVE) {
+        g.world_objs.erase(state->obj_id);
+    } else if (event_kind == SC_WOBJ_SPAWN || event_kind == SC_WOBJ_UPDATE) {
+        if (g.world_objs.size() < SC_WOBJ_MAX_PER_MOD || g.world_objs.count(state->obj_id) != 0u) {
+            TrackedWorldObj& slot = g.world_objs[state->obj_id];
+            slot.state = *state;
+            if (custom_data && custom_len > 0u) {
+                const uint32_t clamped = std::min<uint32_t>(custom_len, SC_WOBJ_MAX_CUSTOM_BYTES);
+                slot.custom.assign(custom_data, custom_data + clamped);
+            } else {
+                slot.custom.clear();
+            }
+        }
+    }
+    if (g.rt)
+        update_diag(*g.rt);
+}
+
+// -------------------------------------------------------------------------
+// EatDepth D3D9 Coexistence
+// -------------------------------------------------------------------------
+
+ScHookResult SC_CDECL on_d3d_reset(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev)
+{
+    if (!g.alive || !g.active_d3d || !g.rt || !raw_ev)
+        return SC_HOOK_CONTINUE;
+    const auto* ev = static_cast<const ScEvD3dReset*>(raw_ev);
+    if (ev->struct_size < sizeof(ScEvD3dReset))
+        return SC_HOOK_CONTINUE;
+
+    if (ev->phase == 0u)
+        g.d3d_resets_before++;
+    else if (ev->phase == 1u)
+        g.d3d_resets_after++;
+
+    if (SC_SDK_HAS(g.rt->api, d3d_inside_overlay) && g.rt->api->d3d_inside_overlay() != 0u)
+        g.d3d_overlay_hits++;
+
+    update_diag(*g.rt);
+    return SC_HOOK_CONTINUE;
+}
+
+} // namespace
+
+// -------------------------------------------------------------------------
+// Public Shim Lifecycle (compathub_shims.h)
+// -------------------------------------------------------------------------
+
+void init(CompatHubRuntime& rt)
+{
+    g = ShimState{};
+    g.rt = &rt;
+    g.initialized = true;
+    g.alive = true;
+    g.generation = 1u;
+    rt.diag_sporeeat.clear();
+}
+
+void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
+{
+    g.rt = &rt;
+    const bool want_base   = rt.active() && has_shim(summary, SHIM_SPOREEAT);
+    const bool want_dds    = want_base && rt.opts.sporeeat_spainter_dds;
+    const bool want_pose   = want_base && rt.opts.sporeeat_puppet_pose;
+    const bool want_wobj   = want_base && rt.opts.sporeeat_world_objs;
+    const bool want_wfiles = want_base && rt.opts.sporeeat_world_files;
+    const bool want_d3d    = want_base;
+
+    // 1. Spainter DDS sync hooks & sidecar subscription.
+    if (want_dds) {
+        if (g.h_creation_ser == SC_HOOK_HANDLE_INVALID)
+            g.h_creation_ser = rt.add_hook(SC_HOOK_CREATION_SERIALIZE, 0, &on_creation_serialize);
+        if (g.sub_sidecar == SC_SIDECAR_SUB_INVALID && SC_SDK_HAS(rt.api, creation_sidecar_subscribe)) {
+            g.sub_sidecar = rt.api->creation_sidecar_subscribe(rt.self, &on_creation_sidecar, nullptr, nullptr);
+        }
+    } else {
+        rt.remove_hook(g.h_creation_ser);
+        if (g.sub_sidecar != SC_SIDECAR_SUB_INVALID) {
+            if (SC_SDK_HAS(rt.api, creation_sidecar_unsubscribe))
+                rt.api->creation_sidecar_unsubscribe(rt.self, g.sub_sidecar);
+            g.sub_sidecar = SC_SIDECAR_SUB_INVALID;
+        }
+        g.inflight_blobs.clear();
+    }
+    g.active_dds = want_dds;
+
+    // 2. World file mirroring hook.
+    if (want_wfiles) {
+        if (g.h_save_before == SC_HOOK_HANDLE_INVALID)
+            g.h_save_before = rt.add_hook(SC_HOOK_SAVE_BEFORE, 0, &on_save_before);
+    } else {
+        rt.remove_hook(g.h_save_before);
+    }
+    g.active_wfiles = want_wfiles;
+
+    // 3. Puppet pose sync hooks.
+    if (want_pose) {
+        if (g.h_creature_action == SC_HOOK_HANDLE_INVALID)
+            g.h_creature_action = rt.add_hook(SC_HOOK_CREATURE_ACTION, 0, &on_creature_action);
+        if (g.h_play_anim == SC_HOOK_HANDLE_INVALID)
+            g.h_play_anim = rt.add_hook(SC_HOOK_PLAY_ANIMATION, 0, &on_play_animation);
+        if (g.h_puppet_pose == SC_HOOK_HANDLE_INVALID)
+            g.h_puppet_pose = rt.add_hook(SC_HOOK_PUPPET_POSE, 0, &on_puppet_pose);
+    } else {
+        rt.remove_hook(g.h_creature_action);
+        rt.remove_hook(g.h_play_anim);
+        rt.remove_hook(g.h_puppet_pose);
+        reset_local_posture(rt);
+    }
+    g.active_pose = want_pose;
+
+    // 4. World objects subscription.
+    if (want_wobj) {
+        if (g.sub_wobj == SC_WOBJ_SUB_INVALID && SC_SDK_HAS(rt.api, world_obj_subscribe))
+            g.sub_wobj = rt.api->world_obj_subscribe(rt.self, &on_world_obj_event, nullptr, nullptr);
+    } else {
+        if (g.sub_wobj != SC_WOBJ_SUB_INVALID) {
+            if (SC_SDK_HAS(rt.api, world_obj_unsubscribe))
+                rt.api->world_obj_unsubscribe(rt.self, g.sub_wobj);
+            g.sub_wobj = SC_WOBJ_SUB_INVALID;
+        }
+        g.world_objs.clear();
+    }
+    g.active_wobj = want_wobj;
+
+    // 5. EatDepth D3D9 reset hook.
+    if (want_d3d) {
+        if (g.h_d3d_reset == SC_HOOK_HANDLE_INVALID)
+            g.h_d3d_reset = rt.add_hook(SC_HOOK_D3D_RESET, 0, &on_d3d_reset);
+    } else {
+        rt.remove_hook(g.h_d3d_reset);
+    }
+    g.active_d3d = want_d3d;
+
+    if (want_base)
+        update_diag(rt);
+    else
+        rt.diag_sporeeat.clear();
+}
+
+void on_tick(CompatHubRuntime& rt, double now_seconds, float /*dt_seconds*/)
+{
+    if (!g.alive || !g.active_dds || !rt.in_session)
+        return;
+    if (now_seconds - g.last_dds_poll_sec < kDdsPollIntervalSec)
+        return;
+    g.last_dds_poll_sec = now_seconds;
+    poll_dibujos_dir(rt, true);
+}
+
+bool on_net_message(CompatHubRuntime& rt, uint32_t from_peer_id, uint16_t opcode,
+                    const uint8_t* data, uint32_t len, uint32_t /*flags*/)
+{
+    if (!g.alive)
+        return false;
+
+    if (opcode == OP_SPOREEAT_DDS_ANNOUNCE) {
+        if (!g.active_dds || !data || len < kSpntNetSize)
+            return true;
+        if (std::memcmp(data, kSpntMagic, 4u) != 0)
+            return true;
+        const uint32_t sheet_inst = read_u32_le(data + 4u);
+        const uint64_t blob_hash64 = read_u64_le(data + 8u);
+        if (sheet_inst != 0u && blob_hash64 != 0ull)
+            request_sheet_if_needed(rt, sheet_inst, blob_hash64, from_peer_id);
+        return true;
+    }
+
+    if (opcode == OP_SPOREEAT_STATE) {
+        // Optional compact SporeEat world/env state sync notification (Host -> Guest).
+        if (g.active_wfiles && from_peer_id == SC_PEER_HOST && !rt.is_host)
+            mirror_world_files_download(rt);
+        return true;
+    }
+
+    return false;
+}
+
+void on_session_change(CompatHubRuntime& rt, bool in_session, bool is_host,
+                       uint32_t /*stage*/, uint32_t /*world_id*/)
+{
+    if (!g.alive)
+        return;
+
+    if (!in_session) {
+        g.world_objs.clear();
+        g.inflight_blobs.clear();
+        reset_local_posture(rt);
+        if (g.active_dds || g.active_pose || g.active_wobj || g.active_wfiles || g.active_d3d)
+            update_diag(rt);
+        return;
+    }
+
+    if (g.active_wfiles) {
+        if (is_host)
+            mirror_world_files_upload(rt);
+        else
+            mirror_world_files_download(rt);
+    }
+
+    if (g.active_dds) {
+        g.last_dds_poll_sec = -10.0;
+        poll_dibujos_dir(rt, true);
+    }
+}
+
+void shutdown(CompatHubRuntime& rt)
+{
+    g.alive = false;
+    g.generation++;
+
+    rt.remove_hook(g.h_creation_ser);
+    rt.remove_hook(g.h_creature_action);
+    rt.remove_hook(g.h_play_anim);
+    rt.remove_hook(g.h_puppet_pose);
+    rt.remove_hook(g.h_d3d_reset);
+    rt.remove_hook(g.h_save_before);
+
+    if (g.sub_sidecar != SC_SIDECAR_SUB_INVALID) {
+        if (SC_SDK_HAS(rt.api, creation_sidecar_unsubscribe))
+            rt.api->creation_sidecar_unsubscribe(rt.self, g.sub_sidecar);
+        g.sub_sidecar = SC_SIDECAR_SUB_INVALID;
+    }
+    if (g.sub_wobj != SC_WOBJ_SUB_INVALID) {
+        if (SC_SDK_HAS(rt.api, world_obj_unsubscribe))
+            rt.api->world_obj_unsubscribe(rt.self, g.sub_wobj);
+        g.sub_wobj = SC_WOBJ_SUB_INVALID;
+    }
+
+    reset_local_posture(rt);
+    g.known_sheets.clear();
+    g.inflight_blobs.clear();
+    g.world_objs.clear();
+    g.dir_override_w.clear();
+    g.active_dds = false;
+    g.active_pose = false;
+    g.active_wobj = false;
+    g.active_wfiles = false;
+    g.active_d3d = false;
+    g.initialized = false;
+    g.rt = nullptr;
+    rt.diag_sporeeat.clear();
+}
+
+// -------------------------------------------------------------------------
+// Internal Helpers Called by compathub_main.cpp (Cheat Console & Selftest)
+// -------------------------------------------------------------------------
+
+bool set_dir_override_utf8(CompatHubRuntime& rt, const char* path_utf8)
+{
+    if (!path_utf8 || !*path_utf8) {
+        g.dir_override_w.clear();
+        g.known_sheets.clear();
+        return true;
+    }
+    std::wstring w = utf8_to_wide(path_utf8);
+    for (wchar_t& c : w) {
+        if (c == L'/')
+            c = L'\\';
+    }
+    while (!w.empty() && w.back() == L'\\')
+        w.pop_back();
+    if (!is_safe_base_dir_w(w))
+        return false;
+    g.dir_override_w = std::move(w);
+    g.known_sheets.clear();
+    g.inflight_blobs.clear();
+    g.last_dds_poll_sec = -10.0;
+    if (SC_SDK_HAS(rt.api, log))
+        rt.api->log(rt.self, SC_LOG_INFO, "compathub.sporeeat: dir override set to '%s'", path_utf8);
+    update_diag(rt);
+    return true;
+}
+
+void announce_known_sheets_to_peer(CompatHubRuntime& rt, uint32_t peer_id)
+{
+    if (!g.alive || !g.active_dds || !rt.in_session || !rt.is_host)
+        return;
+    if (peer_id == SC_PEER_INVALID || peer_id == rt.local_peer_id)
+        return;
+    size_t sent = 0u;
+    for (const auto& [inst, ks] : g.known_sheets) {
+        if (++sent > kMaxDdsScanFiles)
+            break;
+        if (!ks.published || ks.blob_hash64 == 0ull)
+            continue;
+        uint8_t pkt[kSpntNetSize] = {};
+        std::memcpy(pkt, kSpntMagic, 4u);
+        write_u32_le(pkt + 4u, inst);
+        write_u64_le(pkt + 8u, ks.blob_hash64);
+        rt.send_to_peer(peer_id, OP_SPOREEAT_DDS_ANNOUNCE, pkt, kSpntNetSize, SC_NET_SEND_RELIABLE);
+    }
+}
+
+bool sync_now(CompatHubRuntime& rt, uint32_t probe_instance, std::string& out_report)
+{
+    if (!g.alive) {
+        out_report = "inactive";
+        return false;
+    }
+    bool ok = false;
+    if (probe_instance != 0u) {
+        ScResourceKey ck{probe_instance, kSpainterCreationType, kSpainterCreationGroup};
+        uint64_t hash64 = 0ull;
+        if (publish_sheet_file(rt, probe_instance, ck, true, &hash64)) {
+            char buf[96] = {};
+            std::snprintf(buf, sizeof(buf), "pub:%08X:%016llX",
+                          static_cast<unsigned>(probe_instance),
+                          static_cast<unsigned long long>(hash64));
+            g.last_probe = buf;
+            out_report = buf;
+            ok = true;
+        } else if (SC_SDK_HAS(rt.api, creation_sidecar_get)) {
+            ScCreationSidecarInfo sc_info{};
+            sc_info.struct_size = static_cast<uint32_t>(sizeof(sc_info));
+            uint8_t mbuf[64] = {};
+            uint32_t mlen = 0u;
+            if (rt.api->creation_sidecar_get(rt.self, &ck, &sc_info, mbuf,
+                                             static_cast<uint32_t>(sizeof(mbuf)), &mlen) == SC_OK &&
+                sc_info.blob_hash64 != 0ull) {
+                request_sheet_if_needed(rt, probe_instance, sc_info.blob_hash64, sc_info.owner_peer);
+                char buf[96] = {};
+                std::snprintf(buf, sizeof(buf), "req:%08X:%016llX",
+                              static_cast<unsigned>(probe_instance),
+                              static_cast<unsigned long long>(sc_info.blob_hash64));
+                g.last_probe = buf;
+                out_report = buf;
+                ok = true;
+            } else {
+                g.last_probe = "miss";
+                out_report = "miss";
+            }
+        }
+    } else {
+        poll_dibujos_dir(rt, true);
+        if (g.active_wfiles) {
+            if (rt.authoritative())
+                mirror_world_files_upload(rt);
+            else
+                mirror_world_files_download(rt);
+        }
+        g.last_probe = "sync_ok";
+        out_report = "sync_ok";
+        ok = true;
+    }
+    update_diag(rt);
+    return ok;
+}
+
+bool run_selftest(CompatHubRuntime& /*rt*/, std::string& out_report)
+{
+    uint32_t inst = 0u;
+    if (!parse_strict_sheet_filename_w(L"sheet_0A1B2C3D.dds", inst) || inst != 0x0A1B2C3Du) {
+        out_report = "sheet_valid_failed";
+        return false;
+    }
+    if (parse_strict_sheet_filename_w(L"../sheet_0A1B2C3D.dds", inst) ||
+        parse_strict_sheet_filename_w(L"sheet_0A1B2C3.dds", inst) ||
+        parse_strict_sheet_filename_w(L"sheet_0A1B2C3D.txt", inst) ||
+        parse_strict_sheet_filename_w(L"sheet_00000000.dds", inst) ||
+        parse_strict_sheet_filename_w(L"C:\\sheet_0A1B2C3D.dds", inst)) {
+        out_report = "sheet_reject_failed";
+        return false;
+    }
+
+    const uint8_t good_dds[8] = {'D', 'D', 'S', ' ', 124u, 0u, 0u, 0u};
+    const uint8_t bad_dds[8]  = {'P', 'N', 'G', ' ', 0u, 0u, 0u, 0u};
+    if (!is_valid_dds_payload(good_dds, sizeof(good_dds)) ||
+        is_valid_dds_payload(bad_dds, sizeof(bad_dds)) ||
+        is_valid_dds_payload(good_dds, 3u)) {
+        out_report = "dds_magic_failed";
+        return false;
+    }
+
+    std::string k;
+    if (!make_world_file_key(true, "game_01.txt", k) || k != "se_save_game_01.txt") {
+        out_report = "wfile_valid_failed";
+        return false;
+    }
+    if (is_allowlisted_world_filename("../game_01.txt") ||
+        is_allowlisted_world_filename("game_01.exe") ||
+        is_allowlisted_world_filename("CON.txt") ||
+        is_allowlisted_world_filename("random.txt")) {
+        out_report = "wfile_reject_failed";
+        return false;
+    }
+
+    out_report = "ok";
+    return true;
+}
+
+} // namespace compathub::shim_sporeeat
