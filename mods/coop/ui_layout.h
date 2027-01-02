@@ -396,7 +396,7 @@ struct GalleryHeaderLayout {
 
 inline GalleryHeaderLayout compute_gallery_header_layout(float gx1, float gx2, float gy1, float tab_h,
                                                          const float cap_widths[GalleryHeaderLayout::kCatCount],
-                                                         float search_lbl_w, float pref_search_w = 196.f,
+                                                         float search_lbl_w, float pref_search_w = 168.f,
                                                          float pref_pad = 50.f, float min_pad = 46.f,
                                                          float gap = 6.f)
 {
@@ -448,7 +448,7 @@ inline GalleryHeaderLayout compute_gallery_header_layout(float gx1, float gx2, f
             tx += w[i] + gap;
         }
         const float sy = gy1 + tab_h + 8.f;
-        const float sw = std::clamp(pref_search_w, 148.f, std::max(148.f, iw * 0.24f));
+        const float sw = std::clamp(pref_search_w, 148.f, std::max(148.f, iw * 0.22f));
         const float sbox_x1 = gx2 - sw;
         const float slbl_x1 = sbox_x1 - 8.f - slw;
         out.search_box_rect = {sbox_x1, sy, gx2, sy + 28.f};

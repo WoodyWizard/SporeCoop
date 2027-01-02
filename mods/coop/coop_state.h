@@ -363,6 +363,7 @@ void add_mark(uint8_t from, const net::Vec3& p, uint32_t mode);
 void chat_log(const std::string& s, uint32_t argb = 0, uint8_t sender = 0xFF,
               MessageType type = MessageType::System);
 void chat_log_event(SystemEvent ev, const std::string& arg, const std::string& rendered, uint32_t argb = 0);
+std::string localize_compat_text(const std::string& text);
 void feed(const std::string& s);
 void feed_kind(const std::string& s, const char* kind);
 void give_target_cycle();

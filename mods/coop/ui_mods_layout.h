@@ -1464,7 +1464,7 @@ inline std::string format_peer_entry(const ModPeerEntry& peer, const PeerLabels&
     std::string status_str;
     switch (peer.mismatch_kind) {
     case PeerMismatchKind::LocalMissing:
-        status_str = labels.required;
+        status_str = (peer.status_code == kPeerOptional) ? labels.optional : labels.required;
         if (!note.empty() && note != "missing") {
             status_str += " ";
             status_str += note;

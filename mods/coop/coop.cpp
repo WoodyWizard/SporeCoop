@@ -3488,6 +3488,7 @@ void init_ui()
     a.mod_rescan = modsdk::ui_rescan;
     a.mod_copy_list = [] { return modsdk::ui_copy_modlist(); };
     a.mod_open_folder = modsdk::ui_open_folder;
+    a.localize_compat = localize_compat_text;
     a.default_port = default_port();
     coop_ui::init(H, M, std::move(a));
 }

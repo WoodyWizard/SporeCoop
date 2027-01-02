@@ -21,6 +21,10 @@ enum class SystemEvent : uint8_t {
     JoiningAddr,
     JoiningMasked,
     Disconnected,
+    OutfitOwnTribe,
+    OutfitSharedTribe,
+    UpdatedDesign,
+    CompatNotice,
 };
 
 struct ChatMessage {

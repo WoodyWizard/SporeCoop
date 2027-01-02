@@ -80,7 +80,7 @@ inline constexpr CompatHubOptionSpec kCompatHubOptionSpecs[] = {
         "Allow Force-Save Creations",
         "Принуд. сохранения",
         "Allow Force-Saved, over-complexity, and unbounded-scale creations across peers with defensive bone and part fallback guards.",
-        "Разрешить творения с Force Save, превышенной сложностью и снятыми лимитами масштаба между игроками с защитой скелета и подменой отсутствующих деталей.",
+        "Разрешить творения с принудительным сохранением, превышенной сложностью и снятыми лимитами масштаба между игроками с защитой скелета и подменой отсутствующих деталей.",
         0u, nullptr, nullptr,
     },
     {

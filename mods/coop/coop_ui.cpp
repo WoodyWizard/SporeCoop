@@ -1634,6 +1634,19 @@ static Win add_button(std::vector<Win>& page, const char* name, const Rect& r, c
     return w;
 }
 
+// V3-B-01 / REA-B-02: Convert HWND client click coordinates into UTFWin root coordinates so post-resize
+// fallback clicks under input lock hit the exact target widget (including split '<' / '>' integer steppers).
+static void last_click_utfwin(int& cx, int& cy)
+{
+    mouse::last_click(cx, cy);
+    int cw = 0, ch = 0;
+    if (!mouse::client_size(cw, ch) && H)
+        H->screen_size(&cw, &ch);
+    Win root = sui::main_window();
+    Rect rr = root ? sui::real_area(root) : (D.root ? sui::real_area(D.root) : Rect{});
+    scale_client_to_utfwin(cx, cy, cw, ch, rr.w(), rr.h());
+}
+
 // Adapter connecting LockedClickController to the live F9 UTFWin dialog (BUG-0273, BUG-2235).
 struct LockedClickEnv {
     bool mouse_fix() const { return mouse::g_fix; }
@@ -1641,7 +1654,7 @@ struct LockedClickEnv {
     bool root_visible() const { return D.root && sui::visible(D.root); }
     bool clicks_locked() const { return ::coop_ui::clicks_locked(); }
     bool dropdown_open() const { return g_dd_open; }
-    void last_click(int& cx, int& cy) const { mouse::last_click(cx, cy); }
+    void last_click(int& cx, int& cy) const { last_click_utfwin(cx, cy); }
     bool modal_occludes(int cx, int cy) const
     {
         Win modal = (Win)game_modal();
@@ -1777,7 +1790,7 @@ struct LockedEditEnv {
     bool root_visible() const { return D.root && sui::visible(D.root); }
     bool root_up() const { return ::coop_ui::root_up(); }
     bool clicks_locked() const { return ::coop_ui::clicks_locked(); }
-    void last_click(int& cx, int& cy) const { mouse::last_click(cx, cy); }
+    void last_click(int& cx, int& cy) const { last_click_utfwin(cx, cy); }
     bool modal_occludes(int cx, int cy)
     {
         Win m = modal_now();
@@ -3612,9 +3625,9 @@ static void refresh_creations()
     const std::string sl = T("Search:");
     const float slw = std::max(54.f, std::round(text_width(sl) + 12.f));
     const float tab_pad = i18n::lang() == i18n::Lang::En ? 48.f : 52.f;
-    const float pref_sw = g_shell.compact ? 148.f : 196.f;
-    // REA-A-01 / Gemini P0-1: NEVER scale gallery filter pills below min_pad (46 px); put Search cleanly on Row 2
-    // at 720p/1080p so all 5 tabs fit Row 1 un-wrapped across all 5 locales, and wrap 2 rows cleanly at 800x600.
+    const float pref_sw = g_shell.compact ? 148.f : 168.f;
+    // REA-A-01 / Gemini P0-1 / V3-A-01: NEVER scale gallery filter pills below min_pad (46 px); put Search cleanly
+    // on Row 2 at 720p/1080p (168 px) so all 5 tabs fit Row 1 un-wrapped and Civ Models slot/status keep ample room.
     const auto gl = ui_layout::compute_gallery_header_layout(gx1, gx2, gy1, tab_h, cat_cap_w, slw, pref_sw, tab_pad);
     for (int i = 0; i < 5; i++) {
         if (!D.gal_cat_btn[i])
@@ -3650,7 +3663,8 @@ static void refresh_creations()
             slbl = (g_gal_sub == 0) ? std::string(T("Tribe Outfit")) + " (1/2)"
                                     : std::string(T("Space Captain")) + " (2/2)";
         }
-        const float max_lbl_w = std::max(150.f, std::min(300.f, (status_lim_x2 - gx1) - 180.f));
+        // V3-A-01: allow full localized slot label + "(N/13)" (up to 360 px) without clipping navigation counter.
+        const float max_lbl_w = std::max(150.f, std::min(360.f, (status_lim_x2 - gx1) - 160.f));
         float lbl_w = std::min(max_lbl_w, std::max(150.f, std::round(text_width(slbl) + 8.f)));
         set_rect(D.gal_sub_prev, {gx1, sy, gx1 + 36.f, sy + 28.f});
         set_rect(D.gal_sub_lbl, {gx1 + 44.f, sy + 2.f, gx1 + 44.f + lbl_w, sy + 26.f});
@@ -3679,31 +3693,47 @@ static void refresh_creations()
     const float gal_gap = g_shell.compact ? 8.f : 12.f;
     const ui_layout::Box gal_grid{gx1, gl.grid_top_y, gx2, g_shell.body.y2 - (g_shell.compact ? 46.f : 52.f)};
 
-    // REA-A-02: Derive page-level gameplay species lock consistently with Lobby arrows and coop.cpp:3455.
+    // REA-A-02 + V3-A-02: Derive page-level species lock (both active gameplay lock AND Guest host-only creature mode).
     const bool cat_species = (g_gal_cat == 0 || g_gal_cat == 1);
+    const bool host_species_locked = cat_species && (A.role() == 2) && A.one_creature && A.one_creature();
     const std::string play_lock_why =
         (cat_species && A.creation_locked_reason) ? A.creation_locked_reason() : std::string{};
     const bool play_locked = !play_lock_why.empty();
+    const bool gallery_locked = play_locked || host_species_locked;
+    if (gallery_locked && !g_gal_status.empty())
+        g_gal_status.clear(); // V3-A-03: active lock banner always takes priority over stale "Selected:" feedback.
 
     int locked_cnt = 0;
     for (int fidx : filtered)
         if (all_items[(size_t)fidx].locked)
             locked_cnt++;
-    const int avail_cnt = play_locked ? 0 : (g_gal_total - locked_cnt);
+    const int avail_cnt = gallery_locked ? 0 : (g_gal_total - locked_cnt);
 
     std::string st_txt = g_gal_status;
     uint32_t st_col = g_gal_status_color;
     const bool is_empty = all_items.empty();
+    const bool no_match = !is_empty && filtered.empty();
     if (D.gal_empty) {
-        show(D.gal_empty, is_empty);
+        show(D.gal_empty, is_empty || no_match);
         if (is_empty) {
             text(D.gal_empty, T("No creations of this type in My Creations yet - build one in an editor!"));
             color(D.gal_empty, kDim);
+        } else if (no_match) {
+            text(D.gal_empty, T("No matching creations"));
+            color(D.gal_empty, kDim);
         }
     }
+    auto it_st = g_cache.find(D.gal_status);
+    const float status_w = (it_st != g_cache.end() && it_st->second.box.w() > 40.f) ? it_st->second.box.w() : (status_lim_x2 - gx1);
     if (st_txt.empty()) {
         if (is_empty) {
             st_txt.clear();
+        } else if (no_match) {
+            st_txt = T("No matching creations");
+            st_col = kDim;
+        } else if (host_species_locked) {
+            st_txt = T("Browsing only: host controls everyone's species.");
+            st_col = 0xFFE5B46Cu;
         } else if (play_locked) {
             st_txt = T("Browsing only: species swap locked during play.");
             st_col = 0xFFE5B46Cu;
@@ -3714,16 +3744,20 @@ static void refresh_creations()
             st_col = kDim;
         } else if (g_gal_total == 1) {
             st_txt = T("1 model found - click the card to select");
+            if (caption_width(st_txt) + 30.f > status_w)
+                st_txt = T("1 model");
             st_col = kDim;
         } else {
             char sb[160];
             snprintf(sb, sizeof sb, T("%d models found - click any card to select"), g_gal_total);
             st_txt = sb;
+            if (caption_width(st_txt) + 30.f > status_w) {
+                snprintf(sb, sizeof sb, T("%d models"), g_gal_total);
+                st_txt = sb;
+            }
             st_col = kDim;
         }
     }
-    auto it_st = g_cache.find(D.gal_status);
-    const float status_w = (it_st != g_cache.end() && it_st->second.box.w() > 40.f) ? it_st->second.box.w() : (status_lim_x2 - gx1);
     st_txt = trim_left_label(std::move(st_txt), status_w);
     text(D.gal_status, st_txt);
     color(D.gal_status, st_col);
@@ -3752,7 +3786,7 @@ static void refresh_creations()
 
         const ModelEntry& item = all_items[filtered[idx]];
         D.gal_slot_item[i] = item;
-        const bool card_disabled = item.locked || play_locked;
+        const bool card_disabled = item.locked || gallery_locked;
         ui_theme::BtnStyle card_st = item.selected   ? ui_theme::BtnStyle::CardSelected
                                      : card_disabled ? ui_theme::BtnStyle::CardLocked
                                                      : ui_theme::BtnStyle::CardIdle;
@@ -4193,6 +4227,14 @@ static void refresh_lobby()
             return std::string("* ") + T("joining ") + (m.sys_arg.empty() ? std::string(T("a host name")) : m.sys_arg);
         case SystemEvent::Disconnected:
             return std::string("* ") + T("disconnected: ") + m.sys_arg;
+        case SystemEvent::OutfitOwnTribe:
+            return "* " + m.sys_arg + T(" made a new outfit for its tribe");
+        case SystemEvent::OutfitSharedTribe:
+            return "* " + m.sys_arg + T(" made a new outfit for the tribe");
+        case SystemEvent::UpdatedDesign:
+            return "* " + m.sys_arg + T(" updated a design");
+        case SystemEvent::CompatNotice:
+            return std::string("* ") + (A.localize_compat ? A.localize_compat(m.sys_arg) : m.sys_arg);
         case SystemEvent::None:
         default:
             return m.text;
@@ -5179,9 +5221,9 @@ static void do_dropdown_pick(int idx)
         if (!mod_id.empty() && !opt_key.empty() && A.mod_set_option) {
             std::string err;
             if (!A.mod_set_option(mod_id, opt_key, val, err))
-                flash_status(err.empty() ? T("Could not update mod option") : err, true, 5.0);
+                flash_mods_status(err.empty() ? T("Could not update mod option") : err, true, 5.0);
             else if (!err.empty())
-                flash_status(err, false, 4.0);
+                flash_mods_status(err, false, 4.0);
         }
         invalidate_mods_snap();
         g_dirty = true;
@@ -6094,7 +6136,10 @@ static void do_mod_row_action(int row)
         flash_mods_status(err, false, 6.0);
     } else {
         const std::string& disp = g_mods_row_name[row].empty() ? id : g_mods_row_name[row];
-        flash_mods_status(disp + ": " + (want ? T("Loaded") : T("Off")), false, 4.0);
+        flash_mods_status(disp + ": " +
+                              (want ? T("Enabled for next launch (restart required)")
+                                    : T("Disabled for next launch (restart required)")),
+                          false, 5.0);
     }
     invalidate_mods_snap();
     g_dirty = true;
@@ -6338,7 +6383,8 @@ static void refresh_mods()
             snprintf(mbuf, sizeof mbuf, T("%s has extra mod %s."), bad_peer->peer_name.c_str(), mname.c_str());
             break;
         case mods_layout::PeerMismatchKind::HashDiff:
-            snprintf(mbuf, sizeof mbuf, T("%s has a modified copy of %s."), bad_peer->peer_name.c_str(), mname.c_str());
+            snprintf(mbuf, sizeof mbuf, T("Your copy of %s differs from %s."), mname.c_str(),
+                     bad_peer->peer_name.c_str());
             break;
         case mods_layout::PeerMismatchKind::VersionDiff:
             snprintf(mbuf, sizeof mbuf, T("%s has a mismatched version of %s."), bad_peer->peer_name.c_str(),
@@ -6349,9 +6395,10 @@ static void refresh_mods()
             snprintf(mbuf, sizeof mbuf, T("%s is missing %s."), bad_peer->peer_name.c_str(), mname.c_str());
             break;
         }
-        const char* pol_note = (entry.tier != mods_layout::kTierRequired)
+        const bool is_req = (entry.tier == mods_layout::kTierRequired) || bad_peer->blocking;
+        const char* pol_note = !is_req
                                    ? T("Optional mod; joining is allowed.")
-                               : g_mods_snap.mismatch_policy == mods_layout::kPolicyStrict
+                               : (bad_peer->blocking || g_mods_snap.mismatch_policy == mods_layout::kPolicyStrict)
                                    ? T("Strict mode blocks joining until mods match.")
                                : g_mods_snap.mismatch_policy == mods_layout::kPolicyPermissive
                                    ? T("Allow mode permits joining.")
@@ -8775,9 +8822,12 @@ std::string debug_state()
         }
         for (int k = 0; k < mods_layout::kMaxDetailOpts && k < (int)g_mods_sel_opts.size(); k++) {
             if (D.mods_opt_btn[k] && sui::visible(D.mods_opt_btn[k])) {
+                const bool is_int = (g_mods_sel_opts[(size_t)k].kind == mods_layout::kOptIntRange);
+                const std::string val_cap = (is_int && D.mods_opt_val[k] && sui::visible(D.mods_opt_val[k]))
+                                                ? sui::caption(D.mods_opt_val[k])
+                                                : sui::caption(D.mods_opt_btn[k]);
                 s += "modoptrow " + std::to_string(k) + " '" + g_mods_sel_opts[(size_t)k].key + "' '" +
-                     (D.mods_opt_lbl[k] ? sui::caption(D.mods_opt_lbl[k]) : "") + "' '" +
-                     sui::caption(D.mods_opt_btn[k]) + "' en=" +
+                     (D.mods_opt_lbl[k] ? sui::caption(D.mods_opt_lbl[k]) : "") + "' '" + val_cap + "' en=" +
                      ((sui::flags(D.mods_opt_btn[k]) & sui::kFlagEnabled) ? "1" : "0") + "\n";
             }
         }

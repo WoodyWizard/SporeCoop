@@ -32,6 +32,8 @@ void own_click(int x, int y);
 bool last_click_own();
 // where the last one was, in the game window's client pixels
 void last_click(int& x, int& y);
+// current game window client area size in pixels (false when window handle is unavailable)
+bool client_size(int& w, int& h);
 
 // BUG-0713 (class BUG-0429: mod input read globally): the one way the mod reads a key or the pointer. A key counts
 // when the game window took its WM_KEYDOWN / WM_SYSKEYDOWN (not the auto-repeat), so a key pressed while another

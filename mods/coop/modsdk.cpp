@@ -9810,7 +9810,7 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                                 else if (eff == PeerModStatus::Extra)
                                     eff = PeerModStatus::Missing;
                             }
-                            const bool req_tier = (m->manifest.tier == ModTier::GameplaySync);
+                            const bool req_tier = (std::max(m->manifest.tier, d.tier) == ModTier::GameplaySync);
                             const bool strict_block = req_tier && (snap.mismatch_policy == kPolicyStrict);
                             switch (eff) {
                             case PeerModStatus::Matched:
@@ -9919,8 +9919,68 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
         snap.entries.push_back(std::move(e));
     }
 
-    // P1-3: On Guest, synthesize missing-from-local Host mods into ui_snapshot() as ModRowStatus::Mismatch
-    // (non-toggleable) so Guests immediately see every Host mod they need to install.
+    // V3-B-02: On Host, synthesize read-only rows for Guest-only PeerModStatus::Extra mods so Strict-blocked
+    // or Warn-flagged extra GameplaySync mods on guests appear visibly in Host's Mods list and increment issue_count.
+    if (in_sess && is_host) {
+        std::map<std::string, size_t> synth_idx;
+        for (const auto& p : players) {
+            if (p.id == 0u)
+                continue;
+            auto rit = g_peer_reports.find(p.id);
+            if (rit == g_peer_reports.end())
+                continue;
+            for (const auto& d : rit->second.entries) {
+                if (d.status != PeerModStatus::Extra)
+                    continue;
+                if (find_mod_by_id_locked(d.id) != nullptr)
+                    continue;
+                const bool req_tier = (d.tier == ModTier::GameplaySync);
+                const bool raw_pkg = (d.kind == ModKind::Package && d.id.rfind("pkg.", 0) == 0);
+                const std::string disp_ver = (raw_pkg && d.peer_version == "1.0.0") ? std::string() : d.peer_version;
+                ModPeerEntry pe;
+                pe.peer_name = p.name;
+                pe.status_code = req_tier ? kPeerMismatch : kPeerOptional;
+                pe.mismatch_kind = PeerMismatchKind::PeerExtra;
+                pe.blocking = (req_tier && snap.mismatch_policy == kPolicyStrict);
+                pe.version_note = disp_ver.empty() ? std::string() : ("v" + disp_ver);
+                pe.detail = p.name + ": Extra" + (pe.version_note.empty() ? "" : (" " + pe.version_note));
+                auto sit = synth_idx.find(d.id);
+                if (sit != synth_idx.end()) {
+                    auto& existing = snap.entries[sit->second];
+                    if (req_tier) {
+                        existing.tier = (int)ModTier::GameplaySync;
+                        existing.status = ModRowStatus::Mismatch;
+                    }
+                    existing.peers.push_back(std::move(pe));
+                } else {
+                    ModUiEntry e;
+                    e.id = d.id;
+                    e.name = d.id;
+                    e.version = disp_ver;
+                    if (d.kind == ModKind::Package)
+                        e.kind = kModKindPackage;
+                    else if (d.kind == ModKind::ExternalLoader)
+                        e.kind = kModKindExternal;
+                    else
+                        e.kind = kModKindSdk;
+                    e.tier = (int)d.tier;
+                    e.status = req_tier ? ModRowStatus::Mismatch : ModRowStatus::ClientOnly;
+                    e.enabled = false;
+                    e.toggleable = false;
+                    e.restart_needed = false;
+                    e.hash_short = hash64_short(d.peer_hash64);
+                    e.path_hint = i18n::tr("Peer mod (not installed on host)");
+                    e.peers.push_back(std::move(pe));
+                    synth_idx[d.id] = snap.entries.size();
+                    snap.entries.push_back(std::move(e));
+                }
+            }
+        }
+    }
+
+    // P1-3 + V3-B-03: On Guest, synthesize missing-from-local Host mods into ui_snapshot():
+    // GameplaySync mods surface as ModRowStatus::Mismatch (Required), while AssetCompat/Optional mods
+    // surface calmly as non-blocking Optional/ClientOnly (never falsely claiming Required or Strict block!).
     if (in_sess && !is_host) {
         auto hrit = g_peer_reports.find(0u);
         if (hrit != g_peer_reports.end()) {
@@ -9936,10 +9996,12 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                     continue;
                 if (find_mod_by_id_locked(d.id) != nullptr)
                     continue; // Already represented above (e.g. locally disabled)
+                const bool req_tier = (d.tier == ModTier::GameplaySync);
+                const bool raw_pkg = (d.kind == ModKind::Package && d.id.rfind("pkg.", 0) == 0);
                 ModUiEntry e;
                 e.id = d.id;
                 e.name = d.id;
-                e.version = (d.kind == ModKind::Package && d.host_version == "1.0.0") ? std::string() : d.host_version;
+                e.version = (raw_pkg && d.host_version == "1.0.0") ? std::string() : d.host_version;
                 if (d.kind == ModKind::Package)
                     e.kind = kModKindPackage;
                 else if (d.kind == ModKind::ExternalLoader)
@@ -9947,22 +10009,21 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                 else
                     e.kind = kModKindSdk;
                 e.tier = (int)d.tier;
-                e.status = ModRowStatus::Mismatch;
+                e.status = req_tier ? ModRowStatus::Mismatch : ModRowStatus::ClientOnly;
                 e.enabled = false;
                 e.toggleable = false;
                 e.restart_needed = false;
                 e.hash_short = hash64_short(d.host_hash64);
                 e.path_hint = i18n::tr("Host mod (not installed locally)");
-                e.conflict_reason = (d.tier == ModTier::GameplaySync)
-                                        ? i18n::tr("Required by host (missing locally)")
-                                        : i18n::tr("Installed on host (missing locally)");
+                // Leave conflict_reason empty so build_mismatch_summary() renders exact localized direction + policy!
                 ModPeerEntry pe;
                 pe.peer_name = host_name;
-                pe.status_code = kPeerMissing;
+                pe.status_code = req_tier ? kPeerMissing : kPeerOptional;
                 pe.mismatch_kind = PeerMismatchKind::LocalMissing;
-                pe.blocking = (d.tier == ModTier::GameplaySync && snap.mismatch_policy == kPolicyStrict);
+                pe.blocking = (req_tier && snap.mismatch_policy == kPolicyStrict);
                 pe.version_note = e.version.empty() ? std::string() : ("v" + e.version);
-                pe.detail = host_name + ": Required" + (pe.version_note.empty() ? "" : (" " + pe.version_note));
+                pe.detail = host_name + (req_tier ? ": Required" : ": Optional") +
+                            (pe.version_note.empty() ? "" : (" " + pe.version_note));
                 e.peers.push_back(std::move(pe));
                 snap.entries.push_back(std::move(e));
             }
@@ -9992,6 +10053,14 @@ bool ui_toggle_mod(const std::string& id, bool enable, std::string& err)
         g_disabled_ids.insert(id);
     mod->restart_needed = (mod->enabled != mod->loaded) || mod->disk_update_pending;
     persist_disabled_ids_locked();
+    // V3-B-05: return accurate post-toggle status (never claim "Loaded" when restart_needed is true!).
+    const std::string& disp = mod->manifest.name.empty() ? mod->manifest.id : mod->manifest.name;
+    if (mod->restart_needed)
+        err = disp + ": " +
+              (enable ? i18n::tr("Enabled for next launch (restart required)")
+                      : i18n::tr("Disabled for next launch (restart required)"));
+    else
+        err = disp + ": " + (enable ? i18n::tr("Loaded") : i18n::tr("Off"));
     return true;
 }
 

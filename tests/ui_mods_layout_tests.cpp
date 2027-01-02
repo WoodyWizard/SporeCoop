@@ -880,6 +880,8 @@ static void test_memory_badges_peers_options_and_tooltips()
         PeerLabels pl;
         ModPeerEntry lm{"Alice", kPeerMissing, "Alice: Required v1.0.0", "v1.0.0", PeerMismatchKind::LocalMissing, true};
         CHECK(format_peer_entry(lm, pl) == "Alice: Required v1.0.0");
+        ModPeerEntry lm_opt{"Alice", kPeerOptional, "Alice: Optional v1.0.0", "v1.0.0", PeerMismatchKind::LocalMissing, false};
+        CHECK(format_peer_entry(lm_opt, pl) == "Alice: Client-Only v1.0.0");
         ModPeerEntry pm{"Bob", kPeerMissing, "Bob: Missing", "", PeerMismatchKind::PeerMissing, false};
         CHECK(format_peer_entry(pm, pl) == "Bob: Missing");
         ModPeerEntry pe{"Bob", kPeerMismatch, "Bob: Extra", "", PeerMismatchKind::PeerExtra, false};

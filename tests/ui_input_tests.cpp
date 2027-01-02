@@ -1853,10 +1853,20 @@ static void test_mods_tab_i18n_and_locked_click_integration()
                     cw[i] = caption_width(i18n::tr_lang(l, kGalCats[i]));
                 const float slw = std::max(54.f, std::round(text_width(i18n::tr_lang(l, "Search:")) + 12.f));
                 const auto gl = ui_layout::compute_gallery_header_layout(
-                    gx1, gx2, gy1, tab_h, cw, slw, sh.compact ? 148.f : 196.f, l == i18n::Lang::En ? 48.f : 52.f);
+                    gx1, gx2, gy1, tab_h, cw, slw, sh.compact ? 148.f : 168.f, l == i18n::Lang::En ? 48.f : 52.f);
                 if (r.first >= 1280) {
                     CHECK(!gl.tabs_two_rows);
                     CHECK(gl.search_on_row2);
+                    // V3-A-01: Civ Models longest slot label + short model count fit cleanly without clipping "(1/13)"!
+                    const std::string slot_lbl = std::string(i18n::tr_lang(l, "Slot: ")) +
+                                                 i18n::tr_lang(l, "Religious Land") + " (1/13)";
+                    const float max_lbl = std::max(150.f, std::min(360.f, (gl.status_max_x2 - gx1) - 160.f));
+                    const float lbl_w = std::min(max_lbl, std::max(150.f, std::round(text_width(slot_lbl) + 8.f)));
+                    CHECK(caption_width(slot_lbl) + 30.f <= lbl_w + 18.f);
+                    const float st_room = gl.status_max_x2 - (gx1 + 98.f + lbl_w);
+                    char mb[64];
+                    snprintf(mb, sizeof mb, i18n::tr_lang(l, "%d models"), 7);
+                    CHECK(caption_width(mb) + 30.f <= st_room);
                 }
                 for (int i = 0; i < 5; ++i) {
                     CHECK(gl.tab_rects[i].w() >= std::ceil(cw[i] + 46.f) - 0.01f);
@@ -1901,6 +1911,10 @@ static void test_mods_tab_i18n_and_locked_click_integration()
             CHECK(cs.push("* hosting on UDP port 47812", 0, 0xFF, 1.0, MessageType::System,
                           SystemEvent::HostingPort, "47812"));
             CHECK(cs.push("* Bob joined", 0, 0xFF, 2.0, MessageType::System, SystemEvent::PlayerJoined, "Bob"));
+            CHECK(cs.push("* Alice made a new outfit for its tribe", 0, 0xFF, 2.5, MessageType::System,
+                          SystemEvent::OutfitOwnTribe, "Alice"));
+            CHECK(cs.push("* Alice updated a design", 0, 0xFF, 2.7, MessageType::System,
+                          SystemEvent::UpdatedDesign, "Alice"));
             CHECK(cs.push("Bob: hello there", 0xFF88CCFFu, 1, 3.0, MessageType::Player));
             ChatWrapCache cache;
             auto render_lang = [&](i18n::Lang l) {
@@ -1911,50 +1925,75 @@ static void test_mods_tab_i18n_and_locked_click_integration()
                             return std::string("* ") + i18n::tr_lang(l, "hosting on UDP port ") + m.sys_arg;
                         if (m.sys_event == SystemEvent::PlayerJoined)
                             return "* " + m.sys_arg + i18n::tr_lang(l, " joined");
+                        if (m.sys_event == SystemEvent::OutfitOwnTribe)
+                            return "* " + m.sys_arg + i18n::tr_lang(l, " made a new outfit for its tribe");
+                        if (m.sys_event == SystemEvent::UpdatedDesign)
+                            return "* " + m.sys_arg + i18n::tr_lang(l, " updated a design");
                         return m.text;
                     },
                     [](const std::string& s) { return std::vector<std::string>{s}; });
             };
             const auto en_lines = render_lang(i18n::Lang::En);
-            CHECK(en_lines.size() == 3 && en_lines[0].text == "* hosting on UDP port 47812" &&
-                  en_lines[1].text == "* Bob joined" && en_lines[2].text == "Bob: hello there");
+            CHECK(en_lines.size() == 5 && en_lines[0].text == "* hosting on UDP port 47812" &&
+                  en_lines[1].text == "* Bob joined" &&
+                  en_lines[2].text == "* Alice made a new outfit for its tribe" &&
+                  en_lines[3].text == "* Alice updated a design" &&
+                  en_lines[4].text == "Bob: hello there");
             const auto ru_lines = render_lang(i18n::Lang::Ru);
-            CHECK(ru_lines.size() == 3);
+            CHECK(ru_lines.size() == 5);
             CHECK(ru_lines[0].text != en_lines[0].text && ru_lines[0].text.find("47812") != std::string::npos);
             CHECK(ru_lines[1].text != en_lines[1].text && ru_lines[1].text.find("Bob") != std::string::npos);
-            CHECK(ru_lines[2].text == "Bob: hello there"); // Player-authored text stays verbatim!
+            CHECK(ru_lines[2].text != en_lines[2].text && ru_lines[2].text.find("Alice") != std::string::npos);
+            CHECK(ru_lines[3].text != en_lines[3].text && ru_lines[3].text.find("Alice") != std::string::npos);
+            CHECK(ru_lines[4].text == "Bob: hello there"); // Player-authored text stays verbatim!
         }
 
-        // REA-B-02: Delayed 0.5 s LockedClickController dispatch on separate '<' and '>' stepper widgets preserves direction.
+        // V3-B-01 + REA-B-02: Post-resize HWND-to-UTFWin scaling + delayed 0.5 s LockedClickController dispatch
+        // on separate '<' and '>' stepper widgets ALWAYS hits the exact intended button!
         {
+            // Astra V3-B-01 exact repro: UTFWin root 1280x720, resized HWND client 1152x720.
+            // Clicking '>' at UTFWin (1150, 469) arrives as HWND client (1035, 469), which unscaled would hit '<'!
+            int sx = 1035, sy = 469;
+            coop_ui::scale_client_to_utfwin(sx, sy, 1152, 720, 1280.f, 720.f);
+            CHECK(sx == 1150 && sy == 469);
+
+            // Second scaling check: 1440x900 UTFWin root vs 800x600 HWND client.
+            int sx2 = 400, sy2 = 300;
+            coop_ui::scale_client_to_utfwin(sx2, sy2, 800, 600, 1440.f, 900.f);
+            CHECK(sx2 == 720 && sy2 == 450);
+
             FakeClickEnv env;
             coop_ui::LockedClickController ctl;
             env.ctl = &ctl;
-            FakeWidget dec_btn{{1020.f, 456.f, 1054.f, 482.f}, "<"};
-            FakeWidget inc_btn{{1128.f, 456.f, 1162.f, 482.f}, ">"};
+            FakeWidget dec_btn{{1029.f, 456.f, 1055.f, 482.f}, "<"};
+            FakeWidget inc_btn{{1136.f, 456.f, 1162.f, 482.f}, ">"};
             int bonus_dna = 0;
             env.add_button(&dec_btn, [&] { bonus_dna = step_int_option(bonus_dna, 0, 50, -1); });
             env.add_button(&inc_btn, [&] { bonus_dna = step_int_option(bonus_dna, 0, 50, +1); });
             ctl.set_binding(&dec_btn, "modoptdec:hello:bonus_dna:0");
             ctl.set_binding(&inc_btn, "modoptinc:hello:bonus_dna:0");
 
-            // Click '<' -> after 0.5 s delayed fallback, wraps 0 -> 50 (never +1 -> 1!).
-            env.click_x = 1037;
-            env.click_y = 469;
+            // Post-resize click on '>' arrives as HWND (1035, 469) -> scaled to UTFWin (1150, 469) -> increments 0 -> 1!
+            int rx = 1035, ry = 469;
+            coop_ui::scale_client_to_utfwin(rx, ry, 1152, 720, 1280.f, 720.f);
+            env.click_x = rx;
+            env.click_y = ry;
             ctl.tick(true, 10.00, env);
             CHECK(ctl.has_pending());
-            // Move click coordinates elsewhere before fallback fires (simulates cursor/resize drift during 0.5 s wait).
-            env.click_x = 1150;
+            // Move click coordinates elsewhere before fallback fires (simulates cursor drift during 0.5 s wait).
+            env.click_x = 1035;
             env.click_y = 469;
             ctl.tick(false, 10.55, env);
             env.flush_outside();
-            CHECK(bonus_dna == 50);
+            CHECK(bonus_dna == 1);
 
-            // Click '>' -> wraps 50 -> 0.
-            ctl.set_binding(&dec_btn, "modoptdec:hello:bonus_dna:50");
-            ctl.set_binding(&inc_btn, "modoptinc:hello:bonus_dna:50");
-            env.click_x = 1145;
-            env.click_y = 469;
+            // Post-resize click on '<' at UTFWin (1042, 469) arrives as HWND (938, 469) -> scaled to 1042 -> decrements 1 -> 0!
+            ctl.set_binding(&dec_btn, "modoptdec:hello:bonus_dna:1");
+            ctl.set_binding(&inc_btn, "modoptinc:hello:bonus_dna:1");
+            int lx = 938, ly = 469;
+            coop_ui::scale_client_to_utfwin(lx, ly, 1152, 720, 1280.f, 720.f);
+            env.click_x = lx;
+            env.click_y = ly;
             ctl.tick(true, 11.00, env);
             ctl.tick(false, 11.55, env);
             env.flush_outside();

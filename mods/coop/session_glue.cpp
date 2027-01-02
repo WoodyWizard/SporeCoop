@@ -440,7 +440,7 @@ void on_mode_change(uint32_t from, uint32_t to)
         std::string msg = g_name + (stage_rivals ? i18n::tr(" made a new outfit for its tribe")
                                                  : i18n::tr(" made a new outfit for the tribe"));
         feed(msg);
-        chat_log("* " + msg);
+        chat_log_event(stage_rivals ? SystemEvent::OutfitOwnTribe : SystemEvent::OutfitSharedTribe, g_name, "* " + msg);
         return;
     }
     g_evo_cine = false;
@@ -461,11 +461,11 @@ void on_mode_change(uint32_t from, uint32_t to)
         std::string msg = g_name + (stage_rivals ? i18n::tr(" made a new outfit for its tribe")
                                                  : i18n::tr(" made a new outfit for the tribe"));
         feed(msg);
-        chat_log("* " + msg);
+        chat_log_event(stage_rivals ? SystemEvent::OutfitOwnTribe : SystemEvent::OutfitSharedTribe, g_name, "* " + msg);
     } else if (design_stage(to) && stage_rivals) {
         std::string msg = g_name + i18n::tr(" updated a design");
         feed(msg);
-        chat_log("* " + msg);
+        chat_log_event(SystemEvent::UpdatedDesign, g_name, "* " + msg);
     } else {
         notice(new_stage            ? g_name + i18n::tr(" entered the ") + i18n::tr(modes::mode_name(to))
                : other_save         ? g_name + i18n::tr(" loaded another game: everybody follows")
@@ -1309,7 +1309,7 @@ static std::string localize_version_warn(const std::string& player, const std::s
     return buf;
 }
 
-static std::string localize_compat_text(const std::string& text)
+std::string localize_compat_text(const std::string& text)
 {
     if (text.empty() || i18n::lang() == i18n::Lang::En)
         return text;
@@ -2285,7 +2285,7 @@ void setup_callbacks()
         H->log(M, SK_WARN, "compat: %s", text.c_str());
         std::string shown = localize_compat_text(text);
         feed_kind(shown, refused ? "leave" : "info");
-        chat_log("* " + shown);
+        chat_log_event(SystemEvent::CompatNotice, text, "* " + shown);
     };
     g_sess.cb.player_leave = handle_player_leave;
     g_sess.cb.player_state = handle_player_state;

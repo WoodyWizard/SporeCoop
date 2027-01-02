@@ -606,12 +606,14 @@ def main():
         'mods': [],
     }
 
+    backup_complete = False
     try:
         if mods_root_existed:
             backup_mods_root = mods_root + '.lab103_bak'
             if os.path.exists(backup_mods_root):
                 shutil.rmtree(backup_mods_root)
             shutil.copytree(mods_root, backup_mods_root)
+            backup_complete = True
 
         if not args.no_restart:
             print(f'[103-verify] Preparing clean lane {lane.LANE} (host instance {lane.HOST})...', flush=True)
@@ -921,9 +923,11 @@ def main():
         if os.path.isdir(compathub_dst):
             shutil.rmtree(compathub_dst, ignore_errors=True)
 
-        if backup_mods_root and os.path.isdir(backup_mods_root):
+        if backup_complete and backup_mods_root and os.path.isdir(backup_mods_root):
             shutil.rmtree(mods_root, ignore_errors=True)
             shutil.move(backup_mods_root, mods_root)
+        elif backup_mods_root and os.path.isdir(backup_mods_root):
+            shutil.rmtree(backup_mods_root, ignore_errors=True)
         elif not mods_root_existed and os.path.isdir(mods_root):
             shutil.rmtree(mods_root, ignore_errors=True)
 
