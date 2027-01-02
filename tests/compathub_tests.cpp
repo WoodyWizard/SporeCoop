@@ -1766,9 +1766,13 @@ void test_real_shipped_filenames_and_non_collisions()
         }
     }
 
-    // Negative false-positive guards (exact .package match prevents unrelated texture packs from hitting #35).
+    // Negative false-positive guards (exact .package match prevents unrelated texture/intro packs from hitting #35/#42).
     const MatchSummary neg_tex = evaluate_inventory({DetectedItem{"DataEP1/2xCreatureTextures.package", false, SC_PKG_SRC_DATA_EP1}});
     CHECK_EQ(neg_tex.matched.size(), 0u, "2xCreatureTextures.package must not trigger #35 creature-stage-extender");
+    const MatchSummary neg_ct = evaluate_inventory({DetectedItem{"DataEP1/CherryTree-2024-NoIntro.package", false, SC_PKG_SRC_DATA_EP1}});
+    CHECK_EQ(neg_ct.matched.size(), 1u, "CherryTree-2024-NoIntro.package must match only #82");
+    if (neg_ct.matched.size() == 1u)
+        CHECK_EQ(neg_ct.matched[0].profile->index, 82u);
 }
 
 } // namespace

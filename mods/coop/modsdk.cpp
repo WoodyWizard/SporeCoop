@@ -6641,8 +6641,14 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
             if (HMODULE h_di = GetModuleHandleW(L"dinput8.dll")) {
                 wchar_t di_path[MAX_PATH * 2] = {};
                 DWORD dn = GetModuleFileNameW(h_di, di_path, (DWORD)std::size(di_path));
-                if (dn > 0 && to_lower_w(std::wstring(di_path, dn)).rfind(to_lower_w(bin_dir + L"\\"), 0) == 0)
-                    sml_loaded = true;
+                if (dn > 0 && to_lower_w(std::wstring(di_path, dn)).rfind(to_lower_w(bin_dir + L"\\"), 0) == 0) {
+                    WIN32_FIND_DATAW cfd{};
+                    HANDLE ch = FindFirstFileW((game_root + L"\\SporeModLoader\\CoreLibs\\SporeModAPI*.dll").c_str(), &cfd);
+                    if (ch != INVALID_HANDLE_VALUE) {
+                        sml_loaded = true;
+                        FindClose(ch);
+                    }
+                }
             }
         }
         if (sml_loaded) {

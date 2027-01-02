@@ -598,7 +598,7 @@ def main():
     preexisting_dirs = {d: os.path.isdir(d) for d in tracked_dirs}
     mods_root_existed = os.path.isdir(mods_root)
     backup_mods_root = None
-    orig_coop_ini = None
+    orig_coop_ini = open(coop_ini_path, 'rb').read() if os.path.isfile(coop_ini_path) else None
     created_files = set()
     con = None
     live_faults = -1
@@ -650,7 +650,7 @@ def main():
             lane.sh('fixture', 'restore', 'creature', lane.HOST_PROFILE)
             shutil.rmtree(mods_root, ignore_errors=True)
             os.makedirs(mods_root, exist_ok=True)
-            orig_coop_ini = ensure_compathub_enabled_in_ini(coop_ini_path)
+            ensure_compathub_enabled_in_ini(coop_ini_path)
             if os.path.isfile(log_path):
                 try:
                     os.remove(log_path)
@@ -659,7 +659,7 @@ def main():
             log_start_offset = 0
         else:
             os.makedirs(mods_root, exist_ok=True)
-            orig_coop_ini = ensure_compathub_enabled_in_ini(coop_ini_path)
+            ensure_compathub_enabled_in_ini(coop_ini_path)
             if os.path.isfile(log_path):
                 try:
                     os.remove(log_path)

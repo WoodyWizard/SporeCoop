@@ -526,8 +526,16 @@ void hooks_flush_deferred()
                     ok--;
                 failed++;
                 std::lock_guard<std::mutex> lk(g_mu);
-                if (Stub* st = stub_of(bw.target))
-                    stub_park(st);
+                // Remove the stub from g_stubs (do not park) so future stub_hook() calls cannot
+                // falsely reuse a target whose 0xCC gate was never replaced by the JMP.
+                for (size_t si = 0; si < g_stubs.size(); si++) {
+                    if (g_stubs[si]->target == bw.target) {
+                        g_stubs[si]->cur = g_stubs[si]->trampoline;
+                        g_stubs[si]->owner = nullptr;
+                        g_stubs.erase(g_stubs.begin() + si);
+                        break;
+                    }
+                }
                 if (bw.original)
                     *bw.original = nullptr;
                 for (size_t j = 0; j < g_hooks.size(); j++) {

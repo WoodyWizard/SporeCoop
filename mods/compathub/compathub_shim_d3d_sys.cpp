@@ -7,6 +7,13 @@
 //   - SHIM_D3D9_GUARD / SHIM_RIBOSOME             -> SC_HOOK_D3D_RESET + hook collision tracking
 //   - SHIM_MOLECULAR                              -> SC_HOOK_STAGE_CHANGE + SC_HOOK_CELL_STEP / MODEL_KEY
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -116,7 +123,12 @@ void check_memory_and_laa(CompatHubRuntime& rt)
     if (ms.laa_enabled == 0u && !g.warned_no_laa) {
         g.warned_no_laa = true;
         char msg[256] = {};
-        if ((g.mask & SHIM_RIBOSOME) != 0u) {
+        bool ribosome_loaded = (g.mask & SHIM_RIBOSOME) != 0u;
+#ifdef _WIN32
+        if (!ribosome_loaded && GetModuleHandleW(L"ribosome.dll") != nullptr)
+            ribosome_loaded = true;
+#endif
+        if (ribosome_loaded) {
             std::snprintf(
                 msg, sizeof(msg),
                 "CompatHub: heavy mods running at 2GB VA (%u MB free) alongside Ribosome; Ribosome may require an unpatched SporeApp.exe (do not apply 4GB LAA patch unless your Ribosome build supports it).",

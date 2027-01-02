@@ -527,10 +527,6 @@ static std::pair<uint8_t, size_t> pattern_specificity_score(const char* pattern)
     if (!pattern || pattern[0] == '\0')
         return {0u, 0u};
     const std::string_view sv(pattern);
-    if (sv.find('/') != std::string_view::npos)
-        return {3u, sv.size()};
-    if ((sv.size() > 4u && ends_with(sv, ".dll")) || (sv.size() > 8u && ends_with(sv, ".package")))
-        return {2u, sv.size()};
     if (sv.find('*') != std::string_view::npos) {
         size_t lit = 0u;
         for (char c : sv)
@@ -538,6 +534,10 @@ static std::pair<uint8_t, size_t> pattern_specificity_score(const char* pattern)
                 lit++;
         return {0u, lit};
     }
+    if (sv.find('/') != std::string_view::npos)
+        return {3u, sv.size()};
+    if ((sv.size() > 4u && ends_with(sv, ".dll")) || (sv.size() > 8u && ends_with(sv, ".package")))
+        return {2u, sv.size()};
     return {1u, sv.size()};
 }
 

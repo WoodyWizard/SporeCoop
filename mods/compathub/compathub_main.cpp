@@ -641,7 +641,12 @@ void collect_inventory(CompatHubRuntime& rt, std::vector<DetectedItem>& out_item
                     if (dn > 0u && dn >= exe_dir.size() + 1u &&
                         _wcsnicmp(di_path, exe_dir.c_str(), exe_dir.size()) == 0 &&
                         (di_path[exe_dir.size()] == L'\\' || di_path[exe_dir.size()] == L'/')) {
-                        sml_active = true;
+                        WIN32_FIND_DATAW cfd{};
+                        HANDLE ch = FindFirstFileW((game_root + L"\\SporeModLoader\\CoreLibs\\SporeModAPI*.dll").c_str(), &cfd);
+                        if (ch != INVALID_HANDLE_VALUE) {
+                            sml_active = true;
+                            FindClose(ch);
+                        }
                     }
                 }
             }
