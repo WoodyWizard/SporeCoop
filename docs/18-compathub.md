@@ -114,24 +114,27 @@ Activated by `SHIM_EDITOR_VALIDATION`, `SHIM_EDITOR_SERIALIZE`, and `SHIM_PART_F
   Advanced Creature Paint (`#12`) per-part paint metadata, Enhanced Color Picker (`#13`) 32-bit RGB
   values, Advanced CE (`#11`) un-snapped transforms, and Spore-CreatureOutfitter (`#18`) cross-stage
   outfit attachments during outbound packing and inbound unpacking.
-* **Asymmetric part fallback (`SC_HOOK_PART_SUBSTITUTE`, `part_register_fallback_hint`):** disables
-  lookalike substitution when all peers share a pack (including Creepy & Cute `#55` and Dr. Pepper
-  Bot Parts `#10`), and omits or safely substitutes invisible connectors, particle effects, and
-  custom fur/metallic shader rigblocks (Pandora's Toolbox `#7`, Integrated Integument `#9`, Drone
-  Parts `#59`, SRNS `#2`) on vanilla peers.
+* **Asymmetric part fallback (`SC_HOOK_PART_SUBSTITUTE`):** evaluates known invisible
+  connectors, particle effects, and custom fur/metallic shader rigblocks directly inside the
+  removable `+500` substitution callback (Pandora's Toolbox `#7`, Integrated Integument `#9`,
+  Drone Parts `#59`, SRNS `#2`, Dark Injection `#1`), omitting them cleanly on vanilla peers
+  without leaving persistent `part_register_fallback_hint` state behind when CompatHub or the
+  editor shim is disabled or yielded.
 
 ### Layer 3: Stage, Gameplay, GA & Cheat Shims (`compathub_shim_stages.cpp`)
 
 Activated by `SHIM_CREATURE_STAGE`, `SHIM_TRIBE_STAGE`, `SHIM_CIV_STAGE`, `SHIM_SPACE_STAGE`,
-`SHIM_SPACE_ECONOMY`, `SHIM_SPACE_BADGE`, `SHIM_GA_STAGE`, `SHIM_CHEAT_GUARD`, and `SHIM_SAVE_STRIP`:
+`SHIM_SPACE_ECONOMY`, `SHIM_SPACE_BADGE`, `SHIM_NO_JOKER`, `SHIM_GA_STAGE`, `SHIM_CHEAT_GUARD`,
+and `SHIM_SAVE_STRIP`:
 
 * **Creature, Tribe & Civ mediation:** bridges Epic player scaling (`#37`), 20-member packs (`#34`),
   expanded Tribal village radius (`#38`), Civ-Insanity out-of-bounds vehicle spawns
   (`SC_HOOK_CIV_VEHICLE_SPAWN::allow_out_of_bounds`, `#40`), and CivDrive WASD piloting (`#83`).
 * **Space Stage & Economy mediation:** relaxes T0 colony placement (`#46`), custom spice/mineral
   registries (`#41`, `#43`, `#86`, `#95`), Galactic Code diplomacy overrides (`#90`), and host
-  No Joker Badge suppression (`SC_HOOK_SPACE_BADGE::is_joker_lock`, `#89`, controlled by
-  `allow_no_joker`).
+  No Joker Badge suppression (`SC_HOOK_SPACE_BADGE::is_joker_lock`), gated strictly on the active
+  non-yielded `#89 no-joker-badge` profile (`SHIM_NO_JOKER` + `allow_no_joker`) so unrelated Space
+  badge profiles (`#41`, `#46`, `#49`) never suppress Joker lock.
 * **Galactic Adventures sync:** broadcasts host-authoritative Act checkpoint restarts over
   `OP_GA_CHECKPOINT = 2` (`#48`), aligns Captain XP completion rewards (`#49`), and tracks custom
   `.tlsa` animation/effect overrides (`#73`, `#99`).
@@ -151,22 +154,32 @@ Activated specifically when `SHIM_SPOREEAT` matches any of the 11 shipped `Spore
 `SporeEat_Orchard.package`, `SporeEat_Parts.package`, `SporeEat_SeaFlat.package`):
 
 * **Terrain paint DDS streaming (`sporeeat_spainter_dds`):** watches `%LOCALAPPDATA%\SporeEat\dibujos\sheet_*.dds`,
-  publishes changed sheets via SDK v1.1 `blob_publish` (up to 8 MiB), announces `blob_hash64` via
-  `OP_SPOREEAT_DDS_ANNOUNCE = 4`, and streams missing sheets on demand via `blob_request` without
-  stalling gameplay RPCs.
+  publishes changed sheets via SDK v1.1 `blob_publish` (up to 8 MiB), attaches sidecars via
+  `creation_sidecar_set`, announces `blob_hash64` via `OP_SPOREEAT_DDS_ANNOUNCE = 4`, and streams
+  missing sheets on demand via `blob_request` without stalling gameplay RPCs. Per-sheet
+  `local_authored` provenance is tracked independently of `published_session_gen`, so reconnecting
+  Guests automatically republish unchanged locally authored sheets once per new session while
+  never re-claiming previously downloaded remote sheets.
 * **20 Hz diving, swimming & flight poses (`sporeeat_puppet_pose`):** exchanges custom locomotion
   state over `puppet_set_local_ext` / `puppet_get_peer_ext` and applies remote pose overrides inside
   `SC_HOOK_PUPPET_POSE` (`skip_ground_clamp = 1` during underwater diving and aerial flight).
-* **Build-mode props, dropped food & fauna (`sporeeat_world_objs`):** subscribes to replicated
-  custom placed world objects via `world_obj_subscribe` (`SC_WOBJ_MAX_PER_MOD = 4096`), tracking
-  spawned, updated, and removed objects across peers and late-joiners while bridge mods publish
-  mutations via `world_obj_upsert` / `world_obj_remove`.
-* **Per-world save & trait mirroring (`sporeeat_world_files`):** mirrors allowlisted
+* **Build-mode props, dropped food & fauna (`sporeeat_world_objs`):** because SDK v1.1
+  `world_obj_subscribe` / `world_obj_upsert` / `world_obj_remove` are scoped per subscribing mod's
+  `mod_id_hash`, CompatHub tracks its own replicated `sporecoop.compathub` world-object namespace
+  (`SC_WOBJ_MAX_PER_MOD = 4096`) and accepts compact `"SEWO"` world-object upsert/remove payloads
+  over `OP_SPOREEAT_STATE = 3`. When an external native SporeEat SDK/ModAPI bridge registers and
+  takes over via Native-First Auto-Yield (`#101` / `sporeeat.runtime`), CompatHub yields cleanly
+  and the native bridge manages its own `world_obj_*` namespace directly.
+* **Per-world save & trait transport (`sporeeat_world_files`):** on Host, mirrors allowlisted
   `%LOCALAPPDATA%\SporeEat\` and `%LOCALAPPDATA%\SporeEat\saves\` files (`game_*.txt`, `foods_*.txt`,
-  `creatures_*.txt`, etc.) into local per-world SDK storage (`Games-sporecoop-store\world_files\`)
-  via `world_file_put` / `world_file_get` / `world_file_delete`, attaches Spainter sheet sidecars
-  via `creation_sidecar_set` alongside `OP_SPOREEAT_DDS_ANNOUNCE = 4`, and listens on
-  `OP_SPOREEAT_STATE = 3` for host world-file refresh notifications.
+  `creatures_*.txt`, etc.; `<= 16` files, `<= 4 MiB` each, `<= 32 MiB` total) into per-world SDK
+  storage (`world_file_put`), publishes each file via `blob_publish`, and broadcasts a compact
+  `sync_kv_set("se_wfiles", "key:<hex16>:size;...")` manifest. On Guest, subscribes to
+  `sync_kv_subscribe("se_wfiles", ...)` (guarded by active state, session membership, generation
+  token, and per-session `<= 16` files / `<= 32 MiB` quota), fetches missing or updated blobs from
+  Host via `blob_request(0, hash, ...)`, persists via `world_file_put`, and materializes files
+  atomically (`.tmp` + `MoveFileExW`) under strictly allowlisted filenames. Host also accepts
+  `OP_SPOREEAT_STATE = 3` refresh pings to re-check the KV manifest.
 * **Scale & depth guards:** elevates `SC_LIMIT_PLANET_RADIUS_SCALE = 800` (8.0x planets),
   `SC_LIMIT_NESTS = 32`, and `SC_LIMIT_GA_PROPS = 4096`, and brackets EatDepth shader calls with
   `d3d_inside_overlay()` + `SC_HOOK_D3D_RESET`.
@@ -210,7 +223,7 @@ lock automatically to the Host's chosen value while inside a co-op session.
 | `sporeeat_spainter_dds` | SporeEat Spainter DDS Sync | `toggle` | On (`1`) | Host-synced | Synchronize SporeEat terrain paint sheets (dibujos/sheet_*.dds) via SDK v1.1 content-addressed blobs. |
 | `sporeeat_puppet_pose` | SporeEat Pose Sync | `toggle` | On (`1`) | Host-synced | Synchronize SporeEat diving, swimming, and flight puppet poses via 20 Hz puppet-ext and pose hooks. |
 | `sporeeat_world_objs` | SporeEat World Objects Sync | `toggle` | On (`1`) | Host-synced | Replicate SporeEat Build-mode props, dropped food, and custom fauna via SDK v1.1 world objects. |
-| `sporeeat_world_files` | SporeEat World Files Sync | `toggle` | On (`1`) | Host-synced | Mirror SporeEat per-world save files (saves/game_*.txt, foods_*.txt, creatures_*.txt) via SDK v1.1 world files. |
+| `sporeeat_world_files` | SporeEat World Files Sync | `toggle` | On (`1`) | Host-synced | Synchronize SporeEat per-world save files (saves/game_*.txt, foods_*.txt, creatures_*.txt) across peers via SDK v1.1 blobs and world files. |
 | `autosave_guard` | External Autosave Guard | `toggle` | On (`1`) | Local only | Pause external autosavers (such as SporeAutoSave) on guests and during host world-sync or stage transitions. |
 | `laa_warn` | 4GB LAA Memory Warnings | `toggle` | On (`1`) | Local only | Warn when heavy texture/part/overhaul mods run without the 4GB Large Address Aware patch or when 32-bit VA runs low. |
 
@@ -311,7 +324,7 @@ SporeCoop Discord community flagships) compiled into `mods/compathub/compathub_e
 | 86 | `simply-spice` | Simply Spice | Davo, AlastorGrey | `gameplay_sync` | Limits: `CUSTOM_SPICES=64`<br>Shims: `SHIM_SPACE_STAGE, SHIM_SPACE_ECONOMY` | Expands Space Stage spice registries to 64 distinct resource IDs so 50+ custom planet spice types replicate cleanly in trade and colony production. |
 | 87 | `no-eco-disasters` | No Eco-Disasters | ThomasMHxDeaf, DavoOnline Community | `gameplay_sync` | Shims: `SHIM_SPACE_STAGE` | Locks ecological collapse suppression to host Space Stage event authority so guests never spawn local ghost eco-disasters. |
 | 88 | `less-pirate-raids` | Less Pirate Raids | ThomasMHxDeaf, DavoOnline Community | `gameplay_sync` | Shims: `SHIM_SPACE_STAGE` | Keeps reduced Space Stage pirate raid timers host-authoritative so raid spawns remain identical across all players in the galaxy. |
-| 89 | `no-joker-badge` | No Joker Badge | Davo, Spore Community | `gameplay_sync` | Shims: `SHIM_SPACE_BADGE, SHIM_CHEAT_GUARD` | Synchronizes host cheat-badge policy so console commands do not asymmetrically stamp the achievement-locking Joker badge on co-op saves. |
+| 89 | `no-joker-badge` | No Joker Badge | Davo, Spore Community | `gameplay_sync` | Shims: `SHIM_SPACE_BADGE, SHIM_NO_JOKER, SHIM_CHEAT_GUARD` | Synchronizes host cheat-badge policy so console commands do not asymmetrically stamp the achievement-locking Joker badge on co-op saves. |
 | 90 | `planet-buster-no-grudge` | Planet Buster No Grudge (No Galactic Code) | AmyGold, Halogram | `gameplay_sync` | Shims: `SHIM_SPACE_STAGE, SHIM_SPACE_ECONOMY` | Applies host-authoritative Galactic Code diplomacy overrides so Planet Buster strikes and Grox alliances produce identical empire standings across peers. |
 | 91 | `faster-space-travel` | Faster Space Travel (Road Runner / Galactic Freedom) | Piri, BallLightning | `gameplay_sync` | Shims: `SHIM_SPACE_STAGE` | Relaxes Space UFO velocity and Interstellar Drive parsec jump sanity bounds so high-speed ships and long-range warps sync without snap-back. |
 | 92 | `infinite-colony-incredi-pak` | Infinite Colony Incredi-Pak | ThomasMHxDeaf, Nexus Community | `gameplay_sync` | Limits: `COLONIES=32`<br>Shims: `SHIM_SPACE_STAGE, SHIM_SPACE_ECONOMY` | Replicates energy-powered Colony Incredi-Pak deployments reliably across peers and raises per-planet colony sanity caps. |
@@ -354,7 +367,7 @@ the complete SDK v1.1 API reference in [`docs/17-modding-sdk.md`](17-modding-sdk
 
 * **Zero-edit centralized shim (CompatHub):** follow
   [Recipe 2 in `sdk/AGENTS.md`](../sdk/AGENTS.md#recipe-2-adding-a-profile-or-zero-edit-shim-to-modscompathub).
-  Add a new `SHIM_*` bit in `compathub_catalog.h` only if none of the 18 existing flags fit, wire
+  Add a new `SHIM_*` bit in `compathub_catalog.h` only if none of the 19 existing flags fit, wire
   its hook registration behind `rt.shim_enabled(...)` inside the appropriate
   `compathub_shim_*.cpp` module (keeping zero idle overhead when unmatched), reset per-session state
   in `on_session_change(..., in_session=false)`, and release every hook/subscription in `shutdown()`.
@@ -370,12 +383,13 @@ Always keep build and temporary files inside the repository (`mkdir -p build/tmp
 ```bash
 mkdir -p build/tmp && export TMPDIR="$PWD/build/tmp"
 
-# 1. Host ASan + UBSan + LSan catalog & matcher unit tests
+# 1. Host ASan + UBSan + LSan catalog, matcher & shim unit tests
 clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
     -fno-sanitize-recover=undefined -Isdk/include -Imods/compathub \
     tests/compathub_tests.cpp mods/compathub/compathub_catalog.cpp \
     mods/compathub/compathub_entries_a.cpp mods/compathub/compathub_entries_b.cpp \
-    mods/compathub/compathub_entries_c.cpp -o build/tmp/compathub_tests
+    mods/compathub/compathub_entries_c.cpp mods/compathub/compathub_shim_editor.cpp \
+    mods/compathub/compathub_shim_stages.cpp -o build/tmp/compathub_tests
 ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./build/tmp/compathub_tests
 
 # 2. 32-bit MinGW-Clang cross-compile check
@@ -431,6 +445,7 @@ takes strict priority and is never intercepted, overridden, or fought.
 | `space.colonies`, `space.overhaul` | `SHIM_SPACE_STAGE` |
 | `space.economy` | `SHIM_SPACE_ECONOMY` |
 | `space.badges` | `SHIM_SPACE_BADGE` |
+| `space.no_joker` | `SHIM_NO_JOKER` |
 | `ga.checkpoints`, `ga.overhaul` | `SHIM_GA_STAGE` |
 | `creature.overhaul` | `SHIM_CREATURE_STAGE` |
 | `tribe.overhaul` | `SHIM_TRIBE_STAGE` |

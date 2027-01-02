@@ -347,7 +347,7 @@ static constexpr ModProfile kEntries[kCatalogCountC] = {
         CAT_SPACE,
         kTierGameplay,
         STAGE_GLOBAL | STAGE_SPACE | STAGE_GA,
-        SHIM_SPACE_BADGE | SHIM_CHEAT_GUARD,
+        SHIM_SPACE_BADGE | SHIM_NO_JOKER | SHIM_CHEAT_GUARD,
         kPat_89,
         static_cast<uint8_t>(sizeof(kPat_89) / sizeof(kPat_89[0])),
         nullptr,

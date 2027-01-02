@@ -87,7 +87,7 @@
       "kind": "toggle",
       "default_val": 1,
       "host_synced": true,
-      "tooltip": "Mirror SporeEat per-world save files (saves/game_*.txt, foods_*.txt, creatures_*.txt) via SDK v1.1 world files."
+      "tooltip": "Synchronize SporeEat per-world save files (saves/game_*.txt, foods_*.txt, creatures_*.txt) across peers via SDK v1.1 blobs and world files."
     },
     {
       "key": "autosave_guard",

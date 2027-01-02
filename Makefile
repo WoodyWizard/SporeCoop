@@ -113,7 +113,10 @@ compathub: $(COMPATHUB_DIR)/compathub.dll $(COMPATHUB_DIR)/mod.json
 $(B)/obj/mods/compathub/%.o: mods/compathub/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Wextra -Isdk/include -Imods/compathub -c $< -o $@ -MMD -MP
-$(COMPATHUB_DIR)/compathub.dll: $(COMPATHUB_OBJ)
+$(B)/obj/mods/compathub/compathub_rc.o: mods/compathub/compathub_rc.rc installer/version.rc $(B)/version.h
+	@mkdir -p $(dir $@)
+	$(WINDRES) -i $< -o $@ -I$(B) -Iinstaller
+$(COMPATHUB_DIR)/compathub.dll: $(COMPATHUB_OBJ) $(B)/obj/mods/compathub/compathub_rc.o
 	@mkdir -p $(dir $@)
 	$(CXX) $(LDDLL) -o $@ $^ -lshell32
 $(COMPATHUB_DIR)/mod.json: mods/compathub/mod.json
@@ -273,7 +276,7 @@ SIM_CHAOS_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/sim_chaos_tests
 INFRA_CRYPTO_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/infra_crypto_equivalence_tests.cpp mods/coop/net/crc32.cpp updater/sha256.cpp)
 MODSDK_ABI_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/modsdk_abi_tests.cpp mods/coop/modsdk_hooks.cpp)
 MODSDK_CORE_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/modsdk_core_tests.cpp mods/coop/modsdk_types.cpp mods/coop/net/dbpf.cpp mods/coop/net/crc32.cpp)
-COMPATHUB_TEST_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/compathub_tests.cpp mods/compathub/compathub_catalog.cpp mods/compathub/compathub_entries_a.cpp mods/compathub/compathub_entries_b.cpp mods/compathub/compathub_entries_c.cpp)
+COMPATHUB_TEST_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/compathub_tests.cpp mods/compathub/compathub_catalog.cpp mods/compathub/compathub_entries_a.cpp mods/compathub/compathub_entries_b.cpp mods/compathub/compathub_entries_c.cpp mods/compathub/compathub_shim_editor.cpp mods/compathub/compathub_shim_stages.cpp)
 HOST_UNIT_MULTI_OBJ := $(sort $(JPEG_TEST_OBJ) $(FIXES_TEST_OBJ) $(SIM_CHAOS_OBJ) $(INFRA_CRYPTO_OBJ) $(MODSDK_ABI_OBJ) $(MODSDK_CORE_OBJ) $(COMPATHUB_TEST_OBJ))
 
 $(HOST_UNIT_DIR)/jpeg_tests: $(JPEG_TEST_OBJ) | $(HOST_UNIT_DIR)

@@ -65,11 +65,13 @@ cp "$ROOT/build/SporeCoopSetup.exe" "$STAGE/SporeCoopSetup.exe"
 "$STRIP" "$STAGE/SporeCoopSetup.exe"
 # BUG-0784: every binary of the release carries a VERSIONINFO of this version (after the strip)
 python3 "$ROOT/tools/pe_version.py" --expect "$VER" "$STAGE/SporeCoopSetup.exe" "$STAGE/SporeCoop/steam_api.sporekit.dll" \
-    "$STAGE/SporeCoop/sporekit.dll" "$STAGE/SporeCoop/mods/coop.dll" >&2
-# Loader PE integrity check: marker string (BUG-0851) + every forwarder from loader/steam_api.def + sporekit_boot export
-python3 - "$LLVM_MINGW/bin/llvm-readobj" "$ROOT/loader/steam_api.def" "$STAGE/SporeCoop/steam_api.sporekit.dll" "$STAGE/SporeCoop/sporekit.dll" >&2 <<'PY'
+    "$STAGE/SporeCoop/sporekit.dll" "$STAGE/SporeCoop/mods/coop.dll" \
+    "$STAGE/SporeCoop/mods/coop_mods/sporecoop.compathub/compathub.dll" >&2
+# Loader PE integrity check: marker string (BUG-0851) + every forwarder from loader/steam_api.def + sporekit_boot + compathub export
+python3 - "$LLVM_MINGW/bin/llvm-readobj" "$ROOT/loader/steam_api.def" "$STAGE/SporeCoop/steam_api.sporekit.dll" "$STAGE/SporeCoop/sporekit.dll" \
+    "$STAGE/SporeCoop/mods/coop_mods/sporecoop.compathub/compathub.dll" >&2 <<'PY'
 import re, subprocess, sys
-readobj, def_path, loader_dll, kit_dll = sys.argv[1:5]
+readobj, def_path, loader_dll, kit_dll, ch_dll = sys.argv[1:6]
 raw = open(loader_dll, 'rb').read()
 assert b'sporekit-loader (SporeCoop)' in raw, 'loader marker string missing from steam_api.sporekit.dll'
 want = re.findall(r'^\s*(\w+)\s*=\s*steam_api_orig\.\1\b', open(def_path, encoding='utf-8').read(), re.M)
@@ -79,7 +81,9 @@ missing = [sym for sym in want if f'Name: {sym}\n' not in exp_loader]
 assert not missing, f'steam_api.sporekit.dll missing exports: {missing}'
 exp_kit = subprocess.check_output([readobj, '--coff-exports', kit_dll], text=True)
 assert 'Name: sporekit_boot\n' in exp_kit, 'sporekit.dll missing sporekit_boot export'
-print(f'loader_pe_check: OK ({len(want)} steam_api forwarders, loader marker, sporekit_boot)')
+exp_ch = subprocess.check_output([readobj, '--coff-exports', ch_dll], text=True)
+assert 'Name: sporecoop_mod_main\n' in exp_ch, 'compathub.dll missing sporecoop_mod_main export'
+print(f'loader_pe_check: OK ({len(want)} steam_api forwarders, loader marker, sporekit_boot, compathub sporecoop_mod_main)')
 PY
 cp "$STAGE/SporeCoop-$VER.pack" "$STAGE/SporeCoopSetup.exe" "$ROOT/out/dist/"
 # Stage the exact 4 stripped Windows PE binaries for SignPath code signing (tools/signpath-artifact-config.xml).

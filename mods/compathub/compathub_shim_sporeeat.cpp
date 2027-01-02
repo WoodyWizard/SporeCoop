@@ -5,14 +5,17 @@
 //
 // Capabilities:
 //   1. Spainter DDS texture sheet sync (%LOCALAPPDATA%\SporeEat\dibujos\sheet_%08X.dds)
-//      via SDK v1.1 blob_publish / blob_request + creation_sidecar + OP_SPOREEAT_DDS_ANNOUNCE.
-//   2. Per-world SporeEat file mirroring (strict allowlist, max 16 files, <= 4 MiB each)
-//      via SDK v1.1 world_file_put / world_file_get.
+//      via SDK v1.1 blob_publish / blob_request + creation_sidecar + OP_SPOREEAT_DDS_ANNOUNCE,
+//      preserving local_authored provenance across reconnects via published_session_gen.
+//   2. Per-world SporeEat file sync (strict allowlist, max 16 files, <= 4 MiB each, <= 32 MiB/session)
+//      via Host blob_publish + sync_kv_set("se_wfiles") and Guest sync_kv_subscribe +
+//      blob_request(0, hash) + world_file_put + atomic disk materialization.
 //   3. Dive / 3 Flight styles / Sleep / Emote / Grab puppet pose sync via SC_HOOK_CREATURE_ACTION,
 //      SC_HOOK_PLAY_ANIMATION, puppet_set_local_ext, and SC_HOOK_PUPPET_POSE (skip_ground_clamp +
 //      bounded finite altitude/depth offset).
 //   4. Replicated custom world objects (Build mode props, Space on-foot fauna, dropped food)
-//      via SDK v1.1 world_obj_subscribe.
+//      via SDK v1.1 world_obj_subscribe (scoped to CompatHub's namespace) and optional
+//      OP_SPOREEAT_STATE "SEWO" updates.
 //   5. EatDepth D3D9 coexistence via SC_HOOK_D3D_RESET and d3d_inside_overlay().
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -31,17 +34,22 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <deque>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "compathub_shims.h"
+#include "compathub_sporeeat_logic.h"
 
 namespace compathub::shim_sporeeat {
 
 namespace {
+
+using namespace compathub::sporeeat_logic;
 
 // SporeEat posture bitflags carried in ScPuppetExtState::custom_flags.
 constexpr uint32_t kSeFlagDive   = 1u << 0;
@@ -63,12 +71,12 @@ constexpr uint32_t kSpainterCreationGroup = 0x40626200u;
 constexpr size_t   kMaxDdsScanFiles           = 64u;
 constexpr size_t   kMaxKnownSheets            = 128u;
 constexpr size_t   kMaxInflightBlobs          = 8u;
+constexpr size_t   kMaxInflightWfileBlobs     = 4u;
 constexpr size_t   kMaxDdsPublishPerTick      = 2u;
 constexpr uint32_t kMaxRemoteDdsPerPeer       = 16u;
 constexpr uint64_t kMaxRemoteDdsBytesPerPeer  = 32ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxRemoteDdsBytesSession  = 64ull * 1024ull * 1024ull;
 constexpr uint32_t kMaxRemoteDdsWritesPerBurst = 2u;
-constexpr size_t   kMaxWorldFiles             = 16u;
 constexpr double   kDdsPollIntervalSec        = 2.0;
 constexpr float    kMinAltOffset              = -200.0f;
 constexpr float    kMaxAltOffset              = 500.0f;
@@ -77,19 +85,16 @@ constexpr uint32_t kDdsHeaderSize             = 124u;
 constexpr uint32_t kDdsPixelFormatSize        = 32u;
 constexpr uint32_t kMaxDdsDimension           = 8192u;
 
-struct KnownSheet {
-    uint64_t blob_hash64    = 0ull;
-    uint64_t last_write64   = 0ull;
-    uint32_t size_bytes     = 0u;
-    uint32_t owner_peer     = SC_PEER_INVALID;
-    bool     published      = false;
-    bool     rejected       = false;
-    bool     local_authored = false;
-};
+using KnownSheet = DdsSheetRecord;
 
 struct PeerDdsQuota {
     uint32_t sheets_written = 0u;
     uint64_t bytes_written  = 0ull;
+};
+
+struct AppliedWfile {
+    uint64_t blob_hash64 = 0ull;
+    uint32_t size_bytes  = 0u;
 };
 
 struct TrackedWorldObj {
@@ -98,10 +103,13 @@ struct TrackedWorldObj {
 };
 
 struct ShimState {
-    CompatHubRuntime* rt           = nullptr;
-    bool              initialized  = false;
-    bool              alive        = false;
-    uint32_t          generation   = 1u;
+    CompatHubRuntime* rt                = nullptr;
+    bool              initialized       = false;
+    bool              alive             = false;
+    bool              was_in_session    = false;
+    uint32_t          generation        = 1u;
+    uint32_t          wfiles_generation = 1u;
+    uint32_t          dds_session_gen   = 0u;
 
     // Active sub-feature gates.
     bool active_dds    = false;
@@ -117,6 +125,7 @@ struct ShimState {
     ScHookHandle h_puppet_pose     = SC_HOOK_HANDLE_INVALID;
     ScHookHandle h_d3d_reset       = SC_HOOK_HANDLE_INVALID;
     ScHookHandle h_save_before     = SC_HOOK_HANDLE_INVALID;
+    ScSubHandle  sub_wfiles_kv     = SC_SUB_HANDLE_INVALID;
     uint64_t     sub_sidecar       = SC_SIDECAR_SUB_INVALID;
     uint64_t     sub_wobj          = SC_WOBJ_SUB_INVALID;
 
@@ -136,9 +145,18 @@ struct ShimState {
     uint32_t                                 dds_received             = 0u;
     uint32_t                                 dds_rejected             = 0u;
 
-    // World files tracking.
-    uint32_t wfiles_uploaded   = 0u;
-    uint32_t wfiles_downloaded = 0u;
+    // Per-world files P2P transport state & per-session quotas.
+    std::string                                     last_published_wfiles_manifest;
+    std::unordered_map<std::string, AppliedWfile>   wfiles_target_entries;
+    std::unordered_map<std::string, AppliedWfile>   wfiles_applied;
+    std::unordered_set<std::string>                 inflight_wfiles;
+    std::deque<WfileManifestEntry>                  wfiles_pending_queue;
+    bool                                            pumping_wfiles       = false;
+    uint32_t                                        wfiles_session_files = 0u;
+    uint64_t                                        wfiles_session_bytes = 0ull;
+    uint32_t                                        wfiles_uploaded      = 0u;
+    uint32_t                                        wfiles_downloaded    = 0u;
+    uint32_t                                        wfiles_rejected      = 0u;
 
     // Local posture tracking for 20 Hz puppet_set_local_ext.
     uint32_t local_posture_flags = 0u;
@@ -163,36 +181,8 @@ struct ShimState {
 ShimState g;
 
 // -------------------------------------------------------------------------
-// Little-Endian & UTF-8/UTF-16 Helpers
+// UTF-8/UTF-16 Helpers
 // -------------------------------------------------------------------------
-
-uint32_t read_u32_le(const uint8_t* p) noexcept
-{
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
-
-uint64_t read_u64_le(const uint8_t* p) noexcept
-{
-    return static_cast<uint64_t>(read_u32_le(p)) |
-           (static_cast<uint64_t>(read_u32_le(p + 4)) << 32);
-}
-
-void write_u32_le(uint8_t* p, uint32_t v) noexcept
-{
-    p[0] = static_cast<uint8_t>(v & 0xFFu);
-    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
-}
-
-void write_u64_le(uint8_t* p, uint64_t v) noexcept
-{
-    write_u32_le(p, static_cast<uint32_t>(v & 0xFFFFFFFFull));
-    write_u32_le(p + 4, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFull));
-}
 
 std::wstring utf8_to_wide(const char* utf8)
 {
@@ -217,19 +207,6 @@ std::string wide_to_utf8(const std::wstring& w)
     std::string out(static_cast<size_t>(need), '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
                         out.data(), need, nullptr, nullptr);
-    return out;
-}
-
-std::string ascii_lower(std::string_view sv)
-{
-    std::string out;
-    out.reserve(sv.size());
-    for (char c : sv) {
-        if (c >= 'A' && c <= 'Z')
-            out.push_back(static_cast<char>(c - 'A' + 'a'));
-        else
-            out.push_back(c);
-    }
     return out;
 }
 
@@ -334,87 +311,6 @@ bool is_valid_dds_payload(const uint8_t* data, size_t len) noexcept
     if (pf_size != kDdsPixelFormatSize)
         return false;
     return true;
-}
-
-bool is_windows_reserved_stem(std::string_view name_lower)
-{
-    size_t dot = name_lower.find('.');
-    std::string_view stem = (dot == std::string_view::npos) ? name_lower : name_lower.substr(0u, dot);
-    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul")
-        return true;
-    if (stem.size() == 4u && (stem.substr(0u, 3u) == "com" || stem.substr(0u, 3u) == "lpt") &&
-        stem[3] >= '1' && stem[3] <= '9') {
-        return true;
-    }
-    return false;
-}
-
-// Strict filename allowlist for SporeEat per-world files under <SporeEat>\ or <SporeEat>\saves\.
-bool is_allowlisted_world_filename(const std::string& filename)
-{
-    if (filename.empty() || filename.size() > 48u)
-        return false;
-    for (size_t i = 0u; i < filename.size(); ++i) {
-        const char c = filename[i];
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
-        if (!ok)
-            return false;
-        if (c == '.' && i + 1u < filename.size() && filename[i + 1u] == '.')
-            return false;
-    }
-    if (filename.front() == '.' || filename.back() == '.')
-        return false;
-
-    const std::string lo = ascii_lower(filename);
-    if (is_windows_reserved_stem(lo))
-        return false;
-
-    static constexpr const char* kAllowedPrefixes[] = {
-        "game_", "foods_", "creatures_", "world_", "props_", "fauna_", "species_", "env_", "spainter_"
-    };
-    bool prefix_ok = false;
-    for (const char* p : kAllowedPrefixes) {
-        const size_t plen = std::strlen(p);
-        if (lo.size() > plen && lo.compare(0u, plen, p) == 0) {
-            prefix_ok = true;
-            break;
-        }
-    }
-    if (!prefix_ok)
-        return false;
-
-    static constexpr const char* kAllowedExts[] = {".txt", ".dat", ".bin", ".json", ".cfg"};
-    for (const char* ext : kAllowedExts) {
-        const size_t elen = std::strlen(ext);
-        if (lo.size() > elen && lo.compare(lo.size() - elen, elen, ext) == 0)
-            return true;
-    }
-    return false;
-}
-
-bool make_world_file_key(bool in_saves_subdir, const std::string& filename, std::string& out_key)
-{
-    if (!is_allowlisted_world_filename(filename))
-        return false;
-    out_key = (in_saves_subdir ? "se_save_" : "se_root_") + filename;
-    return out_key.size() <= 64u;
-}
-
-bool parse_world_file_key(const std::string& key, bool& out_in_saves, std::string& out_filename)
-{
-    if (key.size() > 64u)
-        return false;
-    if (key.rfind("se_save_", 0u) == 0u) {
-        out_in_saves = true;
-        out_filename = key.substr(8u);
-    } else if (key.rfind("se_root_", 0u) == 0u) {
-        out_in_saves = false;
-        out_filename = key.substr(8u);
-    } else {
-        return false;
-    }
-    return is_allowlisted_world_filename(out_filename);
 }
 
 // -------------------------------------------------------------------------
@@ -569,12 +465,13 @@ void update_diag(CompatHubRuntime& rt)
     char buf[256] = {};
     std::snprintf(
         buf, sizeof(buf),
-        "dds=%u/%u/%u wfile=%u/%u pose=%u(0x%X) wobj=%zu(%u) d3d=%u/%u%s%s",
+        "dds=%u/%u/%u wfile=%u/%u/%u pose=%u(0x%X) wobj=%zu(%u) d3d=%u/%u%s%s",
         static_cast<unsigned>(g.dds_published),
         static_cast<unsigned>(g.dds_received),
         static_cast<unsigned>(g.dds_rejected),
         static_cast<unsigned>(g.wfiles_uploaded),
         static_cast<unsigned>(g.wfiles_downloaded),
+        static_cast<unsigned>(g.wfiles_rejected),
         static_cast<unsigned>(g.pose_overrides),
         static_cast<unsigned>(g.local_posture_flags),
         g.world_objs.size(),
@@ -633,7 +530,7 @@ void release_uncommitted_remote_hash(uint64_t blob_hash64, uint32_t sheet_instan
     g.remote_hash_to_sheet.erase(hit);
 }
 
-void reset_remote_dds_session_state()
+void reset_remote_dds_session_state(bool clear_session_pub = false)
 {
     g.peer_dds_quotas.clear();
     g.remote_hash_to_sheet.clear();
@@ -642,9 +539,20 @@ void reset_remote_dds_session_state()
     g.write_burst_frame = UINT64_MAX;
     for (auto& [inst, ks] : g.known_sheets) {
         (void)inst;
-        ks.local_authored = false;
-        ks.owner_peer = SC_PEER_INVALID;
+        dds_reset_session_provenance(ks, clear_session_pub);
     }
+}
+
+void reset_remote_wfiles_session_state()
+{
+    g.last_published_wfiles_manifest.clear();
+    g.wfiles_target_entries.clear();
+    g.wfiles_applied.clear();
+    g.inflight_wfiles.clear();
+    g.wfiles_pending_queue.clear();
+    g.pumping_wfiles = false;
+    g.wfiles_session_files = 0u;
+    g.wfiles_session_bytes = 0ull;
 }
 
 void SC_CDECL destroy_blob_fetch_ctx(void* user)
@@ -784,6 +692,7 @@ void SC_CDECL on_dds_blob_received(void* user, uint64_t blob_hash64, int32_t sta
         ks.last_write64 = mtime64;
         ks.size_bytes = total_bytes;
         ks.owner_peer = quota_peer;
+        ks.published_session_gen = g.dds_session_gen;
         ks.published = true;
         ks.rejected = false;
         ks.local_authored = false;
@@ -848,6 +757,7 @@ bool publish_sheet_file(CompatHubRuntime& rt, uint32_t sheet_instance,
     ks.last_write64 = mtime64;
     ks.size_bytes = static_cast<uint32_t>(bytes.size());
     ks.owner_peer = rt.local_peer_id;
+    ks.published_session_gen = rt.in_session ? g.dds_session_gen : 0u;
     ks.published = true;
     ks.rejected = false;
     ks.local_authored = true;
@@ -992,7 +902,7 @@ void request_sheet_if_needed(CompatHubRuntime& rt, uint32_t sheet_instance,
     }
 }
 
-void poll_dibujos_dir(CompatHubRuntime& rt, bool announce_net)
+void poll_dibujos_dir(CompatHubRuntime& rt, bool announce_net, bool session_join_burst = false)
 {
     if (!g.active_dds || !rt.active())
         return;
@@ -1006,10 +916,13 @@ void poll_dibujos_dir(CompatHubRuntime& rt, bool announce_net)
     if (fh == INVALID_HANDLE_VALUE)
         return;
 
+    const size_t max_publish = session_join_burst
+                                   ? static_cast<size_t>(kMaxRemoteDdsPerPeer)
+                                   : kMaxDdsPublishPerTick;
     size_t scanned = 0u;
     size_t processed_this_tick = 0u;
     do {
-        if (scanned >= kMaxDdsScanFiles || processed_this_tick >= kMaxDdsPublishPerTick)
+        if (scanned >= kMaxDdsScanFiles || processed_this_tick >= max_publish)
             break;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             continue;
@@ -1026,8 +939,9 @@ void poll_dibujos_dir(CompatHubRuntime& rt, bool announce_net)
         const uint64_t mtime64 = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
                                  static_cast<uint64_t>(fd.ftLastWriteTime.dwLowDateTime);
         auto it = g.known_sheets.find(inst);
-        if (it != g.known_sheets.end() && (it->second.published || it->second.rejected) &&
-            it->second.last_write64 == mtime64 && it->second.size_bytes == static_cast<uint32_t>(fsize)) {
+        if (it != g.known_sheets.end() &&
+            !dds_sheet_needs_publish(it->second, mtime64, static_cast<uint32_t>(fsize),
+                                     rt.in_session, g.dds_session_gen)) {
             continue;
         }
         if (it == g.known_sheets.end() && g.known_sheets.size() >= kMaxKnownSheets)
@@ -1074,26 +988,306 @@ ScHookResult SC_CDECL on_creation_serialize(void* /*user*/, ScHookId /*hook_id*/
 }
 
 // -------------------------------------------------------------------------
-// Per-World SporeEat File Mirroring
+// Per-World SporeEat File Transport (Host blob_publish + sync_kv -> Guest blob_request)
 // -------------------------------------------------------------------------
 
-void mirror_world_files_upload(CompatHubRuntime& rt)
+struct WfileFetchCtx {
+    uint32_t    generation    = 0u;
+    std::string wf_key;
+    uint64_t    blob_hash64   = 0ull;
+    uint32_t    expected_size = 0u;
+};
+
+void SC_CDECL destroy_wfile_fetch_ctx(void* user)
 {
-    if (!g.active_wfiles || !rt.ready() || !SC_SDK_HAS(rt.api, world_file_put))
+    delete static_cast<WfileFetchCtx*>(user);
+}
+
+void write_guest_local_se_manifest(CompatHubRuntime& rt)
+{
+    if (!rt.ready() || !SC_SDK_HAS(rt.api, world_file_put))
+        return;
+    std::vector<std::string> keys;
+    keys.reserve(g.wfiles_applied.size());
+    for (const auto& [k, _] : g.wfiles_applied)
+        keys.push_back(k);
+    std::sort(keys.begin(), keys.end());
+    if (keys.empty()) {
+        if (SC_SDK_HAS(rt.api, world_file_delete))
+            rt.api->world_file_delete(rt.self, "se_manifest");
+        return;
+    }
+    std::string manifest;
+    for (const auto& k : keys) {
+        manifest += k;
+        manifest.push_back('\n');
+    }
+    rt.api->world_file_put(rt.self, "se_manifest",
+                           reinterpret_cast<const uint8_t*>(manifest.data()),
+                           static_cast<uint32_t>(manifest.size()));
+}
+
+void pump_wfile_fetch_queue(CompatHubRuntime& rt);
+
+void SC_CDECL on_wfile_blob_received(void* user, uint64_t blob_hash64, int32_t status,
+                                     uint32_t /*received_bytes*/, uint32_t total_bytes,
+                                     const uint8_t* data)
+{
+    auto* ctx = static_cast<WfileFetchCtx*>(user);
+    if (!ctx)
+        return;
+    if (status == SC_BLOB_PROGRESS)
+        return;
+
+    if (!g.alive || ctx->generation != g.wfiles_generation || !g.active_wfiles ||
+        !g.rt || !g.rt->active() || !g.rt->in_session || g.rt->is_host) {
+        return;
+    }
+
+    g.inflight_wfiles.erase(ctx->wf_key);
+    CompatHubRuntime& rt = *g.rt;
+
+    bool accepted = false;
+    if (status != SC_BLOB_OK) {
+        g.wfiles_rejected++;
+        if (SC_SDK_HAS(rt.api, log)) {
+            rt.api->log(rt.self, SC_LOG_WARN,
+                        "compathub.sporeeat: world-file blob_request failed for '%s' hash=%016llX status=%d",
+                        ctx->wf_key.c_str(),
+                        static_cast<unsigned long long>(blob_hash64),
+                        static_cast<int>(status));
+        }
+    } else if (!data || total_bytes == 0u || total_bytes > SC_WORLD_FILE_MAX_BYTES ||
+               total_bytes != ctx->expected_size || blob_hash64 != ctx->blob_hash64) {
+        g.wfiles_rejected++;
+        if (SC_SDK_HAS(rt.api, log)) {
+            rt.api->log(rt.self, SC_LOG_WARN,
+                        "compathub.sporeeat: rejected world-file blob '%s' (got=%u B, expected=%u B)",
+                        ctx->wf_key.c_str(),
+                        static_cast<unsigned>(total_bytes),
+                        static_cast<unsigned>(ctx->expected_size));
+        }
+    } else {
+        auto tit = g.wfiles_target_entries.find(ctx->wf_key);
+        bool in_saves = false;
+        std::string fname;
+        if (tit == g.wfiles_target_entries.end() ||
+            tit->second.blob_hash64 != blob_hash64 ||
+            tit->second.size_bytes != total_bytes) {
+            // Superseded by a newer manifest while in flight; drop quietly.
+        } else if (!parse_world_file_key(ctx->wf_key, in_saves, fname)) {
+            g.wfiles_rejected++;
+        } else if (g.wfiles_session_files + 1u > kMaxWorldFiles ||
+                   g.wfiles_session_bytes + static_cast<uint64_t>(total_bytes) > kMaxWorldFilesSessionBytes) {
+            g.wfiles_rejected++;
+            if (SC_SDK_HAS(rt.api, log)) {
+                rt.api->log(rt.self, SC_LOG_WARN,
+                            "compathub.sporeeat: world-file session quota exceeded (files=%u, bytes=%llu)",
+                            static_cast<unsigned>(g.wfiles_session_files),
+                            static_cast<unsigned long long>(g.wfiles_session_bytes));
+            }
+        } else {
+            const std::wstring base = resolve_sporeeat_dir_w();
+            if (!base.empty()) {
+                const std::wstring dst = base + (in_saves ? L"\\saves\\" : L"\\") + utf8_to_wide(fname.c_str());
+                const bool persisted =
+                    !SC_SDK_HAS(rt.api, world_file_put) ||
+                    rt.api->world_file_put(rt.self, ctx->wf_key.c_str(), data, total_bytes) == SC_OK;
+                const bool written = write_file_atomic_w(dst, data, total_bytes);
+                if (persisted && written) {
+                    g.wfiles_applied[ctx->wf_key] = AppliedWfile{blob_hash64, total_bytes};
+                    g.wfiles_session_files++;
+                    g.wfiles_session_bytes += static_cast<uint64_t>(total_bytes);
+                    g.wfiles_downloaded++;
+                    write_guest_local_se_manifest(rt);
+                    accepted = true;
+                    if (SC_SDK_HAS(rt.api, log)) {
+                        rt.api->log(rt.self, SC_LOG_INFO,
+                                    "compathub.sporeeat: synced world file '%s' (%u B, hash=%016llX)",
+                                    ctx->wf_key.c_str(),
+                                    static_cast<unsigned>(total_bytes),
+                                    static_cast<unsigned long long>(blob_hash64));
+                    }
+                } else {
+                    g.wfiles_rejected++;
+                }
+            }
+        }
+    }
+
+    (void)accepted;
+    update_diag(rt);
+    pump_wfile_fetch_queue(rt);
+}
+
+void pump_wfile_fetch_queue(CompatHubRuntime& rt)
+{
+    if (g.pumping_wfiles || !g.alive || !g.active_wfiles || !rt.active() || !rt.in_session || rt.is_host)
+        return;
+    if (!SC_SDK_HAS(rt.api, blob_request))
+        return;
+
+    g.pumping_wfiles = true;
+    while (!g.wfiles_pending_queue.empty() && g.inflight_wfiles.size() < kMaxInflightWfileBlobs) {
+        if (!g.alive || !g.active_wfiles || !rt.active() || !rt.in_session || rt.is_host)
+            break;
+
+        WfileManifestEntry next = std::move(g.wfiles_pending_queue.front());
+        g.wfiles_pending_queue.pop_front();
+
+        if (g.inflight_wfiles.count(next.key) != 0u)
+            continue;
+        auto tit = g.wfiles_target_entries.find(next.key);
+        if (tit == g.wfiles_target_entries.end() ||
+            tit->second.blob_hash64 != next.blob_hash64 ||
+            tit->second.size_bytes != next.size_bytes) {
+            continue;
+        }
+        if (g.wfiles_session_files + 1u > kMaxWorldFiles ||
+            g.wfiles_session_bytes + static_cast<uint64_t>(next.size_bytes) > kMaxWorldFilesSessionBytes) {
+            g.wfiles_rejected++;
+            continue;
+        }
+
+        const uint32_t gen_before = g.wfiles_generation;
+        const std::string key_copy = next.key;
+        g.inflight_wfiles.insert(key_copy);
+        auto* ctx = new WfileFetchCtx{gen_before, next.key, next.blob_hash64, next.size_bytes};
+        const int32_t rc = rt.api->blob_request(
+            rt.self, SC_PEER_HOST, next.blob_hash64, &on_wfile_blob_received, ctx, &destroy_wfile_fetch_ctx);
+        if (rc != SC_OK) {
+            g.inflight_wfiles.erase(key_copy);
+            delete ctx;
+            g.wfiles_rejected++;
+        }
+    }
+    g.pumping_wfiles = false;
+    update_diag(rt);
+}
+
+void apply_wfiles_manifest(CompatHubRuntime& rt, std::string_view raw)
+{
+    if (!g.alive || !g.active_wfiles || !rt.active() || !rt.in_session || rt.is_host)
         return;
     const std::wstring base = resolve_sporeeat_dir_w();
     if (base.empty())
         return;
 
-    std::vector<std::string> manifest_keys;
+    std::vector<WfileManifestEntry> entries;
+    size_t rejected = 0u;
+    parse_wfiles_manifest(raw, entries, &rejected);
+    if (rejected > 0u)
+        g.wfiles_rejected += static_cast<uint32_t>(rejected);
+
+    g.wfiles_target_entries.clear();
+    g.wfiles_pending_queue.clear();
+
+    for (const auto& e : entries) {
+        g.wfiles_target_entries[e.key] = AppliedWfile{e.blob_hash64, e.size_bytes};
+
+        bool in_saves = false;
+        std::string fname;
+        if (!parse_world_file_key(e.key, in_saves, fname)) {
+            g.wfiles_rejected++;
+            continue;
+        }
+        const std::wstring dst = base + (in_saves ? L"\\saves\\" : L"\\") + utf8_to_wide(fname.c_str());
+        const bool file_exists = (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+        auto ait = g.wfiles_applied.find(e.key);
+        if (ait != g.wfiles_applied.end() &&
+            ait->second.blob_hash64 == e.blob_hash64 &&
+            ait->second.size_bytes == e.size_bytes &&
+            file_exists) {
+            continue;
+        }
+
+        if (e.size_bytes == 0u && e.blob_hash64 == 0ull) {
+            if (g.wfiles_session_files + 1u > kMaxWorldFiles) {
+                g.wfiles_rejected++;
+                continue;
+            }
+            const bool persisted =
+                !SC_SDK_HAS(rt.api, world_file_put) ||
+                rt.api->world_file_put(rt.self, e.key.c_str(), nullptr, 0u) == SC_OK;
+            if (persisted && write_file_atomic_w(dst, nullptr, 0u)) {
+                g.wfiles_applied[e.key] = AppliedWfile{0ull, 0u};
+                g.wfiles_session_files++;
+                g.wfiles_downloaded++;
+                write_guest_local_se_manifest(rt);
+            } else {
+                g.wfiles_rejected++;
+            }
+            continue;
+        }
+
+        if (g.inflight_wfiles.count(e.key) == 0u)
+            g.wfiles_pending_queue.push_back(e);
+    }
+
+    pump_wfile_fetch_queue(rt);
+    update_diag(rt);
+}
+
+void pull_wfiles_manifest_from_kv(CompatHubRuntime& rt)
+{
+    if (!g.alive || !g.active_wfiles || !rt.active() || !rt.in_session || rt.is_host)
+        return;
+    if (!SC_SDK_HAS(rt.api, sync_kv_get))
+        return;
+
+    uint32_t needed = 0u;
+    char probe[2048] = {};
+    const int32_t rc = rt.api->sync_kv_get(
+        rt.self, kWfilesSyncKvKey, probe, static_cast<uint32_t>(sizeof(probe)), &needed);
+    if (rc == SC_OK) {
+        if (needed > 0u)
+            apply_wfiles_manifest(rt, std::string_view(probe, needed));
+        return;
+    }
+    if (rc == SC_ERR_BUFFER_TOO_SMALL && needed > 0u && needed <= 65535u) {
+        std::string buf(needed, '\0');
+        uint32_t got = 0u;
+        if (rt.api->sync_kv_get(rt.self, kWfilesSyncKvKey, buf.data(), needed, &got) == SC_OK && got > 0u)
+            apply_wfiles_manifest(rt, std::string_view(buf.data(), got));
+    }
+}
+
+void SC_CDECL on_wfiles_sync_kv(void* /*user*/, const char* key, const uint8_t* data,
+                                uint32_t len, uint32_t /*seq*/)
+{
+    if (!g.alive || !g.rt || !g.rt->active() || !g.active_wfiles ||
+        !g.rt->in_session || g.rt->is_host) {
+        return;
+    }
+    if (!key || std::strcmp(key, kWfilesSyncKvKey) != 0)
+        return;
+    std::string_view raw;
+    if (data && len > 0u)
+        raw = std::string_view(reinterpret_cast<const char*>(data), len);
+    apply_wfiles_manifest(*g.rt, raw);
+}
+
+void mirror_world_files_upload(CompatHubRuntime& rt, bool force_sync_kv = false)
+{
+    if (!g.active_wfiles || !rt.ready() || !rt.authoritative() || !SC_SDK_HAS(rt.api, world_file_put))
+        return;
+    const std::wstring base = resolve_sporeeat_dir_w();
+    if (base.empty())
+        return;
+
+    struct FoundWfile {
+        std::string  wf_key;
+        std::wstring full_path;
+        uint32_t     size_bytes = 0u;
+    };
+    std::vector<FoundWfile> found;
     auto scan_dir = [&](const std::wstring& dir, bool in_saves) {
         WIN32_FIND_DATAW fd{};
         HANDLE fh = FindFirstFileW((dir + L"\\*").c_str(), &fd);
         if (fh == INVALID_HANDLE_VALUE)
             return;
         do {
-            if (manifest_keys.size() >= kMaxWorldFiles)
-                break;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
                 continue;
             const uint64_t fsize = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
@@ -1103,26 +1297,56 @@ void mirror_world_files_upload(CompatHubRuntime& rt)
             std::string wf_key;
             if (!make_world_file_key(in_saves, fname, wf_key))
                 continue;
-            std::vector<uint8_t> data;
-            if (!read_file_bounded_w(dir + L"\\" + fd.cFileName, SC_WORLD_FILE_MAX_BYTES, data))
-                continue;
-            if (rt.api->world_file_put(rt.self, wf_key.c_str(),
-                                       data.empty() ? nullptr : data.data(),
-                                       static_cast<uint32_t>(data.size())) == SC_OK) {
-                manifest_keys.push_back(wf_key);
-                g.wfiles_uploaded++;
-            }
+            found.push_back(FoundWfile{std::move(wf_key), dir + L"\\" + fd.cFileName, static_cast<uint32_t>(fsize)});
         } while (FindNextFileW(fh, &fd));
         FindClose(fh);
     };
 
     scan_dir(base, false);
-    if (manifest_keys.size() < kMaxWorldFiles)
-        scan_dir(base + L"\\saves", true);
+    scan_dir(base + L"\\saves", true);
+    std::sort(found.begin(), found.end(), [](const FoundWfile& a, const FoundWfile& b) {
+        return a.wf_key < b.wf_key;
+    });
 
-    if (!manifest_keys.empty()) {
+    std::vector<std::string> local_manifest_keys;
+    std::vector<WfileManifestEntry> transport_entries;
+    uint64_t cumulative_bytes = 0u;
+
+    for (const auto& item : found) {
+        if (local_manifest_keys.size() >= kMaxWorldFiles)
+            break;
+        if (cumulative_bytes + static_cast<uint64_t>(item.size_bytes) > kMaxWorldFilesSessionBytes)
+            continue;
+
+        std::vector<uint8_t> data;
+        if (!read_file_bounded_w(item.full_path, SC_WORLD_FILE_MAX_BYTES, data))
+            continue;
+        if (cumulative_bytes + static_cast<uint64_t>(data.size()) > kMaxWorldFilesSessionBytes)
+            continue;
+
+        if (rt.api->world_file_put(rt.self, item.wf_key.c_str(),
+                                   data.empty() ? nullptr : data.data(),
+                                   static_cast<uint32_t>(data.size())) != SC_OK) {
+            continue;
+        }
+        local_manifest_keys.push_back(item.wf_key);
+        cumulative_bytes += static_cast<uint64_t>(data.size());
+        g.wfiles_uploaded++;
+
+        if (data.empty()) {
+            transport_entries.push_back(WfileManifestEntry{item.wf_key, 0ull, 0u});
+        } else if (SC_SDK_HAS(rt.api, blob_publish)) {
+            uint64_t blob_hash64 = 0ull;
+            const int32_t pub_rc = rt.api->blob_publish(
+                rt.self, data.data(), static_cast<uint32_t>(data.size()), 0u, &blob_hash64);
+            if (pub_rc == SC_OK && blob_hash64 != 0ull)
+                transport_entries.push_back(WfileManifestEntry{item.wf_key, blob_hash64, static_cast<uint32_t>(data.size())});
+        }
+    }
+
+    if (!local_manifest_keys.empty()) {
         std::string manifest;
-        for (const auto& k : manifest_keys) {
+        for (const auto& k : local_manifest_keys) {
             manifest += k;
             manifest.push_back('\n');
         }
@@ -1132,71 +1356,16 @@ void mirror_world_files_upload(CompatHubRuntime& rt)
     } else if (SC_SDK_HAS(rt.api, world_file_delete)) {
         rt.api->world_file_delete(rt.self, "se_manifest");
     }
-    update_diag(rt);
-}
 
-bool read_world_file_vec(CompatHubRuntime& rt, const char* key, std::vector<uint8_t>& out)
-{
-    out.clear();
-    if (!rt.ready() || !SC_SDK_HAS(rt.api, world_file_get))
-        return false;
-    uint32_t needed = 0u;
-    uint8_t probe[256] = {};
-    int32_t rc = rt.api->world_file_get(rt.self, key, probe, static_cast<uint32_t>(sizeof(probe)), &needed);
-    if (rc == SC_OK) {
-        out.assign(probe, probe + needed);
-        return true;
-    }
-    if (rc == SC_ERR_BUFFER_TOO_SMALL && needed > 0u && needed <= SC_WORLD_FILE_MAX_BYTES) {
-        out.resize(needed);
-        uint32_t got = 0u;
-        if (rt.api->world_file_get(rt.self, key, out.data(), needed, &got) == SC_OK) {
-            out.resize(got);
-            return true;
+    const std::string encoded = encode_wfiles_manifest(transport_entries);
+    if (SC_SDK_HAS(rt.api, sync_kv_set) && (force_sync_kv || encoded != g.last_published_wfiles_manifest)) {
+        if (rt.api->sync_kv_set(rt.self, kWfilesSyncKvKey,
+                                encoded.empty() ? nullptr : encoded.data(),
+                                static_cast<uint32_t>(encoded.size())) == SC_OK) {
+            g.last_published_wfiles_manifest = encoded;
         }
-        out.clear();
     }
-    return false;
-}
 
-void mirror_world_files_download(CompatHubRuntime& rt)
-{
-    if (!g.active_wfiles || !rt.ready() || !SC_SDK_HAS(rt.api, world_file_get))
-        return;
-    const std::wstring base = resolve_sporeeat_dir_w();
-    if (base.empty())
-        return;
-
-    std::vector<uint8_t> raw_manifest;
-    if (!read_world_file_vec(rt, "se_manifest", raw_manifest) || raw_manifest.empty())
-        return;
-
-    std::string text(reinterpret_cast<const char*>(raw_manifest.data()), raw_manifest.size());
-    size_t pos = 0u;
-    size_t count = 0u;
-    while (pos < text.size() && count < kMaxWorldFiles) {
-        size_t nl = text.find('\n', pos);
-        std::string line = (nl == std::string::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
-        pos = (nl == std::string::npos) ? text.size() : (nl + 1u);
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
-            line.pop_back();
-        if (line.empty())
-            continue;
-
-        bool in_saves = false;
-        std::string fname;
-        if (!parse_world_file_key(line, in_saves, fname))
-            continue;
-        ++count;
-
-        std::vector<uint8_t> payload;
-        if (!read_world_file_vec(rt, line.c_str(), payload))
-            continue;
-
-        std::wstring dst = base + (in_saves ? L"\\saves\\" : L"\\") + utf8_to_wide(fname.c_str());
-        if (write_file_atomic_w(dst, payload.empty() ? nullptr : payload.data(), payload.size()))
-            g.wfiles_downloaded++;
-    }
     update_diag(rt);
 }
 
@@ -1206,7 +1375,7 @@ ScHookResult SC_CDECL on_save_before(void* /*user*/, ScHookId /*hook_id*/, void*
         return SC_HOOK_CONTINUE;
     const auto* ev = static_cast<const ScEvSaveBefore*>(raw_ev);
     if (ev->struct_size >= sizeof(ScEvSaveBefore) && (ev->is_host != 0u || g.rt->is_solo))
-        mirror_world_files_upload(*g.rt);
+        mirror_world_files_upload(*g.rt, false);
     return SC_HOOK_CONTINUE;
 }
 
@@ -1466,12 +1635,17 @@ void init(CompatHubRuntime& rt)
     g.initialized = true;
     g.alive = true;
     g.generation = 1u;
+    g.wfiles_generation = 1u;
+    g.dds_session_gen = 0u;
+    g.was_in_session = false;
     rt.diag_sporeeat.clear();
 }
 
 void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
 {
     g.rt = &rt;
+    const bool was_active_dds    = g.active_dds;
+    const bool was_active_wfiles = g.active_wfiles;
     const bool want_base   = rt.active() && has_shim(summary, SHIM_SPOREEAT);
     const bool want_dds    = want_base && rt.opts.sporeeat_spainter_dds;
     const bool want_pose   = want_base && rt.opts.sporeeat_puppet_pose;
@@ -1486,6 +1660,12 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
         if (g.sub_sidecar == SC_SIDECAR_SUB_INVALID && SC_SDK_HAS(rt.api, creation_sidecar_subscribe)) {
             g.sub_sidecar = rt.api->creation_sidecar_subscribe(rt.self, &on_creation_sidecar, nullptr, nullptr);
         }
+        if (!was_active_dds && rt.in_session) {
+            g.was_in_session = true;
+            if (g.dds_session_gen == 0u)
+                g.dds_session_gen = 1u;
+            g.last_dds_poll_sec = -10.0;
+        }
     } else {
         rt.remove_hook(g.h_creation_ser);
         if (g.sub_sidecar != SC_SIDECAR_SUB_INVALID) {
@@ -1495,18 +1675,37 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
         }
         g.generation++;
         g.inflight_blobs.clear();
-        reset_remote_dds_session_state();
+        reset_remote_dds_session_state(true);
     }
     g.active_dds = want_dds;
 
-    // 2. World file mirroring hook.
+    // 2. Per-world files P2P transport (save hook + sync_kv("se_wfiles") subscription).
     if (want_wfiles) {
         if (g.h_save_before == SC_HOOK_HANDLE_INVALID)
             g.h_save_before = rt.add_hook(SC_HOOK_SAVE_BEFORE, kCompatHubFallbackPriority, &on_save_before);
+        if (g.sub_wfiles_kv == SC_SUB_HANDLE_INVALID && SC_SDK_HAS(rt.api, sync_kv_subscribe)) {
+            ScSubHandle sub = SC_SUB_HANDLE_INVALID;
+            if (rt.api->sync_kv_subscribe(rt.self, kWfilesSyncKvKey, &on_wfiles_sync_kv, nullptr, nullptr, &sub) == SC_OK)
+                g.sub_wfiles_kv = sub;
+        }
     } else {
         rt.remove_hook(g.h_save_before);
+        if (g.sub_wfiles_kv != SC_SUB_HANDLE_INVALID) {
+            if (SC_SDK_HAS(rt.api, sync_kv_unsubscribe))
+                rt.api->sync_kv_unsubscribe(g.sub_wfiles_kv);
+            g.sub_wfiles_kv = SC_SUB_HANDLE_INVALID;
+        }
+        g.wfiles_generation++;
+        reset_remote_wfiles_session_state();
     }
     g.active_wfiles = want_wfiles;
+
+    if (!was_active_wfiles && want_wfiles && rt.in_session) {
+        if (rt.is_host)
+            mirror_world_files_upload(rt, true);
+        else
+            pull_wfiles_manifest_from_kv(rt);
+    }
 
     // 3. Puppet pose sync hooks.
     if (want_pose) {
@@ -1588,9 +1787,60 @@ bool on_net_message(CompatHubRuntime& rt, uint32_t from_peer_id, uint16_t opcode
     }
 
     if (opcode == OP_SPOREEAT_STATE) {
-        // Optional compact SporeEat world/env state sync notification (Host -> Guest).
-        if (g.active_wfiles && rt.active() && rt.in_session && from_peer_id == SC_PEER_HOST && !rt.is_host)
-            mirror_world_files_download(rt);
+        // 1. Optional compact SporeEat world-object update ("SEWO") in CompatHub's namespace.
+        if (data && len >= kSewoRemoveSize && std::memcmp(data, kSewoMagic, 4u) == 0) {
+            if (!g.active_wobj || !rt.active() || !rt.in_session)
+                return true;
+            SewoPacket pkt{};
+            if (!decode_sewo_packet(data, len, pkt))
+                return true;
+            if (rt.is_host) {
+                if (pkt.subop == SE_STATE_WOBJ_UPSERT) {
+                    auto it = g.world_objs.find(pkt.state.obj_id);
+                    if (it != g.world_objs.end() && it->second.state.owner_peer != from_peer_id &&
+                        from_peer_id != SC_PEER_HOST) {
+                        return true;
+                    }
+                    if (it == g.world_objs.end() && g.world_objs.size() >= SC_WOBJ_MAX_PER_MOD)
+                        return true;
+                    pkt.state.owner_peer = from_peer_id;
+                    if (SC_SDK_HAS(rt.api, world_obj_upsert)) {
+                        rt.api->world_obj_upsert(
+                            rt.self, &pkt.state,
+                            pkt.custom.empty() ? nullptr : pkt.custom.data(),
+                            static_cast<uint32_t>(pkt.custom.size()));
+                    }
+                } else if (pkt.subop == SE_STATE_WOBJ_REMOVE) {
+                    auto it = g.world_objs.find(pkt.state.obj_id);
+                    if (it != g.world_objs.end() &&
+                        (it->second.state.owner_peer == from_peer_id || from_peer_id == SC_PEER_HOST) &&
+                        SC_SDK_HAS(rt.api, world_obj_remove)) {
+                        rt.api->world_obj_remove(rt.self, pkt.state.obj_id);
+                    }
+                }
+            } else if (from_peer_id == SC_PEER_HOST) {
+                if (pkt.subop == SE_STATE_WOBJ_REMOVE) {
+                    g.world_objs.erase(pkt.state.obj_id);
+                    g.wobj_events++;
+                    update_diag(rt);
+                } else if (pkt.subop == SE_STATE_WOBJ_UPSERT) {
+                    if (g.world_objs.size() < SC_WOBJ_MAX_PER_MOD || g.world_objs.count(pkt.state.obj_id) != 0u) {
+                        TrackedWorldObj& slot = g.world_objs[pkt.state.obj_id];
+                        slot.state = pkt.state;
+                        slot.custom = std::move(pkt.custom);
+                        g.wobj_events++;
+                        update_diag(rt);
+                    }
+                }
+            }
+            return true;
+        }
+
+        // 2. Host -> Guest world-file manifest refresh notification (empty payload or subop 0).
+        if (g.active_wfiles && rt.active() && rt.in_session && from_peer_id == SC_PEER_HOST && !rt.is_host &&
+            (len == 0u || (data && data[0] == SE_STATE_REFRESH_WFILES))) {
+            pull_wfiles_manifest_from_kv(rt);
+        }
         return true;
     }
 
@@ -1604,33 +1854,44 @@ void on_session_change(CompatHubRuntime& rt, bool in_session, bool is_host,
         return;
 
     if (!in_session) {
+        g.was_in_session = false;
         g.generation++;
+        g.wfiles_generation++;
         g.world_objs.clear();
         g.inflight_blobs.clear();
-        reset_remote_dds_session_state();
+        reset_remote_dds_session_state(false);
+        reset_remote_wfiles_session_state();
         reset_local_posture(rt);
         if (g.active_dds || g.active_pose || g.active_wobj || g.active_wfiles || g.active_d3d)
             update_diag(rt);
         return;
     }
 
+    const bool is_new_session = !g.was_in_session;
+    if (is_new_session) {
+        g.was_in_session = true;
+        g.dds_session_gen = dds_advance_session_gen(g.dds_session_gen);
+    }
+
     if (g.active_wfiles) {
         if (is_host)
-            mirror_world_files_upload(rt);
+            mirror_world_files_upload(rt, is_new_session);
         else
-            mirror_world_files_download(rt);
+            pull_wfiles_manifest_from_kv(rt);
     }
 
     if (g.active_dds) {
         g.last_dds_poll_sec = -10.0;
-        poll_dibujos_dir(rt, true);
+        poll_dibujos_dir(rt, true, is_new_session);
     }
 }
 
 void shutdown(CompatHubRuntime& rt)
 {
     g.alive = false;
+    g.was_in_session = false;
     g.generation++;
+    g.wfiles_generation++;
 
     rt.remove_hook(g.h_creation_ser);
     rt.remove_hook(g.h_creature_action);
@@ -1639,6 +1900,11 @@ void shutdown(CompatHubRuntime& rt)
     rt.remove_hook(g.h_d3d_reset);
     rt.remove_hook(g.h_save_before);
 
+    if (g.sub_wfiles_kv != SC_SUB_HANDLE_INVALID) {
+        if (SC_SDK_HAS(rt.api, sync_kv_unsubscribe))
+            rt.api->sync_kv_unsubscribe(g.sub_wfiles_kv);
+        g.sub_wfiles_kv = SC_SUB_HANDLE_INVALID;
+    }
     if (g.sub_sidecar != SC_SIDECAR_SUB_INVALID) {
         if (SC_SDK_HAS(rt.api, creation_sidecar_unsubscribe))
             rt.api->creation_sidecar_unsubscribe(rt.self, g.sub_sidecar);
@@ -1651,11 +1917,13 @@ void shutdown(CompatHubRuntime& rt)
     }
 
     reset_local_posture(rt);
-    reset_remote_dds_session_state();
+    reset_remote_dds_session_state(true);
+    reset_remote_wfiles_session_state();
     g.known_sheets.clear();
     g.inflight_blobs.clear();
     g.world_objs.clear();
     g.dir_override_w.clear();
+    g.dds_session_gen = 0u;
     g.active_dds = false;
     g.active_pose = false;
     g.active_wobj = false;
@@ -1674,10 +1942,12 @@ bool set_dir_override_utf8(CompatHubRuntime& rt, const char* path_utf8)
 {
     if (!path_utf8 || !*path_utf8) {
         g.generation++;
+        g.wfiles_generation++;
         g.dir_override_w.clear();
         g.known_sheets.clear();
         g.inflight_blobs.clear();
-        reset_remote_dds_session_state();
+        reset_remote_dds_session_state(true);
+        reset_remote_wfiles_session_state();
         g.last_dds_poll_sec = -10.0;
         if (g.active_dds || g.active_pose || g.active_wobj || g.active_wfiles || g.active_d3d)
             update_diag(rt);
@@ -1693,10 +1963,12 @@ bool set_dir_override_utf8(CompatHubRuntime& rt, const char* path_utf8)
     if (!is_safe_base_dir_w(w))
         return false;
     g.generation++;
+    g.wfiles_generation++;
     g.dir_override_w = std::move(w);
     g.known_sheets.clear();
     g.inflight_blobs.clear();
-    reset_remote_dds_session_state();
+    reset_remote_dds_session_state(true);
+    reset_remote_wfiles_session_state();
     g.last_dds_poll_sec = -10.0;
     if (SC_SDK_HAS(rt.api, log))
         rt.api->log(rt.self, SC_LOG_INFO, "compathub.sporeeat: dir override set to '%s'", path_utf8);
@@ -1724,7 +1996,7 @@ void announce_known_sheets_to_peer(CompatHubRuntime& rt, uint32_t peer_id)
     for (const auto& [inst, ks] : g.known_sheets) {
         if (++sent > kMaxDdsScanFiles)
             break;
-        if (!ks.published || ks.blob_hash64 == 0ull)
+        if (!dds_sheet_eligible_for_peer_announce(ks, g.dds_session_gen))
             continue;
         uint8_t pkt[kSpntNetSize] = {};
         std::memcpy(pkt, kSpntMagic, 4u);
@@ -1774,12 +2046,12 @@ bool sync_now(CompatHubRuntime& rt, uint32_t probe_instance, std::string& out_re
             }
         }
     } else {
-        poll_dibujos_dir(rt, true);
+        poll_dibujos_dir(rt, true, true);
         if (g.active_wfiles) {
             if (rt.authoritative())
-                mirror_world_files_upload(rt);
+                mirror_world_files_upload(rt, true);
             else
-                mirror_world_files_download(rt);
+                pull_wfiles_manifest_from_kv(rt);
         }
         g.last_probe = "sync_ok";
         out_report = "sync_ok";
@@ -1853,6 +2125,51 @@ bool run_selftest(CompatHubRuntime& /*rt*/, std::string& out_report)
         is_allowlisted_world_filename("CON.txt") ||
         is_allowlisted_world_filename("random.txt")) {
         out_report = "wfile_reject_failed";
+        return false;
+    }
+
+    // P1-19 manifest transport codec check.
+    const std::vector<WfileManifestEntry> sample_wf = {
+        {"se_save_game_01.txt", 0x0123456789ABCDEFull, 512u},
+        {"se_root_foods_01.txt", 0ull, 0u},
+    };
+    const std::string enc_wf = encode_wfiles_manifest(sample_wf);
+    std::vector<WfileManifestEntry> dec_wf;
+    size_t wf_rej = 0u;
+    parse_wfiles_manifest(enc_wf + ";bad_key:1111222233334444:10", dec_wf, &wf_rej);
+    if (dec_wf != sample_wf || wf_rej != 1u) {
+        out_report = "wfile_manifest_failed";
+        return false;
+    }
+
+    // P1-21 session-gen local provenance check.
+    DdsSheetRecord rec{};
+    rec.blob_hash64 = 0xCAFEBABE12345678ull;
+    rec.last_write64 = 100ull;
+    rec.size_bytes = 256u;
+    rec.published = true;
+    rec.local_authored = true;
+    rec.published_session_gen = 1u;
+    dds_reset_session_provenance(rec, false);
+    if (!rec.local_authored ||
+        dds_sheet_needs_publish(rec, 100ull, 256u, true, 1u) ||
+        !dds_sheet_needs_publish(rec, 100ull, 256u, true, 2u)) {
+        out_report = "dds_provenance_failed";
+        return false;
+    }
+
+    // P1-20 SEWO packet codec check.
+    ScWorldObjectState st{};
+    st.struct_size = static_cast<uint32_t>(sizeof(st));
+    st.obj_id = 42ull;
+    st.scale = 1.0f;
+    st.quat[3] = 1.0f;
+    std::vector<uint8_t> sewo_bytes;
+    SewoPacket sewo_out{};
+    if (!encode_sewo_upsert(st, nullptr, 0u, sewo_bytes) ||
+        !decode_sewo_packet(sewo_bytes.data(), sewo_bytes.size(), sewo_out) ||
+        sewo_out.state.obj_id != 42ull) {
+        out_report = "sewo_codec_failed";
         return false;
     }
 

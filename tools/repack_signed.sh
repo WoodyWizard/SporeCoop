@@ -6,10 +6,11 @@
 #
 # Expects <signed_dir> to contain the 4 signed binaries returned by SignPath:
 #   SporeCoopSetup.exe, steam_api.sporekit.dll, sporekit.dll, coop.dll
+# (and optionally compathub.dll if included in SignPath's artifact config).
 # Verifies every binary carries a non-empty PE Authenticode Security Directory and matching
 # VERSIONINFO, rebuilds <dist_dir>/SporeCoop-<ver>.pack and <dist_dir>/SporeCoop-<ver>.zip
-# so both the manual zip and the installer/updater pack ship signed DLLs, and verifies that
-# every binary in .pack, .zip, and <dist_dir> matches the signed inputs byte-for-byte.
+# preserving bundled SporeCoop/mods/coop_mods/sporecoop.compathub/{compathub.dll,mod.json},
+# and verifies byte-identity across .pack, .zip, and <dist_dir>.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,6 +32,8 @@ import os, re, struct, sys
 
 signed_dir, def_path = sys.argv[1:3]
 names = ['SporeCoopSetup.exe', 'steam_api.sporekit.dll', 'sporekit.dll', 'coop.dll']
+if os.path.isfile(os.path.join(signed_dir, 'compathub.dll')):
+    names.append('compathub.dll')
 
 OID_SIGNED_DATA = bytes.fromhex('06092a864886f70d010702')        # 1.2.840.113549.1.7.2
 OID_SPC_INDIRECT = bytes.fromhex('060a2b060104018237020104')     # 1.3.6.1.4.1.311.2.1.4
@@ -145,25 +148,92 @@ if 'sporekit_boot' not in kit_exports:
 coop_exports = parse_pe_exports(blobs['coop.dll'], 'coop.dll')
 if 'sporekit_mod_main' not in coop_exports:
     sys.exit('repack_signed: signed coop.dll missing sporekit_mod_main export')
+if 'compathub.dll' in blobs:
+    ch_exports = parse_pe_exports(blobs['compathub.dll'], 'compathub.dll')
+    if 'sporecoop_mod_main' not in ch_exports:
+        sys.exit('repack_signed: signed compathub.dll missing sporecoop_mod_main export')
 print(f'repack_signed: loader_pe_check OK ({len(want)} steam_api forwarders, loader marker, sporekit_boot, sporekit_mod_main)')
 PY
 
 # 2. Verify VERSIONINFO survived signing intact.
-python3 "$ROOT/tools/pe_version.py" --expect "$VER" \
-    "$SIGNED/SporeCoopSetup.exe" \
-    "$SIGNED/steam_api.sporekit.dll" \
-    "$SIGNED/sporekit.dll" \
+PE_VER_FILES=(
+    "$SIGNED/SporeCoopSetup.exe"
+    "$SIGNED/steam_api.sporekit.dll"
+    "$SIGNED/sporekit.dll"
     "$SIGNED/coop.dll"
+)
+if [[ -f "$SIGNED/compathub.dll" ]]; then
+    PE_VER_FILES+=("$SIGNED/compathub.dll")
+fi
+python3 "$ROOT/tools/pe_version.py" --expect "$VER" "${PE_VER_FILES[@]}"
 
-# 3. Unpack existing release zip, splice in the 4 signed binaries, rebuild .pack and .zip.
+# 3. Unpack existing release zip, splice in the signed binaries (preserving bundled CompatHub),
+#    verify CompatHub DLL/manifest integrity, and rebuild .pack and .zip.
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 unzip -q "$ZIP" -d "$STAGE"
+
+CH_STAGE_DIR="$STAGE/SporeCoop/mods/coop_mods/sporecoop.compathub"
+test -s "$CH_STAGE_DIR/compathub.dll" || { echo "repack_signed: missing $CH_STAGE_DIR/compathub.dll in $ZIP" >&2; exit 1; }
+test -s "$CH_STAGE_DIR/mod.json" || { echo "repack_signed: missing $CH_STAGE_DIR/mod.json in $ZIP" >&2; exit 1; }
 
 cp "$SIGNED/SporeCoopSetup.exe" "$STAGE/SporeCoopSetup.exe"
 cp "$SIGNED/steam_api.sporekit.dll" "$STAGE/SporeCoop/steam_api.sporekit.dll"
 cp "$SIGNED/sporekit.dll" "$STAGE/SporeCoop/sporekit.dll"
 cp "$SIGNED/coop.dll" "$STAGE/SporeCoop/mods/coop.dll"
+if [[ -f "$SIGNED/compathub.dll" ]]; then
+    cp "$SIGNED/compathub.dll" "$CH_STAGE_DIR/compathub.dll"
+fi
+
+python3 "$ROOT/tools/pe_version.py" --expect "$VER" "$CH_STAGE_DIR/compathub.dll"
+python3 - "$CH_STAGE_DIR/compathub.dll" <<'PY'
+import struct, sys
+
+p = sys.argv[1]
+data = open(p, 'rb').read()
+if len(data) < 0x40 or data[:2] != b'MZ':
+    sys.exit(f'repack_signed: {p} is not a PE file')
+pe = struct.unpack_from('<I', data, 0x3C)[0]
+if pe + 24 > len(data) or data[pe:pe + 4] != b'PE\0\0':
+    sys.exit(f'repack_signed: {p} invalid PE header')
+nsec = struct.unpack_from('<H', data, pe + 6)[0]
+optsz = struct.unpack_from('<H', data, pe + 20)[0]
+opt = pe + 24
+magic = struct.unpack_from('<H', data, opt)[0]
+dd = opt + (96 if magic == 0x10B else 112)
+exp_rva, exp_size = struct.unpack_from('<II', data, dd)
+if exp_rva == 0 or exp_size < 40:
+    sys.exit(f'repack_signed: {p} has no PE export directory')
+secs = []
+for i in range(nsec):
+    o = opt + optsz + 40 * i
+    vsize, va, rsize, raw = struct.unpack_from('<IIII', data, o + 8)
+    secs.append((va, max(vsize, rsize), raw))
+def rva_to_off(rva):
+    for va, sz, raw in secs:
+        if va <= rva < va + sz:
+            return raw + (rva - va)
+    return None
+exp_off = rva_to_off(exp_rva)
+if exp_off is None or exp_off + 40 > len(data):
+    sys.exit(f'repack_signed: {p} export directory outside sections')
+num_names = struct.unpack_from('<I', data, exp_off + 24)[0]
+names_rva = struct.unpack_from('<I', data, exp_off + 32)[0]
+names_off = rva_to_off(names_rva)
+if names_off is None or names_off + 4 * num_names > len(data):
+    sys.exit(f'repack_signed: {p} export name table invalid')
+exports = set()
+for i in range(num_names):
+    nrva = struct.unpack_from('<I', data, names_off + 4 * i)[0]
+    noff = rva_to_off(nrva)
+    if noff is None or noff >= len(data):
+        continue
+    end = data.find(b'\x00', noff)
+    if end >= 0:
+        exports.add(data[noff:end].decode('ascii', errors='replace'))
+if 'sporecoop_mod_main' not in exports:
+    sys.exit(f'repack_signed: {p} missing sporecoop_mod_main export')
+PY
 
 rm -f "$STAGE/SporeCoop-$VER.pack"
 python3 "$ROOT/tools/mkpack.py" "$STAGE" "$VER" "$STAGE/SporeCoop-$VER.pack" >/dev/null
@@ -184,7 +254,9 @@ if [[ -s "$SYM_TAR" ]]; then
 import hashlib, os, subprocess, sys
 
 sym_txt, signed_dir, pe_ver = sys.argv[1:4]
-dlls = ('coop.dll', 'sporekit.dll', 'steam_api.sporekit.dll')
+dlls = ['coop.dll', 'sporekit.dll', 'steam_api.sporekit.dll']
+if os.path.isfile(os.path.join(signed_dir, 'compathub.dll')):
+    dlls.append('compathub.dll')
 new_shipped = {}
 for name in dlls:
     p = os.path.join(signed_dir, name)
@@ -213,17 +285,24 @@ PY
     echo "repack_signed: refreshed shipped hashes in $(basename "$SYM_TAR")"
 fi
 
-# 4. End-to-end byte-identity check: signed inputs == dist/SporeCoopSetup.exe == zip entries == pack entries == SYMBOLS.txt.
-python3 - "$SIGNED" "$SETUP" "$ZIP" "$PACK" "$SYM_TAR" "$VER" <<'PY'
+# 4. End-to-end byte-identity check: signed inputs + bundled CompatHub == dist/SporeCoopSetup.exe == zip entries == pack entries == SYMBOLS.txt.
+python3 - "$SIGNED" "$STAGE" "$SETUP" "$ZIP" "$PACK" "$SYM_TAR" "$VER" <<'PY'
 import hashlib, os, struct, sys, tarfile, zipfile
 
-signed_dir, setup_path, zip_path, pack_path, sym_tar, ver = sys.argv[1:7]
+signed_dir, stage_dir, setup_path, zip_path, pack_path, sym_tar, ver = sys.argv[1:8]
 sha = lambda b: hashlib.sha256(b).hexdigest()
 
 want = {
     name: sha(open(os.path.join(signed_dir, name), 'rb').read())
     for name in ('SporeCoopSetup.exe', 'steam_api.sporekit.dll', 'sporekit.dll', 'coop.dll')
 }
+ch_dll_stage = os.path.join(stage_dir, 'SporeCoop', 'mods', 'coop_mods', 'sporecoop.compathub', 'compathub.dll')
+ch_json_stage = os.path.join(stage_dir, 'SporeCoop', 'mods', 'coop_mods', 'sporecoop.compathub', 'mod.json')
+want_ch_dll = sha(open(ch_dll_stage, 'rb').read())
+want_ch_json = sha(open(ch_json_stage, 'rb').read())
+if os.path.isfile(os.path.join(signed_dir, 'compathub.dll')):
+    signed_ch_sha = sha(open(os.path.join(signed_dir, 'compathub.dll'), 'rb').read())
+    assert want_ch_dll == signed_ch_sha, 'staged compathub.dll does not match signed compathub.dll'
 
 assert sha(open(setup_path, 'rb').read()) == want['SporeCoopSetup.exe'], 'dist SporeCoopSetup.exe mismatch'
 
@@ -237,6 +316,10 @@ with zipfile.ZipFile(zip_path) as zf:
     for name, zpath in zip_map.items():
         got = sha(zf.read(zpath))
         assert got == want[name], f'zip {zpath} hash mismatch: {got} != {want[name]}'
+    assert sha(zf.read('SporeCoop/mods/coop_mods/sporecoop.compathub/compathub.dll')) == want_ch_dll, \
+        'zip compathub.dll missing or mismatch'
+    assert sha(zf.read('SporeCoop/mods/coop_mods/sporecoop.compathub/mod.json')) == want_ch_json, \
+        'zip compathub mod.json missing or mismatch'
     assert sha(zf.read(os.path.basename(pack_path))) == sha(open(pack_path, 'rb').read()), 'zip .pack differs from dist .pack'
 
 raw = open(pack_path, 'rb').read()
@@ -271,6 +354,10 @@ pack_map = {
 }
 for name, ppath in pack_map.items():
     assert pack_hashes.get(ppath) == want[name], f'pack {ppath} hash mismatch'
+assert pack_hashes.get('SporebinEP1/mods/coop_mods/sporecoop.compathub/compathub.dll') == want_ch_dll, \
+    'pack compathub.dll missing or mismatch'
+assert pack_hashes.get('SporebinEP1/mods/coop_mods/sporecoop.compathub/mod.json') == want_ch_json, \
+    'pack compathub mod.json missing or mismatch'
 
 if os.path.isfile(sym_tar):
     with tarfile.open(sym_tar, 'r:xz') as tf:
@@ -278,6 +365,9 @@ if os.path.isfile(sym_tar):
     for name in ('coop.dll', 'sporekit.dll', 'steam_api.sporekit.dll'):
         needle = f'shipped {name} sha256 {want[name]} '
         assert needle in sym_txt, f'SYMBOLS.txt missing updated signed hash for {name}'
+    if 'shipped compathub.dll ' in sym_txt:
+        ch_needle = f'shipped compathub.dll sha256 {want_ch_dll} '
+        assert ch_needle in sym_txt, 'SYMBOLS.txt shipped compathub.dll hash mismatch'
 
-print('repack_signed: OK (all 4 signed PE binaries verified in setup, zip, pack, and debug-symbols SYMBOLS.txt)')
+print('repack_signed: OK (signed PE binaries and bundled CompatHub verified in setup, zip, pack, and debug-symbols SYMBOLS.txt)')
 PY

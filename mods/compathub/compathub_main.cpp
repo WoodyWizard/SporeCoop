@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "compathub_catalog.h"
+#include "compathub_options.h"
 #include "compathub_shims.h"
 
 // Internal cross-TU helpers exposed by compathub_shim_sporeeat.cpp.
@@ -879,70 +880,28 @@ void register_all_options(CompatHubRuntime& rt)
     if (!rt.ready() || !SC_SDK_HAS(rt.api, ui_register_option))
         return;
 
-    auto reg_toggle = [&](const char* key, const char* label, const char* tip, bool host_synced) {
+    for (const CompatHubOptionSpec& spec : kCompatHubOptionSpecs) {
         ScModOptionDef def{};
         def.struct_size = static_cast<uint32_t>(sizeof(def));
-        def.kind = SC_OPT_TOGGLE;
-        def.key = key;
-        def.label = label;
-        def.tooltip = tip;
-        def.default_val = 1;
-        def.min_val = 0;
-        def.max_val = 1;
-        def.host_synced = host_synced ? 1u : 0u;
-        rt.api->ui_register_option(rt.self, &def, &on_option_changed, nullptr, nullptr);
-    };
-
-    reg_toggle(kOptEnabled, "Enable CompatHub",
-               "Master toggle for CompatHub mod detection, cooperative limit guards, and runtime shims.", false);
-    reg_toggle(kOptAutoLimits, "Auto Limit Guards",
-               "Automatically request raised SporeCoop limits for detected mods.", true);
-    reg_toggle(kOptAllowForceSave, "Allow Force-Saved Creations",
-               "Allow Force-Saved, over-complexity, and unbounded-scale creations across peers.", true);
-    reg_toggle(kOptAllowNoJoker, "Suppress Joker Lock",
-               "Synchronize host No Joker Badge policy so approved console commands do not lock achievements.", true);
-
-    static constexpr const char* kCheatChoices[3] = {"Host Only", "Allow All", "Block All"};
-    {
-        ScModOptionDef def{};
-        def.struct_size = static_cast<uint32_t>(sizeof(def));
-        def.kind = SC_OPT_CHOICE;
-        def.key = kOptCheatPolicy;
-        def.label = "Mod Cheat Policy";
-        def.tooltip = "Control who may execute stage-mutating console cheats during a co-op session.";
-        def.default_val = CHEAT_POLICY_HOST_ONLY;
-        def.min_val = 0;
-        def.max_val = 2;
-        def.choice_count = 3u;
-        def.choice_labels = kCheatChoices;
-        def.host_synced = 1u;
+        def.kind = spec.kind;
+        def.key = spec.key;
+        def.label = spec.label_en;
+        def.tooltip = spec.tooltip_en;
+        def.default_val = spec.default_val;
+        def.min_val = spec.min_val;
+        def.max_val = spec.max_val;
+        def.choice_count = spec.choice_count;
+        def.choice_labels = spec.choices_en;
+        def.host_synced = spec.host_synced ? 1u : 0u;
         rt.api->ui_register_option(rt.self, &def, &on_option_changed, nullptr, nullptr);
     }
 
-    reg_toggle(kOptSporeEatSpainterDds, "SporeEat Spainter DDS Sync",
-               "Synchronize SporeEat terrain paint sheets (dibujos/sheet_*.dds) via SDK v1.1 blobs.", true);
-    reg_toggle(kOptSporeEatPuppetPose, "SporeEat Pose Sync",
-               "Synchronize SporeEat diving, swimming, and flight puppet poses via 20 Hz puppet-ext.", true);
-    reg_toggle(kOptSporeEatWorldObjs, "SporeEat World Objects Sync",
-               "Replicate SporeEat Build-mode props, dropped food, and custom fauna via SDK v1.1 world objects.", true);
-    reg_toggle(kOptSporeEatWorldFiles, "SporeEat World Files Sync",
-               "Mirror SporeEat per-world save files via SDK v1.1 world files.", true);
-    reg_toggle(kOptAutosaveGuard, "External Autosave Guard",
-               "Pause external autosavers on guests and during host world-sync or stage transitions.", false);
-    reg_toggle(kOptLaaWarn, "4GB LAA Memory Warnings",
-               "Warn when heavy mods run without the 4GB Large Address Aware patch or when 32-bit VA runs low.", false);
-
     // Sync persisted values into rt.opts immediately.
     if (SC_SDK_HAS(rt.api, ui_get_option_int)) {
-        static constexpr const char* kAllKeys[] = {
-            kOptEnabled, kOptAutoLimits, kOptAllowForceSave, kOptAllowNoJoker, kOptCheatPolicy,
-            kOptSporeEatSpainterDds, kOptSporeEatPuppetPose, kOptSporeEatWorldObjs,
-            kOptSporeEatWorldFiles, kOptAutosaveGuard, kOptLaaWarn
-        };
-        for (const char* key : kAllKeys) {
+        for (const CompatHubOptionSpec& spec : kCompatHubOptionSpecs) {
             int32_t v = 0;
-            if (rt.api->ui_get_option_int(rt.self, key, &v) == SC_OK)
-                apply_option_value(rt.opts, key, v);
+            if (rt.api->ui_get_option_int(rt.self, spec.key, &v) == SC_OK)
+                apply_option_value(rt.opts, spec.key, v);
         }
     }
 }
@@ -952,22 +911,17 @@ void register_translations(CompatHubRuntime& rt)
     if (!rt.ready() || !SC_SDK_HAS(rt.api, i18n_register_string))
         return;
     auto ru = [&](const char* k, const char* v) {
-        rt.api->i18n_register_string(rt.self, "ru", k, v);
+        if (k && *k && v && *v)
+            rt.api->i18n_register_string(rt.self, "ru", k, v);
     };
-    ru("Enable CompatHub", "Включить CompatHub");
-    ru("Auto Limit Guards", "Авто-расширение лимитов");
-    ru("Allow Force-Saved Creations", "Разрешить Force-Save существ");
-    ru("Suppress Joker Lock", "Отключить блокировку Джокера");
-    ru("Mod Cheat Policy", "Политика читов модов");
-    ru("Host Only", "Только хост");
-    ru("Allow All", "Разрешить всем");
-    ru("Block All", "Запретить всем");
-    ru("SporeEat Spainter DDS Sync", "SporeEat: синхр. Spainter DDS");
-    ru("SporeEat Pose Sync", "SporeEat: синхр. поз");
-    ru("SporeEat World Objects Sync", "SporeEat: синхр. объектов мира");
-    ru("SporeEat World Files Sync", "SporeEat: синхр. файлов мира");
-    ru("External Autosave Guard", "Защита внешних автосейвов");
-    ru("4GB LAA Memory Warnings", "Предупреждения памяти 4GB LAA");
+
+    ru(kCompatHubModDescEn, kCompatHubModDescRu);
+    for (const CompatHubOptionSpec& spec : kCompatHubOptionSpecs) {
+        ru(spec.label_en, spec.label_ru);
+        ru(spec.tooltip_en, spec.tooltip_ru);
+        for (uint32_t ci = 0u; ci < spec.choice_count; ++ci)
+            ru(spec.choices_en[ci], spec.choices_ru[ci]);
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -1340,7 +1294,7 @@ extern "C" SC_MOD_EXPORT const ScModInfo* SC_CDECL sporecoop_mod_main(
     g_mod_info.name = "SporeCoop CompatHub (100+ Mods + SporeEat)";
     g_mod_info.version = kCompatHubVersion;
     g_mod_info.author = "SporeCoop";
-    g_mod_info.description = "Bundled compatibility hub detecting 103+ verified Spore mods and activating SDK v1.1 shims.";
+    g_mod_info.description = kCompatHubModDescEn;
     g_mod_info.kind = SC_MOD_KIND_SDK_DLL;
     g_mod_info.tier = SC_MOD_TIER_ASSET_COMPAT;
     g_mod_info.flags = SC_MOD_FLAG_HOT_RELOADABLE | SC_MOD_FLAG_HAS_OPTIONS | SC_MOD_FLAG_USES_NET;

@@ -31,6 +31,7 @@ static constexpr SubsystemClaimSpec kSubsystemClaimSpecs[] = {
     {"space.overhaul",       SHIM_SPACE_STAGE},
     {"space.economy",        SHIM_SPACE_ECONOMY},
     {"space.badges",         SHIM_SPACE_BADGE},
+    {"space.no_joker",       SHIM_NO_JOKER},
     {"ga.checkpoints",       SHIM_GA_STAGE},
     {"ga.overhaul",          SHIM_GA_STAGE},
     {"creature.overhaul",    SHIM_CREATURE_STAGE},

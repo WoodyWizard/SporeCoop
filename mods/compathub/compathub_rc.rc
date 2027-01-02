@@ -1,0 +1,6 @@
+// compathub.dll's version resource (BUG-0784)
+#define SC_FILE_DESC "SporeCoop CompatHub: bundled compatibility hub for SPORE mods"
+#define SC_ORIG_NAME "compathub.dll"
+#define SC_INTERNAL_NAME "compathub"
+#define SC_FILE_TYPE VFT_DLL
+#include "../../installer/version.rc"
