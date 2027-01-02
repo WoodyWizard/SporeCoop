@@ -168,3 +168,18 @@ Reusable agent workflow checklists live in `.agents/skills/`:
 
 Keep skills concise and procedural; detailed architecture, testing, and pipeline references live in
 `docs/`.
+
+## 6. Modding SDK and third-party mod compatibility
+
+When authoring native SporeCoop SDK mods, bridging 32-bit MSVC Spore ModAPI or Ribosome DLLs,
+packaging `.package` content mods, or adding third-party mod compatibility profiles and shims, read
+these guides first:
+* `sdk/AGENTS.md`: AI agent playbook covering mod tier classification, static conflict auditing,
+  the source-pattern to SDK v1.1 primitive lookup table, direct bridge vs. CompatHub shim recipes,
+  hard ABI/authority/threading invariants, and step-by-step verification.
+* `docs/17-modding-sdk.md`: full Modding SDK v1.1 developer manual (12 API domains, all 65 typed
+  hooks, all 9 `ScLimitKind` elevations, all 20 v1.1 total-conversion methods, and 50-mod matrix).
+* `docs/18-compathub.md`: bundled CompatHub (`sporecoop.compathub`) profile catalog and zero-edit
+  runtime shim architecture for third-party Spore mods.
+* Public headers and offline validator: `sdk/include/sporecoop_mod_sdk.h`,
+  `sdk/include/sporecoop_mod.hpp`, and `python3 tools/mod_validate.py`.

@@ -524,7 +524,7 @@ static bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str())
 static void make_dirs(const std::wstring& file)
 {
     for (size_t i = 3; i < file.size(); i++)
-        if (file[i] == L'\\')
+        if (file[i] == L'\\' || file[i] == L'/')
             CreateDirectoryW(file.substr(0, i).c_str(), nullptr);
 }
 
@@ -948,7 +948,7 @@ void cleanup_old(const std::wstring& root)
 static void cleanup_old_unlocked(const std::wstring& root)
 {
     for (const wchar_t* dir : {L"\\SporebinEP1", L"\\SporebinEP1\\mods", L"\\SporebinEP1\\mods\\sporekit\\symbols",
-                               L"\\Data"}) {
+                               L"\\SporebinEP1\\mods\\coop_mods\\sporecoop.compathub", L"\\Data"}) {
         std::wstring d = join_root(root, dir);
         WIN32_FIND_DATAW fd;
         HANDLE h = FindFirstFileW((d + L"\\*").c_str(), &fd);

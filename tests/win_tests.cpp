@@ -2812,6 +2812,129 @@ static void test_uninstall_bat()
     CHECK(get(bin + L"\\mods\\sporekit\\symbols\\mine.sym") == "the player's own");
 }
 
+// Bundled CompatHub default mod (sporecoop.compathub): strict pack allowlist, nested apply_pack
+// + cleanup_old, and uninstall preservation of sibling user mods.
+static void test_bundled_compathub()
+{
+    printf("compathub: pack allowlist, nested apply_pack/cleanup_old, and uninstall preservation\n");
+
+    // 1. upd::allowed_path strictly allows only the two exact bundled CompatHub paths under coop_mods/
+    CHECK(upd::allowed_path("SporebinEP1/mods/coop_mods/sporecoop.compathub/compathub.dll"));
+    CHECK(upd::allowed_path("SporebinEP1/mods/coop_mods/sporecoop.compathub/mod.json"));
+    for (const char* bad : {
+             "SporebinEP1/mods/coop_mods/evil/x.dll",
+             "SporebinEP1/mods/COOP_MODS/evil/x.dll",
+             "SporebinEP1/mods/coop_mods/sporecoop.compathub/../evil.dll",
+             "SporebinEP1/mods/coop_mods/sporecoop.compathub/extra.dll",
+             "SporebinEP1/mods/coop_mods/sporecoop.compathub/compathub.dll.new",
+             "SporebinEP1/mods/coop_mods/sporecoop.compathub/compathub.dll.sporecoop-old",
+             "SporebinEP1/mods/coop_mods/x.dll",
+             "SporebinEP1/mods/coop_mods",
+         }) {
+        CHECK(!upd::allowed_path(bad));
+    }
+    {
+        upd::Pack ok_pack;
+        ok_pack.version = "0.9.0";
+        ok_pack.files.push_back({"SporebinEP1/mods/coop_mods/sporecoop.compathub/compathub.dll", 0, bytes("CH_BIN")});
+        ok_pack.files.push_back({"SporebinEP1/mods/coop_mods/sporecoop.compathub/mod.json", 0, bytes("{}")});
+        upd::Pack parsed;
+        std::string perr;
+        CHECK(upd::parse_pack(upd::write_pack(ok_pack), parsed, perr) && parsed.files.size() == 2);
+
+        upd::Pack bad_pack = ok_pack;
+        bad_pack.files.push_back({"SporebinEP1/mods/coop_mods/evil/x.dll", 0, bytes("EVIL")});
+        CHECK(!upd::parse_pack(upd::write_pack(bad_pack), parsed, perr));
+    }
+
+    // 2. apply_pack creates nested mods\coop_mods\sporecoop.compathub and cleanup_old deletes .sporecoop-old
+    std::wstring g = fake_game(L"ch_pack");
+    std::wstring bin = g + L"\\SporebinEP1";
+    std::wstring ch_dir = bin + L"\\mods\\coop_mods\\sporecoop.compathub";
+    std::wstring user_dir = bin + L"\\mods\\coop_mods\\user.custom";
+    upd::Pack p1 = make_pack("0.9.0");
+    p1.files.push_back({"SporebinEP1/mods/coop_mods/sporecoop.compathub/compathub.dll", 0, bytes("CH_DLL_1")});
+    p1.files.push_back({"SporebinEP1/mods/coop_mods/sporecoop.compathub/mod.json", 0, bytes("CH_JSON_1")});
+    std::string err;
+    CHECK(upd::apply_pack(g, p1, err));
+    CHECK(get(ch_dir + L"\\compathub.dll") == "CH_DLL_1");
+    CHECK(get(ch_dir + L"\\mod.json") == "CH_JSON_1");
+
+    upd::Pack p2 = make_pack("0.9.1");
+    p2.files.push_back({"SporebinEP1/mods/coop_mods/sporecoop.compathub/compathub.dll", 0, bytes("CH_DLL_2")});
+    p2.files.push_back({"SporebinEP1/mods/coop_mods/sporecoop.compathub/mod.json", 0, bytes("CH_JSON_2")});
+    CHECK(upd::apply_pack(g, p2, err));
+    CHECK(get(ch_dir + L"\\compathub.dll") == "CH_DLL_2");
+    CHECK(get(ch_dir + L"\\mod.json") == "CH_JSON_2");
+    if (upd::g_old_suffix_fix) {
+        CHECK(get(ch_dir + L"\\compathub.dll.sporecoop-old") == "CH_DLL_1");
+        CHECK(get(ch_dir + L"\\mod.json.sporecoop-old") == "CH_JSON_1");
+    }
+    put(user_dir + L"\\mod.json", "USER_MOD_MANIFEST");
+    put(user_dir + L"\\keep.sporecoop-old", "USER_OLD_FILE");
+    put(ch_dir + L"\\manual.old", "MANUAL_OLD");
+    upd::cleanup_old(g);
+    CHECK(!exists(ch_dir + L"\\compathub.dll.sporecoop-old") || !upd::g_old_suffix_fix);
+    CHECK(!exists(ch_dir + L"\\mod.json.sporecoop-old") || !upd::g_old_suffix_fix);
+    CHECK(get(ch_dir + L"\\manual.old") == "MANUAL_OLD" || !upd::g_old_suffix_fix);
+    CHECK(get(user_dir + L"\\mod.json") == "USER_MOD_MANIFEST");
+    CHECK(get(user_dir + L"\\keep.sporecoop-old") == "USER_OLD_FILE");
+
+    // 3. inst::do_uninstall deletes sporecoop.compathub + staging/backups and preserves sibling user.custom
+    DeleteFileW((ch_dir + L"\\manual.old").c_str());
+    put(ch_dir + L"\\compathub.dll.new", "STALE_NEW");
+    put(ch_dir + L"\\mod.json.sporecoop-tmp", "STALE_TMP");
+    put(ch_dir + L"\\compathub.dll.sporecoop-old", "STALE_OLD");
+    put(ch_dir + L"\\mod.json.sporecoop-old", "STALE_OLD_JSON");
+    std::string msg;
+    CHECK(inst::do_uninstall(g, msg));
+    CHECK(!exists(ch_dir + L"\\compathub.dll"));
+    CHECK(!exists(ch_dir + L"\\mod.json"));
+    CHECK(!exists(ch_dir + L"\\compathub.dll.new"));
+    CHECK(!exists(ch_dir + L"\\mod.json.sporecoop-tmp"));
+    CHECK(!exists(ch_dir + L"\\compathub.dll.sporecoop-old"));
+    CHECK(!exists(ch_dir + L"\\mod.json.sporecoop-old"));
+    CHECK(!exists(ch_dir));
+    CHECK(exists(bin + L"\\mods\\coop_mods"));
+    CHECK(get(user_dir + L"\\mod.json") == "USER_MOD_MANIFEST");
+    CHECK(!inst::has_sporecoop(g));
+
+    // 4. inst::do_uninstall removes empty mods\coop_mods when no other user mods exist, and
+    //    inst::has_sporecoop detects a half-removed install with only CompatHub left.
+    std::wstring g2 = fake_game(L"ch_empty");
+    std::wstring bin2 = g2 + L"\\SporebinEP1";
+    std::wstring ch_dir2 = bin2 + L"\\mods\\coop_mods\\sporecoop.compathub";
+    CHECK(upd::apply_pack(g2, p2, err));
+    CHECK(inst::do_uninstall(g2, msg));
+    CHECK(!exists(ch_dir2));
+    CHECK(!exists(bin2 + L"\\mods\\coop_mods"));
+    put(ch_dir2 + L"\\compathub.dll", "LEFTOVER_CH");
+    CHECK(inst::has_sporecoop(g2) || !inst::g_uninstall_fix);
+
+    // 5. install.bat and uninstall.bat handle bundled sporecoop.compathub while preserving user.custom
+    if (!g_bat.empty() && !g_ubat.empty()) {
+        std::wstring g3 = fake_game(L"ch_bat");
+        std::wstring bin3 = g3 + L"\\SporebinEP1";
+        std::wstring sc3 = bin3 + L"\\SporeCoop";
+        std::wstring ch_dir3 = bin3 + L"\\mods\\coop_mods\\sporecoop.compathub";
+        std::wstring user_dir3 = bin3 + L"\\mods\\coop_mods\\user.custom";
+        stage_zip(bin3, "9");
+        put(sc3 + L"\\mods\\coop_mods\\sporecoop.compathub\\compathub.dll", "BAT_CH_DLL");
+        put(sc3 + L"\\mods\\coop_mods\\sporecoop.compathub\\mod.json", "BAT_CH_JSON");
+        CHECK(run_bat_code(bin3) == 0);
+        CHECK(get(ch_dir3 + L"\\compathub.dll") == "BAT_CH_DLL");
+        CHECK(get(ch_dir3 + L"\\mod.json") == "BAT_CH_JSON");
+
+        put(user_dir3 + L"\\mod.json", "USER_BAT_MOD");
+        put(ch_dir3 + L"\\compathub.dll.sporecoop-old", "BAT_OLD");
+        put(ch_dir3 + L"\\mod.json.new", "BAT_NEW");
+        CHECK(CopyFileW(g_ubat.c_str(), (bin3 + L"\\uninstall.bat").c_str(), FALSE));
+        CHECK(run_bat(bin3, L"uninstall.bat"));
+        CHECK(!exists(ch_dir3));
+        CHECK(get(user_dir3 + L"\\mod.json") == "USER_BAT_MOD");
+    }
+}
+
 // Loader / non-ASCII + space path safety: sc_apply_pending (loader.c) in a Cyrillic + spaces folder,
 // path traversal rejection (.., drive letters, absolute roots), slotfs in a Cyrillic + spaces folder,
 // and loader PE marker check next to win_tests.exe (if present).
@@ -3233,6 +3356,7 @@ int main(int argc, char** argv)
     test_install_bat_backup();
     test_uninstall();
     test_uninstall_bat();
+    test_bundled_compathub();
     test_ga_folder();
     test_setup_ga_window();
     test_steam_ga_folder();
