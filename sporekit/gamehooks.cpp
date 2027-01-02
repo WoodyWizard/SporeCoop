@@ -158,6 +158,9 @@ static bool SK_THISCALL h_SporeAppInit(void* self, int a)
     // BUG-1021: "main menu ready" only after a start that worked: a subscriber would run on a half-initialised game
     // that is about to exit. `kit.fix postinit 0`: fired whatever Init returned, as before
     if (r || !fixed(g_fix_postinit)) {
+        // Mark deferred ModAPI-coexistence hooks ready to flush on the first main-loop CanvasTick,
+        // AFTER SporeModAPI's outer cSporeApp::Init detour finishes running all AddPostInitFunction callbacks.
+        hooks_mark_post_init_ready();
         SKLOG(SK_INFO, "SK_EV_POST_INIT fired");
         fire(SK_EV_POST_INIT, nullptr);
     } else
@@ -171,6 +174,8 @@ typedef bool(SK_THISCALL* CanvasTick_t)(void*);
 static CanvasTick_t o_CanvasTick;
 static bool SK_THISCALL h_CanvasTick(void* self)
 {
+    if (hooks_has_deferred_ready())
+        hooks_flush_deferred();
     bool r = o_CanvasTick(self);
     watchdog_loop_tick();
     frame_from_game_loop();

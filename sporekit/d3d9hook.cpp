@@ -780,6 +780,8 @@ static int frames_mode_read()
 // the work of one frame that does not draw: counters, frame limit, tasks, SK_EV_FRAME
 static void frame_common()
 {
+    if (hooks_has_deferred_ready())
+        hooks_flush_deferred();
     pace_frame_target(); // BUG-0865: pace frames with high-resolution waitable timer when frame.target > 0
     g_frame++;
     double t = now_seconds();

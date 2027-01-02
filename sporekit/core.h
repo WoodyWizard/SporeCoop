@@ -83,6 +83,9 @@ std::string symbols_reverse(uintptr_t addr); // "Name+0x10" or ""
 
 // hooks.cpp
 bool hooks_init();
+void hooks_mark_post_init_ready();
+bool hooks_has_deferred_ready();
+void hooks_flush_deferred();
 int hook_create(SkMod* mod, void* target, void* detour, void** original);
 int hook_enable(SkMod* mod, void* target, int enable);
 int hook_remove(SkMod* mod, void* target);
