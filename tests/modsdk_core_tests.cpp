@@ -1270,6 +1270,7 @@ static void test_p0_p1_hardening_and_bem_strip()
         CHECK(!is_valid_ini_token("has space"));
 
         CHECK(is_valid_mod_id("example.hello_coop"));
+        CHECK(is_valid_mod_id("sporecoop.compathub"));
         CHECK(is_valid_mod_id("console"));
         CHECK(is_valid_mod_id("com0"));
         CHECK(is_valid_mod_id("com10"));

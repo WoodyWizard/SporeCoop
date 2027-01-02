@@ -79,8 +79,8 @@ uint64_t content_hash64(const std::vector<uint8_t>& data);
 // drive prefixes, trailing dots/spaces, and Windows reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9).
 bool is_safe_world_file_key(const std::string& key);
 
-// Validates mod ID against ^[a-z0-9][a-z0-9._-]{1,35}$ (rejects "..", reserved "sporecoop.*" namespace,
-// trailing dots/spaces, and Windows reserved device names).
+// Validates mod ID against ^[a-z0-9][a-z0-9._-]{1,35}$ (rejects "..", reserved "sporecoop.*" namespace
+// except official bundled "sporecoop.compathub", trailing dots/spaces, and Windows reserved device names).
 bool is_valid_mod_id(std::string_view id);
 
 // Validates declarative/SDK option key against ^[a-z0-9][a-z0-9._-]{0,47}$ (rejects "kv:" prefix).

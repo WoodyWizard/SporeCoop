@@ -83,12 +83,15 @@ def is_exact_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+BUNDLED_OFFICIAL_MOD_IDS = frozenset({"sporecoop.compathub"})
+
+
 def is_valid_mod_id(val: Any) -> bool:
     if not isinstance(val, str) or not MOD_ID_RE.match(val):
         return False
     if ".." in val:
         return False
-    if val == "sporecoop" or val.startswith("sporecoop."):
+    if val == "sporecoop" or (val.startswith("sporecoop.") and val not in BUNDLED_OFFICIAL_MOD_IDS):
         return False
     return True
 
@@ -707,10 +710,13 @@ def run_self_test() -> int:
     check(len(opt_errs) >= 6, f"bad_opts expected >= 6 errors, got {len(opt_errs)}: {opt_errs}")
 
     # 5b. Reserved sporecoop.* namespace and '..' path-like segments rejected in mod IDs
-    for bad_id in ("sporecoop", "sporecoop.diag", "sporecoop.limits", "bad..id"):
+    #     (official bundled 'sporecoop.compathub' is explicitly permitted)
+    for bad_id in ("sporecoop", "sporecoop.diag", "sporecoop.limits", "sporecoop.custom", "bad..id"):
         res_m = dict(valid_pkg, id=bad_id)
         res_errs = validate_manifest_dict(res_m, f"bad_id:{bad_id}")
         check(len(res_errs) >= 1, f"bad id '{bad_id}' should be rejected")
+    ch_m = dict(valid_sdk, id="sporecoop.compathub", entry="compathub.dll", tier="asset_compat")
+    check(validate_manifest_dict(ch_m, "official_compathub") == [], "official sporecoop.compathub should pass")
 
     # 5c. Schema parity with C++ parse_mod_json(): authors, channels, loadAfter/loadBefore, string/optional deps,
     #     'default' alias, boolean toggle default, choice-name string default, 4-component hotfix versions.

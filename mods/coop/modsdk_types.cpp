@@ -841,10 +841,11 @@ bool is_safe_world_file_key(const std::string& key)
 bool is_valid_mod_id(std::string_view id)
 {
     // Matches ^[a-z0-9][a-z0-9._-]{1,35}$ (total 2..36 chars so "mod." + id <= 40 chars).
-    // Rejects "..", reserved "sporecoop.*" namespace, trailing '.'/' ', and Windows reserved device names.
+    // Rejects "..", reserved "sporecoop.*" namespace (except official bundled "sporecoop.compathub"),
+    // trailing '.'/' ', and Windows reserved device names.
     if (id.size() < 2 || id.size() > 36)
         return false;
-    if (id == "sporecoop" || id.rfind("sporecoop.", 0) == 0)
+    if (id == "sporecoop" || (id.rfind("sporecoop.", 0) == 0 && id != "sporecoop.compathub"))
         return false; // Reserved internal namespace (sporecoop.diag, sporecoop.limits, ...)
     auto is_alnum_lower = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
     if (!is_alnum_lower(id.front()))

@@ -1,0 +1,109 @@
+{
+  "id": "sporecoop.compathub",
+  "name": "SporeCoop CompatHub (100+ Mods + SporeEat)",
+  "version": "1.0.0",
+  "author": "SporeCoop",
+  "description": "Bundled compatibility hub detecting 103+ verified Spore mods (including SporeEat, Ribosome, Molecular Stage, Dark Injection, SRNS, and EVP), raising cooperative limit guards, and activating zero-edit SDK v1.1 runtime shims.",
+  "kind": "sdk_dll",
+  "tier": "asset_compat",
+  "entry": "compathub.dll",
+  "min_coop_version": "0.8.18",
+  "channels": [
+    "compathub"
+  ],
+  "options": [
+    {
+      "key": "enabled",
+      "label": "Enable CompatHub",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": false,
+      "tooltip": "Master toggle for CompatHub mod detection, cooperative limit guards, and runtime shims."
+    },
+    {
+      "key": "auto_limits",
+      "label": "Auto Limit Guards",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": true,
+      "tooltip": "Automatically request raised SporeCoop limits (cities, colonies, nests, pack, tribe, GA props/text, planet scale, spices) for detected mods."
+    },
+    {
+      "key": "allow_force_save",
+      "label": "Allow Force-Saved Creations",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": true,
+      "tooltip": "Allow Force-Saved, over-complexity, and unbounded-scale creations across peers with defensive bone and part fallback guards."
+    },
+    {
+      "key": "allow_no_joker",
+      "label": "Suppress Joker Lock",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": true,
+      "tooltip": "Synchronize host No Joker Badge policy so approved console commands do not lock co-op achievements."
+    },
+    {
+      "key": "cheat_policy",
+      "label": "Mod Cheat Policy",
+      "kind": "choice",
+      "default_val": 0,
+      "choices": [
+        "Host Only",
+        "Allow All",
+        "Block All"
+      ],
+      "host_synced": true,
+      "tooltip": "Control who may execute stage-mutating console cheats (such as enterEditor or changeSpice) during a co-op session."
+    },
+    {
+      "key": "sporeeat_spainter_dds",
+      "label": "SporeEat Spainter DDS Sync",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": true,
+      "tooltip": "Synchronize SporeEat terrain paint sheets (dibujos/sheet_*.dds) via SDK v1.1 content-addressed blobs."
+    },
+    {
+      "key": "sporeeat_puppet_pose",
+      "label": "SporeEat Pose Sync",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": true,
+      "tooltip": "Synchronize SporeEat diving, swimming, and flight puppet poses via 20 Hz puppet-ext and pose hooks."
+    },
+    {
+      "key": "sporeeat_world_objs",
+      "label": "SporeEat World Objects Sync",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": true,
+      "tooltip": "Replicate SporeEat Build-mode props, dropped food, and custom fauna via SDK v1.1 world objects."
+    },
+    {
+      "key": "sporeeat_world_files",
+      "label": "SporeEat World Files Sync",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": true,
+      "tooltip": "Mirror SporeEat per-world save files (saves/game_*.txt, foods_*.txt, creatures_*.txt) via SDK v1.1 world files."
+    },
+    {
+      "key": "autosave_guard",
+      "label": "External Autosave Guard",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": false,
+      "tooltip": "Pause external autosavers (such as SporeAutoSave) on guests and during host world-sync or stage transitions."
+    },
+    {
+      "key": "laa_warn",
+      "label": "4GB LAA Memory Warnings",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": false,
+      "tooltip": "Warn when heavy texture/part/overhaul mods run without the 4GB Large Address Aware patch or when 32-bit VA runs low."
+    }
+  ]
+}
