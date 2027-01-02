@@ -14,7 +14,7 @@ static constexpr LimitSpec kLim_1[] = {{SC_LIMIT_PACK_SIZE, 8u}};
 static constexpr const char* const kPat_2[] = {"srns_", "sporersurrection", "spore_resurrection", "nextsteps_parts", "srns.dll", "sporeresurrection"};
 static constexpr const char* const kPat_3[] = {"solarspore", "solar_spore", "spore-solarspore", "solarspore.dll"};
 static constexpr LimitSpec kLim_3[] = {{SC_LIMIT_NESTS, 32u}, {SC_LIMIT_PACK_SIZE, 12u}, {SC_LIMIT_COLONIES, 16u}};
-static constexpr const char* const kPat_4[] = {"betterspore1", "better_spore", "betterspore-gameplay", "betterspore-parts", "betterspore_gameplay", "betterspore_parts", "betterspore_graphics", "betterspore_tools", "betterspore_guide", "betterspore_complexity", "betterspore.package"};
+static constexpr const char* const kPat_4[] = {"betterspore", "better_spore", "betterspore-gameplay", "betterspore-parts"};
 static constexpr LimitSpec kLim_4[] = {{SC_LIMIT_NESTS, 24u}, {SC_LIMIT_PACK_SIZE, 8u}, {SC_LIMIT_TRIBE_POP, 24u}};
 static constexpr const char* const kPat_5[] = {"platinumspore", "platinum_spore", "platinumspore1"};
 static constexpr LimitSpec kLim_5[] = {{SC_LIMIT_CITIES, 16u}, {SC_LIMIT_COLONIES, 16u}, {SC_LIMIT_NESTS, 24u}, {SC_LIMIT_PACK_SIZE, 8u}, {SC_LIMIT_TRIBE_POP, 24u}};
@@ -48,7 +48,7 @@ static constexpr const char* const kPat_32[] = {"cellstageplus", "cell_stage_plu
 static constexpr const char* const kPat_33[] = {"3dcelleditor", "3d_cell_editor", "sids_3d_cell", "cell_editor_3d", "3d cell editor", "davosliquidcell"};
 static constexpr const char* const kPat_34[] = {"davo_creature_overhaul", "davos_creature_overhaul", "davoscreatureoverhaul", "creatureoverhaul", "creature_overhaul"};
 static constexpr LimitSpec kLim_34[] = {{SC_LIMIT_NESTS, 32u}, {SC_LIMIT_PACK_SIZE, 20u}};
-static constexpr const char* const kPat_35[] = {"creaturestageextender", "creature_stage_extender", "creature_extender", "fefluffle_cse", "1.5xcreature", "2xcreature", "4xcreature"};
+static constexpr const char* const kPat_35[] = {"creaturestageextender", "creature_stage_extender", "creature_extender", "fefluffle_cse", "1.5xcreature.package", "2xcreature.package", "4xcreature.package"};
 
 static constexpr ModProfile kEntries[kCatalogCountA] = {
     // #1 dark-injection

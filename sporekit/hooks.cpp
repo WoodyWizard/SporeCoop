@@ -22,6 +22,8 @@ struct DeferredHook {
     void* detour;
     void** original;
     bool enabled;
+    bool cancelled;
+    bool installed;
 };
 
 static std::mutex g_mu;
@@ -37,29 +39,61 @@ struct BatchGateWrite {
     size_t n;
     size_t ei;
     LONG slot;
+    void* target;
+    SkMod* mod;
+    void** original;
 };
 static thread_local bool g_batch_gate_mode = false;
 static thread_local std::vector<BatchGateWrite>* g_batch_writes = nullptr;
+static thread_local void* g_batch_cur_target = nullptr;
+static thread_local SkMod* g_batch_cur_mod = nullptr;
+static thread_local void** g_batch_cur_original = nullptr;
 
 // Third-party ModAPI DLLs (e.g., Beatuy!SpaceStage, Civ Challenge) verify raw stock prologue bytes
 // in SporeApp.exe during ModAPI::AddPostInitFunction (inside App::cSporeApp::Init) before attaching
 // MS Detours. When an external ModAPI loader is present, defer non-boot mod hooks on SporeApp.exe
 // until hooks_flush_deferred() runs on the first main-loop tick / Present after App::cSporeApp::Init
 // returns, so those mods pass build verification and MinHook chains cleanly over their detours.
+static bool file_exists_w(const std::wstring& path)
+{
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static bool has_modapi_dll_in_dir(const std::wstring& dir)
+{
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\SporeModAPI*.dll").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    bool found = false;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            found = true;
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
+}
+
 static bool external_modapi_present()
 {
-    static int cached = -1;
-    if (cached >= 0)
-        return cached != 0;
-    const wchar_t* mods[] = {
+    static std::atomic<bool> cached_yes{false};
+    if (cached_yes.load(std::memory_order_acquire))
+        return true;
+    static const wchar_t* const kModApiDlls[] = {
         L"SporeModAPI.dll",
+        L"SporeModAPI.combined.dll",
+        L"SporeModAPI.march2017.dll",
+        L"SporeModAPI.disk.dll",
         L"SporeModAPI-march2017.dll",
         L"SporeModAPI-disk.dll",
         L"SporeModAPI-steam_patched.dll",
     };
-    for (const wchar_t* m : mods) {
+    for (const wchar_t* m : kModApiDlls) {
         if (GetModuleHandleW(m) != nullptr) {
-            cached = 1;
+            cached_yes.store(true, std::memory_order_release);
             return true;
         }
     }
@@ -70,22 +104,21 @@ static bool external_modapi_present()
         size_t sl = dir.find_last_of(L"\\/");
         if (sl != std::wstring::npos) {
             dir.resize(sl);
-            if (GetFileAttributesW((dir + L"\\dinput8.dll").c_str()) != INVALID_FILE_ATTRIBUTES) {
-                cached = 1;
+            if (has_modapi_dll_in_dir(dir) || has_modapi_dll_in_dir(dir + L"\\CoreLibs")) {
+                cached_yes.store(true, std::memory_order_release);
                 return true;
             }
+            const bool has_dinput8 = file_exists_w(dir + L"\\dinput8.dll");
             size_t sl2 = dir.find_last_of(L"\\/");
             if (sl2 != std::wstring::npos) {
                 std::wstring root = dir.substr(0, sl2);
-                if (GetFileAttributesW((root + L"\\SporeModLoader\\CoreLibs\\SporeModAPI.dll").c_str()) !=
-                    INVALID_FILE_ATTRIBUTES) {
-                    cached = 1;
+                if (has_dinput8 && has_modapi_dll_in_dir(root + L"\\SporeModLoader\\CoreLibs")) {
+                    cached_yes.store(true, std::memory_order_release);
                     return true;
                 }
             }
         }
     }
-    cached = 0;
     return false;
 }
 
@@ -330,6 +363,9 @@ static BOOL WINAPI live_writer(LPVOID dst, const UINT8* bytes, SIZE_T n, LPVOID 
         bw.n = n;
         bw.ei = ei;
         bw.slot = slot;
+        bw.target = g_batch_cur_target;
+        bw.mod = g_batch_cur_mod;
+        bw.original = g_batch_cur_original;
         g_batch_writes->push_back(bw);
         g_live_writes++;
         return TRUE;
@@ -427,56 +463,107 @@ bool hooks_has_deferred_ready()
 
 void hooks_flush_deferred()
 {
-    std::vector<DeferredHook> pending;
+    size_t total = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (g_post_init_flushed.exchange(true, std::memory_order_acq_rel))
             return;
-        g_has_deferred.store(false, std::memory_order_release);
-        pending.swap(g_deferred);
+        total = g_deferred.size();
     }
-    if (pending.empty())
+    if (total == 0) {
+        g_has_deferred.store(false, std::memory_order_release);
         return;
+    }
     std::vector<BatchGateWrite> batch;
-    batch.reserve(pending.size());
+    batch.reserve(total);
     g_batch_writes = &batch;
     g_batch_gate_mode = true;
-    size_t ok = 0, failed = 0;
-    for (const auto& d : pending) {
+    size_t ok = 0, failed = 0, cancelled = 0;
+    for (size_t i = 0;; i++) {
         watchdog_mark("hooks_flush");
         watchdog_loop_tick();
         std::lock_guard<std::mutex> lk(g_mu);
-        if (install_hook_locked(d.mod, d.target, d.detour, d.original, d.enabled) == 0)
+        if (i >= g_deferred.size())
+            break;
+        DeferredHook& d = g_deferred[i];
+        if (d.cancelled || d.installed) {
+            if (d.cancelled)
+                cancelled++;
+            continue;
+        }
+        g_batch_cur_target = d.target;
+        g_batch_cur_mod = d.mod;
+        g_batch_cur_original = d.original;
+        const int rc = install_hook_locked(d.mod, d.target, d.detour, d.original, d.enabled);
+        g_batch_cur_target = nullptr;
+        g_batch_cur_mod = nullptr;
+        g_batch_cur_original = nullptr;
+        if (rc == 0) {
+            d.installed = true;
             ok++;
-        else
+        } else {
+            if (d.original)
+                *d.original = nullptr;
             failed++;
+        }
     }
     g_batch_gate_mode = false;
     g_batch_writes = nullptr;
+
+    size_t batch_committed = 0;
     if (!batch.empty()) {
         // One shared kGateWindowMs wait covers all armed 0xCC gates simultaneously (BUG-0403).
         Sleep(kGateWindowMs);
         const DWORD now = GetTickCount();
         for (const auto& bw : batch) {
             DWORD old_prot = 0;
-            if (VirtualProtect(bw.dst, bw.n, PAGE_EXECUTE_READWRITE, &old_prot)) {
-                volatile uint8_t* dst = (volatile uint8_t*)bw.dst;
-                for (size_t i = 0; i < bw.n; i++)
-                    if (i != bw.ei)
-                        dst[i] = bw.bytes[i];
-                FlushInstructionCache(GetCurrentProcess(), bw.dst, bw.n);
-                dst[bw.ei] = bw.bytes[bw.ei];
-                FlushInstructionCache(GetCurrentProcess(), bw.dst, bw.n);
-                VirtualProtect(bw.dst, bw.n, old_prot, &old_prot);
+            if (!VirtualProtect(bw.dst, bw.n, PAGE_EXECUTE_READWRITE, &old_prot)) {
+                // Keep gate slot active (1) so threads hitting 0xCC continue redirecting to the trampoline
+                // instead of crashing with STATUS_BREAKPOINT, and retire the unpatched hook cleanly.
+                SKLOG(SK_ERROR, "coexistence: VirtualProtect(RWX) failed during deferred commit at %p (err=%lu)",
+                      (void*)bw.dst, (unsigned long)GetLastError());
+                if (ok > 0)
+                    ok--;
+                failed++;
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (Stub* st = stub_of(bw.target))
+                    stub_park(st);
+                if (bw.original)
+                    *bw.original = nullptr;
+                for (size_t j = 0; j < g_hooks.size(); j++) {
+                    if (g_hooks[j].target == bw.target && g_hooks[j].mod == bw.mod) {
+                        g_hooks.erase(g_hooks.begin() + j);
+                        break;
+                    }
+                }
+                continue;
+            }
+            volatile uint8_t* dst = (volatile uint8_t*)bw.dst;
+            for (size_t i = 0; i < bw.n; i++)
+                if (i != bw.ei)
+                    dst[i] = bw.bytes[i];
+            FlushInstructionCache(GetCurrentProcess(), bw.dst, bw.n);
+            dst[bw.ei] = bw.bytes[bw.ei];
+            FlushInstructionCache(GetCurrentProcess(), bw.dst, bw.n);
+            DWORD dummy_prot = 0;
+            if (!VirtualProtect(bw.dst, bw.n, old_prot, &dummy_prot)) {
+                SKLOG(SK_WARN, "coexistence: VirtualProtect(restore) failed at %p (err=%lu)", (void*)bw.dst,
+                      (unsigned long)GetLastError());
             }
             g_gates[bw.slot].drain_ms.store(now, std::memory_order_release);
             g_gates[bw.slot].active.store(3, std::memory_order_release);
+            batch_committed++;
         }
     }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_deferred.clear();
+        g_has_deferred.store(false, std::memory_order_release);
+    }
     watchdog_mark("hooks_flush_done");
-    SKLOG(failed ? SK_WARN : SK_INFO,
+    SKLOG(failed ? SK_ERROR : SK_INFO,
           "coexistence: flushed %zu deferred mod hooks after ModAPI PostInit (%zu ok, %zu failed, %zu batched)",
-          pending.size(), ok, failed, batch.size());
+          total - cancelled, ok, failed, batch_committed);
 }
 
 int hook_create(SkMod* mod, void* target, void* detour, void** original)
@@ -486,15 +573,27 @@ int hook_create(SkMod* mod, void* target, void* detour, void** original)
     std::lock_guard<std::mutex> lk(g_mu);
     if (mod != nullptr && !mod->builtin && !g_post_init_flushed.load(std::memory_order_acquire) &&
         external_modapi_present() && is_in_spore_exe(target) && !is_boot_critical_target(target)) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        const DWORD exec_mask = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if (VirtualQuery(target, &mbi, sizeof mbi) == 0 || mbi.State != MEM_COMMIT || (mbi.Protect & exec_mask) == 0) {
+            logf(mod, SK_ERROR, "hook_create %p failed: target memory not executable (deferred)", target);
+            return -1;
+        }
+        for (const auto& h : g_hooks) {
+            if (h.target == target) {
+                logf(mod, SK_ERROR, "hook_create %p failed: MH_ERROR_ALREADY_CREATED", target);
+                return MH_ERROR_ALREADY_CREATED;
+            }
+        }
         for (const auto& d : g_deferred) {
-            if (d.target == target) {
+            if (!d.cancelled && d.target == target) {
                 logf(mod, SK_ERROR, "hook_create %p failed: MH_ERROR_ALREADY_CREATED (deferred)", target);
                 return MH_ERROR_ALREADY_CREATED;
             }
         }
         if (original)
             *original = target;
-        g_deferred.push_back({mod, target, detour, original, true});
+        g_deferred.push_back({mod, target, detour, original, true, false, false});
         g_has_deferred.store(true, std::memory_order_release);
         logf(mod, SK_DEBUG, "deferred hook %p %s until post-init (ModAPI coexistence)", target,
              symbols_reverse((uintptr_t)target).c_str());
@@ -507,7 +606,7 @@ int hook_enable(SkMod* mod, void* target, int enable)
 {
     std::lock_guard<std::mutex> lk(g_mu);
     for (auto& d : g_deferred)
-        if (d.target == target && d.mod == mod) {
+        if (!d.cancelled && !d.installed && d.target == target && d.mod == mod) {
             d.enabled = enable != 0;
             return 0;
         }
@@ -530,11 +629,16 @@ int hook_remove(SkMod* mod, void* target)
 {
     std::lock_guard<std::mutex> lk(g_mu);
     for (size_t i = 0; i < g_deferred.size(); i++)
-        if (g_deferred[i].target == target && g_deferred[i].mod == mod) {
+        if (!g_deferred[i].cancelled && !g_deferred[i].installed && g_deferred[i].target == target &&
+            g_deferred[i].mod == mod) {
             if (g_deferred[i].original)
                 *g_deferred[i].original = nullptr;
-            g_deferred.erase(g_deferred.begin() + i);
-            g_has_deferred.store(!g_deferred.empty(), std::memory_order_release);
+            if (g_post_init_flushed.load(std::memory_order_acquire)) {
+                g_deferred[i].cancelled = true;
+            } else {
+                g_deferred.erase(g_deferred.begin() + i);
+                g_has_deferred.store(!g_deferred.empty(), std::memory_order_release);
+            }
             return 0;
         }
     for (size_t i = 0; i < g_hooks.size(); i++)
@@ -562,16 +666,23 @@ int hooks_remove_all(SkMod* mod)
     std::lock_guard<std::mutex> lk(g_mu);
     MH_SetKeepTrampolines(fixed(g_fix_hookkeep));
     int n = 0;
+    const bool flushing = g_post_init_flushed.load(std::memory_order_acquire);
     for (size_t i = 0; i < g_deferred.size();) {
-        if (g_deferred[i].mod == mod) {
+        if (!g_deferred[i].cancelled && !g_deferred[i].installed && g_deferred[i].mod == mod) {
             if (g_deferred[i].original)
                 *g_deferred[i].original = nullptr;
-            g_deferred.erase(g_deferred.begin() + i);
+            if (flushing) {
+                g_deferred[i].cancelled = true;
+                i++;
+            } else {
+                g_deferred.erase(g_deferred.begin() + i);
+            }
             n++;
         } else
             i++;
     }
-    g_has_deferred.store(!g_deferred.empty(), std::memory_order_release);
+    if (!flushing)
+        g_has_deferred.store(!g_deferred.empty(), std::memory_order_release);
     for (size_t i = 0; i < g_hooks.size();) {
         if (g_hooks[i].mod == mod) {
             if (Stub* st = stub_of(g_hooks[i].target))

@@ -247,12 +247,19 @@ def main():
             assert wait_up(lane.HOST), f'instance {lane.HOST} did not start'
         return run(mods_root)
     finally:
-        shutil.rmtree(mods_root, ignore_errors=True)
-        if backup_dir and os.path.isdir(backup_dir):
-            shutil.move(backup_dir, mods_root)
-        if ini_backup is not None:
-            with open(ini_path, 'wb') as f:
-                f.write(ini_backup)
+        try:
+            shutil.rmtree(mods_root, ignore_errors=True)
+            if backup_dir and os.path.isdir(backup_dir):
+                shutil.move(backup_dir, mods_root)
+        finally:
+            if ini_backup is not None:
+                with open(ini_path, 'wb') as f:
+                    f.write(ini_backup)
+            elif os.path.exists(ini_path):
+                try:
+                    os.remove(ini_path)
+                except OSError:
+                    pass
 
 
 def run(mods_root):

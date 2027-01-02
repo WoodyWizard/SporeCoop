@@ -115,14 +115,22 @@ void check_memory_and_laa(CompatHubRuntime& rt)
 
     if (ms.laa_enabled == 0u && !g.warned_no_laa) {
         g.warned_no_laa = true;
-        char msg[224] = {};
-        std::snprintf(
-            msg, sizeof(msg),
-            "CompatHub: heavy mods detected without 4GB LAA patch (%u MB VA total, %u MB free). Apply the 4GB patch to avoid crashes.",
-            static_cast<unsigned>(ms.total_va_mb),
-            static_cast<unsigned>(ms.free_va_mb));
-        rt.notify(SC_NOTIFY_WARN, msg);
-        rt.log_msg(SC_LOG_WARN, msg);
+        char msg[256] = {};
+        if ((g.mask & SHIM_RIBOSOME) != 0u) {
+            std::snprintf(
+                msg, sizeof(msg),
+                "CompatHub: heavy mods running at 2GB VA (%u MB free) alongside Ribosome; Ribosome may require an unpatched SporeApp.exe (do not apply 4GB LAA patch unless your Ribosome build supports it).",
+                static_cast<unsigned>(ms.free_va_mb));
+            rt.log_msg(SC_LOG_INFO, msg);
+        } else {
+            std::snprintf(
+                msg, sizeof(msg),
+                "CompatHub: heavy mods detected without 4GB LAA patch (%u MB VA total, %u MB free). Apply the 4GB patch to avoid crashes.",
+                static_cast<unsigned>(ms.total_va_mb),
+                static_cast<unsigned>(ms.free_va_mb));
+            rt.notify(SC_NOTIFY_WARN, msg);
+            rt.log_msg(SC_LOG_WARN, msg);
+        }
     }
 
     if (ms.severity >= SC_MEM_WARN && ms.severity > g.warned_mem_severity) {

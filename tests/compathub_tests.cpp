@@ -279,7 +279,8 @@ void test_all_103_canonical_filenames_and_zero_cross_collisions()
     for (const ModProfile* p : all) {
         for (uint8_t pi = 0u; pi < p->pattern_count; ++pi) {
             std::string pat = p->patterns[pi];
-            std::string sample = (pat.size() > 4u && pat.substr(pat.size() - 4u) == ".dll")
+            std::string sample = ((pat.size() > 4u && pat.substr(pat.size() - 4u) == ".dll") ||
+                                  (pat.size() > 8u && pat.substr(pat.size() - 8u) == ".package"))
                                      ? pat
                                      : (pat + ".package");
             const MatchSummary s = evaluate_inventory({DetectedItem{sample, false, SC_PKG_SRC_DATA_EP1}});
@@ -797,7 +798,8 @@ void test_pattern_matcher_and_fuzz_edge_inputs()
     for (const ModProfile* p : all_profiles()) {
         if (p->tier == kTierGameplay) {
             std::string pat = p->patterns[0];
-            std::string sample = (pat.size() > 4u && pat.substr(pat.size() - 4u) == ".dll")
+            std::string sample = ((pat.size() > 4u && pat.substr(pat.size() - 4u) == ".dll") ||
+                                  (pat.size() > 8u && pat.substr(pat.size() - 8u) == ".package"))
                                      ? pat
                                      : (pat + ".package");
             all_gameplay_items.push_back(DetectedItem{sample, false, SC_PKG_SRC_DATA_EP1});
@@ -1717,16 +1719,20 @@ void test_real_shipped_filenames_and_non_collisions()
     static constexpr ShippedCase kShipped[] = {
         {4u,  "betterspore",                   "DataEP1/BetterSpore_Gameplay.package"},
         {4u,  "betterspore",                   "DataEP1/BetterSpore1.5.1.package"},
+        {4u,  "betterspore",                   "DataEP1/BetterSpore 1.5.1.package"},
+        {4u,  "betterspore",                   "DataEP1/BetterSpore_v1.5.1.package"},
         {4u,  "betterspore",                   "DataEP1/BetterSpore.package"},
         {25u, "flexible-camera",               "DataEP1/Flexible_Editor_Camera.package"},
         {25u, "flexible-camera",               "DataEP1/PSI_DI_FlexibleCamera.package"},
         {29u, "spore-multiple-save-files",     "SporeModLoader/ModLibs/Multiple Save Files.dll"},
         {33u, "3d-cell-editor",                "DataEP1/3D Cell Editor.package"},
         {33u, "3d-cell-editor",                "DataEP1/DavosLiquidCellEditor.package"},
-        {35u, "creature-stage-extender",       "DataEP1/2xCreatureStage.package"},
+        {35u, "creature-stage-extender",       "DataEP1/!!!!!!!1.5xCreature.package"},
+        {35u, "creature-stage-extender",       "DataEP1/!!!!!!!2xCreature.package"},
+        {35u, "creature-stage-extender",       "DataEP1/!!!!!!!4xCreature.package"},
         {36u, "creature-part-unlock-api",      "SporeModLoader/ModLibs/Valla_CreaturePartUnlockAPI.dll"},
         {38u, "tribal-village-freedom",        "DataEP1/Tribal Village Freedom.package"},
-        {42u, "space-enhancement-mod",         "DataEP1/CherryTree-SpaceMod.package"},
+        {42u, "space-enhancement-mod",         "DataEP1/!!!!!cherrytree-2023-03-30.package"},
         {63u, "hidden-cell-parts",             "DataEP1/Cell_Editor_Revamped.package"},
         {63u, "hidden-cell-parts",             "DataEP1/Full_Cell_Parts.package"},
         {64u, "branching-evolution",           "DataEP1/FloraEditorReconstruction.package"},
@@ -1736,6 +1742,7 @@ void test_real_shipped_filenames_and_non_collisions()
         {80u, "spore-next-hd-planets",         "DataEP1/High_Res_Planets.package"},
         {80u, "spore-next-hd-planets",         "DataEP1/Enhanced_Planet_Lighting.package"},
         {82u, "spore-auto-skip-intro",         "DataEP1/BetterSpore_NoOpeningMovie.package"},
+        {82u, "spore-auto-skip-intro",         "DataEP1/CherryTree-NoIntro.package"},
         {89u, "no-joker-badge",                "DataEP1/TotallyNotACheater.package"},
         {90u, "planet-buster-no-grudge",       "DataEP1/NoAngerFromOtherEmpires.package"},
         {91u, "faster-space-travel",           "DataEP1/MoreInterstellarDriveUpgrades.package"},
@@ -1744,6 +1751,7 @@ void test_real_shipped_filenames_and_non_collisions()
         {96u, "infinite-adventure-complexity", "DataEP1/Adventure_ExtraSize-InfiniteComplexity-100points.package"},
         {17u, "infinite-complexity",           "DataEP1/!Valla_GlobalInfiniteComplexity.package"},
         {97u, "adventure-slot-page-expander",  "SporeModLoader/ModLibs/AdventureSlotExpander.dll"},
+        {101u,"sporeeat-spainter",             "DataEP1/CherryTree-SporeEat_Water.package"},
     };
 
     for (const auto& tc : kShipped) {
@@ -1757,6 +1765,10 @@ void test_real_shipped_filenames_and_non_collisions()
                      "shipped '%s' wrong slug", tc.filename);
         }
     }
+
+    // Negative false-positive guards (exact .package match prevents unrelated texture packs from hitting #35).
+    const MatchSummary neg_tex = evaluate_inventory({DetectedItem{"DataEP1/2xCreatureTextures.package", false, SC_PKG_SRC_DATA_EP1}});
+    CHECK_EQ(neg_tex.matched.size(), 0u, "2xCreatureTextures.package must not trigger #35 creature-stage-extender");
 }
 
 } // namespace

@@ -374,31 +374,56 @@ def parse_compathub_diag(diag_text):
 
 
 def ensure_compathub_enabled_in_ini(ini_path):
-    """Remove sporecoop.compathub from [mods] disabled= in coop.ini before boot so it loads cleanly."""
+    """Remove only sporecoop.compathub from [mods] disabled/opt.enabled=0 in coop.ini before boot."""
     if not os.path.isfile(ini_path):
         return None
     orig_bytes = open(ini_path, 'rb').read()
-    text = orig_bytes.decode('utf-8', 'replace')
+    # Support UTF-16 LE/BE (with BOM) or UTF-8 INI files cleanly.
+    enc = 'utf-8'
+    if orig_bytes.startswith(b'\xff\xfe') or orig_bytes.startswith(b'\xfe\xff'):
+        enc = 'utf-16'
+    text = orig_bytes.decode(enc, 'replace')
     nl = '\r\n' if '\r\n' in text else '\n'
     out_lines = []
     in_mods = False
+    in_ch_opts = False
+    kept_disabled_indexed = []
     for ln in text.splitlines():
         s = ln.strip()
         if s.startswith('[') and s.endswith(']'):
-            in_mods = s[1:-1].strip().lower() == 'mods'
+            if in_mods and kept_disabled_indexed:
+                out_lines.append(f'disabled_count={len(kept_disabled_indexed)}')
+                for idx_d, val_d in enumerate(kept_disabled_indexed):
+                    out_lines.append(f'disabled_{idx_d}={val_d}')
+                kept_disabled_indexed = []
+            sec = s[1:-1].strip().lower()
+            in_mods = sec == 'mods'
+            in_ch_opts = sec in (f'mod.{COMPATHUB_ID}', f'mod_options.{COMPATHUB_ID}')
             out_lines.append(ln)
             continue
-        if in_mods and s.lower().startswith('disabled='):
+        if in_mods and re.match(r'^disabled\s*=', s, re.I):
             val = ln.split('=', 1)[1]
             kept = [tok.strip() for tok in val.split(',') if tok.strip() and tok.strip().lower() != COMPATHUB_ID]
             out_lines.append('disabled=' + ','.join(kept))
             continue
-        if in_mods and (s.lower().startswith('disabled_count=') or re.match(r'^disabled_\d+\s*=', s, re.I)):
+        if in_mods and re.match(r'^disabled_count\s*=', s, re.I):
+            continue
+        if in_mods and re.match(r'^disabled_\d+\s*=', s, re.I):
+            val = ln.split('=', 1)[1].strip()
+            if val and val.lower() != COMPATHUB_ID:
+                kept_disabled_indexed.append(val)
+            continue
+        if (in_mods or in_ch_opts) and re.match(r'^(opt\.)?enabled\s*=\s*0\b', s, re.I):
+            out_lines.append(ln.split('=', 1)[0] + '=1')
             continue
         out_lines.append(ln)
+    if in_mods and kept_disabled_indexed:
+        out_lines.append(f'disabled_count={len(kept_disabled_indexed)}')
+        for idx_d, val_d in enumerate(kept_disabled_indexed):
+            out_lines.append(f'disabled_{idx_d}={val_d}')
     new_text = nl.join(out_lines) + (nl if text.endswith(('\n', '\r')) else '')
     with open(ini_path, 'wb') as f:
-        f.write(new_text.encode('utf-8'))
+        f.write(new_text.encode(enc))
     return orig_bytes
 
 
@@ -683,7 +708,12 @@ def main():
             con.call('wait.frames 1 5000')
             return parse_compathub_diag(harness.out(con, 'coop.mods diag'))
 
-        # ---- Baseline vanilla check ----
+        # ---- Baseline check (GOG 2024 includes official BP1 Creepy & Cute DLC in bp1content/) ----
+        has_builtin_bp1 = os.path.isfile(os.path.join(game_dir, 'bp1content', 'BoosterPack_01.package'))
+        base_mods = ['creepy-and-cute'] if has_builtin_bp1 else []
+        base_count = len(base_mods)
+        base_shims = 0x6 if has_builtin_bp1 else 0x0
+
         base = rescan_and_read()
         base_errs = []
         if base is None:
@@ -693,27 +723,28 @@ def main():
                 base_errs.append(f"catalog={base['catalog']} != 103")
             if base['enabled'] != 1:
                 base_errs.append(f"enabled={base['enabled']} != 1")
-            if base['matched'] != 0:
-                base_errs.append(f"matched={base['matched']} != 0 (mods={base['mods']})")
+            if base['matched'] != base_count or base['mods'] != base_mods:
+                base_errs.append(f"matched={base['matched']} mods={base['mods']} != expected {base_mods}")
             if base['yielded'] != 0:
                 base_errs.append(f"yielded={base['yielded']} != 0")
-            if base['shims'] != 0:
-                base_errs.append(f"shims={base['shims_hex']} != 0x0")
+            if base['shims'] != base_shims:
+                base_errs.append(f"shims={base['shims_hex']} != 0x{base_shims:x}")
             if base['limits'] != VANILLA_LIMITS:
                 base_errs.append(f"limits={base['limits']} != vanilla {VANILLA_LIMITS}")
 
         report['baseline'] = {
             'passed': not base_errs,
             'errors': base_errs,
+            'builtin_bp1': has_builtin_bp1,
             **(base or {}),
         }
         harness.check_line(
             not base_errs,
-            f"baseline vanilla: catalog=103 matched=0/103 yielded=0 shims=0x0 limits=vanilla ({base_errs or 'OK'})",
+            f"baseline: catalog=103 matched={base_count}/103 mods={base_mods} yielded=0 shims=0x{base_shims:x} limits=vanilla ({base_errs or 'OK'})",
         )
         if base_errs:
-            report['failures'].append(f'Baseline vanilla failed: {base_errs}')
-            raise RuntimeError(f'Baseline vanilla verification failed: {base_errs}')
+            report['failures'].append(f'Baseline failed: {base_errs}')
+            raise RuntimeError(f'Baseline verification failed: {base_errs}')
 
         # ---- Loop through ALL 103 mods one by one in strict isolation ----
         for prof in profiles:
@@ -735,8 +766,12 @@ def main():
                 full_path = write_synthetic_artifact(game_dir, artifact, idx)
                 created_files.add(full_path)
 
+                expected_mods_set = set(base_mods) | {slug}
+                expected_count = len(expected_mods_set)
+                expected_shims = prof['shim_flags'] | base_shims
+
                 got = rescan_and_read()
-                if got is None or got['matched'] != 1:
+                if got is None or got['matched'] != expected_count:
                     # Allow one short settle retry in case Wine FS timestamp lagged by a frame.
                     con.call('wait.frames 4 5000')
                     got = rescan_and_read()
@@ -746,17 +781,17 @@ def main():
                 else:
                     if got['catalog'] != 103:
                         mod_errors.append(f"catalog={got['catalog']} != 103")
-                    if got['matched'] != 1:
-                        mod_errors.append(f"matched={got['matched']} != 1 (mods={got['mods']})")
+                    if got['matched'] != expected_count:
+                        mod_errors.append(f"matched={got['matched']} != {expected_count} (mods={got['mods']})")
                     if got['yielded'] != 0:
                         mod_errors.append(f"yielded={got['yielded']} != 0")
-                    if got['mods'] != [slug]:
-                        mod_errors.append(f"mods={got['mods']} != [{slug!r}]")
+                    if set(got['mods']) != expected_mods_set:
+                        mod_errors.append(f"mods={got['mods']} != {sorted(expected_mods_set)}")
                     expected_gp_slugs = [slug] if prof['tier'] == 'gameplay' else []
                     if got['slugs'] != expected_gp_slugs:
                         mod_errors.append(f"gameplay slugs={got['slugs']} != {expected_gp_slugs}")
-                    if got['shims'] != prof['shim_flags']:
-                        mod_errors.append(f"shims={got['shims_hex']} != {prof['shim_hex']}")
+                    if got['shims'] != expected_shims:
+                        mod_errors.append(f"shims={got['shims_hex']} != 0x{expected_shims:x}")
                     for k in LIMIT_KEYS:
                         if got['limits'][k] != prof['expected_limits'][k]:
                             mod_errors.append(
@@ -769,6 +804,8 @@ def main():
                     sim_id = f'nat.mod{idx}'
                     sim_name = f'NativeMod{idx}'
                     claim = f'compathub.yield.{slug}'
+                    y_exp_count = 0 if slug == 'creepy-and-cute' else base_count
+                    y_exp_shims = 0 if slug == 'creepy-and-cute' else base_shims
                     reg_out = harness.out(con, f'coop.mods sim_native register {sim_id} {sim_name} {claim}')
                     if 'rc=0' not in reg_out:
                         ay_errors.append(f'sim_native register failed: {reg_out.strip()!r}')
@@ -776,15 +813,15 @@ def main():
                         # Wait for CompatHub's live 0.5s automatic hot-yield tick watcher (no manual rescan!).
                         def yielded_pred():
                             st = parse_compathub_diag(harness.out(con, 'coop.mods diag'))
-                            return st if (st and st['yielded'] == 1 and st['matched'] == 0) else None
+                            return st if (st and st['yielded'] == 1 and st['matched'] == y_exp_count) else None
 
                         y_st = harness.wait_until(yielded_pred, 8.0, step=0.15)
                         if y_st is None:
                             cur = parse_compathub_diag(harness.out(con, 'coop.mods diag'))
                             ay_errors.append(f'auto-yield did not trigger within 8s (last={cur})')
                         else:
-                            if y_st['shims'] != 0:
-                                ay_errors.append(f"auto-yield shims={y_st['shims_hex']} != 0x0")
+                            if y_st['shims'] != y_exp_shims:
+                                ay_errors.append(f"auto-yield shims={y_st['shims_hex']} != 0x{y_exp_shims:x}")
                             if y_st['limits'] != VANILLA_LIMITS:
                                 ay_errors.append(f"auto-yield limits={y_st['limits']} != vanilla {VANILLA_LIMITS}")
                             expected_ym = f'{slug}->{sim_id}(claim:{claim})'
@@ -800,17 +837,17 @@ def main():
                             # Wait for CompatHub's live automatic un-yield tick watcher (no manual rescan!).
                             def unyielded_pred():
                                 st = parse_compathub_diag(harness.out(con, 'coop.mods diag'))
-                                return st if (st and st['yielded'] == 0 and st['matched'] == 1) else None
+                                return st if (st and st['yielded'] == 0 and st['matched'] == expected_count) else None
 
                             u_st = harness.wait_until(unyielded_pred, 8.0, step=0.15)
                             if u_st is None:
                                 cur = parse_compathub_diag(harness.out(con, 'coop.mods diag'))
                                 ay_errors.append(f'auto-unyield did not restore within 8s (last={cur})')
                             else:
-                                if u_st['mods'] != [slug]:
-                                    ay_errors.append(f"un-yield mods={u_st['mods']} != [{slug!r}]")
-                                if u_st['shims'] != prof['shim_flags']:
-                                    ay_errors.append(f"un-yield shims={u_st['shims_hex']} != {prof['shim_hex']}")
+                                if set(u_st['mods']) != expected_mods_set:
+                                    ay_errors.append(f"un-yield mods={u_st['mods']} != {sorted(expected_mods_set)}")
+                                if u_st['shims'] != expected_shims:
+                                    ay_errors.append(f"un-yield shims={u_st['shims_hex']} != 0x{expected_shims:x}")
                                 if u_st['limits'] != prof['expected_limits']:
                                     ay_errors.append(
                                         f"un-yield limits={u_st['limits']} != {prof['expected_limits']}"
@@ -825,7 +862,7 @@ def main():
                     report['auto_yield_total'] += 1
                     ay_errors.append('skipped due to primary detection failure')
             finally:
-                # Delete mod #i's synthetic artifact and verify clean vanilla teardown!
+                # Delete mod #i's synthetic artifact and verify clean baseline teardown!
                 if full_path and os.path.exists(full_path):
                     os.remove(full_path)
                     created_files.discard(full_path)
@@ -835,12 +872,12 @@ def main():
                 if td is None:
                     teardown_errors.append('missing [sporecoop.compathub] diag on teardown')
                 else:
-                    if td['matched'] != 0:
-                        teardown_errors.append(f"teardown matched={td['matched']} != 0 (mods={td['mods']})")
+                    if td['matched'] != base_count or td['mods'] != base_mods:
+                        teardown_errors.append(f"teardown matched={td['matched']} mods={td['mods']} != expected {base_mods}")
                     if td['yielded'] != 0:
                         teardown_errors.append(f"teardown yielded={td['yielded']} != 0")
-                    if td['shims'] != 0:
-                        teardown_errors.append(f"teardown shims={td['shims_hex']} != 0x0")
+                    if td['shims'] != base_shims:
+                        teardown_errors.append(f"teardown shims={td['shims_hex']} != 0x{base_shims:x}")
                     if td['limits'] != VANILLA_LIMITS:
                         teardown_errors.append(f"teardown limits={td['limits']} != vanilla {VANILLA_LIMITS}")
                 teardown_passed = not teardown_errors
@@ -862,7 +899,7 @@ def main():
                 'tier': prof['tier'],
                 'artifact_kind': artifact['kind'],
                 'artifact_rel_path': rel_path,
-                'expected_shims_hex': prof['shim_hex'],
+                'expected_shims_hex': f'0x{expected_shims:X}',
                 'got_shims_hex': got['shims_hex'] if got else None,
                 'got_matched': got['matched'] if got else None,
                 'got_mods': got['mods'] if got else None,
@@ -911,31 +948,37 @@ def main():
             except Exception:
                 pass
 
-        for p in list(created_files):
-            if os.path.exists(p):
+        try:
+            for p in list(created_files):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
+            for d in tracked_dirs:
+                if not preexisting_dirs.get(d, False) and os.path.isdir(d):
+                    shutil.rmtree(d, ignore_errors=True)
+
+            if os.path.isdir(compathub_dst):
+                shutil.rmtree(compathub_dst, ignore_errors=True)
+
+            if backup_complete and backup_mods_root and os.path.isdir(backup_mods_root):
+                shutil.rmtree(mods_root, ignore_errors=True)
+                shutil.move(backup_mods_root, mods_root)
+            elif backup_mods_root and os.path.isdir(backup_mods_root):
+                shutil.rmtree(backup_mods_root, ignore_errors=True)
+            elif not mods_root_existed and os.path.isdir(mods_root):
+                shutil.rmtree(mods_root, ignore_errors=True)
+        finally:
+            if orig_coop_ini is not None:
+                with open(coop_ini_path, 'wb') as f:
+                    f.write(orig_coop_ini)
+            elif os.path.exists(coop_ini_path):
                 try:
-                    os.remove(p)
+                    os.remove(coop_ini_path)
                 except OSError:
                     pass
-
-        for d in tracked_dirs:
-            if not preexisting_dirs.get(d, False) and os.path.isdir(d):
-                shutil.rmtree(d, ignore_errors=True)
-
-        if os.path.isdir(compathub_dst):
-            shutil.rmtree(compathub_dst, ignore_errors=True)
-
-        if backup_complete and backup_mods_root and os.path.isdir(backup_mods_root):
-            shutil.rmtree(mods_root, ignore_errors=True)
-            shutil.move(backup_mods_root, mods_root)
-        elif backup_mods_root and os.path.isdir(backup_mods_root):
-            shutil.rmtree(backup_mods_root, ignore_errors=True)
-        elif not mods_root_existed and os.path.isdir(mods_root):
-            shutil.rmtree(mods_root, ignore_errors=True)
-
-        if orig_coop_ini is not None:
-            with open(coop_ini_path, 'wb') as f:
-                f.write(orig_coop_ini)
 
     # Audit sporekit.<inst>.log after full shutdown so unload logs are audited too.
     log_audit = audit_sporekit_log(log_path, log_start_offset)

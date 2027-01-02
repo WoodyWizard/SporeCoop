@@ -392,22 +392,21 @@ static WINDOWPLACEMENT g_bl_wp{};
 
 static bool external_borderless_present()
 {
-    static std::atomic<int> detected{0};
-    if (detected.load(std::memory_order_acquire) != 0)
-        return true;
+    static std::atomic<int> last_present{-1};
     static std::atomic<uint64_t> last_check_ms{0};
     const uint64_t now_ms = GetTickCount64() | 1ull;
     uint64_t prev = last_check_ms.load(std::memory_order_relaxed);
     if (prev != 0 && now_ms >= prev && now_ms - prev < 1000ull)
-        return false;
+        return last_present.load(std::memory_order_acquire) == 1;
     if (!last_check_ms.compare_exchange_strong(prev, now_ms, std::memory_order_acq_rel))
-        return detected.load(std::memory_order_acquire) != 0;
-    if (GetModuleHandleW(L"SporeBorderless.dll") != nullptr) {
-        if (detected.exchange(1, std::memory_order_acq_rel) == 0)
-            SKLOG(SK_INFO, "coexistence: SporeBorderless.dll detected; deferring borderless window style");
-        return true;
-    }
-    return false;
+        return last_present.load(std::memory_order_acquire) == 1;
+    const bool present = GetModuleHandleW(L"SporeBorderless.dll") != nullptr;
+    const int prev_state = last_present.exchange(present ? 1 : 0, std::memory_order_acq_rel);
+    if (present && prev_state != 1)
+        SKLOG(SK_INFO, "coexistence: SporeBorderless.dll detected; deferring borderless window style");
+    else if (!present && prev_state == 1)
+        SKLOG(SK_INFO, "coexistence: SporeBorderless.dll unloaded; resuming SporeKit borderless management");
+    return present;
 }
 
 static void borderless_ensure_loaded()
@@ -416,10 +415,9 @@ static void borderless_ensure_loaded()
         return;
     g_bl_loaded = true;
     g_bl.enabled = ini_int(mods_dirw() + L"\\sporekit.ini", "sporekit", "borderless", 0) != 0;
-    if (g_bl.enabled && external_borderless_present()) {
-        g_bl.enabled = false;
-        SKLOG(SK_INFO, "borderless: SporeBorderless.dll detected; deferring SporeKit borderless");
-    } else if (g_bl.enabled)
+    if (g_bl.enabled && external_borderless_present())
+        SKLOG(SK_INFO, "borderless: loaded on from sporekit.ini (deferred while SporeBorderless.dll is loaded)");
+    else if (g_bl.enabled)
         SKLOG(SK_INFO, "borderless: loaded on from sporekit.ini");
     else if (ribosome_present())
         SKLOG(SK_INFO, "borderless: ribosome.dll detected and sporekit borderless is off; deferring window style");
@@ -554,6 +552,8 @@ void maintain_borderless()
 void maintain_borderless_if_needed()
 {
     borderless_ensure_loaded();
+    if (external_borderless_present())
+        return;
     HWND w = (HWND)game_window();
     if (!w || !IsWindow(w) || IsIconic(w))
         return;

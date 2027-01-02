@@ -511,7 +511,7 @@ bool pattern_matches_filename(const char* pattern, const std::string& filename_l
         return wildcard_match(pat, base) || (!stripped.empty() && wildcard_match(pat, stripped));
     }
 
-    if (pat.size() > 4u && ends_with(pat, ".dll")) {
+    if ((pat.size() > 4u && ends_with(pat, ".dll")) || (pat.size() > 8u && ends_with(pat, ".package"))) {
         return base == pat || (!stripped.empty() && stripped == pat);
     }
 
@@ -520,6 +520,25 @@ bool pattern_matches_filename(const char* pattern, const std::string& filename_l
     if (!stripped.empty() && stripped.find(pat) != std::string::npos)
         return true;
     return false;
+}
+
+static std::pair<uint8_t, size_t> pattern_specificity_score(const char* pattern) noexcept
+{
+    if (!pattern || pattern[0] == '\0')
+        return {0u, 0u};
+    const std::string_view sv(pattern);
+    if (sv.find('/') != std::string_view::npos)
+        return {3u, sv.size()};
+    if ((sv.size() > 4u && ends_with(sv, ".dll")) || (sv.size() > 8u && ends_with(sv, ".package")))
+        return {2u, sv.size()};
+    if (sv.find('*') != std::string_view::npos) {
+        size_t lit = 0u;
+        for (char c : sv)
+            if (c != '*')
+                lit++;
+        return {0u, lit};
+    }
+    return {1u, sv.size()};
 }
 
 const SubsystemClaimSpec* subsystem_claim_specs(size_t* out_count) noexcept
@@ -597,37 +616,41 @@ MatchSummary evaluate_inventory_with_native(const std::vector<DetectedItem>& ite
         if (base.empty() || is_vanilla_stock_file(base))
             continue;
 
-        // Collect all matching profiles for this file with their most specific (longest) pattern.
-        // If multiple profiles match the same file (e.g. Adventure_InfiniteComplexity.package
-        // matching both #96 "adventure_infinitecomplexity" and #17 "infinitecomplexity"), keep
-        // only the strictly most specific pattern match(es) so narrow overrides never false-trigger
-        // broader generic profiles.
-        std::vector<std::pair<size_t, size_t>> item_hits;
-        size_t best_item_len = 0u;
+        // Collect all matching profiles for this file with explicit specificity score
+        // (tier: 3=path-scoped, 2=exact .dll/.package basename, 1=literal substring, 0=wildcard;
+        // tie-broken by effective pattern length). If multiple profiles match one file (e.g.
+        // Adventure_InfiniteComplexity.package matching #96 and #17, or BetterSpore_NoOpeningMovie
+        // matching #82 and #4), keep only the strictly most specific match(es).
+        using Score = std::pair<uint8_t, size_t>;
+        std::vector<std::pair<size_t, Score>> item_hits;
+        Score best_item_score{0u, 0u};
 
         for (size_t i = 0u; i < profiles.size(); ++i) {
             const ModProfile* p = profiles[i];
             if (!p || !p->patterns || p->pattern_count == 0u)
                 continue;
 
-            size_t best_len = 0u;
+            bool matched = false;
+            Score best_score{0u, 0u};
             for (uint8_t pi = 0u; pi < p->pattern_count; ++pi) {
                 if (pattern_matches_filename(p->patterns[pi], norm)) {
-                    const size_t plen = std::char_traits<char>::length(p->patterns[pi]);
-                    if (plen > best_len)
-                        best_len = plen;
+                    const Score sc = pattern_specificity_score(p->patterns[pi]);
+                    if (!matched || sc > best_score) {
+                        best_score = sc;
+                        matched = true;
+                    }
                 }
             }
-            if (best_len == 0u)
+            if (!matched)
                 continue;
 
-            item_hits.emplace_back(i, best_len);
-            if (best_len > best_item_len)
-                best_item_len = best_len;
+            item_hits.emplace_back(i, best_score);
+            if (item_hits.size() == 1u || best_score > best_item_score)
+                best_item_score = best_score;
         }
 
-        for (const auto& [i, best_len] : item_hits) {
-            if (item_hits.size() > 1u && best_len < best_item_len)
+        for (const auto& [i, best_score] : item_hits) {
+            if (item_hits.size() > 1u && best_score < best_item_score)
                 continue;
 
             auto& bucket = per_profile[i];

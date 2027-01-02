@@ -6082,7 +6082,8 @@ void scan_external_loaders_and_hazards(const std::wstring& bin_dir, const std::w
                 } else if (lo.find("ribosome") != std::string::npos) {
                     add_external_entry_locked("ext.ribosome", "Ribosome Loader", "loaded",
                                               "Ribosome C plugin loader detected (coexisting cleanly).", base, false, "");
-                } else if (lo == "sporemodapi.dll" || lo.rfind("sporemodapi-", 0) == 0 || lo == "sporemodloader.dll") {
+                } else if (lo == "sporemodapi.dll" || lo.rfind("sporemodapi-", 0) == 0 ||
+                           lo.rfind("sporemodapi.", 0) == 0 || lo == "sporemodloader.dll") {
                     add_external_entry_locked("ext." + sanitize_id_part(base, 28),
                                               cls.label.empty() ? base : cls.label, "loaded",
                                               "External Spore mod loader detected in process.", base, false, "");
@@ -6625,9 +6626,30 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
     if (!game_root.empty()) {
         scan_packages_in_dir(game_root + L"\\mLibs", SC_PKG_SRC_MODAPI, "mLibs\\", false, true, declared_pkg_lower,
                              seen_pkg_paths, seen_pkg_names);
-        scan_packages_in_dir(game_root + L"\\SporeModLoader\\ModLibs", SC_PKG_SRC_MODAPI,
-                             "SporeModLoader\\ModLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
-                             seen_pkg_names);
+        // Only treat SporeModLoader\ModLibs\*.package as active mounted packages when SporeModLoader /
+        // SporeModAPI is actually loaded in this process (prevents stale leftover packages after loader
+        // uninstall from polluting Strict multiplayer manifests).
+        bool sml_loaded =
+            GetModuleHandleW(L"SporeModAPI.dll") != nullptr ||
+            GetModuleHandleW(L"SporeModAPI.combined.dll") != nullptr ||
+            GetModuleHandleW(L"SporeModAPI.march2017.dll") != nullptr ||
+            GetModuleHandleW(L"SporeModAPI.disk.dll") != nullptr ||
+            GetModuleHandleW(L"SporeModAPI-march2017.dll") != nullptr ||
+            GetModuleHandleW(L"SporeModAPI-disk.dll") != nullptr ||
+            GetModuleHandleW(L"SporeModAPI-steam_patched.dll") != nullptr;
+        if (!sml_loaded && !bin_dir.empty()) {
+            if (HMODULE h_di = GetModuleHandleW(L"dinput8.dll")) {
+                wchar_t di_path[MAX_PATH * 2] = {};
+                DWORD dn = GetModuleFileNameW(h_di, di_path, (DWORD)std::size(di_path));
+                if (dn > 0 && to_lower_w(std::wstring(di_path, dn)).rfind(to_lower_w(bin_dir + L"\\"), 0) == 0)
+                    sml_loaded = true;
+            }
+        }
+        if (sml_loaded) {
+            scan_packages_in_dir(game_root + L"\\SporeModLoader\\ModLibs", SC_PKG_SRC_MODAPI,
+                                 "SporeModLoader\\ModLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
+                                 seen_pkg_names);
+        }
     }
     wchar_t progdata[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, progdata)) && progdata[0]) {

@@ -622,13 +622,34 @@ void collect_inventory(CompatHubRuntime& rt, std::vector<DetectedItem>& out_item
         scan_dir(exe_dir + L"\\CoreLibs",         L"*.dll", true, 0u);
         scan_dir(exe_dir + L"\\ribosome",         L"*.dll", true, 0u);
         scan_dir(exe_dir + L"\\ribosome\\plugins", L"*.dll", true, 0u, "ribosome/plugins/");
-        // Sibling game-root directories: Rosalie241/SporeModLoader (CoreLibs/ModLibs) and GOG 2024 BP1 (bp1content).
+        // Sibling game-root directories: Rosalie241/SporeModLoader (only when active in process) and GOG 2024 BP1 (bp1content).
         const size_t sl = exe_dir.find_last_of(L"\\/");
         if (sl != std::wstring::npos && sl > 0u) {
             const std::wstring game_root = exe_dir.substr(0u, sl);
-            scan_dir(game_root + L"\\SporeModLoader\\CoreLibs", L"*.dll",     true,  0u);
-            scan_dir(game_root + L"\\SporeModLoader\\ModLibs",  L"*.dll",     true,  0u);
-            scan_dir(game_root + L"\\SporeModLoader\\ModLibs",  L"*.package", false, SC_PKG_SRC_MODAPI, "mLibs/");
+            bool sml_active =
+                GetModuleHandleW(L"SporeModAPI.dll") != nullptr ||
+                GetModuleHandleW(L"SporeModAPI.combined.dll") != nullptr ||
+                GetModuleHandleW(L"SporeModAPI.march2017.dll") != nullptr ||
+                GetModuleHandleW(L"SporeModAPI.disk.dll") != nullptr ||
+                GetModuleHandleW(L"SporeModAPI-march2017.dll") != nullptr ||
+                GetModuleHandleW(L"SporeModAPI-disk.dll") != nullptr ||
+                GetModuleHandleW(L"SporeModAPI-steam_patched.dll") != nullptr;
+            if (!sml_active) {
+                if (HMODULE h_di = GetModuleHandleW(L"dinput8.dll")) {
+                    wchar_t di_path[MAX_PATH * 2] = {};
+                    DWORD dn = GetModuleFileNameW(h_di, di_path, static_cast<DWORD>(std::size(di_path)));
+                    if (dn > 0u && dn >= exe_dir.size() + 1u &&
+                        _wcsnicmp(di_path, exe_dir.c_str(), exe_dir.size()) == 0 &&
+                        (di_path[exe_dir.size()] == L'\\' || di_path[exe_dir.size()] == L'/')) {
+                        sml_active = true;
+                    }
+                }
+            }
+            if (sml_active) {
+                scan_dir(game_root + L"\\SporeModLoader\\CoreLibs", L"*.dll",     true,  0u);
+                scan_dir(game_root + L"\\SporeModLoader\\ModLibs",  L"*.dll",     true,  0u);
+                scan_dir(game_root + L"\\SporeModLoader\\ModLibs",  L"*.package", false, SC_PKG_SRC_MODAPI, "mLibs/");
+            }
             scan_dir(game_root + L"\\bp1content",               L"*.package", false, SC_PKG_SRC_DATA);
         }
     }

@@ -2730,6 +2730,18 @@ bool cinematic_playing() { return g_ready && cinematic_running(); }
 
 static void drain_destroys(void* ticket);
 
+// Third-party ModAPI mods holding raw creature pointers (e.g. SporeEat.dll's aqua tracker)
+// poll cCombatant::mHealthPoints (+0x5E0) to test liveness before calling cSpatialObject virtuals
+// (+0xC0). Zeroing mHealthPoints right before DestroyInstance ensures SporeEat retires the creature
+// cleanly instead of dereferencing a zeroed cSpatialObject vtable after coop.leave / despawn.
+static void clear_creature_hp_for_sporeeat(void* c, uint32_t noun)
+{
+    if (noun == 0x18EB45Eu && GetModuleHandleW(L"SporeEat.dll") != nullptr &&
+        skg::readable(c, kHpOff + sizeof(float))) {
+        field<float>(c, kHpOff) = 0.0f;
+    }
+}
+
 static void remove_body(void* c, bool proxy, void (*before_destroy)(void*),
                         bool (*retire_if_claimed)(void*) = nullptr)
 {
@@ -2776,16 +2788,12 @@ static void remove_body(void* c, bool proxy, void (*before_destroy)(void*),
             modsdk_hooks::dispatch(SC_HOOK_NPC_LIFECYCLE, &ev);
         }
     }
-    // Third-party ModAPI mods holding raw creature pointers (e.g. SporeEat.dll's aqua tracker)
-    // poll cCombatant::mHealthPoints (+0x5E0) to test liveness before calling cSpatialObject virtuals
-    // (+0xC0). Zeroing mHealthPoints right before DestroyInstance ensures they retire the creature
-    // cleanly instead of dereferencing a zeroed cSpatialObject vtable after coop.leave / despawn.
-    if (noun == 0x18EB45Eu && skg::readable(c, kHpOff + sizeof(float)))
-        field<float>(c, kHpOff) = 0.0f;
     puppet_unregister(c);
     void* nm = cdecl_call<void*>(a_NounGet);
-    if (nm)
+    if (nm) {
+        clear_creature_hp_for_sporeeat(c, noun);
         thiscall<void>(a_DestroyInstance, nm, c);
+    }
 }
 
 void destroy_creature(void* c) { remove_body(c, false, nullptr); }
@@ -2830,8 +2838,7 @@ static void drain_destroys(void* ticket)
         if (!nm || (cinema && d.ref.noun == 0x18EB45Eu))
             return false;
         void* c = d.ref.p;
-        if (d.ref.noun == 0x18EB45Eu && skg::readable(c, kHpOff + sizeof(float)))
-            field<float>(c, kHpOff) = 0.0f;
+        clear_creature_hp_for_sporeeat(c, d.ref.noun);
         puppet_unregister(c);
         thiscall<void>(a_DestroyInstance, nm, c);
         if (d.cinematic)
