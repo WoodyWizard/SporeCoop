@@ -393,6 +393,8 @@ def ensure_compathub_enabled_in_ini(ini_path):
             kept = [tok.strip() for tok in val.split(',') if tok.strip() and tok.strip().lower() != COMPATHUB_ID]
             out_lines.append('disabled=' + ','.join(kept))
             continue
+        if in_mods and (s.lower().startswith('disabled_count=') or re.match(r'^disabled_\d+\s*=', s, re.I)):
+            continue
         out_lines.append(ln)
     new_text = nl.join(out_lines) + (nl if text.endswith(('\n', '\r')) else '')
     with open(ini_path, 'wb') as f:

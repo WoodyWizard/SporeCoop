@@ -9,10 +9,10 @@
 namespace compathub {
 namespace {
 
-static constexpr const char* const kPat_36[] = {"creaturepartunlockapi", "valla_spore_creaturepartunlock", "partunlockapi", "valla_partunlock"};
+static constexpr const char* const kPat_36[] = {"creaturepartunlockapi", "valla_spore_creaturepartunlock", "partunlockapi", "valla_partunlock", "valla_creaturepartunlock"};
 static constexpr const char* const kPat_37[] = {"playasepic", "play_as_epic", "epic_play", "epicplay", "epiccreaturestage"};
 static constexpr LimitSpec kLim_37[] = {{SC_LIMIT_PACK_SIZE, 16u}};
-static constexpr const char* const kPat_38[] = {"tribalvillagefreedom", "tribal_village_freedom", "tribe_freedom", "tribalfreedom"};
+static constexpr const char* const kPat_38[] = {"tribalvillagefreedom", "tribal_village_freedom", "tribe_freedom", "tribalfreedom", "tribal village freedom"};
 static constexpr LimitSpec kLim_38[] = {{SC_LIMIT_TRIBE_POP, 24u}};
 static constexpr const char* const kPat_39[] = {"challengingtribal", "challenging_tribal", "expanded_tribe_pop", "harder_tribe"};
 static constexpr LimitSpec kLim_39[] = {{SC_LIMIT_TRIBE_POP, 32u}};
@@ -20,7 +20,7 @@ static constexpr const char* const kPat_40[] = {"civinsanity", "civ_insanity", "
 static constexpr LimitSpec kLim_40[] = {{SC_LIMIT_CITIES, 16u}};
 static constexpr const char* const kPat_41[] = {"rattlerspore", "rattler_spore", "rattler-spore", "rattler.dll"};
 static constexpr LimitSpec kLim_41[] = {{SC_LIMIT_CUSTOM_SPICES, 64u}};
-static constexpr const char* const kPat_42[] = {"spaceenhancement", "space_enhancement", "cherrytree_space", "sem_space"};
+static constexpr const char* const kPat_42[] = {"spaceenhancement", "space_enhancement", "cherrytree_space", "sem_space", "cherrytree-"};
 static constexpr const char* const kPat_43[] = {"interstellarindustries", "interstellar_industries", "interstellar_ind"};
 static constexpr LimitSpec kLim_43[] = {{SC_LIMIT_CUSTOM_SPICES, 48u}};
 static constexpr const char* const kPat_44[] = {"unlimitedcoloniesonplanet", "unlimited_colonies", "unlimitedcolonies", "spore-unlimitedcolonies"};
@@ -48,13 +48,13 @@ static constexpr const char* const kPat_59[] = {"drone_parts", "droneparts", "ne
 static constexpr const char* const kPat_60[] = {"dark_genetics", "darkgenetics", "zzzarenas"};
 static constexpr const char* const kPat_61[] = {"delta_paints", "deltaspaints", "deltapaints"};
 static constexpr const char* const kPat_62[] = {"2016_smoother", "the_smoother", "smoother_v2", "smooth_parts", "smoothparts"};
-static constexpr const char* const kPat_63[] = {"revamped_cell_editor", "revampedcelleditor", "hidden_cell_parts", "hiddencellparts", "beta_cell_parts"};
-static constexpr const char* const kPat_64[] = {"branching_evolution", "branchingevolution", "fe_reconstruction", "!fe_flora", "fe_floraeditor"};
+static constexpr const char* const kPat_63[] = {"revamped_cell_editor", "revampedcelleditor", "hidden_cell_parts", "hiddencellparts", "beta_cell_parts", "cell_editor_revamped", "full_cell_parts"};
+static constexpr const char* const kPat_64[] = {"branching_evolution", "branchingevolution", "fe_reconstruction", "!fe_flora", "fe_floraeditor", "floraeditorrecon", "floraeditorecon"};
 static constexpr const char* const kPat_65[] = {"davofloraeditor", "davo_flora", "davosflora", "38326-davoflora"};
 static constexpr const char* const kPat_66[] = {"togglestacker", "toggle_stacker", "togglestacker.dll"};
 static constexpr const char* const kPat_67[] = {"morebackgroundbuttons", "more_background_buttons", "morebgbuttons"};
-static constexpr const char* const kPat_68[] = {"bettereditorcameraalignment", "better_editor_camera", "editorcameraalignment"};
-static constexpr const char* const kPat_69[] = {"building_base_rotation", "buildingbaserotation", "building_rotation", "upe_rotate_anything", "rotate_anything"};
+static constexpr const char* const kPat_68[] = {"bettereditorcameraalignment", "better_editor_camera", "editorcameraalignment", "valla_editorcamerafix", "valla_editorcamfix"};
+static constexpr const char* const kPat_69[] = {"building_base_rotation", "buildingbaserotation", "building_rotation", "upe_rotate_anything", "rotate_anything", "buildingrotation"};
 static constexpr const char* const kPat_70[] = {"building_symmetry", "buildingsymmetry", "asymmetry_mod", "free_asymmetry", "free_rotate"};
 
 static constexpr ModProfile kEntries[kCatalogCountB] = {

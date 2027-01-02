@@ -597,19 +597,37 @@ MatchSummary evaluate_inventory_with_native(const std::vector<DetectedItem>& ite
         if (base.empty() || is_vanilla_stock_file(base))
             continue;
 
+        // Collect all matching profiles for this file with their most specific (longest) pattern.
+        // If multiple profiles match the same file (e.g. Adventure_InfiniteComplexity.package
+        // matching both #96 "adventure_infinitecomplexity" and #17 "infinitecomplexity"), keep
+        // only the strictly most specific pattern match(es) so narrow overrides never false-trigger
+        // broader generic profiles.
+        std::vector<std::pair<size_t, size_t>> item_hits;
+        size_t best_item_len = 0u;
+
         for (size_t i = 0u; i < profiles.size(); ++i) {
             const ModProfile* p = profiles[i];
             if (!p || !p->patterns || p->pattern_count == 0u)
                 continue;
 
-            bool matched = false;
+            size_t best_len = 0u;
             for (uint8_t pi = 0u; pi < p->pattern_count; ++pi) {
                 if (pattern_matches_filename(p->patterns[pi], norm)) {
-                    matched = true;
-                    break;
+                    const size_t plen = std::char_traits<char>::length(p->patterns[pi]);
+                    if (plen > best_len)
+                        best_len = plen;
                 }
             }
-            if (!matched)
+            if (best_len == 0u)
+                continue;
+
+            item_hits.emplace_back(i, best_len);
+            if (best_len > best_item_len)
+                best_item_len = best_len;
+        }
+
+        for (const auto& [i, best_len] : item_hits) {
+            if (item_hits.size() > 1u && best_len < best_item_len)
                 continue;
 
             auto& bucket = per_profile[i];

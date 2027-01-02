@@ -622,6 +622,15 @@ void collect_inventory(CompatHubRuntime& rt, std::vector<DetectedItem>& out_item
         scan_dir(exe_dir + L"\\CoreLibs",         L"*.dll", true, 0u);
         scan_dir(exe_dir + L"\\ribosome",         L"*.dll", true, 0u);
         scan_dir(exe_dir + L"\\ribosome\\plugins", L"*.dll", true, 0u, "ribosome/plugins/");
+        // Sibling game-root directories: Rosalie241/SporeModLoader (CoreLibs/ModLibs) and GOG 2024 BP1 (bp1content).
+        const size_t sl = exe_dir.find_last_of(L"\\/");
+        if (sl != std::wstring::npos && sl > 0u) {
+            const std::wstring game_root = exe_dir.substr(0u, sl);
+            scan_dir(game_root + L"\\SporeModLoader\\CoreLibs", L"*.dll",     true,  0u);
+            scan_dir(game_root + L"\\SporeModLoader\\ModLibs",  L"*.dll",     true,  0u);
+            scan_dir(game_root + L"\\SporeModLoader\\ModLibs",  L"*.package", false, SC_PKG_SRC_MODAPI, "mLibs/");
+            scan_dir(game_root + L"\\bp1content",               L"*.package", false, SC_PKG_SRC_DATA);
+        }
     }
 
     wchar_t prog_data[MAX_PATH] = {};

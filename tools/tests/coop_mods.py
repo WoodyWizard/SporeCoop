@@ -218,6 +218,8 @@ def wait_galaxy_menu(con, timeout=180):
 def main():
     restart = '--no-restart' not in sys.argv
     mods_root = os.path.join(lane.game_dir(), 'SporebinEP1', 'mods', 'coop_mods')
+    ini_path = os.path.join(lane.game_dir(), 'SporebinEP1', 'mods', 'coop.ini')
+    ini_backup = open(ini_path, 'rb').read() if os.path.isfile(ini_path) else None
     backup_dir = None
     if os.path.isdir(mods_root):
         backup_dir = mods_root + '.lab_bak'
@@ -248,6 +250,9 @@ def main():
         shutil.rmtree(mods_root, ignore_errors=True)
         if backup_dir and os.path.isdir(backup_dir):
             shutil.move(backup_dir, mods_root)
+        if ini_backup is not None:
+            with open(ini_path, 'wb') as f:
+                f.write(ini_backup)
 
 
 def run(mods_root):

@@ -1707,6 +1707,58 @@ void test_options_and_russian_translations_parity()
     }
 }
 
+void test_real_shipped_filenames_and_non_collisions()
+{
+    struct ShippedCase {
+        uint16_t    index;
+        const char* slug;
+        const char* filename;
+    };
+    static constexpr ShippedCase kShipped[] = {
+        {4u,  "betterspore",                   "DataEP1/BetterSpore_Gameplay.package"},
+        {4u,  "betterspore",                   "DataEP1/BetterSpore1.5.1.package"},
+        {4u,  "betterspore",                   "DataEP1/BetterSpore.package"},
+        {25u, "flexible-camera",               "DataEP1/Flexible_Editor_Camera.package"},
+        {25u, "flexible-camera",               "DataEP1/PSI_DI_FlexibleCamera.package"},
+        {29u, "spore-multiple-save-files",     "SporeModLoader/ModLibs/Multiple Save Files.dll"},
+        {33u, "3d-cell-editor",                "DataEP1/3D Cell Editor.package"},
+        {33u, "3d-cell-editor",                "DataEP1/DavosLiquidCellEditor.package"},
+        {35u, "creature-stage-extender",       "DataEP1/2xCreatureStage.package"},
+        {36u, "creature-part-unlock-api",      "SporeModLoader/ModLibs/Valla_CreaturePartUnlockAPI.dll"},
+        {38u, "tribal-village-freedom",        "DataEP1/Tribal Village Freedom.package"},
+        {42u, "space-enhancement-mod",         "DataEP1/CherryTree-SpaceMod.package"},
+        {63u, "hidden-cell-parts",             "DataEP1/Cell_Editor_Revamped.package"},
+        {63u, "hidden-cell-parts",             "DataEP1/Full_Cell_Parts.package"},
+        {64u, "branching-evolution",           "DataEP1/FloraEditorReconstruction.package"},
+        {68u, "better-editor-camera-alignment","DataEP1/Valla_EditorCameraFix.package"},
+        {69u, "building-base-rotation",        "DataEP1/BuildingRotation.package"},
+        {74u, "spore-modapi-launcher-kit",     "SporeModLoader/CoreLibs/SporeModAPI.combined.dll"},
+        {80u, "spore-next-hd-planets",         "DataEP1/High_Res_Planets.package"},
+        {80u, "spore-next-hd-planets",         "DataEP1/Enhanced_Planet_Lighting.package"},
+        {82u, "spore-auto-skip-intro",         "DataEP1/BetterSpore_NoOpeningMovie.package"},
+        {89u, "no-joker-badge",                "DataEP1/TotallyNotACheater.package"},
+        {90u, "planet-buster-no-grudge",       "DataEP1/NoAngerFromOtherEmpires.package"},
+        {91u, "faster-space-travel",           "DataEP1/MoreInterstellarDriveUpgrades.package"},
+        {92u, "infinite-colony-incredi-pak",   "DataEP1/Better Colonies.package"},
+        {96u, "infinite-adventure-complexity", "DataEP1/Adventure_InfiniteComplexity.package"},
+        {96u, "infinite-adventure-complexity", "DataEP1/Adventure_ExtraSize-InfiniteComplexity-100points.package"},
+        {17u, "infinite-complexity",           "DataEP1/!Valla_GlobalInfiniteComplexity.package"},
+        {97u, "adventure-slot-page-expander",  "SporeModLoader/ModLibs/AdventureSlotExpander.dll"},
+    };
+
+    for (const auto& tc : kShipped) {
+        const bool is_dll = std::string_view(tc.filename).ends_with(".dll");
+        const MatchSummary s = evaluate_inventory({DetectedItem{tc.filename, is_dll, SC_PKG_SRC_DATA_EP1}});
+        CHECK_EQ(s.matched.size(), 1u, "shipped sample '%s' matched %zu profiles (expected #%u %s)",
+                 tc.filename, s.matched.size(), tc.index, tc.slug);
+        if (s.matched.size() == 1u) {
+            CHECK_EQ(s.matched[0].profile->index, tc.index, "shipped '%s' wrong index", tc.filename);
+            CHECK_EQ(std::string_view(s.matched[0].profile->slug), std::string_view(tc.slug),
+                     "shipped '%s' wrong slug", tc.filename);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1715,6 +1767,7 @@ int main()
         {"catalog_structure_and_invariants", test_catalog_structure_and_invariants},
         {"vanilla_stock_zero_false_positives", test_vanilla_stock_zero_false_positives},
         {"all_103_canonical_filenames_and_zero_cross_collisions", test_all_103_canonical_filenames_and_zero_cross_collisions},
+        {"real_shipped_filenames_and_non_collisions", test_real_shipped_filenames_and_non_collisions},
         {"sporeeat_019429_all_11_files", test_sporeeat_019429_all_11_files},
         {"discord_flagships_ribosome_and_molecular", test_discord_flagships_ribosome_and_molecular},
         {"real_multimod_stack_aggregation_and_determinism", test_real_multimod_stack_aggregation_and_determinism},
