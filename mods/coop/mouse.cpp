@@ -176,4 +176,16 @@ void last_click(int& x, int& y)
     y = g_y;
 }
 
+bool client_size(int& w, int& h)
+{
+    if (!g_wnd)
+        return false;
+    RECT rc{};
+    if (!GetClientRect(g_wnd, &rc))
+        return false;
+    w = (int)(rc.right - rc.left);
+    h = (int)(rc.bottom - rc.top);
+    return w > 0 && h > 0;
+}
+
 } // namespace mouse

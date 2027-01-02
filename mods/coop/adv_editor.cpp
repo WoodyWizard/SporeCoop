@@ -23,6 +23,7 @@
 #include "net/protocol.h"
 #include "sporekit_game.hpp"
 #include "world.h"
+#include "modsdk_hooks.h"
 
 namespace adv_editor {
 
@@ -516,6 +517,12 @@ static int32_t native_first_class_id(void* data)
     return *(int32_t*)b;
 }
 
+static size_t ga_marker_cap()
+{
+    return std::max<size_t>(wire::adv_editor::kMaxMarkers,
+                            static_cast<size_t>(modsdk_hooks::limit_effective(SC_LIMIT_GA_PROPS)));
+}
+
 static std::unordered_set<int32_t> native_class_ids(void* data)
 {
     std::unordered_set<int32_t> ids;
@@ -526,7 +533,7 @@ static std::unordered_set<int32_t> native_class_ids(void* data)
     uint8_t* e = skg::field<uint8_t*>(res, kResClassesEndOff);
     if (!b || !e || e <= b)
         return ids;
-    size_t count = std::min<size_t>((size_t)(e - b) / kClassEntryStride, wire::adv_editor::kMaxMarkers);
+    size_t count = std::min<size_t>((size_t)(e - b) / kClassEntryStride, ga_marker_cap());
     for (size_t i = 0; i < count; i++) {
         uint8_t* ent = b + i * kClassEntryStride;
         if (!skg::readable(ent, 4))
@@ -556,7 +563,7 @@ static int32_t resolve_or_create_class(void* data, int32_t preferred_id, const w
             uint8_t* b = skg::field<uint8_t*>(res, kResClassesBeginOff);
             uint8_t* e = skg::field<uint8_t*>(res, kResClassesEndOff);
             if (b && e && e > b) {
-                size_t count = std::min<size_t>((size_t)(e - b) / kClassEntryStride, wire::adv_editor::kMaxMarkers);
+                size_t count = std::min<size_t>((size_t)(e - b) / kClassEntryStride, ga_marker_cap());
                 for (size_t i = 0; i < count; i++) {
                     uint8_t* ent = b + i * kClassEntryStride;
                     if (!skg::readable(ent, kClassEntryBodyOff + 12))
@@ -658,7 +665,7 @@ static std::vector<NativeMarkerInfo> scan_native_markers(void* data)
     uint8_t* e = skg::field<uint8_t*>(res, kResMarkerPoolEndOff);
     if (!b || !e || e <= b)
         return out;
-    size_t nslots = std::min<size_t>((size_t)(e - b) / kMarkerSlotStride, wire::adv_editor::kMaxMarkers);
+    size_t nslots = std::min<size_t>((size_t)(e - b) / kMarkerSlotStride, ga_marker_cap());
     for (size_t i = 0; i < nslots; i++) {
         uint8_t* slot = b + i * kMarkerSlotStride;
         if (!skg::readable(slot, kMarkerSlotStride))
@@ -677,7 +684,7 @@ static std::vector<NativeMarkerInfo> scan_native_markers(void* data)
 // Growing beyond capacity reallocates the pool and dangles existing actors' +0x18 mpScenarioMarker pointers (0x00ED8A1F AV, BUG-1880).
 static size_t native_occupied_marker_slots(void* data, size_t* out_limit = nullptr)
 {
-    const size_t default_limit = wire::adv_editor::kMaxMarkers;
+    const size_t default_limit = ga_marker_cap();
     if (out_limit)
         *out_limit = default_limit;
     void* res = scenario_resource(data);
@@ -708,7 +715,7 @@ static size_t native_occupied_marker_slots(void* data, size_t* out_limit = nullp
 
 static bool marker_pool_at_limit(void* data, const char* where, bool quiet = false)
 {
-    size_t limit = wire::adv_editor::kMaxMarkers;
+    size_t limit = ga_marker_cap();
     size_t occupied = native_occupied_marker_slots(data, &limit);
     if (occupied >= limit) {
         if (!quiet) {
@@ -726,7 +733,7 @@ static bool marker_pool_at_limit(void* data, const char* where, bool quiet = fal
 static void* find_native_marker_by_slot(void* data, uint32_t slot_idx)
 {
     void* res = scenario_resource(data);
-    if (!res || slot_idx >= wire::adv_editor::kMaxMarkers)
+    if (!res || slot_idx >= ga_marker_cap())
         return nullptr;
     uint8_t* b = skg::field<uint8_t*>(res, kResMarkerPoolBeginOff);
     uint8_t* e = skg::field<uint8_t*>(res, kResMarkerPoolEndOff);
@@ -836,8 +843,11 @@ static bool read_adventure_meta_native(void* data, adv_editor_ext::AdventureMeta
     out.tags.clear();
     if (!data || !skg::readable(data, kDataMetaTagsOff + 12))
         return false;
+    const size_t max_text_units = std::max<size_t>(
+        adv_editor_ext::AdventureMeta::kMaxDescUnits,
+        static_cast<size_t>(modsdk_hooks::limit_effective(SC_LIMIT_GA_TEXT_BYTES)));
     read_eastl_string16(data, kDataMetaNameOff, out.name, adv_editor_ext::AdventureMeta::kMaxNameUnits);
-    read_eastl_string16(data, kDataMetaDescOff, out.description, adv_editor_ext::AdventureMeta::kMaxDescUnits);
+    read_eastl_string16(data, kDataMetaDescOff, out.description, max_text_units);
     read_eastl_string16(data, kDataMetaTagsOff, out.tags, adv_editor_ext::AdventureMeta::kMaxTagsUnits);
     return true;
 }
@@ -1459,7 +1469,7 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
             for (const auto& info : loaded_markers) {
                 if (info.class_id < 0 || pre_classes.count(info.class_id) != 0)
                     continue;
-                if (g_host.state.markers.size() >= wire::adv_editor::kMaxMarkers)
+                if (g_host.state.markers.size() >= ga_marker_cap())
                     break;
                 wire::adv_editor::MarkerRec rec;
                 rec.uid = allocate_marker_uid(g_host.next_uid, g_host.state);
@@ -2297,6 +2307,7 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer)
     do {
         sid = next_nonzero(g_session_nonce);
     } while (sid == prev_sid);
+    g_host.max_markers = ga_marker_cap();
     g_host.start_session(dk, sid, (uint8_t)native_num_acts(data), (uint8_t)native_current_act(),
                          native_captain_key(data), recs, my_id());
     g_host.state.marker_elevations = std::move(initial_elevs);
@@ -2609,8 +2620,19 @@ static bool hooks_active()
 static bool SK_THISCALL h_CanPlaceClass(void* data, int class_id)
 {
     const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (game::on_main() && modsdk_hooks::has_hooks(SC_HOOK_ADV_EDITOR_OP)) {
+        ScEvAdvEditorOp ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(my_id());
+        ev.op_kind = 0u; // place
+        ev.prop_count = static_cast<uint32_t>(native_occupied_marker_slots(data));
+        ev.scale = 1.f;
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_ADV_EDITOR_OP, &ev) == SC_HOOK_BLOCK)
+            return false;
+    }
     if (game::on_main() && hooks_active()) {
-        size_t limit = wire::adv_editor::kMaxMarkers;
+        size_t limit = ga_marker_cap();
         size_t occupied = native_occupied_marker_slots(data, &limit);
         if (!can_enter_marker_placement(true, class_id, occupied, limit)) {
             const bool quiet = (a_CanPlacePaletteRet != 0 && caller == a_CanPlacePaletteRet);
@@ -2624,7 +2646,7 @@ static bool SK_THISCALL h_CanPlaceClass(void* data, int class_id)
 static bool SK_THISCALL h_CanCloneObject(void* data, void* obj)
 {
     if (game::on_main() && hooks_active()) {
-        size_t limit = wire::adv_editor::kMaxMarkers;
+        size_t limit = ga_marker_cap();
         size_t occupied = native_occupied_marker_slots(data, &limit);
         if (!can_enter_marker_clone(true, occupied, limit)) {
             (void)marker_pool_at_limit(data, "CanCloneObject", false);
@@ -2636,6 +2658,18 @@ static bool SK_THISCALL h_CanCloneObject(void* data, void* obj)
 
 static void* SK_THISCALL h_CreateMarker(void* data, int class_id, const float* pos, const float* rot, float scale)
 {
+    if (game::on_main() && modsdk_hooks::has_hooks(SC_HOOK_ADV_EDITOR_OP)) {
+        ScEvAdvEditorOp ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(my_id());
+        ev.op_kind = 0u; // place
+        ev.prop_count = static_cast<uint32_t>(native_occupied_marker_slots(data));
+        ev.scale = scale;
+        ev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_ADV_EDITOR_OP, &ev);
+        if (rc == SC_HOOK_MODIFIED && std::isfinite(ev.scale) && ev.scale > 0.f)
+            scale = ev.scale;
+    }
     if (!hooks_active())
         return o_CreateMarker(data, class_id, pos, rot, scale);
 
@@ -2750,6 +2784,17 @@ static void* SK_THISCALL h_CloneMarker(void* data, void* src_marker)
 
 static void SK_THISCALL h_DeleteMarker(void* data, void* marker)
 {
+    if (game::on_main() && modsdk_hooks::has_hooks(SC_HOOK_ADV_EDITOR_OP)) {
+        ScEvAdvEditorOp ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(my_id());
+        ev.op_kind = 3u; // delete
+        ev.prop_count = static_cast<uint32_t>(native_occupied_marker_slots(data));
+        ev.scale = 1.f;
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_ADV_EDITOR_OP, &ev) == SC_HOOK_BLOCK)
+            return;
+    }
     if (!hooks_active()) {
         o_DeleteMarker(data, marker);
         return;
@@ -2820,6 +2865,22 @@ static void SK_THISCALL h_DeleteMarker(void* data, void* marker)
 
 static void SK_THISCALL h_SyncMarkerTransform(void* data, void* marker, bool snap)
 {
+    if (game::on_main() && g_in_create_depth == 0 && modsdk_hooks::has_hooks(SC_HOOK_ADV_EDITOR_OP)) {
+        ScEvAdvEditorOp ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(my_id());
+        ev.op_kind = 1u; // move/scale
+        NativeMarkerInfo m{};
+        if (read_marker_info(data, marker, m)) {
+            ev.scale = m.scale;
+            ev.asset_key = {m.class_key.v[0], m.class_key.v[1], m.class_key.v[2]};
+        } else {
+            ev.scale = 1.f;
+        }
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_ADV_EDITOR_OP, &ev) == SC_HOOK_BLOCK)
+            return;
+    }
     if (!hooks_active() || g_in_create_depth > 0) {
         o_SyncMarkerTransform(data, marker, snap);
         return;
@@ -2939,6 +3000,16 @@ static void SK_THISCALL h_SyncMarkerTransform(void* data, void* marker, bool sna
 
 static int SK_THISCALL h_AddAct(void* data, int insert_index)
 {
+    if (game::on_main() && modsdk_hooks::has_hooks(SC_HOOK_ADV_EDITOR_OP)) {
+        ScEvAdvEditorOp ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(my_id());
+        ev.op_kind = 5u; // act
+        ev.scale = 1.f;
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_ADV_EDITOR_OP, &ev) == SC_HOOK_BLOCK)
+            return -1;
+    }
     if (!hooks_active())
         return o_AddAct(data, insert_index);
 
@@ -3250,16 +3321,38 @@ static void SK_THISCALL h_SetName(void* iface_plus4, const uint16_t* text)
 
 static void SK_THISCALL h_SetDesc(void* iface_plus4, const uint16_t* text)
 {
+    if (game::on_main() && modsdk_hooks::has_hooks(SC_HOOK_ADV_EDITOR_OP)) {
+        uint32_t tbytes = 0u;
+        if (text) {
+            const uint32_t max_u = std::max<uint32_t>(
+                static_cast<uint32_t>(adv_editor_ext::AdventureMeta::kMaxDescUnits),
+                modsdk_hooks::limit_effective(SC_LIMIT_GA_TEXT_BYTES));
+            while (tbytes < max_u && skg::readable(text + tbytes, 2) && text[tbytes] != 0u)
+                tbytes++;
+            tbytes *= 2u;
+        }
+        ScEvAdvEditorOp ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(my_id());
+        ev.op_kind = 4u; // text
+        ev.text_bytes = tbytes;
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_ADV_EDITOR_OP, &ev) == SC_HOOK_BLOCK)
+            return;
+    }
     void* data = iface_plus4 ? ((uint8_t*)iface_plus4 - 0x04) : nullptr;
+    const size_t max_desc_units = std::max<size_t>(
+        adv_editor_ext::AdventureMeta::kMaxDescUnits,
+        static_cast<size_t>(modsdk_hooks::limit_effective(SC_LIMIT_GA_TEXT_BYTES)));
     std::vector<uint16_t> before;
     bool track = game::on_main() && hooks_active() && g_editor_full_fix && data;
     if (track)
-        read_eastl_string16(data, kDataMetaDescOff, before, adv_editor_ext::AdventureMeta::kMaxDescUnits);
+        read_eastl_string16(data, kDataMetaDescOff, before, max_desc_units);
     if (o_SetDesc)
         o_SetDesc(iface_plus4, text);
     if (track) {
         std::vector<uint16_t> after;
-        read_eastl_string16(data, kDataMetaDescOff, after, adv_editor_ext::AdventureMeta::kMaxDescUnits);
+        read_eastl_string16(data, kDataMetaDescOff, after, max_desc_units);
         if (after != before)
             send_current_meta(data);
     }
@@ -4243,6 +4336,9 @@ static void tick_selection_lease(void* data, double now)
 void tick(double now)
 {
     g_now = now;
+    const size_t cur_cap = ga_marker_cap();
+    g_host.max_markers = cur_cap;
+    g_guest.max_markers = cur_cap;
     if (!callguard::state().armed) {
         g_applying = false;
         g_in_create_depth = 0;

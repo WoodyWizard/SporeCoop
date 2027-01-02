@@ -108,6 +108,8 @@ extern void* (*g_species_for_player)(uint8_t player);
 extern bool (*g_model_for_player)(uint8_t player, int kind, uint32_t key[3]);
 const char* mode_name(uint32_t mode);
 uint32_t current_world(); // crc32 of the current save name, 0 if none
+// Records an observed editor result message (0x30C11C7) for ScEvEditorExit metadata.
+void note_editor_result(uint32_t model_type, uint32_t inst, uint32_t type, uint32_t grp, bool cancelled);
 // tests (BUG-0223): Tribe's and Civ's local entity is null for the next `frames` frames
 // (test_tick() once per frame counts them down)
 void test_null_local(int frames);

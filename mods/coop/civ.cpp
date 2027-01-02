@@ -21,6 +21,7 @@ void notify_buy_city_blocked(void* city);
 #include "space_rivals.h"
 #include "species_line.h"
 #include "wire/civ.h"
+#include "modsdk_hooks.h"
 
 namespace civ {
 
@@ -2022,6 +2023,18 @@ static bool SK_THISCALL h_SpawnNextCity(void* ex, int instant, void* who)
         g_n.cities_blocked++;
         return false; // both callers ignore the result
     }
+    if (game::mode_id() == modes::kCiv && modsdk_hooks::has_hooks(SC_HOOK_CIV_CITY_EVENT)) {
+        ScEvCivCityEvent ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.action = 3u; // founded
+        ev.city_index = static_cast<uint32_t>(g_host_cities.size());
+        ev.old_owner_id = 0u;
+        ev.new_owner_id = (who && skg::readable(who, 0x28)) ? pol_of(who) : 0u;
+        ev.specialty = 0u;
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_CIV_CITY_EVENT, &ev) == SC_HOOK_BLOCK)
+            return false;
+    }
     bool r = o_SpawnNextCity(ex, instant, who);
     if (r && is_host() && game::mode_id() == modes::kCiv && !who && (!instant || g_instant_found_fix)) {
         net::Writer w;
@@ -2071,7 +2084,8 @@ std::vector<Route> routes_of(void* city)
 static std::vector<std::array<uint8_t, 3>> host_routes()
 {
     std::vector<std::array<uint8_t, 3>> out;
-    size_t n = std::min<size_t>(g_host_cities.size(), 250);
+    const size_t city_lim = std::max<size_t>(250u, static_cast<size_t>(modsdk_hooks::limit_effective(SC_LIMIT_CITIES)));
+    size_t n = std::min<size_t>(g_host_cities.size(), city_lim);
     for (size_t i = 0; i < n; i++)
         for (const Route& r : routes_of(g_host_cities[i])) {
             auto it = std::find(g_host_cities.begin(), g_host_cities.begin() + n, r.partner);
@@ -2128,7 +2142,8 @@ void guest_roads(net::Reader& r)
     // BUG-1287: a route between two of the host's cities that the host's list does not have any more goes here too
     // (the game removes routes in its AI and diplomacy, which run on the host only); a full list (200) may be cut short
     if (list.size() < 200) {
-        size_t n = std::min<size_t>(g_host_cities.size(), 250);
+        const size_t city_lim = std::max<size_t>(250u, static_cast<size_t>(modsdk_hooks::limit_effective(SC_LIMIT_CITIES)));
+    size_t n = std::min<size_t>(g_host_cities.size(), city_lim);
         for (size_t i = 0; i < n; i++) {
             void* a = g_host_cities[i];
             if (!a || !city_listed(a) || planner_holds(a))
@@ -2199,6 +2214,37 @@ static void SK_THISCALL h_AddMoney(void* civ, float amount, int difficulty)
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
     // BUG-1478: a guest in another Civ world of its own keeps its own income
     bool in_civ = game::mode_id() == modes::kCiv, guest = is_guest(), holds = guest_holds();
+    if (in_civ && civ && modsdk_hooks::has_hooks(SC_HOOK_CIV_WALLET_DELTA)) {
+        ScEvCivWalletDelta ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        ev.nation_id = pol_of(civ);
+        ev.delta = static_cast<int32_t>(std::lround(amount));
+        const float cur_w = skg::readable(civ, kCivWealth + sizeof(float)) ? F<float>(civ, kCivWealth) : 0.f;
+        ev.new_balance = static_cast<int32_t>(std::lround(cur_w + amount));
+        ev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CIV_WALLET_DELTA, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED)
+            amount = static_cast<float>(ev.delta);
+    }
+    if (in_civ && civ && modsdk_hooks::has_hooks(SC_HOOK_TRANSACTION)) {
+        ScEvTransaction tev{};
+        tev.struct_size = static_cast<uint32_t>(sizeof(tev));
+        tev.stage = SC_STAGE_CIV;
+        tev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        tev.currency_id = 2u; // sporebucks
+        tev.delta = static_cast<int64_t>(std::llround(amount));
+        const float cur_w = skg::readable(civ, kCivWealth + sizeof(float)) ? F<float>(civ, kCivWealth) : 0.f;
+        tev.new_balance = static_cast<int64_t>(std::llround(cur_w + amount));
+        tev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_TRANSACTION, &tev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED)
+            amount = static_cast<float>(tev.delta);
+    }
     bool track_shared = in_civ && is_host() && !civ_rivals::active() && !civ_wallet::active() && civ &&
                         civ == player_civ() && skg::readable(civ, kCivWealth + sizeof(float));
     if (track_shared)
@@ -2575,8 +2621,27 @@ static uintptr_t g_ai_spawn_ret[6];
 static void* SK_THISCALL h_SpawnVehicle(void* city, int purpose, int loco, uint32_t k0, uint32_t k1, uint32_t k2, int space)
 {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    bool allow_oob = false;
+    if (game::mode_id() == modes::kCiv && modsdk_hooks::has_hooks(SC_HOOK_CIV_VEHICLE_SPAWN)) {
+        ScEvCivVehicleSpawn ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        const int ci = city ? host_index_of_city(city) : -1;
+        ev.city_index = ci >= 0 ? static_cast<uint32_t>(ci) : 0xFFFFFFFFu;
+        ev.owner_id = city ? pol_of(city) : 0u;
+        ev.vehicle_kind = (loco >= 0) ? static_cast<uint32_t>(loco) : 0u;
+        net::Vec3 cp{};
+        if (city && game::object_position(city, cp))
+            ev.pos = {cp.x, cp.y, cp.z};
+        ev.allow_out_of_bounds = 0u;
+        ev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CIV_VEHICLE_SPAWN, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return nullptr;
+        if (rc == SC_HOOK_MODIFIED && ev.allow_out_of_bounds != 0u)
+            allow_oob = true;
+    }
     bool riv_guest = is_host() && (civ_rivals::is_guest_city(city) || civ_rivals::is_reserved_city(city));
-    if (!g_applying && (guest_holds() || riv_guest)) { // (BUG-1478, BUG-1549 R2, BUG-1581)
+    if (!allow_oob && !g_applying && (guest_holds() || riv_guest)) { // (BUG-1478, BUG-1549 R2, BUG-1581)
         if (guest_holds())
             g_local_spawns[ret - H->image_base() + 0x400000]++;
         if (g_fix_aispawn || riv_guest)
@@ -2785,6 +2850,22 @@ int SK_THISCALL h_Capture(void* city, uint32_t pol, int type, int a3, int a4, in
     int prev_spec = (is_host() && game::mode_id() == modes::kCiv && city && skg::readable(city, kCitySpecialty + 4))
                         ? F<int>(city, kCitySpecialty)
                         : -1;
+    if (game::mode_id() == modes::kCiv && city && modsdk_hooks::has_hooks(SC_HOOK_CIV_CITY_EVENT)) {
+        ScEvCivCityEvent ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.action = (type == 2) ? 2u : 0u;
+        const int ci = host_index_of_city(city);
+        ev.city_index = ci >= 0 ? static_cast<uint32_t>(ci) : 0xFFFFFFFFu;
+        ev.old_owner_id = prev_pol ? prev_pol : pol_of(city);
+        ev.new_owner_id = pol;
+        ev.specialty = (prev_spec >= 0) ? static_cast<uint32_t>(prev_spec) : 0u;
+        ev.is_host = is_host() ? 1u : 0u;
+        const game::LiveRef lr = game::live_ref(city);
+        if (lr)
+            ev.city = {lr.serial, lr.noun, reinterpret_cast<uintptr_t>(lr.p)};
+        if (modsdk_hooks::dispatch(SC_HOOK_CIV_CITY_EVENT, &ev) == SC_HOOK_BLOCK)
+            return 0;
+    }
     int r = o_Capture(city, pol, type, a3, a4, a5);
     if (is_host() && game::mode_id() == modes::kCiv) {
         g_buy_capture_city = city; // BUG-1780 (CIV-02): signal o_CityBuy that capture was accepted
@@ -2908,6 +2989,22 @@ COOP_FIX("civ.buy_city", "BUG-0877", g_fix_buy_city,
 CityBuy_t o_CityBuy;
 static void SK_THISCALL h_CityBuy(void* city, uint32_t pol, float price)
 {
+    if (game::mode_id() == modes::kCiv && city && modsdk_hooks::has_hooks(SC_HOOK_CIV_CITY_EVENT)) {
+        ScEvCivCityEvent ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.action = 1u; // buy
+        const int ci = host_index_of_city(city);
+        ev.city_index = ci >= 0 ? static_cast<uint32_t>(ci) : 0xFFFFFFFFu;
+        ev.old_owner_id = pol_of(city);
+        ev.new_owner_id = pol;
+        ev.specialty = skg::readable(city, kCitySpecialty + 4) ? static_cast<uint32_t>(std::max(0, F<int>(city, kCitySpecialty))) : 0u;
+        ev.is_host = is_host() ? 1u : 0u;
+        const game::LiveRef lr = game::live_ref(city);
+        if (lr)
+            ev.city = {lr.serial, lr.noun, reinterpret_cast<uintptr_t>(lr.p)};
+        if (modsdk_hooks::dispatch(SC_HOOK_CIV_CITY_EVENT, &ev) == SC_HOOK_BLOCK)
+            return;
+    }
     if (game::mode_id() == modes::kCiv && civ_rivals::active() && civ_rivals::block_capture(city, pol)) {
         // BUG-1549 R7 / BUG-2033: cannot buy a player's capital or non-war rival city (do not null civ+0x440 here
         // because FinishBuyCity 0xBF0693 dereferences it on return; civ_rivals::h_CivCommAction clears +0x440 earlier).
@@ -3800,6 +3897,18 @@ static bool fire_sw_checked(void* civ, int type, const float* target)
 
 static bool fire_sw_impl(void* civ, int type, const float* target)
 {
+    if (modsdk_hooks::has_hooks(SC_HOOK_CIV_SUPERWEAPON)) {
+        ScEvCivSuperweapon ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        ev.weapon_type = static_cast<uint32_t>(type);
+        ev.target_city_index = 0xFFFFFFFFu;
+        if (target && skg::readable(target, 12))
+            ev.target_pos = {target[0], target[1], target[2]};
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_CIV_SUPERWEAPON, &ev) == SC_HOOK_BLOCK)
+            return false;
+    }
     // BUG-1549 R7 / BUG-1581: in Civ Rivals, superweapons cannot target rival capitals, and rivals do not vote.
     // On a guest, always relay CMD_SUPER to host without calling native o_FireSW on the NPC-origin guest civ.
     if (civ_rivals::active() && !g_sw_bypass) {

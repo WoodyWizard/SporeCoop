@@ -512,6 +512,8 @@ void set_own_line_snapshot(OwnLineSnapshot snap);
 void flush_slot_cache(const std::string& host, const std::string& planet);
 void mount_slot_cache(const std::string& host, const std::string& planet);
 void unmount_slot_cache();
+void clear_negative_key_cache();
+bool part_known(uint32_t id, uint32_t group);
 #endif
 
 } // namespace creations

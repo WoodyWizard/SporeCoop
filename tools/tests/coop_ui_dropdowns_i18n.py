@@ -133,7 +133,7 @@ def main():
                     hu.click(btn_name)
                     time.sleep(0.25)
                     cur_opts = dropdown_opts(hu.state())
-                    pick_name = next((nm for nm, ow in cur_opts if not ow['text'].startswith('* ')), cur_opts[0][0])
+                    pick_name = next((nm for nm, ow in cur_opts if not ow['text'].startswith(('* ', '> '))), cur_opts[0][0])
                     old_val = info['v']
                     hu.click(pick_name)
                     time.sleep(0.3)

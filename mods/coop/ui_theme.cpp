@@ -188,7 +188,7 @@ void style_button(sui::Win w, BtnStyle style)
         drw = ch.tab_off;
         idle = 0xFFB8D4F0u;
         hover = 0xFFFFFFFFu;
-        pressed = 0xFFFFDF7Au;
+        pressed = 0xFFDCEBFFu;
         dis = 0xFF6B7F98u;
         break;
     case BtnStyle::ToggleOn:
@@ -235,10 +235,10 @@ void style_button(sui::Win w, BtnStyle style)
         break;
     case BtnStyle::CardLocked:
         drw = ch.card_btn_locked;
-        idle = 0xFFFFA59Eu;
-        hover = 0xFFFFBCB6u;
-        pressed = 0xFFFFA59Eu;
-        dis = 0xFF9C7678u;
+        idle = 0xFFC1D2E4u;
+        hover = 0xFFD0DEECu;
+        pressed = 0xFFC1D2E4u;
+        dis = 0xFF8EA2B8u;
         break;
     case BtnStyle::Swatch:
         drw = ch.swatch;

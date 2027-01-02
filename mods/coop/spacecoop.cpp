@@ -42,6 +42,7 @@
 #include "settings.h"
 #include "wire/space_core.h"
 #include "wire/space_planets.h"
+#include "modsdk_hooks.h"
 
 using skg::cdecl_call;
 using skg::thiscall;
@@ -268,7 +269,9 @@ float repair_distance(const net::Vec3& a, const net::Vec3& b)
     if (!(place & 0x40000000u) || ra < 1.f || rb < 1.f)
         return net::dist(a, b);
     net::Vec3 ua{a.x / ra, a.y / ra, a.z / ra}, ub{b.x / rb, b.y / rb, b.z / rb};
-    return net::dist(ua, ub) * std::min(ra, rb);
+    const uint32_t rad_pct = modsdk_hooks::limit_effective(SC_LIMIT_PLANET_RADIUS_SCALE);
+    const float rad_scale = (rad_pct > 100u) ? (static_cast<float>(rad_pct) / 100.f) : 1.f;
+    return net::dist(ua, ub) * std::min(ra, rb) / rad_scale;
 }
 
 uint32_t star_of(uint32_t place)
@@ -1037,7 +1040,9 @@ static void sort_trading_spices(void* trading)
         kb = F<spacelogic::SpiceKey*>(trading, 0x20);
         ke = F<spacelogic::SpiceKey*>(trading, 0x24);
     }
-    if (kb && ke > kb && ke - kb <= 64 && !IsBadWritePtr(kb, (ke - kb) * sizeof(spacelogic::SpiceKey)))
+    const ptrdiff_t max_spices =
+        std::max<ptrdiff_t>(64, static_cast<ptrdiff_t>(modsdk_hooks::limit_effective(SC_LIMIT_CUSTOM_SPICES)));
+    if (kb && ke > kb && ke - kb <= max_spices && !IsBadWritePtr(kb, (ke - kb) * sizeof(spacelogic::SpiceKey)))
         spacelogic::sort_spice_keys(kb, ke);
 }
 
@@ -1070,8 +1075,19 @@ static void SK_THISCALL h_AssignPlanetSpice(void* trading, void* rec, uint8_t fo
     o_AssignPlanetSpice(trading, rec, force);
     g.generating = false;
     g_spices_seeded++;
+    const uint32_t assigned_spice = F<uint32_t>(rec, 0x198);
     H->log(M, SK_INFO, "space: spice of planet %08X seeded (%08X, %u draws, force=%u): %08X (BUG-1615)", planet, seed,
-           g.draws, (unsigned)force, F<uint32_t>(rec, 0x198));
+           g.draws, (unsigned)force, assigned_spice);
+    if (assigned_spice != 0u && modsdk_hooks::has_hooks(SC_HOOK_RESOURCE_REGISTER)) {
+        ScEvResourceRegister ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.resource_id = assigned_spice;
+        ev.category = 0u; // spice
+        ev.base_value = 0;
+        ev.max_stack = 99;
+        ev.icon_key = {assigned_spice, F<uint32_t>(rec, 0x19C), F<uint32_t>(rec, 0x1A0)};
+        modsdk_hooks::dispatch(SC_HOOK_RESOURCE_REGISTER, &ev);
+    }
 }
 
 static void SK_THISCALL h_StoreFill(void* trading, void* own_spice)
@@ -2139,7 +2155,9 @@ static int SK_THISCALL h_TerraformUpdate(void* m, float dt)
                 continue;
             void** yb = F<void**>(civ, 0x3C);
             void** ye = F<void**>(civ, 0x40);
-            if (!yb || ye <= yb || ye - yb > 64 || !skg::readable(yb, (size_t)(ye - yb) * sizeof(void*)))
+            const ptrdiff_t max_col =
+                std::max<ptrdiff_t>(64, static_cast<ptrdiff_t>(modsdk_hooks::limit_effective(SC_LIMIT_COLONIES)));
+            if (!yb || ye <= yb || ye - yb > max_col || !skg::readable(yb, (size_t)(ye - yb) * sizeof(void*)))
                 continue;
             has_colony = true;
             for (void** yit = yb; yit < ye; ++yit) {
@@ -3090,6 +3108,21 @@ CALL_GUARD("spacecoop.applying_combat", g_applying_combat);
 static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir,
                                          void* attacker)
 {
+    if (in_space() && modsdk_hooks::has_hooks(SC_HOOK_DAMAGE_GENERIC)) {
+        ScEvDamageGeneric ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.stage = SC_STAGE_SPACE;
+        ev.damage_type = static_cast<uint32_t>(type);
+        ev.damage = dmg;
+        ev.attacker_net_id = pol;
+        ev.victim_net_id = 0u;
+        ev.is_host = spaceext::is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_DAMAGE_GENERIC, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return 0;
+        if (rc == SC_HOOK_MODIFIED && std::isfinite(ev.damage))
+            dmg = ev.damage;
+    }
     const bool solo_guest = !spaceext::is_host() && own_world::space_other();
     if (!solo_guest && in_space() && connected() && !g_applying_combat && squadron::is_cosmetic_player_fx_hit(attacker))
         return 0; // BUG-1668 / BUG-1730: cosmetic partner weapon FX (incl. deferred projectiles/AoE/beams) never deals local damage
@@ -3893,6 +3926,23 @@ static void __cdecl h_PlaceBldg(uint32_t prop_id, const float* pos, float health
     }
     if (!g_applying_world_tool && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
         return;
+    if (in_space() && modsdk_hooks::has_hooks(SC_HOOK_SPACE_COLONY)) {
+        const uint32_t pid = active_planet_id_now();
+        ScEvSpaceColony ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.action = 3u; // building
+        ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        ev.star_id = pid & 0xFFFFFFu;
+        ev.planet_id = pid;
+        ev.empire_id = player_pol();
+        ev.colony_count = 0u;
+        if (pos && skg::readable(pos, 12))
+            ev.pos = {pos[0], pos[1], pos[2]};
+        ev.allow_t0_colony = 0u;
+        ev.is_host = spaceext::is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_SPACE_COLONY, &ev) == SC_HOOK_BLOCK)
+            return;
+    }
     o_PlaceBldg(prop_id, pos, health);
     if (g_applying_world_tool || !in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()) ||
         !pos || !skg::readable(pos, 12))
@@ -3967,6 +4017,22 @@ static void __cdecl h_PlaceUber(uint32_t prop_id, const float* pos)
     }
     if (!g_applying_world_tool && in_space() && connected() && block_non_owner_homeworld(pid))
         return;
+    if (in_space() && modsdk_hooks::has_hooks(SC_HOOK_SPACE_COLONY)) {
+        ScEvSpaceColony ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.action = 3u; // building
+        ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        ev.star_id = pid & 0xFFFFFFu;
+        ev.planet_id = pid;
+        ev.empire_id = player_pol();
+        ev.colony_count = 0u;
+        if (pos && skg::readable(pos, 12))
+            ev.pos = {pos[0], pos[1], pos[2]};
+        ev.allow_t0_colony = 0u;
+        ev.is_host = spaceext::is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_SPACE_COLONY, &ev) == SC_HOOK_BLOCK)
+            return;
+    }
     o_PlaceUber(prop_id, pos);
     if (g_applying_world_tool || !in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()) ||
         !pos || !skg::readable(pos, 12))
@@ -4496,6 +4562,48 @@ static bool SK_THISCALL h_ToolHit(void* self, void* tool, const float* pos, int 
     bool own = u && owner && (owner == (uint8_t*)u + 0x34 || owner == u);
     if (!own)
         return o_ToolHit(self, tool, pos, hit, x);
+    if (in_space() && tool && skg::readable(tool, 0x10) &&
+        (modsdk_hooks::has_hooks(SC_HOOK_SPACE_TOOL_USE) || modsdk_hooks::has_hooks(SC_HOOK_SPACE_COLONY))) {
+        const uint32_t* tkey = skg::vcall<const uint32_t*>(tool, 0x18 / 4);
+        ScResourceKey rk{};
+        if (tkey && skg::readable(tkey, 12))
+            rk = {tkey[0], tkey[1], tkey[2]};
+        const uint32_t pid = active_planet_id_now();
+        const uint32_t my_peer = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+        const uint8_t host_flag = spaceext::is_host() ? 1u : 0u;
+        if (modsdk_hooks::has_hooks(SC_HOOK_SPACE_TOOL_USE)) {
+            ScEvSpaceToolUse ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.peer_id = my_peer;
+            ev.star_id = pid ? (pid & 0xFFFFFFu) : star_of(C.my_place ? C.my_place() : 0u);
+            ev.planet_id = pid;
+            ev.tool_key = rk;
+            if (pos && skg::readable(pos, 12))
+                ev.target_pos = {pos[0], pos[1], pos[2]};
+            ev.energy_cost = 0.f;
+            ev.cooldown_sec = 0.f;
+            ev.ammo_consumed = 1;
+            ev.is_host = host_flag;
+            if (modsdk_hooks::dispatch(SC_HOOK_SPACE_TOOL_USE, &ev) == SC_HOOK_BLOCK)
+                return false;
+        }
+        if (rk.instance == 0xE5793C2Cu && modsdk_hooks::has_hooks(SC_HOOK_SPACE_COLONY)) {
+            ScEvSpaceColony cev{};
+            cev.struct_size = static_cast<uint32_t>(sizeof(cev));
+            cev.action = 0u; // place colony
+            cev.peer_id = my_peer;
+            cev.star_id = pid & 0xFFFFFFu;
+            cev.planet_id = pid;
+            cev.empire_id = player_pol();
+            cev.colony_count = 0u;
+            if (pos && skg::readable(pos, 12))
+                cev.pos = {pos[0], pos[1], pos[2]};
+            cev.allow_t0_colony = 0u;
+            cev.is_host = host_flag;
+            if (modsdk_hooks::dispatch(SC_HOOK_SPACE_COLONY, &cev) == SC_HOOK_BLOCK)
+                return false;
+        }
+    }
     g_own_hits++;
     g_own_hit_at = H->time_seconds();
     callguard::Depth d(g_tool_hit_depth);
@@ -5332,6 +5440,35 @@ void tick(double now)
     star_species_tick(now);  // BUG-1626
     peer_replay_tick(now);   // BUG-1736: paced per-peer unicast join replays
     adv_dbpf_tx_tick();      // SGA-14: bounded per-tick paced adventure DBPF chunk transmission
+    // P1-14: Track full tagged space_place (including 0 galaxy view and planets) so both planet entries
+    // and repeated entries into the same star system fire SC_HOOK_SPACE_STAR_ENTER with decoded star/planet IDs.
+    static uint32_t s_last_local_place = 0u;
+    if (!in_space()) {
+        s_last_local_place = 0u;
+    } else if (C.my_place) {
+        const uint32_t place = C.my_place();
+        if (place != s_last_local_place) {
+            s_last_local_place = place;
+            const uint32_t star = star_of(place);
+            const uint32_t planet = (place & 0x40000000u) ? (place & 0x3FFFFFFFu) : 0u;
+            if ((star != 0u || planet != 0u) && modsdk_hooks::has_hooks(SC_HOOK_SPACE_STAR_ENTER)) {
+                ScEvSpaceStarEnter ev{};
+                ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+                ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
+                ev.star_id = star;
+                ev.planet_id = planet;
+                ev.planet_count = 0u;
+                if (void* sr = star ? star_record(star) : nullptr; sr && skg::readable(sr, 0x9C)) {
+                    void** pb = F<void**>(sr, 0x90);
+                    void** pe = F<void**>(sr, 0x94);
+                    if (pb && pe >= pb && (pe - pb) <= 256)
+                        ev.planet_count = static_cast<uint32_t>(pe - pb);
+                }
+                ev.is_host = spaceext::is_host() ? 1u : 0u;
+                modsdk_hooks::dispatch(SC_HOOK_SPACE_STAR_ENTER, &ev);
+            }
+        }
+    }
     if (!in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()))
         return;
     if (C.partners)

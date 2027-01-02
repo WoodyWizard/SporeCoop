@@ -298,6 +298,9 @@ std::string current_game_key();
 // trailing '\'): the game that was in that slot no longer exists as it was
 void set_slot_replaced_hook(void (*fn)(const std::string& dir));
 
+// True while the active SaveGame operation was initiated by a SporeCoop autosave request.
+bool current_save_is_autosave();
+
 #endif // SPORECOOP_WORLD_PORTABLE_ONLY
 
 } // namespace world

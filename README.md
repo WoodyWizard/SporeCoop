@@ -35,6 +35,7 @@
   <a href="#every-stage-together-and-as-rivals">Every stage</a> ·
   <a href="#features-and-quality-of-life">Features</a> ·
   <a href="#session-and-display-settings">Settings</a> ·
+  <a href="#modding-mod-manager-and-ai-assisted-mod-support">Mods &amp; SDK</a> ·
   <a href="#install">Install</a> ·
   <a href="#how-to-play">How to play</a> ·
   <a href="#faq">FAQ</a>
@@ -340,6 +341,43 @@ single click, while multi-option rows open a dropdown menu showing all choices. 
   draft picks, and `Near / Middle / Far` base distance.
 
 </details>
+
+---
+
+## Modding, Mod Manager, and AI-Assisted Mod Support
+
+SporeCoop ships with a built-in **Mods Manager**, a bundled **103-mod compatibility hub**, and a
+cross-compiler **Modding SDK v1.1** designed for both human developers and AI coding agents:
+
+- **F9 Cosmic Glass Mods Manager:** open **F9 -> Mods** to inspect installed native SDK DLLs,
+  managed `.package` packs, and external ModAPI / Ribosome bridges, configure per-mod local and
+  host-synced options, view live per-peer compatibility diffs (`warn` / `strict` / `allow` lobby
+  policy), and monitor 32-bit / 4GB Large Address Aware (LAA) memory health.
+- **Bundled `SporeCoop CompatHub` (enabled by default):** automatically detects **103 verified
+  Spore mods** (the top 100 community mods including Dark Injection, SRNS, Solar Spore,
+  BetterSpore, PlatinumSpore, RattlerSPORE, CamBen Color Pack, Bot Parts, and Creepy &amp; Cute,
+  plus Discord community flagships **SporeEat / Spainter / No Man's Spore**, **Ribosome**, and
+  **Spore Molecular Stage**), raises cooperative game limits automatically, and activates zero-edit
+  runtime shims without touching third-party mod files (with zero overhead on vanilla installs).
+- **Official Native Mod Priority (Auto-Yield):** when a mod author adds official SporeCoop SDK
+  support (as a native SDK DLL or a single-player-safe 32-bit MSVC ModAPI bridge via
+  `sporecoop_try_connect(1)`), their official implementation automatically takes strict priority
+  over bundled CompatHub via zero-config ID/name auto-yield, explicit `@claim:` overrides, priority
+  `0` vs `+500` hook ordering, and dynamic hot-yield.
+- **SDK v1.1 &amp; AI-Assisted Mod Porting:** strict C99/C11 cross-compiler ABI (+ optional C++17
+  RAII wrapper) with 12 API domains, **65 typed hooks**, **9 cooperative limit guards**, and **20
+  v1.1 total-conversion methods** (8 MiB content-addressed blobs, 4 MiB/file per-world binary
+  files, 20 Hz puppet pose extensions, replicated world objects, creation sidecars, and D3D9
+  depth/reset coexistence). Copy-paste prompts and a reusable agent skill let Antigravity, Claude
+  Code, Codex, Cursor, or OpenCode adapt existing Spore mods safely.
+
+**Modding &amp; AI Agent Documentation:**
+- **SDK Landing Page &amp; Quickstart:** [`sdk/README.md`](sdk/README.md)
+- **AI Coding Agent Playbook (all 65 hooks, 9 limits, 20 v1.1 methods, recipes):** [`sdk/AGENTS.md`](sdk/AGENTS.md)
+- **Copy-Paste AI Prompts &amp; Top 10 Pitfalls:** [`sdk/AI_PROMPT.md`](sdk/AI_PROMPT.md)
+- **Reusable AI Agent Skill:** [`.agents/skills/sporecoop-modding/SKILL.md`](.agents/skills/sporecoop-modding/SKILL.md)
+- **Full Modding SDK Manual &amp; 50-Mod Porting Matrix:** [`docs/17-modding-sdk.md`](docs/17-modding-sdk.md)
+- **CompatHub 103-Mod Matrix &amp; Auto-Yield Architecture:** [`docs/18-compathub.md`](docs/18-compathub.md)
 
 ---
 

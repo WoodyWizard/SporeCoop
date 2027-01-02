@@ -20,6 +20,7 @@
 #include "net/lobby.h"
 #include "net/protocol.h"
 #include "net/sreport.h"
+#include "net/wire/mods.h"
 #include "space_allies.h"
 #include "wire/adv_editor.h"
 #include "wire/adventure.h"
@@ -1907,11 +1908,79 @@ void test_vote_golden()
                "01 3c 02 476f 00000000 0a 02000000 01", 5);
 }
 
+void test_wire_mods_v11()
+{
+    namespace wm = wire::mods;
+
+    wm::WorldObjectPayload wo;
+    wo.op = wm::OBJ_OP_SPAWN;
+    wo.owner_peer = 1u;
+    wo.flags = 0xABCD1234u;
+    wo.object_id = 0x0123456789ABCDEFull;
+    wo.planet_id = 0x40001234u;
+    wo.type_id = 0x11223344u;
+    wo.model_instance = 0x55667788u;
+    wo.model_type = 0x2B978C46u;
+    wo.model_group = 0x40626200u;
+    wo.pos[0] = 1.0f;
+    wo.pos[1] = -2.5f;
+    wo.pos[2] = 3.75f;
+    wo.rot[0] = 0.f;
+    wo.rot[1] = 0.f;
+    wo.rot[2] = 0.f;
+    wo.rot[3] = 1.f;
+    wo.scale = 1.5f;
+    wo.revision = 7u;
+    wo.custom_data = {'v', '1', '1'};
+    golden_strict("mods::WorldObjectPayload", wo,
+                  "00 01 3412cdab efcdab8967452301 34120040 44332211 88776655 468c972b 00626240 "
+                  "0000803f 000020c0 00007040 00000000 00000000 00000000 0000803f 0000c03f 07000000 0300 763131");
+
+    wm::PuppetExtPayload pe;
+    pe.player_id = 2u;
+    pe.pose_flags = 5u;
+    pe.extra[0] = 1.25f;
+    pe.extra[1] = -2.5f;
+    pe.extra[2] = 3.75f;
+    pe.state_id = 9u;
+    pe.custom = {0xAAu, 0x55u};
+    golden_strict("mods::PuppetExtPayload", pe,
+                  "02 05000000 0000a03f 000020c0 00007040 09000000 02 aa55");
+
+    wm::CreationSidecarPayload cs;
+    cs.creation_instance = 0x7F550001u;
+    cs.creation_type = 0x2B978C46u;
+    cs.creation_group = 0x40626200u;
+    cs.blob_hash64 = 0x1122334455667788ull;
+    cs.blob_size = 1024u;
+    cs.revision = 2u;
+    cs.flags = wm::SIDECAR_FLAG_HAS_BLOB;
+    cs.mime_or_tag = "v1";
+    cs.metadata = {'o', 'k'};
+    golden_strict("mods::CreationSidecarPayload", cs,
+                  "0100557f 468c972b 00626240 8877665544332211 00040000 02000000 02 02 7631 0200 6f6b");
+
+    wm::ModBlobMsg bm;
+    bm.subkind = wm::BLOB_CHUNK;
+    bm.flags = wm::BF_NONE;
+    bm.sender_peer = 0u;
+    bm.target_peer = 1u;
+    bm.mod_id_hash = 0x12345678u;
+    bm.blob_hash64 = 0x0102030405060708ull;
+    bm.total_size = 4u;
+    bm.chunk_index = 0u;
+    bm.chunk_count = 1u;
+    bm.payload = {0xDEu, 0xADu, 0xBEu, 0xEFu};
+    golden_strict("mods::ModBlobMsg(CHUNK)", bm,
+                  "02 00 00 01 78563412 0807060504030201 04000000 0000 0100 0400 deadbeef");
+}
+
 } // namespace
 
 int main()
 {
     test_wire_common();
+    test_wire_mods_v11();
     test_wire_adv_editor();
     test_wire_adventure();
     test_wire_cell();

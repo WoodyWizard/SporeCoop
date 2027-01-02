@@ -164,6 +164,7 @@ inline VoteStartNotices make_vote_start_notices(const std::string& text, bool ar
 #include "lifecycle.h"
 #include "own_progress.h"
 #include "own_world.h"
+#include "modsdk_hooks.h"
 #include "revive.h"
 #include "arrival_rule.h"
 #include "designs.h"
@@ -604,6 +605,19 @@ static bool start_action_vote_impl(const std::string& text, const std::string& d
     const auto requester = guard_guest ? g_remotes.find(initiator) : g_remotes.end();
     if (guard_guest && requester == g_remotes.end())
         return false;
+    if (modsdk_hooks::has_hooks(SC_HOOK_STAGE_VOTE)) {
+        ScEvStageVote ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.vote_round = g_vote.round + 1u;
+        ev.vote_flags = kVoteAction | (superweapon_requester != 0xFF ? kVoteSuperweapon : 0u);
+        ev.target_editor = 0u;
+        ev.active = 1u;
+        ev.seconds_left = 60u;
+        ev.is_host = 1u;
+        ev.label = text.c_str();
+        if (modsdk_hooks::dispatch(SC_HOOK_STAGE_VOTE, &ev) == SC_HOOK_BLOCK)
+            return false;
+    }
     g_vote = Vote{true, nullptr, H->time_seconds(), text, 60, 0u, game::mode_id(), modes::current_world()};
     g_vote_next_stage = next_stage < (uint8_t)rivals::kStages ? next_stage : (uint8_t)rivals::Stage::None;
     g_vote_has_next_stage = true;
@@ -651,6 +665,20 @@ void start_vote(void* req, const std::string& text)
         designs::outfit_texts(game::mode_id(), skg::field<uint32_t>(req, 0xC))) {
         LOG("evolution: suppressed Outfitter vote in Rivals stage (BUG-1579)");
         return;
+    }
+    if (modsdk_hooks::has_hooks(SC_HOOK_STAGE_VOTE)) {
+        const uint32_t req_ed = (req && skg::readable(req, 0x10)) ? skg::field<uint32_t>(req, 0xC) : 0u;
+        ScEvStageVote ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.vote_round = g_vote.round + 1u;
+        ev.vote_flags = 0u;
+        ev.target_editor = req_ed;
+        ev.active = 1u;
+        ev.seconds_left = 60u;
+        ev.is_host = 1u;
+        ev.label = text.c_str();
+        if (modsdk_hooks::dispatch(SC_HOOK_STAGE_VOTE, &ev) == SC_HOOK_BLOCK)
+            return;
     }
     g_vote_action = nullptr;
     g_vote_superweapon = false;
@@ -1278,6 +1306,11 @@ void* g_creature_game; // BUG-0720 tests: the creature game whose handler builds
 static bool SK_THISCALL h_CreatureGameMsg(void* self, uint32_t id, void* data)
 {
     g_creature_game = self;
+    if (id == 0x30C11C7u && data && skg::readable(data, 0x48)) {
+        modes::note_editor_result(skg::field<uint32_t>(data, 0x14), skg::field<uint32_t>(data, 0x18),
+                                  skg::field<uint32_t>(data, 0x1C), skg::field<uint32_t>(data, 0x20),
+                                  skg::field<uint8_t>(data, 0x44) != 0);
+    }
     if (id == 0x30C11C7u && g_own_editor_charge_due && data && skg::readable(data, 0x48)) {
         uint32_t tag = skg::field<uint32_t>(data, 0xC);
         int left = skg::field<int32_t>(data, 0x34);

@@ -225,8 +225,58 @@ enum Caps : uint32_t {
     // HELLO reserves the oldest 32 ACK bits immediately (zero until WELCOME).
     // WELCOME echoes this bit to use those words for seq_hi and ack_hi.
     CAP_SEQ32 = 128,
+    // Modding SDK handshake digest (16 bytes: ModHandshakeDigest) in HELLO and WELCOME, strictly after
+    // CAP_SEQ32's slot (CAP_SEQ32 carries no payload). Bit 0x20 stays reserved for Lineages compat.
+    // Older 0.8.6-0.8.18 peers ignore unknown cap bits and trailing bytes.
+    CAP_MODS = 256,
 };
-constexpr uint32_t kMyCaps = CAP_SPLIT | CAP_VERSION | CAP_FAMILIES | CAP_SEQ32; // what this build supports (token, join proof, resume are per HELLO)
+constexpr uint32_t kMyCaps = CAP_SPLIT | CAP_VERSION | CAP_FAMILIES | CAP_SEQ32; // what this build supports (token, join proof, resume, mods digest are opt-in per HELLO/WELCOME)
+
+// Compact 16-byte mod negotiation digest carried conditionally when CAP_MODS is set in HELLO / WELCOME.
+// Fits comfortably inside a single UDP datagram (kMaxSingle = 1163 bytes) before CAP_SPLIT is negotiated.
+struct ModHandshakeDigest {
+    static constexpr uint16_t kCurrentProtoVer = 1;
+    static constexpr size_t kWireSize = 16;
+
+    uint16_t mod_proto_ver = kCurrentProtoVer;
+    uint16_t policy_flags = 0;      // bits 0..1: 0=Warn, 1=Strict, 2=Allow; upper bits reserved
+    uint16_t required_count = 0;    // count of required (GameplaySync) mods/packages
+    uint16_t optional_count = 0;    // count of optional (AssetCompat / ClientOnly) mods/packages
+    uint64_t required_set_hash = 0; // canonical 64-bit hash over sorted required mod set + UPE audit
+
+    bool operator==(const ModHandshakeDigest&) const = default;
+
+    void write(Writer& w) const
+    {
+        w.u16(mod_proto_ver);
+        w.u16(policy_flags);
+        w.u16(required_count);
+        w.u16(optional_count);
+        w.u32((uint32_t)(required_set_hash & 0xFFFFFFFFull));
+        w.u32((uint32_t)(required_set_hash >> 32));
+    }
+    bool read(Reader& r)
+    {
+        Reader v = r;
+        if (v.left() < kWireSize)
+            return false;
+        uint16_t ver = v.u16();
+        uint16_t pol = v.u16();
+        uint16_t req = v.u16();
+        uint16_t opt = v.u16();
+        uint32_t lo = v.u32();
+        uint32_t hi = v.u32();
+        if (!v.ok() || ver == 0)
+            return false;
+        mod_proto_ver = ver;
+        policy_flags = pol;
+        required_count = req;
+        optional_count = opt;
+        required_set_hash = (uint64_t)lo | ((uint64_t)hi << 32);
+        r = v;
+        return true;
+    }
+};
 
 struct FamilyRev {
     uint8_t family = 0;
@@ -283,14 +333,18 @@ struct Hello {
     std::string join_proof;
     bool has_resume_receipt = false; // CAP_RESUME_WORLD (BUG-0869): HELLO only, u64 Cell warm reconnect receipt
     uint64_t resume_receipt = 0;
+    bool has_mods = false;           // CAP_MODS: optional 16-byte ModHandshakeDigest (opt-in via has_mods)
+    ModHandshakeDigest mods;
     void write(Writer& w) const
     {
         w.u16(proto); w.u32(build); w.str8(name);
         if (!ext)
             return;
-        uint32_t c = (caps & ~((uint32_t)CAP_TOKEN | (uint32_t)CAP_JOIN_PROOF | (uint32_t)CAP_RESUME_WORLD)) |
-                     (has_token ? CAP_TOKEN : 0) | (has_join_proof ? CAP_JOIN_PROOF : 0) |
-                     (has_resume_receipt ? CAP_RESUME_WORLD : 0);
+        uint32_t c = (caps & ~((uint32_t)CAP_TOKEN | (uint32_t)CAP_JOIN_PROOF | (uint32_t)CAP_RESUME_WORLD |
+                               (uint32_t)CAP_MODS)) |
+                     (has_token ? (uint32_t)CAP_TOKEN : 0u) | (has_join_proof ? (uint32_t)CAP_JOIN_PROOF : 0u) |
+                     (has_resume_receipt ? (uint32_t)CAP_RESUME_WORLD : 0u) |
+                     (has_mods ? (uint32_t)CAP_MODS : 0u);
         w.u32(c);
         if (has_token)
             w.raw(&token, 8);
@@ -302,6 +356,9 @@ struct Hello {
             w.str8(join_proof);
         if (has_resume_receipt)
             w.raw(&resume_receipt, 8);
+        // CAP_SEQ32 (128) carries no payload; CAP_MODS (256) follows strictly after it.
+        if (has_mods)
+            mods.write(w);
     }
     bool read(Reader& r)
     {
@@ -313,6 +370,8 @@ struct Hello {
         token = 0;
         has_resume_receipt = false;
         resume_receipt = 0;
+        has_mods = false;
+        mods = {};
         ext = r.left() >= 4;
         if (ext)
             caps = r.u32();
@@ -350,6 +409,15 @@ struct Hello {
             r.raw(&resume_receipt, 8);
             has_resume_receipt = true;
         }
+        // CAP_SEQ32 (128) carries no payload; CAP_MODS (256) follows strictly after it.
+        bool at_mods = !(caps & 0x20u) && ((caps & CAP_RESUME_WORLD) ? has_resume_receipt : at_resume);
+        if (at_mods && (caps & CAP_MODS) && r.left() >= ModHandshakeDigest::kWireSize) {
+            ModHandshakeDigest d;
+            if (d.read(r)) {
+                mods = d;
+                has_mods = true;
+            }
+        }
         return true;
     }
 };
@@ -369,6 +437,8 @@ struct Welcome {
     std::string host_version; // CAP_VERSION (read: "" = an older host); the players' in `players`
     bool has_families = false;       // CAP_FAMILIES read (false: an older host, or a bad payload)
     std::vector<FamilyRev> families; // the host's (written when caps has CAP_FAMILIES)
+    bool has_mods = false;           // CAP_MODS: host's 16-byte ModHandshakeDigest (opt-in via has_mods)
+    ModHandshakeDigest mods;
     void write(Writer& w) const
     {
         w.u8(your_id);
@@ -377,8 +447,11 @@ struct Welcome {
         for (auto& p : players) { w.u8(p.id); w.str8(p.name); }
         if (!ext)
             return;
-        w.u32(caps & ~((uint32_t)CAP_TOKEN | (uint32_t)CAP_JOIN_PROOF | (uint32_t)CAP_RESUME_WORLD));
-        if (caps & CAP_VERSION) {
+        uint32_t c = (caps & ~((uint32_t)CAP_TOKEN | (uint32_t)CAP_JOIN_PROOF | (uint32_t)CAP_RESUME_WORLD |
+                               (uint32_t)CAP_MODS)) |
+                     (has_mods ? (uint32_t)CAP_MODS : 0u);
+        w.u32(c);
+        if (c & CAP_VERSION) {
             w.str8(host_version);
             uint8_t n = 0;
             for (auto& p : players)
@@ -390,8 +463,11 @@ struct Welcome {
                     w.str8(p.version);
                 }
         }
-        if (caps & CAP_FAMILIES)
+        if (c & CAP_FAMILIES)
             write_families(w, families);
+        // CAP_SEQ32 (128) carries no payload; CAP_MODS (256) follows strictly after it.
+        if (has_mods)
+            mods.write(w);
     }
     bool read(Reader& r)
     {
@@ -410,6 +486,8 @@ struct Welcome {
         ext = r.left() >= 4;
         caps = ext ? r.u32() & ~((uint32_t)CAP_TOKEN | (uint32_t)CAP_JOIN_PROOF | (uint32_t)CAP_RESUME_WORLD) : 0;
         host_version.clear();
+        has_mods = false;
+        mods = {};
         bool at_families = !(caps & CAP_VERSION); // the families follow the versions' payload
         if ((caps & CAP_VERSION) && r.left() >= 1) {
             Reader v = r; // a bad payload leaves the WELCOME readable
@@ -436,6 +514,15 @@ struct Welcome {
         }
         families.clear();
         has_families = at_families && (caps & CAP_FAMILIES) && read_families(r, families);
+        // CAP_SEQ32 (128) carries no payload; CAP_MODS (256) follows strictly after it.
+        bool at_mods = !(caps & 0x20u) && ((caps & CAP_FAMILIES) ? has_families : at_families);
+        if (at_mods && (caps & CAP_MODS) && r.left() >= ModHandshakeDigest::kWireSize) {
+            ModHandshakeDigest d;
+            if (d.read(r)) {
+                mods = d;
+                has_mods = true;
+            }
+        }
         return true;
     }
 };

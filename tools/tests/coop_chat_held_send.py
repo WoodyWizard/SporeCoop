@@ -61,7 +61,8 @@ def main():
         print(f'  line {i + 1}: on both {ok}, {late:.1f} s after the click', flush=True)
         ck(ok, f'line {i + 1}: the line sent during the held frames is seen on both games ({late:.1f} s after the click)')
         if ok:
-            ck('<Alice> ' + msg in '\n'.join(guest.call('log 200')['out'].splitlines()),
+            glog = '\n'.join(guest.call('log 200')['out'].splitlines())
+            ck(('Alice: ' + msg in glog or '<Alice> ' + msg in glog),
                f'line {i + 1}: the guest\'s game shows it as the host\'s line')
         time.sleep(1)
     if 'open=1' in host.call('coop.uistate')['out']:

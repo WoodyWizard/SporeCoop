@@ -141,6 +141,8 @@ inline bool sync_pose_generation(net::SnapshotBuffer& buf, uint32_t& seen_genera
 #include "fields.h"
 #include "find.h"
 #include "mirror_fx.h"
+#include "modsdk.h"
+#include "modsdk_hooks.h"
 #include "nest.h"
 #include "notify_text.h"
 #include "own_world.h"
@@ -357,6 +359,7 @@ const std::string& space_save_key() { return g_space_key; }
 
 void on_mode_change(uint32_t from, uint32_t to)
 {
+    modsdk::on_stage_change(from, to);
     if (from == modes::kSpace && to == modes::kMenu) { // BUG-0941: the save it leaves (as written by the quit)
         std::string k = world::current_game_key();
         if (!k.empty())
@@ -437,7 +440,7 @@ void on_mode_change(uint32_t from, uint32_t to)
         std::string msg = g_name + (stage_rivals ? i18n::tr(" made a new outfit for its tribe")
                                                  : i18n::tr(" made a new outfit for the tribe"));
         feed(msg);
-        chat_log("* " + msg);
+        chat_log_event(stage_rivals ? SystemEvent::OutfitOwnTribe : SystemEvent::OutfitSharedTribe, g_name, "* " + msg);
         return;
     }
     g_evo_cine = false;
@@ -458,11 +461,11 @@ void on_mode_change(uint32_t from, uint32_t to)
         std::string msg = g_name + (stage_rivals ? i18n::tr(" made a new outfit for its tribe")
                                                  : i18n::tr(" made a new outfit for the tribe"));
         feed(msg);
-        chat_log("* " + msg);
+        chat_log_event(stage_rivals ? SystemEvent::OutfitOwnTribe : SystemEvent::OutfitSharedTribe, g_name, "* " + msg);
     } else if (design_stage(to) && stage_rivals) {
         std::string msg = g_name + i18n::tr(" updated a design");
         feed(msg);
-        chat_log("* " + msg);
+        chat_log_event(SystemEvent::UpdatedDesign, g_name, "* " + msg);
     } else {
         notice(new_stage            ? g_name + i18n::tr(" entered the ") + i18n::tr(modes::mode_name(to))
                : other_save         ? g_name + i18n::tr(" loaded another game: everybody follows")
@@ -1129,6 +1132,7 @@ LIFECYCLE_HOOK("core.session", lifecycle::kSessionEnd, -10, [](const lifecycle::
 
 void end_session(EndPath path, bool cell)
 {
+    modsdk::sync_session_authority();
     lifecycle::Ctx c;
     c.event = lifecycle::kSessionEnd;
     c.path = (uint8_t)path;
@@ -1272,6 +1276,8 @@ static void handle_connected()
     g_role_client_sync.reset();
     g_role_tracker.on_join(g_sess.my_id(), g_sess.player_key(g_sess.my_id()));
     coop_ui::set_civ_role_reclaim(0, 0);
+    modsdk::sync_session_authority();
+    modsdk::on_peer_connected(0);
     feed_kind(i18n::tr("Connected to host"), "join");
     coop_ui::session_event(true, ""); // BUG-0104: "Connecting to ..." ends here
 }
@@ -1303,7 +1309,7 @@ static std::string localize_version_warn(const std::string& player, const std::s
     return buf;
 }
 
-static std::string localize_compat_text(const std::string& text)
+std::string localize_compat_text(const std::string& text)
 {
     if (text.empty() || i18n::lang() == i18n::Lang::En)
         return text;
@@ -1467,8 +1473,9 @@ static void handle_disconnected(const std::string& why)
     std::string wtr = localize_disconnect_reason(shown);
     feed_kind(std::string(i18n::tr("Disconnected: ")) + wtr, "leave");
     coop_ui::session_event(false, wtr);
-    chat_log(std::string("* ") + i18n::tr("disconnected: ") + wtr);
+    chat_log_event(SystemEvent::Disconnected, wtr, std::string("* ") + i18n::tr("disconnected: ") + wtr);
     g_lobby.clear_ready_and_rtt();
+    modsdk::sync_session_authority();
     end_session(EndPath::Disconnect, true);
 }
 
@@ -1583,9 +1590,11 @@ static void handle_player_join(const net::PlayerInfo& p)
     }
     if (!g_sess.in_welcome()) { // BUG-1691: suppress bogus join toasts during initial MSG_WELCOME roster hydration
         feed_kind(p.name + i18n::tr(" joined the session"), "join"); // BUG-0129
-        chat_log("* " + p.name + i18n::tr(" joined"));
+        chat_log_event(SystemEvent::PlayerJoined, p.name, "* " + p.name + i18n::tr(" joined"));
     }
     g_lobby.dirty = true;
+    if (g_sess.role() == net::Role::Host && p.id != 0)
+        modsdk::on_peer_connected(p.id);
     if (auto it = g_remotes.find(p.id); it != g_remotes.end())
         handle_world_transfer_on_join(p, it->second);
 }
@@ -2149,6 +2158,10 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
     case net::Route::PlayerRule:    player_rules::on_message(type, from, r); return;
     case net::Route::MirrorFx:      mirror_fx::on_message(type, from, r); return;
     case net::Route::World:         handle_world_transfer(type, from, r); return;
+    case net::Route::ModManifest:   modsdk::on_mod_manifest(from, r); return;
+    case net::Route::ModNet:        modsdk::on_mod_net(from, r); return;
+    case net::Route::ModSync:       modsdk::on_mod_sync(from, r); return;
+    case net::Route::ModBlob:       modsdk::on_mod_blob(from, r); return;
     }
 }
 
@@ -2183,7 +2196,7 @@ static void handle_player_leave(uint8_t id, uint8_t reason)
     if (it == g_remotes.end())
         return;
     feed_kind(it->second.name + i18n::tr(" left"), "leave");
-    chat_log("* " + it->second.name + i18n::tr(" left"));
+    chat_log_event(SystemEvent::PlayerLeft, it->second.name, "* " + it->second.name + i18n::tr(" left"));
     g_lobby.dirty = true;
     if (id < net::kMaxPlayers)
         g_remote_pose_gen[id] = g_sess.role() == net::Role::Client ? g_sess.pose_generation(0, id) : 0;
@@ -2212,10 +2225,45 @@ static void handle_player_state(const net::PlayerState& s)
         []() { observe_dna_host_world(guest_dna_host_world()); });
 }
 
+bool dispatch_outbound_chat_hook(std::string& text)
+{
+    if (!modsdk_hooks::has_hooks(SC_HOOK_CHAT_MESSAGE))
+        return true;
+    ScEvChatMessage ev{};
+    ev.struct_size = sizeof(ev);
+    ev.sender_peer_id = g_sess.connected() ? static_cast<uint32_t>(g_sess.my_id()) : SC_PEER_HOST;
+    ev.is_system = 0u;
+    ev.is_local = 1u;
+    ev.sender_name = g_name.c_str();
+    ev.text = text.c_str();
+    ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CHAT_MESSAGE, &ev);
+    if (rc == SC_HOOK_BLOCK)
+        return false;
+    if (rc == SC_HOOK_MODIFIED && ev.text)
+        text = utf8::clean_text(ev.text, 400);
+    return true;
+}
+
 static void handle_chat_message(uint8_t id, const std::string& t)
 {
-    feed_kind("<" + g_sess.name_of(id) + "> " + t, "chat"); // never guessed from the words (BUG-0129)
-    chat_log(g_sess.name_of(id) + ": " + t, pfind::color_of(id), id, MessageType::Player); // F2 / BUG-2002
+    std::string text = t;
+    std::string sender = g_sess.name_of(id);
+    if (id != g_sess.my_id() && modsdk_hooks::has_hooks(SC_HOOK_CHAT_MESSAGE)) {
+        ScEvChatMessage ev{};
+        ev.struct_size = sizeof(ev);
+        ev.sender_peer_id = static_cast<uint32_t>(id);
+        ev.is_system = 0u;
+        ev.is_local = 0u;
+        ev.sender_name = sender.c_str();
+        ev.text = text.c_str();
+        ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CHAT_MESSAGE, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return;
+        if (rc == SC_HOOK_MODIFIED && ev.text)
+            text = utf8::clean_text(ev.text, 400);
+    }
+    feed_kind(sender + ": " + text, "chat"); // never guessed from the words (BUG-0129)
+    chat_log(sender + ": " + text, pfind::color_of(id), id, MessageType::Player); // F2 / BUG-2002
 }
 
 void setup_callbacks()
@@ -2237,11 +2285,14 @@ void setup_callbacks()
         H->log(M, SK_WARN, "compat: %s", text.c_str());
         std::string shown = localize_compat_text(text);
         feed_kind(shown, refused ? "leave" : "info");
-        chat_log("* " + shown);
+        chat_log_event(SystemEvent::CompatNotice, text, "* " + shown);
     };
     g_sess.cb.player_leave = handle_player_leave;
     g_sess.cb.player_state = handle_player_state;
     g_sess.cb.chat = handle_chat_message;
+    g_sess.send_mods = true;
+    g_sess.mods_digest = modsdk::build_handshake_digest;
+    g_sess.mod_handshake_check = modsdk::check_incoming_handshake;
 }
 
 // ---------------- actions (commands and UI) ----------------
@@ -2290,13 +2341,15 @@ static bool finish_join_with_token(const std::string& addr, uint64_t token, std:
     }
     { // the chat log goes into problem reports: no public address there; streamer mode hides all IP octets (BUG-1692)
         if (coop_ui::mask_ip_now()) {
-            chat_log(std::string("* ") + i18n::tr("joining ***.***.***.***"));
+            chat_log_event(SystemEvent::JoiningMasked, "", std::string("* ") + i18n::tr("joining ***.***.***.***"));
         } else {
             net::Endpoint ep;
             std::string e, name;
             bool numeric = net::Endpoint::parse_numeric(addr, net::kDefaultPort, ep, e, &name);
-            chat_log(std::string("* ") + i18n::tr("joining ") +
-                     (numeric ? ep.masked() : std::string(i18n::tr("a host name"))));
+            std::string shown_addr = numeric ? ep.masked() : std::string();
+            chat_log_event(SystemEvent::JoiningAddr, shown_addr,
+                           std::string("* ") + i18n::tr("joining ") +
+                               (numeric ? shown_addr : std::string(i18n::tr("a host name"))));
         }
     }
     return true;
@@ -2356,11 +2409,13 @@ bool do_host(uint16_t port, std::string& err)
     world::on_host_start(); // BUG-0869: clear any guest-side warm reconnect receipt
     if (!g_sess.host(port, g_name, err))
         return false;
+    modsdk::sync_session_authority();
     support::on_session_start();
     pfind::on_session_start(); // F2: the host takes its colour
     g_role_tracker.on_join(0, g_sess.player_key(0));
     feed_kind(std::string(i18n::tr("Hosting on port ")) + std::to_string(g_sess.port()), "join");
-    chat_log(std::string("* ") + i18n::tr("hosting on UDP port ") + std::to_string(g_sess.port()));
+    const std::string port_str = std::to_string(g_sess.port());
+    chat_log_event(SystemEvent::HostingPort, port_str, std::string("* ") + i18n::tr("hosting on UDP port ") + port_str);
     g_lobby.dirty = true;
     return true;
 }

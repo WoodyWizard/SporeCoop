@@ -15,6 +15,7 @@
 #include "diag_coop.h"
 #include "find.h"
 #include "i18n.h"
+#include "modsdk_hooks.h"
 #include "own_progress.h"
 #include "own_world.h"
 #include "parts.h"
@@ -87,6 +88,7 @@ static bool g_hide_in_cinematic_fix = true;
 COOP_FIX("puppets.hide_in_cinematic", "BUG-2252", g_hide_in_cinematic_fix,
          "creature: hide partner puppets visually during local Creature cinematics without despawning them");
 static std::map<uint8_t, game::LiveRef> g_cinematic_hidden;
+static std::map<uint8_t, std::pair<void*, uint32_t>> g_puppet_pose_anim;
 
 static modes::PuppetSpawns g_spawns;
 
@@ -98,11 +100,12 @@ static void clear_puppet_models()
     g_fallback_tries.clear();
     g_fail_feed_at.clear();
     g_cinematic_hidden.clear();
+    g_puppet_pose_anim.clear();
 }
 static size_t held_puppet_models()
 {
     return g_spawns.size() + g_puppet_models.size() + g_puppet_reconcile_at.size() + g_fallback_tries.size() +
-           g_fail_feed_at.size() + g_cinematic_hidden.size();
+           g_fail_feed_at.size() + g_cinematic_hidden.size() + g_puppet_pose_anim.size();
 }
 LIFECYCLE_STATE("puppets.models", lifecycle::kSession | lifecycle::kWorld, nullptr, clear_puppet_models,
                 held_puppet_models);
@@ -114,10 +117,12 @@ PLAYER_STATE("puppets.models",
                  g_fallback_tries.erase(id);
                  g_fail_feed_at.erase(id);
                  g_cinematic_hidden.erase(id);
+                 g_puppet_pose_anim.erase(id);
              },
              [](uint8_t id) -> size_t {
                  return g_spawns.count(id) + g_puppet_models.count(id) + g_puppet_reconcile_at.count(id) +
-                        g_fallback_tries.count(id) + g_fail_feed_at.count(id) + g_cinematic_hidden.count(id);
+                        g_fallback_tries.count(id) + g_fail_feed_at.count(id) + g_cinematic_hidden.count(id) +
+                        g_puppet_pose_anim.count(id);
              });
 
 static bool desired_puppet_model(uint8_t id, uint32_t mode, creations::Key& out)
@@ -244,6 +249,7 @@ void despawn(Remote& r)
     g_spawns.cancel(r.id);
     g_puppet_models.erase(r.id);
     g_cinematic_hidden.erase(r.id);
+    g_puppet_pose_anim.erase(r.id);
     if (!r.relook) {
         g_fallback_tries.erase(r.id);
         g_puppet_reconcile_at.erase(r.id);
@@ -292,6 +298,7 @@ void note_puppet_destroyed(void* obj)
         cocoon::puppet_gone(r.id, obj, true);
         g_puppet_models.erase(r.id);
         g_cinematic_hidden.erase(r.id);
+        g_puppet_pose_anim.erase(r.id);
         r.puppet = nullptr;
         r.puppet_adapter = nullptr;
         r.puppet_serial = 0;
@@ -1081,6 +1088,43 @@ static void spawn_puppet(Remote& r, const net::PlayerState& s, void* local, doub
                     trace::hex(creations::player_key(r.id, creations::kCell).instance).c_str());
 }
 
+static ScEntityHandle puppet_entity_handle(const Remote& r)
+{
+    ScEntityHandle h{};
+    if (!r.puppet)
+        return h;
+    const bool is_creature = creature_puppet(r.puppet_adapter);
+    if (is_creature) {
+        game::LiveRef lr = game::live_ref(r.puppet, 0x18EB45Eu);
+        if (lr) {
+            h.serial = lr.serial;
+            h.noun = lr.noun ? lr.noun : 0x18EB45Eu;
+            h.raw_hint = reinterpret_cast<uintptr_t>(lr.p);
+        } else if (skg::readable(r.puppet, 0x28)) {
+            h.serial = r.puppet_serial ? r.puppet_serial : game::object_serial(r.puppet);
+            h.noun = 0x18EB45Eu;
+            h.raw_hint = reinterpret_cast<uintptr_t>(r.puppet);
+        }
+        return h;
+    }
+    const uint32_t amode = r.puppet_adapter ? r.puppet_adapter->mode : 0u;
+    if (!modes::owns_marker(amode) && g_mode != modes::kCell && skg::readable(r.puppet, 0x28)) {
+        game::LiveRef lr = game::live_ref(r.puppet, 0);
+        if (lr) {
+            h.serial = lr.serial;
+            h.noun = lr.noun;
+            h.raw_hint = reinterpret_cast<uintptr_t>(lr.p);
+        } else {
+            h.serial = game::object_serial(r.puppet);
+            h.noun = game::noun_id(r.puppet);
+            h.raw_hint = reinterpret_cast<uintptr_t>(r.puppet);
+        }
+        return h;
+    }
+    h.raw_hint = reinterpret_cast<uintptr_t>(r.puppet);
+    return h;
+}
+
 static void drive_pose(Remote& r, net::PlayerState s, double now)
 {
     track_lift(s);
@@ -1089,8 +1133,154 @@ static void drive_pose(Remote& r, net::PlayerState s, double now)
         cocoon::back(r.id, r.puppet, s.species, now))
         return;
     modes::g_drive_extrap = r.buf.last_extrap; // BUG-0388 diagnostics (coop.fleet track)
-    if (!g_puppet_hold)
+    if (g_puppet_hold)
+        return;
+    if (!modsdk_hooks::has_hooks(SC_HOOK_PUPPET_POSE)) {
         g_adapter->drive(r.puppet, s, r.drv, now);
+        return;
+    }
+
+    const bool is_creature = creature_puppet(r.puppet_adapter);
+    const uint32_t amode = r.puppet_adapter ? r.puppet_adapter->mode : 0u;
+    const bool is_spatial_obj = !is_creature && !modes::owns_marker(amode) && g_mode != modes::kCell;
+
+    float cur_scale = 1.0f;
+    float target_scale = 1.0f;
+    if (is_creature) {
+        const float sc = game::scale(r.puppet);
+        cur_scale = (std::isfinite(sc) && sc > 0.0f) ? sc : 1.0f;
+        if (g_mode == modes::kCreature && std::isfinite(s.body) && s.body > 0.05f && s.body < 50.f)
+            target_scale = s.body * 1.15f; // matches modes.cpp puppet_body kPuppetBodyK
+        else if (g_mode == modes::kScenario && std::isfinite(s.body) && s.body > 0.05f && s.body < 50.f)
+            target_scale = s.body;
+        else
+            target_scale = cur_scale;
+    } else if (is_spatial_obj) {
+        const float sc = game::object_scale(r.puppet);
+        cur_scale = (std::isfinite(sc) && sc > 0.0f) ? sc : 1.0f;
+        target_scale = cur_scale;
+    } else if (std::isfinite(s.scale) && s.scale > 0.0f) {
+        cur_scale = s.scale;
+        target_scale = cur_scale;
+    }
+
+    uint32_t cur_anim = r.anim_last;
+    if (is_creature) {
+        uint32_t drawn_anim = 0;
+        if (game::drawn_state(r.puppet, nullptr, &drawn_anim) && drawn_anim != 0u)
+            cur_anim = drawn_anim;
+    }
+
+    ScEvPuppetPose ev{};
+    ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+    ev.peer_id = static_cast<uint32_t>(r.id);
+    ev.puppet = puppet_entity_handle(r);
+    ev.pos[0] = s.pos.x;
+    ev.pos[1] = s.pos.y;
+    ev.pos[2] = s.pos.z;
+    ev.quat[0] = s.rot.x;
+    ev.quat[1] = s.rot.y;
+    ev.quat[2] = s.rot.z;
+    ev.quat[3] = s.rot.w;
+    ev.scale = target_scale;
+    ev.anim_id = cur_anim;
+    ScPuppetExtState ext{};
+    if (modsdk_hooks::get_peer_puppet_ext(static_cast<uint32_t>(r.id), &ext) && ext.valid) {
+        ev.custom_flags = ext.custom_flags;
+        ev.ext_f[0] = ext.ext_f[0];
+        ev.ext_f[1] = ext.ext_f[1];
+        ev.ext_f[2] = ext.ext_f[2];
+    }
+    ev.override_pos = 0u;
+    ev.override_quat = 0u;
+    ev.override_anim = 0u;
+    ev.skip_ground_clamp = 0u;
+
+    const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_PUPPET_POSE, &ev);
+    if (rc == SC_HOOK_BLOCK || !r.puppet || !puppet_alive(r))
+        return;
+
+    net::Vec3 final_pos = s.pos;
+    if (ev.override_pos && std::isfinite(ev.pos[0]) && std::isfinite(ev.pos[1]) && std::isfinite(ev.pos[2])) {
+        final_pos = {ev.pos[0], ev.pos[1], ev.pos[2]};
+        s.pos = final_pos;
+    }
+
+    bool quat_overridden = false;
+    net::Quat final_rot = s.rot;
+    if (ev.override_quat && std::isfinite(ev.quat[0]) && std::isfinite(ev.quat[1]) &&
+        std::isfinite(ev.quat[2]) && std::isfinite(ev.quat[3])) {
+        const float len2 = ev.quat[0] * ev.quat[0] + ev.quat[1] * ev.quat[1] +
+                           ev.quat[2] * ev.quat[2] + ev.quat[3] * ev.quat[3];
+        if (std::isfinite(len2) && len2 > 1e-8f) {
+            const float inv = 1.0f / std::sqrt(len2);
+            final_rot = {ev.quat[0] * inv, ev.quat[1] * inv, ev.quat[2] * inv, ev.quat[3] * inv};
+            s.rot = final_rot;
+            quat_overridden = true;
+        }
+    }
+
+    const bool scale_overridden = (rc == SC_HOOK_MODIFIED) && std::isfinite(ev.scale) &&
+                                  ev.scale > 0.01f && ev.scale < 100.0f &&
+                                  std::fabs(ev.scale - target_scale) > 1e-4f;
+
+    if (is_creature && ev.skip_ground_clamp) {
+        // Bypass terrain surface clamp so diving (EatDive) or 3D flight (EatFlight) puppets stay underwater/airborne.
+        const bool want_sneak = (s.flags & net::PF_SNEAKING) != 0 && !(s.flags & net::PF_DEAD);
+        if (game::sneaking(r.puppet) != want_sneak)
+            game::set_sneaking(r.puppet, want_sneak);
+        r.drv.drawn = game::position(r.puppet);
+        if (r.drv.kinematic) {
+            game::stop(r.puppet);
+            r.drv.kinematic = false;
+        }
+        const net::Vec3 vel = game::finite_vel(s.vel);
+        game::place(r.puppet, final_pos, final_rot);
+        game::set_grounded(r.puppet, false);
+        *(net::Vec3*)((uint8_t*)r.puppet + game::kVelOff) = vel;
+        game::air_hold(r.puppet, true, final_pos, final_rot, vel);
+        r.drv.jump_from = final_pos;
+        r.drv.jump_have = true;
+        r.drv.last_step = now;
+        r.drv.stop_until = 0;
+        r.drv.track = drive::Track{};
+        if (game::herd_of(r.puppet) != game::avatar_herd()) {
+            game::herd_quiet(game::herd_of(r.puppet));
+            game::herd_home(game::herd_of(r.puppet), final_pos);
+        }
+        if (!creature_hp::drive_puppet(r.puppet, s.health, s.max_health)) {
+            float mh = game::max_health(r.puppet);
+            if (mh > 0.f)
+                game::set_health(r.puppet, mh);
+        }
+        if (scale_overridden)
+            game::set_scale(r.puppet, ev.scale);
+        else if (std::fabs(cur_scale - target_scale) > 0.01f * target_scale)
+            game::set_scale(r.puppet, target_scale);
+    } else {
+        g_adapter->drive(r.puppet, s, r.drv, now);
+        if (quat_overridden && is_creature)
+            game::set_orientation(r.puppet, final_rot);
+        if (scale_overridden) {
+            if (is_creature)
+                game::set_scale(r.puppet, ev.scale);
+            else if (is_spatial_obj)
+                game::set_object_scale(r.puppet, ev.scale);
+        }
+    }
+
+    if (is_creature) {
+        if (ev.override_anim && ev.anim_id != 0u) {
+            auto& prev = g_puppet_pose_anim[r.id];
+            if (prev.first != r.puppet || prev.second != ev.anim_id) {
+                game::play_animation(r.puppet, ev.anim_id, -1, false);
+                prev = {r.puppet, ev.anim_id};
+                r.anim_last = ev.anim_id;
+            }
+        } else {
+            g_puppet_pose_anim.erase(r.id);
+        }
+    }
 }
 
 static void sync_cinematic_puppet_visibility(Remote& r)

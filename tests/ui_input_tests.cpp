@@ -4,7 +4,9 @@
 #define COOP_UI_PURE_HELPERS_ONLY
 #include "coop_ui.h"
 #include "ui_layout.h"
+#include "chat_state.h"
 #undef COOP_UI_PURE_HELPERS_ONLY
+#include "net/utf8.h"
 #define NOTIFY_PORTABLE_ONLY
 #include "notify.h"
 #undef NOTIFY_PORTABLE_ONLY
@@ -950,9 +952,67 @@ static void test_cosmic_glass_layout_and_gallery()
     }
     CHECK(!ui_layout::compute_shell(800, 600).two_col);
     CHECK(ui_layout::compute_shell(800, 600).compact);
+    // 1280x720 unlocks 2-column Lobby + visible Lobby header tab + Host Rule Presets!
+    CHECK(ui_layout::compute_shell(1280, 720).two_col);
+    CHECK(!ui_layout::compute_shell(1280, 720).compact);
     CHECK(ui_layout::compute_shell(1440, 1080).two_col);
     CHECK(!ui_layout::compute_shell(1440, 1080).compact);
     CHECK(ui_layout::compute_shell(1440, 1080).gal_per_page == 12);
+
+    // 1b. Settings filter tabs: ZERO mid-word wraps across 800x600..1440x1080 and all 5 languages!
+    {
+        static constexpr const char* kSetTabs[ui_layout::kSetTabCount] = {
+            "All", "Gameplay", "Stages", "Display & UI", "Network & Library"};
+        const i18n::Lang kLangs[5] = {
+            i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+        for (const auto& res : kRes) {
+            const auto sh = ui_layout::compute_shell(res.first, res.second);
+            const float sx1 = sh.body.x1 + 18.f, sx2 = sh.body.x2 - 18.f;
+            for (i18n::Lang l : kLangs) {
+                float cap_w[ui_layout::kSetTabCount];
+                for (int i = 0; i < ui_layout::kSetTabCount; ++i)
+                    cap_w[i] = tooltip_wrap::measure(i18n::tr_lang(l, kSetTabs[i]));
+                const auto lo = ui_layout::compute_settings_tabs_layout(
+                    sx1, sx2, sh.body.y1 + 10.f, 28.f, cap_w, 180.f, l == i18n::Lang::En ? 48.f : 52.f, 46.f, 6.f);
+                for (int i = 0; i < ui_layout::kSetTabCount; ++i) {
+                    const auto& r = lo.tab_rects[i];
+                    CHECK(r.w() + 0.01f >= cap_w[i] + 46.f); // BUTTON_PAD=46 strictly respected (no Gamepla/y wrap!)
+                    if (i > 0)
+                        CHECK(lo.tab_rects[i - 1].x2 <= r.x1 + 0.01f); // zero overlap between adjacent tabs
+                }
+                if (!lo.two_rows)
+                    CHECK(lo.title_rect.x2 <= lo.tab_rects[0].x1 + 0.01f);
+                if (res.first == 1280 && res.second == 720 && l == i18n::Lang::En)
+                    CHECK(!lo.two_rows); // 1280x720 EN fits cleanly on 1 row
+            }
+        }
+    }
+
+    // 1c. 800x600 compact Lobby creation row & chat_down vs cup_next: ZERO overlap in EN and RU!
+    {
+        const auto sh800 = ui_layout::compute_shell(800, 600);
+        const float px1 = sh800.body.x1 + 12.f, px2 = sh800.body.x2 - 12.f;
+        const float sby = sh800.body.y1 + 300.f;
+        for (i18n::Lang l : {i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh}) {
+            const float bw_cap = tooltip_wrap::measure(i18n::tr_lang(l, "Browse Models"));
+            const auto crl = ui_layout::compute_compact_creation_row(px1, px2, sby, 28.f, bw_cap, true, true);
+            CHECK(crl.browse_rect.w() + 0.01f >= bw_cap + 46.f); // RU 'Выбрать модель' fits single line!
+            CHECK(crl.label_rect.x2 + 7.5f <= crl.prev_rect.x1); // zero creature / '<' overlap!
+            CHECK(crl.prev_rect.x2 < crl.next_rect.x1 && crl.next_rect.x2 < crl.browse_rect.x1);
+            CHECK(crl.browse_rect.x2 <= px2 + 0.01f);
+        }
+        // chat_down vs cup_next (cup_next sits at body.y1 + 274..298 when two_rows is true)
+        const float down_y1 = ui_layout::compact_chat_down_y1(sh800.body.y1, true);
+        const float down_y2 = down_y1 + 26.f;
+        const float cup_y1 = sh800.body.y1 + 274.f;
+        CHECK(down_y2 + 5.5f <= cup_y1); // >= 6 px separation!
+    }
+
+    // 1d. Adaptive gallery rows: 8 cards in 4x3 grid -> 2x4 larger portraits
+    CHECK(ui_layout::adaptive_gallery_rows(8, 4, 3) == 2);
+    CHECK(ui_layout::adaptive_gallery_rows(12, 4, 3) == 3);
+    CHECK(ui_layout::adaptive_gallery_rows(20, 4, 3) == 3);
+    CHECK(ui_layout::adaptive_gallery_rows(1, 4, 3) == 2);
 
     // 2. Gallery card grid: strictly inside grid box with non-overlapping cells
     {
@@ -1355,6 +1415,10 @@ static void test_unified_hud_dock_and_coalescing()
         CHECK(notify_text::life_of("info", "autosave") < notify_text::life_of("info"));
         CHECK(notify_text::life_of("danger") == 10.0);
         CHECK(notify_text::life_of("vote") == 10.0);
+        // 720p caps normal stacked toasts at 3 while preserving 4th slot for urgent alerts and 1080p+.
+        CHECK(notify::max_visible_for_height(720.f, false) == 3u);
+        CHECK(notify::max_visible_for_height(720.f, true) == 4u);
+        CHECK(notify::max_visible_for_height(1080.f, false) == 4u);
     }
 
     // 5. Dynamic row width allocation preserves ", other world" and long localized editor/connecting tags untruncated.
@@ -1386,6 +1450,558 @@ static void test_unified_hud_dock_and_coalescing()
     }
 }
 
+static void test_mods_tab_i18n_and_locked_click_integration()
+{
+    printf("Mods tab: 5-language i18n completeness, real-locale fit, and ModsViewState + LockedClickController\n");
+
+    using namespace coop_ui::mods_layout;
+    constexpr i18n::Lang kLangs[5] = {
+        i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+
+    // 1. Every Mods tab i18n key exists in kStrings[], is valid UTF-8 across all 5 locales, and has zero U+2014.
+    static constexpr const char* kModsKeys[] = {
+        "Mods",
+        "Mods (%d)",
+        "Mods (%d!)",
+        "CO-OP: MODS",
+        "Co-op SDK",
+        "Packages",
+        "External",
+        "Issues",
+        "Issues (%d)",
+        "Search:",
+        "Search mods...",
+        "Active",
+        "Synced",
+        "Pending",
+        "OK",
+        "Missing",
+        "Extra",
+        "Hash mismatch",
+        "Disabled",
+        "Client-Only",
+        "Restart req.",
+        "Mismatch",
+        "Conflict",
+        "Error",
+        "Info",
+        "Options",
+        "Details",
+        "< List",
+        "Host",
+        "Local",
+        "Range:",
+        "Choices:",
+        "Controlled by the host",
+        "by",
+        "Peers: ",
+        "Hash: ",
+        "Policy: Warn",
+        "Policy: Strict",
+        "Policy: Allow",
+        "Rescan",
+        "Folder",
+        "RAM",
+        "GB",
+        "4GB OK",
+        "NO 4GB PATCH!",
+        "LOW RAM",
+        "CRITICAL RAM!",
+        "32-bit Virtual Memory",
+        "Used: %d / %d MB | Free: %d MB",
+        "Largest block: %d MB",
+        "Install the 4GB (LAA) patch to prevent crashes with mods.",
+        "No mods installed yet",
+        "Place SDK mods in mods/coop_mods/ or add .package files",
+        "No mods match the current filter or search",
+        "Mod Inspector",
+        "Select a mod to view details",
+        "Select a mod to inspect sync & options",
+        "Co-op SDK: native DLLs (options & RPC)",
+        "Packages: .package files hashed for peers",
+        "External: detected loaders (read-only)",
+        "Peer Sync Status",
+        "Mod Options",
+        "No configurable options",
+        "Join or host a session to compare mods",
+        "Waiting for peer manifest...",
+        "Package",
+        "Optional",
+        "Required",
+        "Conflict: ",
+        "Claims: ",
+        "Requires: ",
+        "Mod list copied to clipboard",
+        "Mod list rescanned",
+        "Opened mods folder",
+        "Could not toggle mod",
+        "Could not change policy",
+        "Could not update mod option",
+        "Inspect and manage installed mods, .package packs, and peer compatibility",
+        "Host mismatch policy: Warn (notify), Strict (require matching synced mods), or Allow",
+        "Rescan mods/coop_mods/ and Spore Data folders for installed mods",
+        "Copy the installed mod list to your clipboard to share with friends",
+        "Open the SporeCoop mods folder (mods/coop_mods/)",
+        "Open inspector & options for the selected mod",
+        "Return to the mod list",
+        "Previous options page",
+        "Next options page",
+        "Previous mods page",
+        "Next mods page",
+        "Show all installed mods",
+        "Show Co-op SDK mods",
+        "Show DBPF .package mods",
+        "Show external mod loaders",
+        "Show mod mismatches and issues",
+        "32-bit VA",
+        "LOW VA",
+        "CRITICAL VA!",
+        "External mod",
+        "Host mod (not installed locally)",
+        "Required by host (missing locally)",
+        "Installed on host (missing locally)",
+        "%s is missing %s.",
+        "%s has a mismatched version of %s.",
+        "Warn mode allows joining.",
+        "Strict mode requires matching mods.",
+        "Allow mode permits joining.",
+        "No third-party mods installed",
+        "SporeCoop works cleanly with vanilla Spore.",
+        "Could not copy mod list to clipboard",
+        "%d models found (%d available, %d locked)",
+        "Higher tier",
+        "< Prev (%d/%d)",
+        "Next (%d/%d) >",
+        "Mods folder: SporebinEP1\\mods\\coop_mods",
+    };
+
+    for (const char* key : kModsKeys) {
+        CHECK(i18n::string_map().count(key) == 1);
+        for (i18n::Lang l : kLangs) {
+            const char* tr = i18n::tr_lang(l, key);
+            CHECK(tr != nullptr && *tr != '\0');
+            if (!tr)
+                continue;
+            std::string s(tr);
+            CHECK(utf8::valid(s));
+            CHECK(s.find("\xE2\x80\x94") == std::string::npos); // zero U+2014 em dashes
+        }
+    }
+    // Verify RU policy & 4GB spacing fixes (Visual P1-6 + P2-4)
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Policy: Warn")) == "Проверка: Предупр.");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Policy: Strict")) == "Проверка: Строгая");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Policy: Allow")) == "Проверка: Свободн.");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "4GB OK")) == "4 ГБ ОК");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "NO 4GB PATCH!")) == "НЕТ ПАТЧА 4 ГБ!");
+
+    // Verify printf specifier parity and actual non-English localization.
+    for (i18n::Lang l : kLangs) {
+        CHECK(std::string(i18n::tr_lang(l, "Mods (%d)")).find("%d") != std::string::npos);
+        CHECK(std::string(i18n::tr_lang(l, "Mods (%d!)")).find("%d") != std::string::npos);
+        CHECK(std::string(i18n::tr_lang(l, "Issues (%d)")).find("%d") != std::string::npos);
+        if (l != i18n::Lang::En) {
+            CHECK(std::string(i18n::tr_lang(l, "Packages")) != "Packages");
+            CHECK(std::string(i18n::tr_lang(l, "Issues")) != "Issues");
+            CHECK(std::string(i18n::tr_lang(l, "Policy: Warn")) != "Policy: Warn");
+            CHECK(std::string(i18n::tr_lang(l, "Rescan")) != "Rescan");
+            CHECK(std::string(i18n::tr_lang(l, "Folder")) != "Folder");
+            CHECK(std::string(i18n::tr_lang(l, "Peer Sync Status")) != "Peer Sync Status");
+            CHECK(std::string(i18n::tr_lang(l, "Missing")) != "Missing");
+        }
+    }
+
+    // 2. Real localized strings from i18n.cpp satisfy compute_mods_layout + verify_header_tabs_fit across
+    //    800x600, 1024x768, 1280x720, and 1440x1080 in ALL 5 languages with BUTTON_PAD=46 and zero overlap!
+    const std::pair<int, int> kRes[] = {{800, 600}, {1024, 768}, {1280, 720}, {1440, 1080}};
+    auto pick_widest = [](std::initializer_list<std::string> items) {
+        std::string best;
+        float best_w = -1.f;
+        for (const auto& s : items) {
+            float w = caption_width(s);
+            if (w > best_w) {
+                best_w = w;
+                best = s;
+            }
+        }
+        return best;
+    };
+    for (const auto& res : kRes) {
+        const auto sh = ui_layout::compute_shell(res.first, res.second);
+        for (i18n::Lang l : kLangs) {
+            const int hdr_pad = (l == i18n::Lang::En) ? 52 : 56;
+            const int body_pad = (l == i18n::Lang::En) ? 50 : 52;
+            char mods_b[64], mods_alert_b[64], set_b[64], issues_b[64];
+            std::snprintf(mods_b, sizeof mods_b, i18n::tr_lang(l, "Mods (%d)"), 9);
+            std::snprintf(mods_alert_b, sizeof mods_alert_b, i18n::tr_lang(l, "Mods (%d!)"), 1);
+            std::snprintf(set_b, sizeof set_b, i18n::tr_lang(l, "Settings (%d)"), 12);
+            std::snprintf(issues_b, sizeof issues_b, i18n::tr_lang(l, "Issues (%d)"), 1);
+
+            std::array<std::string, kHeaderTabCount> hcaps = {
+                i18n::tr_lang(l, "Lobby"),
+                i18n::tr_lang(l, "Creations"),
+                mods_b,
+                set_b,
+                i18n::tr_lang(l, "Rivals"),
+                i18n::tr_lang(l, "Space"),
+            };
+            auto hfit = verify_header_tabs_fit(sh, hcaps, hdr_pad, {true, true, true, true, true, true}, true);
+            CHECK(hfit.ok);
+            hcaps[2] = mods_alert_b;
+            auto hfit_alert = verify_header_tabs_fit(sh, hcaps, hdr_pad, {true, true, true, true, true, true}, true);
+            CHECK(hfit_alert.ok);
+            // Pre-session Connect screen 1-tab Mods entry fits with subtitle visible even at 800x600.
+            auto cfit = verify_header_tabs_fit(sh, hcaps, hdr_pad, {false, false, true, false, false, false}, true);
+            CHECK(cfit.ok && cfit.subtitle_visible);
+
+            std::array<std::string, kFilterCount> filters = {
+                i18n::tr_lang(l, "All"),
+                i18n::tr_lang(l, "Co-op SDK"),
+                i18n::tr_lang(l, "Packages"),
+                i18n::tr_lang(l, "External"),
+                issues_b,
+            };
+            ModsButtonCaptions caps;
+            caps.back = pick_widest({i18n::tr_lang(l, "< Back"), i18n::tr_lang(l, "< Lobby")});
+            caps.search_lbl = i18n::tr_lang(l, "Search:");
+            caps.row_action = pick_widest({i18n::tr_lang(l, "On"), i18n::tr_lang(l, "Off"),
+                                           i18n::tr_lang(l, "Info"), i18n::tr_lang(l, "Disabled")});
+            caps.policy = pick_widest({i18n::tr_lang(l, "Policy: Warn"), i18n::tr_lang(l, "Policy: Strict"),
+                                       i18n::tr_lang(l, "Policy: Allow")});
+            caps.rescan = i18n::tr_lang(l, "Rescan");
+            caps.copy = i18n::tr_lang(l, "Copy");
+            caps.folder = i18n::tr_lang(l, "Folder");
+            caps.prev = "<";
+            caps.next = ">";
+            caps.opt_action = "< 0 / 50 >";
+            caps.options = pick_widest({i18n::tr_lang(l, "Options"), i18n::tr_lang(l, "Details"),
+                                        i18n::tr_lang(l, "< List")});
+
+            const ModsLayout lo = compute_mods_layout(sh, filters, body_pad, caps);
+            if (res.first == 1280 && res.second == 720)
+                CHECK(lo.two_col);
+            if (res.first == 800 && res.second == 600) {
+                CHECK(!lo.two_col);
+                CHECK(rect_inside(lo.compact_opts_btn, lo.detail_card));
+                CHECK(button_fits_caption(lo.compact_opts_btn, caps.options, kButtonPad));
+            }
+            CHECK(rect_inside(lo.back_btn, sh.body) && button_fits_caption(lo.back_btn, caps.back, kButtonPad));
+            for (int i = 0; i < kFilterCount; ++i)
+                CHECK(rect_inside(lo.filter_pills[i], sh.body) &&
+                      button_fits_caption(lo.filter_pills[i], filters[i], kButtonPad));
+            CHECK(button_fits_caption(lo.policy_btn, i18n::tr_lang(l, "Policy: Warn"), kButtonPad));
+            CHECK(button_fits_caption(lo.policy_btn, i18n::tr_lang(l, "Policy: Strict"), kButtonPad));
+            CHECK(button_fits_caption(lo.policy_btn, i18n::tr_lang(l, "Policy: Allow"), kButtonPad));
+            CHECK(button_fits_caption(lo.rescan_btn, caps.rescan, kButtonPad));
+            CHECK(button_fits_caption(lo.copy_btn, caps.copy, kButtonPad));
+            CHECK(button_fits_caption(lo.folder_btn, caps.folder, kButtonPad));
+            CHECK(button_fits_caption(lo.rows[0].action_btn, caps.row_action, kButtonPad));
+            CHECK(lo.rows[0].action_btn.h() <= 28.01f);
+            // Visual P0-4: empty subtitle fits on a single line in all 5 locales without breaking ".package"
+            const std::string empty_sub =
+                i18n::tr_lang(l, "Place SDK mods in mods/coop_mods/ or add .package files");
+            CHECK(tooltip_wrap::measure(empty_sub) <= lo.empty_sub.w() + 0.01f);
+            std::string mem_warn = format_mem_health(
+                make_mem_health(1638, 2048, 410, 180, false), i18n::tr_lang(l, "32-bit VA"), i18n::tr_lang(l, "GB"),
+                i18n::tr_lang(l, "4GB OK"), i18n::tr_lang(l, "NO 4GB PATCH!"), i18n::tr_lang(l, "LOW VA"),
+                i18n::tr_lang(l, "CRITICAL VA!"));
+            CHECK(text_width(mem_warn) <= lo.mem_lbl.w() + 0.01f);
+        }
+    }
+
+    // 3. ModsViewState + LockedClickController + LockedEditController integration (BUG-2234 / BUG-2236)
+    std::vector<ModUiEntry> mods(4);
+    mods[0].id = "example.alpha";
+    mods[0].name = "Alpha SDK";
+    mods[0].version = "1.0.0";
+    mods[0].kind = kModKindSdk;
+    mods[0].status = ModRowStatus::Active;
+    mods[0].enabled = true;
+    mods[1].id = "example.beta";
+    mods[1].name = "Beta Conflict";
+    mods[1].version = "1.1.0";
+    mods[1].kind = kModKindSdk;
+    mods[1].status = ModRowStatus::Mismatch;
+    mods[1].enabled = true;
+    mods[2].id = "pkg.gamma";
+    mods[2].name = "Gamma Pack";
+    mods[2].version = "2.0.0";
+    mods[2].kind = kModKindPackage;
+    mods[2].status = ModRowStatus::Active;
+    mods[2].enabled = true;
+    mods[3].id = "ext.delta";
+    mods[3].name = "Delta Loader";
+    mods[3].version = "0.5.0";
+    mods[3].kind = kModKindExternal;
+    mods[3].status = ModRowStatus::ExternalInfo;
+    mods[3].enabled = true;
+    mods[3].toggleable = false;
+
+    auto run_mods_click_scenario = [&](int scenario) -> std::string {
+        FakeClickEnv env;
+        coop_ui::LockedClickController ctl;
+        env.ctl = &ctl;
+
+        ModsViewState view;
+        FakeWidget row_btn0{{0.f, 0.f, 120.f, 30.f}, "On"};
+        std::string bound_id;
+        std::string toggled;
+
+        env.add_button(&row_btn0, [&] {
+            if (!bound_id.empty())
+                toggled += bound_id;
+        });
+
+        auto refresh = [&] {
+            auto sl = view.reconcile(mods, /*per_page=*/2, /*sort_rows=*/true);
+            std::vector<std::string> toks, caps;
+            std::vector<bool> clickables;
+            for (int i = 0; i < sl.visible_count; ++i) {
+                const auto& e = mods[(size_t)sl.filtered[(size_t)(sl.first_idx + i)]];
+                toks.push_back(make_mod_row_id_token(e));
+                caps.push_back(e.toggleable ? (e.enabled ? "On" : "Off") : "Info");
+                clickables.push_back(true);
+            }
+            auto ids_in = build_row_identity_input<coop_ui::RowIdentityInput>(
+                sl.first_idx, view.filter, view.search, toks, caps, clickables);
+            auto ids = coop_ui::compute_row_identities("mods", sl.first_idx, (int)view.filter, ids_in);
+            if (sl.visible_count > 0) {
+                const auto& e0 = mods[(size_t)sl.filtered[(size_t)sl.first_idx]];
+                bound_id = e0.id;
+                row_btn0.visible = true;
+                row_btn0.caption = caps[0];
+                ctl.set_binding(&row_btn0, ids[0]);
+            } else {
+                bound_id.clear();
+                row_btn0.visible = false;
+                ctl.set_binding(&row_btn0, "");
+            }
+        };
+
+        refresh(); // Sorted order: [0]=example.beta (Mismatch), [1]=example.alpha (SDK), [2]=pkg.gamma, [3]=ext.delta
+        CHECK(bound_id == "example.beta");
+        env.click_x = 40;
+        env.click_y = 15;
+        ctl.tick(true, 1.00, env);
+        CHECK(ctl.has_pending());
+
+        if (scenario == 0) {
+            // Unchanged redraw during 0.5 s wait -> executes click on example.beta.
+            refresh();
+        } else if (scenario == 1) {
+            // Category filter changed to Packages during wait -> row 0 becomes pkg.gamma -> click invalidated!
+            view.set_filter(ModFilterCat::Packages);
+            refresh();
+        } else if (scenario == 2) {
+            // Search query changed during wait -> row 0 becomes example.alpha -> click invalidated!
+            view.set_search("alpha");
+            refresh();
+        } else if (scenario == 3) {
+            // Mouse wheel scrolled to page 2 during wait -> row 0 becomes pkg.gamma -> click invalidated!
+            view.wheel(-120, (int)mods.size(), 2);
+            refresh();
+        }
+
+        ctl.tick(false, 1.51, env);
+        env.flush_outside();
+        return toggled;
+    };
+
+    CHECK(run_mods_click_scenario(0) == "example.beta");
+    CHECK(run_mods_click_scenario(1).empty());
+    CHECK(run_mods_click_scenario(2).empty());
+    CHECK(run_mods_click_scenario(3).empty());
+
+    // 4. LockedEditController typing into modssearch filters ModsViewState cleanly under input lock.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController edit_ctl;
+        env.ctl = &edit_ctl;
+        FakeEditWidget mods_search{{10.f, 10.f, 210.f, 38.f}, "", 48};
+        env.add_edit(&mods_search, 48);
+
+        env.click_x = 50;
+        env.click_y = 24;
+        env.set_typed(u"gamma");
+        edit_ctl.tick(true, env);
+        env.flush_outside();
+        CHECK(mods_search.value == "gamma");
+
+        ModsViewState view;
+        view.set_search(mods_search.value);
+        auto sl = view.reconcile(mods, 9, true);
+        CHECK(sl.filtered.size() == 1);
+        CHECK(mods[(size_t)sl.filtered[0]].id == "pkg.gamma");
+        CHECK(view.selected_id == "pkg.gamma");
+    }
+
+    // 5. Wave 6D invariants: REA-A-01 gallery header 5-locale fit, REA-B-04 whole-endpoint formatting,
+    //    REA-B-05 live system chat re-localization, and REA-B-02 delayed independent '<'/'>' stepper clicks.
+    {
+        // REA-A-01: All 5 Creations Gallery category tabs >= caption_width + 46 px across 5 locales x 5 resolutions.
+        static const char* const kGalCats[5] = {"Cells", "Creatures", "Spaceships", "Civ Models", "Outfits & Captains"};
+        static const std::pair<int, int> kGalRes[] = {{800, 600}, {1024, 768}, {1280, 720}, {1440, 900}, {1920, 1080}};
+        for (const auto& r : kGalRes) {
+            const auto sh = ui_layout::compute_shell(r.first, r.second);
+            const float gx1 = sh.body.x1 + 16.f;
+            const float gx2 = sh.body.x2 - 16.f;
+            const float gy1 = sh.body.y1 + 12.f;
+            const float tab_h = sh.compact ? 28.f : 32.f;
+            for (int li = 0; li < 5; ++li) {
+                const i18n::Lang l = (i18n::Lang)li;
+                float cw[5] = {};
+                for (int i = 0; i < 5; ++i)
+                    cw[i] = caption_width(i18n::tr_lang(l, kGalCats[i]));
+                const float slw = std::max(54.f, std::round(text_width(i18n::tr_lang(l, "Search:")) + 12.f));
+                const auto gl = ui_layout::compute_gallery_header_layout(
+                    gx1, gx2, gy1, tab_h, cw, slw, sh.compact ? 148.f : 168.f, l == i18n::Lang::En ? 48.f : 52.f);
+                if (r.first >= 1280) {
+                    CHECK(!gl.tabs_two_rows);
+                    CHECK(gl.search_on_row2);
+                    // V3-A-01: Civ Models longest slot label + short model count fit cleanly without clipping "(1/13)"!
+                    const std::string slot_lbl = std::string(i18n::tr_lang(l, "Slot: ")) +
+                                                 i18n::tr_lang(l, "Religious Land") + " (1/13)";
+                    const float max_lbl = std::max(150.f, std::min(360.f, (gl.status_max_x2 - gx1) - 160.f));
+                    const float lbl_w = std::min(max_lbl, std::max(150.f, std::round(text_width(slot_lbl) + 8.f)));
+                    CHECK(caption_width(slot_lbl) + 30.f <= lbl_w + 18.f);
+                    const float st_room = gl.status_max_x2 - (gx1 + 98.f + lbl_w);
+                    char mb[64];
+                    snprintf(mb, sizeof mb, i18n::tr_lang(l, "%d models"), 7);
+                    CHECK(caption_width(mb) + 30.f <= st_room);
+                }
+                for (int i = 0; i < 5; ++i) {
+                    CHECK(gl.tab_rects[i].w() >= std::ceil(cw[i] + 46.f) - 0.01f);
+                    CHECK(gl.tab_rects[i].x1 >= gx1 - 0.01f && gl.tab_rects[i].x2 <= gx2 + 0.01f);
+                    for (int j = i + 1; j < 5; ++j)
+                        CHECK(!rects_overlap({gl.tab_rects[i].x1, gl.tab_rects[i].y1, gl.tab_rects[i].x2, gl.tab_rects[i].y2},
+                                             {gl.tab_rects[j].x1, gl.tab_rects[j].y1, gl.tab_rects[j].x2, gl.tab_rects[j].y2}));
+                    CHECK(!rects_overlap({gl.tab_rects[i].x1, gl.tab_rects[i].y1, gl.tab_rects[i].x2, gl.tab_rects[i].y2},
+                                         {gl.search_lbl_rect.x1, gl.search_lbl_rect.y1, gl.search_lbl_rect.x2, gl.search_lbl_rect.y2}));
+                    CHECK(!rects_overlap({gl.tab_rects[i].x1, gl.tab_rects[i].y1, gl.tab_rects[i].x2, gl.tab_rects[i].y2},
+                                         {gl.search_box_rect.x1, gl.search_box_rect.y1, gl.search_box_rect.x2, gl.search_box_rect.y2}));
+                }
+                CHECK(!rects_overlap({gl.search_lbl_rect.x1, gl.search_lbl_rect.y1, gl.search_lbl_rect.x2, gl.search_lbl_rect.y2},
+                                     {gl.search_box_rect.x1, gl.search_box_rect.y1, gl.search_box_rect.x2, gl.search_box_rect.y2}));
+                CHECK(gl.search_box_rect.x2 <= gx2 + 0.01f && gl.grid_top_y > gl.status_y);
+            }
+        }
+
+        // REA-B-04: RU 2-col host address keeps BOTH full IP:port endpoints untruncated and overflows whole endpoints.
+        {
+            const std::string ru_long = i18n::tr_lang(i18n::Lang::Ru, "Friends connect to: ");
+            const std::string ru_short = i18n::tr_lang(i18n::Lang::Ru, "Connect: ");
+            const std::string two_eps = "25.0.247.220:47812,  192.168.1.113:47812";
+            const std::string fitted = ui_layout::format_whole_endpoints_line(
+                ru_long, ru_short, two_eps, 540.f, [](const std::string& s) { return text_width(s); });
+            CHECK(fitted.find("25.0.247.220:47812") != std::string::npos);
+            CHECK(fitted.find("192.168.1.113:47812") != std::string::npos);
+            CHECK(fitted.find("...") == std::string::npos);
+            CHECK(text_width(fitted) <= 540.f);
+
+            const std::string many_eps = "25.0.247.220:47812, 192.168.1.113:47812, 10.0.0.42:47812, 172.16.0.9:47812";
+            const std::string overflow = ui_layout::format_whole_endpoints_line(
+                ru_long, ru_short, many_eps, 420.f, [](const std::string& s) { return text_width(s); });
+            CHECK(overflow.find("25.0.247.220:47812") != std::string::npos);
+            CHECK(overflow.find("(+") != std::string::npos);
+            CHECK(overflow.find("...") == std::string::npos);
+        }
+
+        // REA-B-05: System chat events re-translate on live language change while Player messages remain verbatim.
+        {
+            ChatState cs;
+            CHECK(cs.push("* hosting on UDP port 47812", 0, 0xFF, 1.0, MessageType::System,
+                          SystemEvent::HostingPort, "47812"));
+            CHECK(cs.push("* Bob joined", 0, 0xFF, 2.0, MessageType::System, SystemEvent::PlayerJoined, "Bob"));
+            CHECK(cs.push("* Alice made a new outfit for its tribe", 0, 0xFF, 2.5, MessageType::System,
+                          SystemEvent::OutfitOwnTribe, "Alice"));
+            CHECK(cs.push("* Alice updated a design", 0, 0xFF, 2.7, MessageType::System,
+                          SystemEvent::UpdatedDesign, "Alice"));
+            CHECK(cs.push("Bob: hello there", 0xFF88CCFFu, 1, 3.0, MessageType::Player));
+            ChatWrapCache cache;
+            auto render_lang = [&](i18n::Lang l) {
+                return cache.sync_localized(
+                    cs.revision, true, (int)l, cs.messages, 0xFFFFFFFFu,
+                    [l](const ChatMessage& m) -> std::string {
+                        if (m.sys_event == SystemEvent::HostingPort)
+                            return std::string("* ") + i18n::tr_lang(l, "hosting on UDP port ") + m.sys_arg;
+                        if (m.sys_event == SystemEvent::PlayerJoined)
+                            return "* " + m.sys_arg + i18n::tr_lang(l, " joined");
+                        if (m.sys_event == SystemEvent::OutfitOwnTribe)
+                            return "* " + m.sys_arg + i18n::tr_lang(l, " made a new outfit for its tribe");
+                        if (m.sys_event == SystemEvent::UpdatedDesign)
+                            return "* " + m.sys_arg + i18n::tr_lang(l, " updated a design");
+                        return m.text;
+                    },
+                    [](const std::string& s) { return std::vector<std::string>{s}; });
+            };
+            const auto en_lines = render_lang(i18n::Lang::En);
+            CHECK(en_lines.size() == 5 && en_lines[0].text == "* hosting on UDP port 47812" &&
+                  en_lines[1].text == "* Bob joined" &&
+                  en_lines[2].text == "* Alice made a new outfit for its tribe" &&
+                  en_lines[3].text == "* Alice updated a design" &&
+                  en_lines[4].text == "Bob: hello there");
+            const auto ru_lines = render_lang(i18n::Lang::Ru);
+            CHECK(ru_lines.size() == 5);
+            CHECK(ru_lines[0].text != en_lines[0].text && ru_lines[0].text.find("47812") != std::string::npos);
+            CHECK(ru_lines[1].text != en_lines[1].text && ru_lines[1].text.find("Bob") != std::string::npos);
+            CHECK(ru_lines[2].text != en_lines[2].text && ru_lines[2].text.find("Alice") != std::string::npos);
+            CHECK(ru_lines[3].text != en_lines[3].text && ru_lines[3].text.find("Alice") != std::string::npos);
+            CHECK(ru_lines[4].text == "Bob: hello there"); // Player-authored text stays verbatim!
+        }
+
+        // V3-B-01 + REA-B-02: Post-resize HWND-to-UTFWin scaling + delayed 0.5 s LockedClickController dispatch
+        // on separate '<' and '>' stepper widgets ALWAYS hits the exact intended button!
+        {
+            // Astra V3-B-01 exact repro: UTFWin root 1280x720, resized HWND client 1152x720.
+            // Clicking '>' at UTFWin (1150, 469) arrives as HWND client (1035, 469), which unscaled would hit '<'!
+            int sx = 1035, sy = 469;
+            coop_ui::scale_client_to_utfwin(sx, sy, 1152, 720, 1280.f, 720.f);
+            CHECK(sx == 1150 && sy == 469);
+
+            // Second scaling check: 1440x900 UTFWin root vs 800x600 HWND client.
+            int sx2 = 400, sy2 = 300;
+            coop_ui::scale_client_to_utfwin(sx2, sy2, 800, 600, 1440.f, 900.f);
+            CHECK(sx2 == 720 && sy2 == 450);
+
+            FakeClickEnv env;
+            coop_ui::LockedClickController ctl;
+            env.ctl = &ctl;
+            FakeWidget dec_btn{{1029.f, 456.f, 1055.f, 482.f}, "<"};
+            FakeWidget inc_btn{{1136.f, 456.f, 1162.f, 482.f}, ">"};
+            int bonus_dna = 0;
+            env.add_button(&dec_btn, [&] { bonus_dna = step_int_option(bonus_dna, 0, 50, -1); });
+            env.add_button(&inc_btn, [&] { bonus_dna = step_int_option(bonus_dna, 0, 50, +1); });
+            ctl.set_binding(&dec_btn, "modoptdec:hello:bonus_dna:0");
+            ctl.set_binding(&inc_btn, "modoptinc:hello:bonus_dna:0");
+
+            // Post-resize click on '>' arrives as HWND (1035, 469) -> scaled to UTFWin (1150, 469) -> increments 0 -> 1!
+            int rx = 1035, ry = 469;
+            coop_ui::scale_client_to_utfwin(rx, ry, 1152, 720, 1280.f, 720.f);
+            env.click_x = rx;
+            env.click_y = ry;
+            ctl.tick(true, 10.00, env);
+            CHECK(ctl.has_pending());
+            // Move click coordinates elsewhere before fallback fires (simulates cursor drift during 0.5 s wait).
+            env.click_x = 1035;
+            env.click_y = 469;
+            ctl.tick(false, 10.55, env);
+            env.flush_outside();
+            CHECK(bonus_dna == 1);
+
+            // Post-resize click on '<' at UTFWin (1042, 469) arrives as HWND (938, 469) -> scaled to 1042 -> decrements 1 -> 0!
+            ctl.set_binding(&dec_btn, "modoptdec:hello:bonus_dna:1");
+            ctl.set_binding(&inc_btn, "modoptinc:hello:bonus_dna:1");
+            int lx = 938, ly = 469;
+            coop_ui::scale_client_to_utfwin(lx, ly, 1152, 720, 1280.f, 720.f);
+            env.click_x = lx;
+            env.click_y = ly;
+            ctl.tick(true, 11.00, env);
+            ctl.tick(false, 11.55, env);
+            env.flush_outside();
+            CHECK(bonus_dna == 0);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1399,6 +2015,7 @@ int main()
     test_bug2261_no_double_player_label();
     test_bug2262_modal_history_yield_and_editor_labels();
     test_unified_hud_dock_and_coalescing();
+    test_mods_tab_i18n_and_locked_click_integration();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

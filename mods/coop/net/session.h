@@ -56,6 +56,8 @@ struct Peer {
     std::string version;    // CAP_VERSION text ("" = unknown: an older SporeCoop)
     bool has_families = false;       // B6: its HELLO / WELCOME carried CAP_FAMILIES (false: before 0.7.15)
     std::vector<FamilyRev> families; // ... and these are its revisions
+    bool has_mods = false;           // Modding SDK: its HELLO / WELCOME carried CAP_MODS
+    ModHandshakeDigest mods{};
     bool has_token = false; // host: its HELLO carried a rejoin token (BUG-0235)
     uint64_t token = 0;
     bool has_resume_receipt = false; // host: its HELLO carried CAP_RESUME_WORLD + receipt (BUG-0869)
@@ -126,6 +128,11 @@ public:
     uint64_t resume_receipt = 0;
     bool send_caps = true; // not a lab switch: test seam, false = HELLO / WELCOME without the extension (0.7.2 shape)
     bool send_families = true; // not a lab switch: test seam, false = HELLO / WELCOME without CAP_FAMILIES (0.7.14 shape)
+    // Modding SDK CAP_MODS handshake: opt-in (enabled by session_glue.cpp; off by default in unit net_tests)
+    bool send_mods = false;
+    std::function<ModHandshakeDigest()> mods_digest;
+    std::function<bool(const std::string& peer_name, bool peer_has_mods, const ModHandshakeDigest& peer_mods,
+                       std::string& reject_reason)> mod_handshake_check;
     // not lab switches: test seams (BUG-1281), the HELLO payload sent instead of ours / the WELCOME payload for a guest
     // id (a recorded HELLO / WELCOME of another program, the Lineages fork)
     std::vector<uint8_t> test_hello;
@@ -228,6 +235,9 @@ public:
     // BUG-1282 / BUG-1283, guest: the message family revisions the host's WELCOME listed (`has` false: none, a version
     // before 0.7.15); false before the WELCOME and on the host (peer_families above answers only on the host)
     bool host_families(bool& has, std::vector<FamilyRev>& out) const;
+    // Modding SDK: CAP_MODS handshake digest advertised by accepted guest (host) or host (client).
+    bool peer_mods(uint8_t id, bool& has, ModHandshakeDigest& out) const;
+    bool host_mods(bool& has, ModHandshakeDigest& out) const;
     // BUG-1107, host: a stable key of a player for state the host keeps across its rejoin (Space colonies, cargo hold,
     // badges, Rivals budget). From its rejoin token when its HELLO had one (hashed: the key is never sent or shown),
     // else from its session name (an older SporeCoop). The same game after a crash or a leave has the same key; a

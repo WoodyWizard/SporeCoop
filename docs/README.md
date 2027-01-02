@@ -16,11 +16,17 @@ Core numbered guides describing the live architecture, protocol, reverse-enginee
 10. [Development pipeline](10-dev-pipeline.md) - test lanes, the lab, warm resets, invariants, chaos bot, bad network, fixtures, git and knowledge rules.
 11. [Rivals: own bases in one world](11-rivals.md) - the second session mode (design): every player with its own nest, tribe, nation and empire, a race through every stage, war, peace and alliances between players, influence over NPC factions, the draft and the Chronicle.
 12. [AI playtest runner](12-ai-playtest.md) - automated long-run multi-instance AI playtesting across stages.
+17. [Modding SDK](17-modding-sdk.md) - C99/C++17 cross-compiler SDK (v1.1), 12 API domains, 65 typed hooks, 50-mod porting matrix, and total-conversion extensions.
+18. [CompatHub](18-compathub.md) - bundled default compatibility hub (`sporecoop.compathub`) covering 103 verified Spore mods with limit guards, zero-edit runtime shims, and official native mod auto-yield priority.
 
 ### Operational & Player Guides
 
 * [Installation and troubleshooting](INSTALL.md) (for players), [Reporting a problem](REPORTING.md), [known issues](known-issues.md), [tickets index](tickets/README.md).
 * [Contributing](../CONTRIBUTING.md), [Release trust](release-trust.md) (antivirus false positives, provenance, signing; owner steps), [security](../SECURITY.md).
+* [Modding SDK Landing Page](../sdk/README.md) - `sdk/` directory map, 3 integration paths (native SDK / ModAPI bridge, `.package`, CompatHub), and AI coding agent setup.
+* [Modding & Compatibility Agent Playbook](../sdk/AGENTS.md) - mod classification tree, static conflict audit checklist, SDK v1.1 pattern lookup, integration recipes, and verification steps for AI coding agents.
+* [Copy-Paste AI Modding Prompts](../sdk/AI_PROMPT.md) - ready-to-use prompts for ModAPI bridges, new native SDK v1.1 mods, and CompatHub profiles `#104+`, plus Top 10 32-bit Spore modding pitfalls.
+* [SporeCoop Modding Agent Skill](../.agents/skills/sporecoop-modding/SKILL.md) - concise step-by-step skill for AI coding agents adapting any Spore mod to SporeCoop.
 * Stage-by-stage reverse engineering notes: [re/](re/).
 
 ## Historical Plans, Audits & Archive

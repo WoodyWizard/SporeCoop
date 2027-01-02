@@ -438,6 +438,15 @@ def run(restart):
     check(st and '(1' in st['settings']['text'], f'host: the Settings button counts the changed setting ({st and st["settings"]["text"]!r})')
     probs = layout_problems(hc)
     check(not probs, f'host: the lobby with a changed setting: captions fit, nothing overlaps {probs} (BUG-0904)')
+    # Mods tab: open from Lobby header, verify layout_problems == [] and return cleanly via modsback
+    check(host.click('mods'), 'host: Mods tab button visible in the lobby')
+    st = host.wait(lambda s: s.get('page') == 'mods' and s.get('modsback', {}).get('vis'), 10, 'the Mods page')
+    check(st is not None, 'host: the Mods tab opens from the lobby')
+    probs = layout_problems(hc)
+    check(not probs, f'host: the Mods tab: captions fit, nothing overlaps {probs}')
+    host.click('modsback')
+    st = host.wait(lambda s: s.get('page') == 'lobby', 5, 'back in the lobby from Mods')
+    check(st is not None, 'host: < Lobby returns cleanly from Mods to the lobby')
     host.click('close')
     check(host.wait(lambda s: s['open'] == '0', 10, 'closed') is not None, 'host: the window closes')
 
@@ -663,9 +672,18 @@ def run(restart):
     check(st is not None, f'guest: joined by a typed host name (localhost:{lane.PORT}): {st and st["rows"]}')
     st = host.wait(lambda s: len(s['rows']) == 2, 20, 'the guest is back')
     check(st is not None, 'host: the guest is back in the lobby')
+    # Wait for any rejoin world share + guest reload to finish so F9 does not step aside mid-click.
+    time.sleep(2)
     t0 = time.time()
-    while time.time() - t0 < 240 and not (gc.call('coop.avatar')['ok'] and 'players=2' in hc.call('coop.status')['out']):
-        time.sleep(2)
+    while time.time() - t0 < 240:
+        hst = hc.call('coop.status').get('out', '')
+        gst = gc.call('coop.status').get('out', '')
+        sharing = ('sending world' in hst) or ('share for ' in hst)
+        loading = ('load queued' in gst) or ('busy: loading' in gst) or ('receiving world:' in gst)
+        if not sharing and not loading and gc.call('coop.avatar')['ok'] and 'players=2' in hst:
+            break
+        time.sleep(1)
+    gc.call('wait.frames 60 30000')
 
     if guest.state().get('open') != '1':
         gc.call(f'key {VK_F9}')

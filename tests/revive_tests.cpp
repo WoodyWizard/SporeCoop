@@ -705,6 +705,52 @@ int main()
         cd.clear();
         CHECK(cd.empty() && cd.size() == 0);
     }
+    // P1-10: Extended revive windows (120 s and 300 s) must expire immediately on party_wipe()
+    // without leaving active watches pending or repeating party-wipe announcements.
+    {
+        for (double ext_win : {120.0, 300.0}) {
+            Watch w_active{11, true, 100.0, -1.0, false, {"s:host", 1, false}};
+            Watch w_default_arg{12, true, 100.0, -1.0, false, {"s:guest1", 1, false}};
+            Watch w_interrupted{13, true, 100.0, -1.0, false, {"s:guest2", 1, false}};
+            w_interrupted.lose_state();
+
+            // Non-wiped extended watch stays alive past the default 60 s window and can still resume.
+            CHECK(step(w_active, false, 180.0, ext_win) == Step::Waiting);
+            CHECK(near((float)seconds_left(w_active, 180.0, ext_win), (float)(ext_win - 80.0)));
+            CHECK(w_interrupted.awaiting_retry(180.0, ext_win));
+            CHECK(!interrupted_expired(w_interrupted, 180.0, ext_win));
+
+            // Party wipe triggers strictly after kWipeAfterS (2 s) when nobody stands.
+            double wipe_since = -1.0;
+            CHECK(!wipe_due(wipe_since, true, false, 100.0));
+            CHECK(!wipe_due(wipe_since, true, false, 102.0));
+            CHECK(wipe_due(wipe_since, true, false, 102.1));
+
+            w_active.party_wipe(102.1, ext_win);
+            w_default_arg.party_wipe(102.1); // explicit wiped flag still forces expiry even with 1-arg call
+            w_interrupted.party_wipe(102.1, ext_win);
+
+            // Immediate expiration on the same tick (even if a helper becomes nearby on that tick).
+            CHECK(near((float)seconds_left(w_active, 102.1, ext_win), 0.f));
+            CHECK(near((float)seconds_left(w_default_arg, 102.1, ext_win), 0.f));
+            CHECK(step(w_active, false, 102.1, ext_win) == Step::Expired);
+            CHECK(step(w_active, true, 102.1, ext_win) == Step::Expired);
+            CHECK(step(w_default_arg, false, 102.1, ext_win) == Step::Expired);
+            CHECK(interrupted_expired(w_interrupted, 102.1, ext_win));
+            CHECK(!w_interrupted.awaiting_retry(102.1, ext_win));
+            CHECK(!w_interrupted.resume(13, "s:guest2", 1, 102.1, true, ext_win));
+
+            // Finishing expired watches clears active/wiped so wipe_due never repeats on the next tick.
+            w_active.finish(true, 102.1);
+            w_default_arg.finish(true, 102.1);
+            w_interrupted.finish(true, 102.1);
+            CHECK(!w_active.active && !w_active.wiped);
+            CHECK(!w_default_arg.active && !w_default_arg.wiped);
+            CHECK(!w_interrupted.interrupted && !w_interrupted.wiped);
+            CHECK(!wipe_due(wipe_since, false, false, 102.2));
+            CHECK(wipe_since < 0.0);
+        }
+    }
     printf("revive_tests: %s\n", g_fail ? "FAIL" : "ok");
     return g_fail ? 1 : 0;
 }

@@ -200,6 +200,7 @@ std::string foreign_hooks()
                  {"nvspcap", "NVIDIA overlay"},             {"igo32", "EA / Origin overlay"},
                  {"reshade", "ReShade"},                    {"dgvoodoo", "dgVoodoo"},
                  {"modapi", "Spore ModAPI"},                {"sporemodapi", "Spore ModAPI"},
+                 {"ribosome", "Ribosome"},
                  {"fraps", "Fraps"},                        {"obs-", "OBS capture"},
                  {"graphics-hook", "OBS capture"}};
     std::string out;

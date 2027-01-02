@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d9.h>
 #include <iphlpapi.h>
 
 #include <algorithm>
@@ -36,6 +37,8 @@
 #include "game.h"
 #include "i18n.h"
 #include "modes.h"
+#include "modsdk.h"
+#include "modsdk_hooks.h"
 #include "stage_epoch.h"
 #include "world_id.h"
 #include "world_name.h"
@@ -202,6 +205,11 @@ uint32_t g_lan_fake_until = 0;
 void chat_log(const std::string& s, uint32_t argb, uint8_t sender, MessageType type)
 {
     g_chat.push(s, argb, sender, H ? H->time_seconds() : 0.0, type);
+}
+
+void chat_log_event(SystemEvent ev, const std::string& arg, const std::string& rendered, uint32_t argb)
+{
+    g_chat.push(rendered, argb, 0xFF, H ? H->time_seconds() : 0.0, MessageType::System, ev, arg);
 }
 
 // an event everybody sees (feed + lobby chat): guests send it to the host, the host relays it
@@ -958,6 +966,7 @@ static void diag_tick(double now)
     s += g_sess.status() + world::status();
     s += "busy: " + busy::names(game_busy()) + "\n"; // BUG-0404: the busy gate
     s += host_busy_status(); // C3 (BUG-1142)
+    s += modsdk::diag_summary();
     for (auto& [id, r] : g_remotes)
         s += "remote " + std::to_string(id) + " '" + r.name + "' puppet " + (r.puppet ? "yes" : "no") + "\n";
     size_t first = g_chat.size() > 8 ? g_chat.size() - 8 : 0;
@@ -982,7 +991,12 @@ static const char* diag_context_fn(void*)
 static void on_fault(void*, int, void* arg)
 {
     support::on_fault();
-    H->log(M, SK_WARN, "a fault in the mod's code was caught: %s", arg ? (const char*)arg : "?");
+    const char* farg = arg ? (const char*)arg : "?";
+    std::string mod_attr = modsdk::fault_attribution(arg ? (const char*)arg : nullptr);
+    if (!mod_attr.empty())
+        H->log(M, SK_WARN, "a fault in the mod's code was caught: %s (%s)", farg, mod_attr.c_str());
+    else
+        H->log(M, SK_WARN, "a fault in the mod's code was caught: %s", farg);
     if (g_fault_told)
         return;
     g_fault_told = true;
@@ -1423,6 +1437,10 @@ static void frame_stage_ticks(double now)
     fov::tick(g_mode); // WP-Q1 of 0.7.99 (BUG-0866): reset widened third-person FOV when leaving Creature/Adventure
     adventure::tick(now); // WP-A of 0.7.99 (BUG-1474, BUG-0793): co-op Galactic Adventures shared run and host actors
     adv_editor::tick(now); // WP-AE of 0.8.0 (BUG-0863): shared Adventure Editor
+    static double s_modsdk_prev_now = 0.0;
+    float mod_dt = s_modsdk_prev_now > 0.0 ? (float)std::clamp(now - s_modsdk_prev_now, 0.0, 0.5) : 0.0f;
+    s_modsdk_prev_now = now;
+    modsdk::tick(now, mod_dt);
 }
 
 // on_frame, phase: our player state (net::state_due: every 0.05 s, a stop at once) and the echo test remote
@@ -2137,8 +2155,89 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
     return v;
 }
 
-void on_overlay(void*, int, void*)
+using SporeKitOverlayBracketFn = void(__cdecl*)(int);
+using SporeKitSetOverlayBracketCbFn = void(__cdecl*)(SporeKitOverlayBracketFn);
+
+static void __cdecl on_sporekit_d3d_overlay_bracket(int active)
 {
+    modsdk_hooks::set_d3d_inside_overlay(active != 0);
+}
+
+static void set_sporekit_overlay_bracket_bridge(bool enable)
+{
+    HMODULE kit = GetModuleHandleA("sporekit.dll");
+    if (kit) {
+        FARPROC raw = GetProcAddress(kit, "sporekit_set_overlay_bracket_cb");
+        SporeKitSetOverlayBracketCbFn setter = nullptr;
+        if (raw)
+            memcpy(&setter, &raw, sizeof(setter));
+        if (setter)
+            setter(enable ? &on_sporekit_d3d_overlay_bracket : nullptr);
+    }
+    if (!enable)
+        modsdk_hooks::set_d3d_inside_overlay(false);
+}
+
+static void dispatch_d3d_reset(uint8_t phase, void* dev)
+{
+    if (!modsdk_hooks::has_hooks(SC_HOOK_D3D_RESET))
+        return;
+    int sw = 0, sh = 0;
+    if (H && H->screen_size)
+        H->screen_size(&sw, &sh);
+    if (phase == 1u && (sw <= 0 || sh <= 0) && dev) {
+        auto* d3d = static_cast<IDirect3DDevice9*>(dev);
+        IDirect3DSurface9* bb = nullptr;
+        if (SUCCEEDED(d3d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+            D3DSURFACE_DESC desc{};
+            if (SUCCEEDED(bb->GetDesc(&desc))) {
+                sw = static_cast<int>(desc.Width);
+                sh = static_cast<int>(desc.Height);
+            }
+            bb->Release();
+        }
+        if (sw <= 0 || sh <= 0) {
+            D3DVIEWPORT9 vp{};
+            if (SUCCEEDED(d3d->GetViewport(&vp))) {
+                sw = static_cast<int>(vp.Width);
+                sh = static_cast<int>(vp.Height);
+            }
+        }
+    }
+    ScEvD3dReset ev{};
+    ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+    ev.width = sw > 0 ? static_cast<uint32_t>(sw) : 0u;
+    ev.height = sh > 0 ? static_cast<uint32_t>(sh) : 0u;
+    ev.phase = phase;
+    ev.device = reinterpret_cast<uintptr_t>(dev);
+    modsdk_hooks::dispatch(SC_HOOK_D3D_RESET, &ev);
+}
+
+static void on_device_lost(void*, int, void* dev)
+{
+    dispatch_d3d_reset(0u, dev);
+}
+
+static void on_device_reset(void*, int, void* dev)
+{
+    dispatch_d3d_reset(1u, dev);
+}
+
+void on_overlay(void*, int, void* dev)
+{
+    struct OverlayFlagScope {
+        bool prev;
+        OverlayFlagScope() noexcept : prev(modsdk_hooks::is_d3d_inside_overlay())
+        {
+            if (!prev)
+                modsdk_hooks::set_d3d_inside_overlay(true);
+        }
+        ~OverlayFlagScope() noexcept
+        {
+            if (!prev)
+                modsdk_hooks::set_d3d_inside_overlay(false);
+        }
+    } overlay_flag_scope;
     SkFrameScope frame_scope;
     if (!gamefixes::sim_readable_cache_active())
         skg::reset_readable_cache_root();
@@ -2281,6 +2380,8 @@ void on_overlay(void*, int, void*)
             if (H->world_to_screen(w, sc) && sc[0] >= 0 && sc[1] >= 0 && sc[0] < sw && sc[1] < sh)
                 pfind::tag("player", g.id, g.name, sc[0], sc[1], w, 0);
         }
+    if (!ui_or_modal && !loading_now)
+        modsdk::on_overlay(dev);
     pfind::labels_flush(); // BUG-0949: the tags and arrows of this pass, apart and off the HUD
     const float sw_f = notify::screen_width_or(sw > 0 ? (float)sw : 1440.f);
     hud_dock::HudSnapshot hud;
@@ -2353,7 +2454,7 @@ void on_overlay(void*, int, void*)
     }
 
     const float card_w = hud_dock::dock_width(sw_f, civ_inset);
-    const float foot_wrap_w = std::max(120.f, card_w - 36.f);
+    const float foot_wrap_w = std::max(120.f, card_w - 58.f);
     std::string legacy_pack_unwrapped;
     const bool has_partner = g_sess.players().size() > 1;
     if (g_sess.connected() && g_mode == modes::kCreature) {
@@ -2396,6 +2497,14 @@ void on_overlay(void*, int, void*)
                 lcol = rev_pct > 0.f ? 0xFF60FF60u : 0xFFFF6060u;
             }
             hud.footer.push_back({lline, lcol});
+        }
+    }
+
+    if (hud.footer.size() < hud_dock::kMaxFooterLines) {
+        const size_t avail = hud_dock::kMaxFooterLines - hud.footer.size();
+        for (auto& [mline, mcol] : modsdk::hud_extra_lines(avail)) {
+            if (!mline.empty() && hud.footer.size() < hud_dock::kMaxFooterLines)
+                hud.footer.push_back({std::move(mline), mcol});
         }
     }
 
@@ -3144,8 +3253,12 @@ void init_ui()
     a.say = [](const std::string& t) {
         if (support::chat_command(t)) // "/bug <text>" (docs/REPORTING.md#reporting-support)
             return;
-        if (g_sess.connected())
-            g_sess.send_chat(t);
+        if (g_sess.connected()) {
+            std::string msg = t;
+            if (!dispatch_outbound_chat_hook(msg))
+                return;
+            g_sess.send_chat(msg);
+        }
     };
     a.chat_state = []() -> const ChatState* { return &g_chat; };
     a.lan_games = [] {
@@ -3368,12 +3481,22 @@ void init_ui()
         return adventure::host_invite(title, can) && can;
     };
     a.join_adventure_do = [](std::string& err) { return adventure::join_host_adventure(err); };
+    a.mods_snapshot = modsdk::ui_snapshot;
+    a.mod_toggle = modsdk::ui_toggle_mod;
+    a.mod_set_policy = modsdk::ui_set_policy;
+    a.mod_set_option = modsdk::ui_set_option;
+    a.mod_rescan = modsdk::ui_rescan;
+    a.mod_copy_list = [] { return modsdk::ui_copy_modlist(); };
+    a.mod_open_folder = modsdk::ui_open_folder;
+    a.localize_compat = localize_compat_text;
     a.default_port = default_port();
     coop_ui::init(H, M, std::move(a));
 }
 
 void on_unload()
 {
+    set_sporekit_overlay_bracket_bridge(false);
+    modsdk::shutdown();
     store::flush_pending(); // BUG-2005: flush any pending per-player store write synchronously before shutdown
     editor_depth::shutdown();
     creations::unmount_slot_cache();
@@ -3953,6 +4076,9 @@ static void init_session()
     }
     keepalive_start();
     H->subscribe(M, SK_EV_OVERLAY, on_overlay, nullptr);
+    H->subscribe(M, SK_EV_DEVICE_LOST, on_device_lost, nullptr);
+    H->subscribe(M, SK_EV_DEVICE_RESET, on_device_reset, nullptr);
+    set_sporekit_overlay_bracket_bridge(true);
 }
 
 // sporekit_mod_main, phase: teamplay and the game hooks of the creature stage and its editors (vote.cpp, puppets.cpp)
@@ -4280,6 +4406,54 @@ extern "C" SK_EXPORT const SkModInfo* sporekit_mod_main(const SkHost* host, SkMo
     init_world_share();
     init_player_modules();
     init_session();
+    {
+        modsdk::Ctx mc;
+        mc.sess = &g_sess;
+        mc.feed = feed;
+        mc.feed_kind = feed_kind;
+        mc.chat_log = [](const std::string& t) { chat_log(t); };
+        mc.my_name = [] { return g_name; };
+        mc.mode = [] { return g_mode; };
+        mc.world = [] { return g_world; };
+        mc.world_name = [] { return modes::current_world_name(); };
+        mc.is_rivals = [] {
+            return (g_mode == modes::kSpace && spaceext::rivals()) || rivals::active_in_stage() || pfind::g_test_rivals;
+        };
+        mc.is_paused = [] { return (game_busy() & busy::kPaused) != 0; };
+        mc.input_blocked = [] { return g_menu_up.load() || coop_ui::is_open() || g_text_up.load(); };
+        mc.local_entity = [] { return g_local; };
+        mc.entity_net_id = [](void* raw) -> uint32_t {
+            uint16_t nid = npc::id_of(raw);
+            return nid != 0xFFFFu ? (uint32_t)nid : 0xFFFFFFFFu;
+        };
+        mc.entity_by_net_id = [](uint32_t nid) -> void* {
+            if (nid > 0xFFFFu)
+                return nullptr;
+            if (g_sess.role() == net::Role::Client)
+                return npc::proxy((uint16_t)nid);
+            return npc::host_npc((uint16_t)nid);
+        };
+        mc.peer_live_state = [](uint8_t pid) -> modsdk::PeerLiveState {
+            modsdk::PeerLiveState out{};
+            auto it = g_remotes.find(pid);
+            if (it != g_remotes.end() && !it->second.buf.empty()) {
+                const auto& ls = it->second.buf.latest();
+                out.raw_mode_id = ls.mode;
+                out.place_id = ls.world;
+                out.has_state = true;
+            }
+            return out;
+        };
+        mc.is_autosave_active = [] { return world::current_save_is_autosave(); };
+        mc.on_package_mounted = [] { creations::clear_negative_key_cache(); };
+        mc.probe_part_known = [](uint32_t id, uint32_t group) { return creations::part_known(id, group); };
+        modsdk_hooks::set_net_id_lookup([](void* raw) -> uint32_t {
+            uint16_t nid = npc::id_of(raw);
+            return nid != 0xFFFFu ? static_cast<uint32_t>(nid) : 0xFFFFFFFFu;
+        });
+        modsdk::init(H, M, std::move(mc));
+        autosave::set_inhibit_probe(modsdk::autosave_inhibited, modsdk::autosave_inhibit_reason);
+    }
     register_commands_core();
     coop_register_debug_commands(H, M);
     init_creature_hooks();
@@ -4290,6 +4464,7 @@ extern "C" SK_EXPORT const SkModInfo* sporekit_mod_main(const SkHost* host, SkMo
     register_commands_cell();
     init_civ_and_space();
     register_commands_stages();
+    modsdk::load_all();
     init_ui();
     adapters::init(H, M);
     register_commands_ui();

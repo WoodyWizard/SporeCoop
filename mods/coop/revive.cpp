@@ -25,6 +25,7 @@
 #include "revive_logic.h"
 #include "rivals.h"
 #include "settings.h"
+#include "modsdk_hooks.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -70,6 +71,7 @@ static net::Vec3 g_anchor;      // where it fell
 static net::Quat g_facing;
 static double g_local_start, g_last_request, g_protect_until, g_revive_cd_until, g_cd_note_at, g_unavail_note_at,
     g_test_give_up, g_give_up_sent;
+static double g_local_window_s = kWindowS;
 // BUG-2026 / BUG-2258: timestamp of initial KO collapse or last lying-pose re-assertion (revive_logic.h).
 static double g_down_pose_at = -1.0;
 // GD-07 (BUG-1808): cooldown persistence across disconnect/rejoin, down-time CD pause, and deferred Editor death fees.
@@ -89,7 +91,12 @@ static bool g_kill_was_baby;
 static double g_kill_next, g_kill_until;
 // ---- host
 static std::array<Watch, kMaxPlayers> g_watch;
+static std::array<double, kMaxPlayers> g_watch_window{};
 static std::array<net::Vec3, kMaxPlayers> g_watch_pos{};
+static double watch_window(uint8_t p)
+{
+    return (p < kMaxPlayers && g_watch_window[p] >= 1.0) ? g_watch_window[p] : kWindowS;
+}
 static std::array<std::array<double, kMaxPlayers>, kMaxPlayers> g_pvp_hit_at{}; // BUG-1685: [attacker][victim]
 static double g_wipe_since = -1, g_lines_next;
 static double g_host_no_avatar_since = -1; // BUG-1708 (CRE-13): brief nest-respawn grace when Host has no avatar
@@ -366,6 +373,8 @@ static void forget(bool clear_cooldowns = true)
     g_kill_body = {};
     g_kill_was_baby = false;
     g_watch = {};
+    g_watch_window = {};
+    g_local_window_s = kWindowS;
     g_pvp_hit_at = {};
     g_wipe_since = -1;
     g_host_no_avatar_since = -1;
@@ -416,10 +425,12 @@ void on_player_leave(uint8_t id)
         // BUG-1708 (CRE-12): unconditionally reset g_watch[id] (including inactive w.id) so a newcomer
         // reusing slot id starting at g_serial=0 is never locked out by the departed player's old w.id.
         const Watch departed = g_watch[id];
+        const double departed_win = watch_window(id);
         g_watch[id] = {};
+        g_watch_window[id] = 0.0;
         const double now = H ? H->time_seconds() : 0.0;
         // BUG-1924: a timeout can arrive after the last position has already gone stale.
-        if (departed.active || departed.awaiting_retry(now)) {
+        if (departed.active || departed.awaiting_retry(now, departed_win)) {
             // GD-07 (BUG-1808): disconnecting while downed cannot escape death DNA fee or revive cooldown.
             const std::string& key = departed.guest.key; // BUG-1923: the slot no longer identifies its owner.
             if (now > 0.0)
@@ -577,6 +588,16 @@ static void resolve(const Verdict& v)
     if (!body || !in_creature() || !alive(body))
         return; // (it died another way meanwhile: the game's death is done)
     if (v.result == R_REVIVED) {
+        if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_KO_REVIVE)) {
+            ScEvCreatureKoRevive ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.peer_id = static_cast<uint32_t>(me());
+            ev.reviver_peer_id = SC_PEER_INVALID;
+            ev.state = 2u; // revived
+            ev.downed_timer_sec = 0.f;
+            ev.is_host = is_host() ? 1u : 0u;
+            modsdk_hooks::dispatch(SC_HOOK_CREATURE_KO_REVIVE, &ev);
+        }
         const double now = H->time_seconds();
         game::set_health(body, std::max(1.f, game::max_health(body) * kUpHealth));
         if (skg::readable((const uint8_t*)body + game::kHungerOff, 4) && game::hunger(body) < 25.f)
@@ -595,6 +616,16 @@ static void resolve(const Verdict& v)
         if (C.feed)
             C.feed(i18n::tr("You are back on your feet."));
         return;
+    }
+    if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_KO_REVIVE)) {
+        ScEvCreatureKoRevive ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(me());
+        ev.reviver_peer_id = SC_PEER_INVALID;
+        ev.state = 3u; // respawned
+        ev.downed_timer_sec = 0.f;
+        ev.is_host = is_host() ? 1u : 0u;
+        modsdk_hooks::dispatch(SC_HOOK_CREATURE_KO_REVIVE, &ev);
     }
     g_revive_cd_until = 0; // actual death clears the cooldown for the fresh respawn
     g_revive_cd_world = 0;
@@ -729,6 +760,22 @@ bool down_now(void* avatar, float& damage)
         }
         return false;
     }
+    double win_s = kWindowS;
+    if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_KO_REVIVE)) {
+        ScEvCreatureKoRevive ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.peer_id = static_cast<uint32_t>(me());
+        ev.reviver_peer_id = SC_PEER_INVALID;
+        ev.state = 1u; // knocked_out
+        ev.downed_timer_sec = static_cast<float>(kWindowS);
+        ev.is_host = is_host() ? 1u : 0u;
+        const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CREATURE_KO_REVIVE, &ev);
+        if (rc == SC_HOOK_BLOCK)
+            return false;
+        if (rc == SC_HOOK_MODIFIED && std::isfinite(ev.downed_timer_sec))
+            win_s = std::clamp(static_cast<double>(ev.downed_timer_sec), 1.0, 300.0);
+    }
+    g_local_window_s = win_s;
     // Bind once. Re-capturing the pointer at verdict time could target a recycled pool slot.
     g_body = game::live_ref(avatar, 0x18EB45Eu);
     if (!g_body)
@@ -749,13 +796,14 @@ bool down_now(void* avatar, float& damage)
     g_downs++;
     char b[240];
     snprintf(b, sizeof b, i18n::tr("%s is down! Stand next to them within %d s to revive them."),
-             C.sess->name_of(me()).c_str(), (int)kWindowS);
+             C.sess->name_of(me()).c_str(), (int)std::lround(win_s));
     note(b, true);
     if (C.feed)
         C.feed(i18n::tr("You are down: a partner standing next to you revives you. Hold G to give up."));
     H->log(M, SK_INFO, "revive: own creature down (knockout %u, hit %.1f on %.1f health)", g_local_id, hit, hp);
     if (is_host()) {
         g_watch[me()] = {g_local_id, true, now, -1, false};
+        g_watch_window[me()] = win_s;
         g_lines_next = 0;
     } else {
         send(0, K_DOWN, g_local_id);
@@ -849,7 +897,7 @@ static void send_lines(double now, bool any)
             continue;
         Line l;
         l.player = p;
-        l.tenths = tenths_left(seconds_left(w, now, kWindowS));
+        l.tenths = tenths_left(seconds_left(w, now, watch_window(p)));
         l.revive = (uint8_t)std::lround(revive_progress(w, now) * 100);
         lines.push_back(l);
     }
@@ -931,15 +979,15 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
             standing_any = true;
         }
     if (wipe_due(g_wipe_since, any, standing_any, now)) {
-        for (auto& w : g_watch)
-            w.party_wipe(now);
+        for (uint8_t v = 0; v < kMaxPlayers; ++v)
+            g_watch[v].party_wipe(now, watch_window(v));
         g_wipes++;
         note(i18n::tr("The whole party is down: everyone dies and respawns at the nest."), true);
     }
     for (uint8_t v = 0; v < kMaxPlayers; ++v) {
         Watch& w = g_watch[v];
         if (!w.active) {
-            if (v != my && interrupted_expired(w, now, kWindowS)) {
+            if (v != my && interrupted_expired(w, now, watch_window(v))) {
                 const bool gave_up = w.gave_up;
                 w.gave_up = false;
                 (gave_up ? g_gave_up : g_expired)++;
@@ -982,14 +1030,27 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         // BUG-1685: exclude War rivals and recent PvP/friendly-fire attackers from proximity auto-revive.
         bool near = v != my && host_standing && can_revive_pair(my, v, now) &&
                     net::dist(game::position(avatar), at) <= kReachM;
+        uint32_t reviver_id = near ? static_cast<uint32_t>(my) : SC_PEER_INVALID;
         for (const auto& p : peers)
             if (!near && p.id != v && p.id < kMaxPlayers && helpers[p.id] &&
-                can_revive_pair(p.id, v, now) && net::dist(p.pos, at) <= kReachM)
+                can_revive_pair(p.id, v, now) && net::dist(p.pos, at) <= kReachM) {
                 near = true;
+                reviver_id = static_cast<uint32_t>(p.id);
+            }
         const bool gave_up = w.gave_up;
-        const Step st = step(w, near, now, kWindowS);
+        const Step st = step(w, near, now, watch_window(v));
         if (st == Step::Waiting)
             continue;
+        if (v != my && modsdk_hooks::has_hooks(SC_HOOK_CREATURE_KO_REVIVE)) {
+            ScEvCreatureKoRevive ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.peer_id = static_cast<uint32_t>(v);
+            ev.reviver_peer_id = (st == Step::Revived) ? reviver_id : SC_PEER_INVALID;
+            ev.state = (st == Step::Revived) ? 2u : 3u;
+            ev.downed_timer_sec = 0.f;
+            ev.is_host = 1u;
+            modsdk_hooks::dispatch(SC_HOOK_CREATURE_KO_REVIVE, &ev);
+        }
         const std::string who = C.sess->name_of(v);
         Verdict vd;
         vd.id = w.id;
@@ -1044,7 +1105,7 @@ static void guest_tick(double now)
         send(0, K_GIVE_UP, g_local_id);
         H->log(M, SK_INFO, "revive: this player gave up (knockout %u)", g_local_id);
     }
-    if (now - g_local_start >= kWindowS + kNoHostS) { // the host never answered (it left this world)
+    if (now - g_local_start >= g_local_window_s + kNoHostS) { // the host never answered (it left this world)
         g_self_ended++;
         note(i18n::tr("Nobody revived you: back at the nest."), false);
         Verdict v;
@@ -1280,7 +1341,7 @@ void on_message(uint8_t from, net::Reader& r)
                     }
                 }
             }
-            if (w.resume(id, pkey, world, now, has_peer))
+            if (w.resume(id, pkey, world, now, has_peer, watch_window(from)))
                 g_lines_next = 0;
             return;
         }
@@ -1299,7 +1360,21 @@ void on_message(uint8_t from, net::Reader& r)
         }
         if (w.active)
             H->log(M, SK_INFO, "revive: player %u knockout %u replaced orphaned knockout %u (H10-A)", from, id, w.id);
+        double win_s = kWindowS;
+        if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_KO_REVIVE)) {
+            ScEvCreatureKoRevive ev{};
+            ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+            ev.peer_id = static_cast<uint32_t>(from);
+            ev.reviver_peer_id = SC_PEER_INVALID;
+            ev.state = 1u;
+            ev.downed_timer_sec = static_cast<float>(kWindowS);
+            ev.is_host = 1u;
+            const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CREATURE_KO_REVIVE, &ev);
+            if (rc == SC_HOOK_MODIFIED && std::isfinite(ev.downed_timer_sec))
+                win_s = std::clamp(static_cast<double>(ev.downed_timer_sec), 1.0, 300.0);
+        }
         w = {id, true, now, -1, false, {pkey, world, C.has_wallet && C.has_wallet(from)}};
+        g_watch_window[from] = win_s;
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u down (knockout %u)", from, id);
     } else if (kind == K_GIVE_UP && g_watch[from].id == id && g_watch[from].blocks_helper()) {
@@ -1322,7 +1397,7 @@ float seconds_left_of(uint8_t player)
         return 0;
     const double now = H->time_seconds();
     if (is_host())
-        return g_watch[player].active ? (float)std::max(0.1, seconds_left(g_watch[player], now, kWindowS)) : 0.f;
+        return g_watch[player].active ? (float)std::max(0.1, seconds_left(g_watch[player], now, watch_window(player))) : 0.f;
     for (const auto& x : g_remote)
         if (x.l.player == player && x.until > now)
             return (float)(x.until - now);
@@ -1342,7 +1417,7 @@ void for_each_downed(void (*fn)(void* body, uint8_t player, float seconds, float
                 continue;
             void* body = p == my ? game::live(g_body) : C.puppet_of ? C.puppet_of(p) : nullptr;
             if (body && game::creature_listed(body))
-                fn(body, p, (float)seconds_left(w, now, kWindowS), revive_progress(w, now), user);
+                fn(body, p, (float)seconds_left(w, now, watch_window(p)), revive_progress(w, now), user);
         }
         return;
     }
@@ -1391,9 +1466,9 @@ std::string command(const std::vector<std::string>& a)
              "game_dead=%d debt=%.1f\n  downs=%u revives=%u expired=%u gave_up=%u died_other=%u wipes=%u blows_held=%u "
              "requests=%u lines_sent=%u lines_rx=%u lines_bad=%u results_rx=%u self_ended=%u kill_retries=%u "
              "old_refused=%u cd_skips=%u\n  last_result=%u last_price_kind=%u last_price=%.1f charged_kind=%u charged=%.1f\n  last: %s\n",
-             (int)on(), (int)g_hold_fix, (int)g_own_price_fix, kWindowS,
+             (int)on(), (int)g_hold_fix, (int)g_own_price_fix, g_local_window_s,
              cooldown_left(now, g_revive_cd_until, g_cooldown_fix), (int)down(), g_local_id,
-             g_body ? std::max(0.0, g_local_start + kWindowS - now) : 0.0, av ? game::health(av) : -1.f,
+             g_body ? std::max(0.0, g_local_start + g_local_window_s - now) : 0.0, av ? game::health(av) : -1.f,
              av ? (int)game::is_dead(av) : -1, own_progress::local_debt(), g_downs, g_revives, g_expired, g_gave_up,
              g_died_other, g_wipes, g_blows_held, g_requests, g_lines_sent, g_lines_rx, g_lines_bad, g_results_rx,
              g_self_ended, g_kill_retries, g_old_refused, g_cd_skips, (unsigned)g_last_verdict.result,
@@ -1406,7 +1481,7 @@ std::string command(const std::vector<std::string>& a)
             if (!w.active)
                 continue;
             snprintf(b, sizeof b, "  player %u: knockout %u left=%.1fs revive=%.0f%% gave_up=%d at (%.1f %.1f %.1f)\n", p,
-                     w.id, seconds_left(w, now, kWindowS), revive_progress(w, now) * 100, (int)w.gave_up,
+                     w.id, seconds_left(w, now, watch_window(p)), revive_progress(w, now) * 100, (int)w.gave_up,
                      g_watch_pos[p].x, g_watch_pos[p].y, g_watch_pos[p].z);
             out += b;
         }

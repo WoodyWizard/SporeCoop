@@ -362,6 +362,8 @@ uint8_t give_target();
 void add_mark(uint8_t from, const net::Vec3& p, uint32_t mode);
 void chat_log(const std::string& s, uint32_t argb = 0, uint8_t sender = 0xFF,
               MessageType type = MessageType::System);
+void chat_log_event(SystemEvent ev, const std::string& arg, const std::string& rendered, uint32_t argb = 0);
+std::string localize_compat_text(const std::string& text);
 void feed(const std::string& s);
 void feed_kind(const std::string& s, const char* kind);
 void give_target_cycle();
@@ -640,6 +642,7 @@ void set_role(uint8_t role);
 void setup_callbacks();
 void share_failed(uint8_t peer, uint32_t tag, bool planet_missing);
 void share_wait_tick();
+bool dispatch_outbound_chat_hook(std::string& text);
 
 } // namespace coop_core
 using namespace coop_core;

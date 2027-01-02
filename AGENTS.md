@@ -165,6 +165,32 @@ Reusable agent workflow checklists live in `.agents/skills/`:
 * `triage-crash`: convert a crash/hang report (`crash-*.txt`, `report-*.txt`, `sporekit.log`, or
   player zip) into a build ID, crash signature, known-ticket match, and next action.
 * `merge-batch`: safely review, merge, and verify a batch of parallel agent branches into `main`.
+* `sporecoop-modding` (`.agents/skills/sporecoop-modding/SKILL.md`): classify, audit, adapt, and
+  verify any Spore mod (native SDK DLL, 32-bit MSVC ModAPI / Ribosome bridge, managed `.package`
+  pack, or zero-edit CompatHub shim) using SDK v1.1.
 
 Keep skills concise and procedural; detailed architecture, testing, and pipeline references live in
 `docs/`.
+
+## 6. Modding SDK and third-party mod compatibility
+
+When authoring native SporeCoop SDK mods, bridging 32-bit MSVC Spore ModAPI or Ribosome DLLs,
+packaging `.package` content mods, or adding third-party mod compatibility profiles and shims, read
+these guides first:
+* `.agents/skills/sporecoop-modding/SKILL.md`: actionable step-by-step AI agent skill for adapting
+  any Spore mod to SporeCoop (classification, static conflict audit, native priority vs. CompatHub,
+  hard invariants, and verification).
+* `sdk/README.md`: SDK v1.1 landing page, `sdk/` directory map, overview of the 3 integration
+  paths, official native mod priority, and AI coding agent setup guide.
+* `sdk/AGENTS.md`: AI agent playbook covering mod tier classification, static conflict auditing,
+  the source-pattern to SDK v1.1 primitive lookup table, direct bridge vs. CompatHub shim recipes,
+  hard ABI/authority/threading invariants, and step-by-step verification.
+* `sdk/AI_PROMPT.md`: ready-to-copy-paste prompts for adapting existing ModAPI/C++ mods, creating
+  new native SDK v1.1 mods, or adding CompatHub profile `#104+`, plus the Top 10 32-bit Spore
+  modding pitfalls checklist.
+* `docs/17-modding-sdk.md`: full Modding SDK v1.1 developer manual (12 API domains, all 65 typed
+  hooks, all 9 `ScLimitKind` elevations, all 20 v1.1 total-conversion methods, and 50-mod matrix).
+* `docs/18-compathub.md`: bundled CompatHub (`sporecoop.compathub`) 103-mod profile catalog,
+  zero-edit runtime shim architecture, and native-first auto-yield priority rules.
+* Public headers and offline validator: `sdk/include/sporecoop_mod_sdk.h`,
+  `sdk/include/sporecoop_mod.hpp`, and `python3 tools/mod_validate.py`.

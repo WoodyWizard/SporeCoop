@@ -154,6 +154,8 @@ static int g_menu_ms = -1;
 static std::atomic<int> g_game_ms{33};       // the game's own value, read before the first change
 static std::atomic<int> g_last_seen{-1};     // the value after SporeKit's last look / write (-1: never)
 static std::atomic<unsigned> g_others{0};    // changes by someone else seen
+static std::atomic<bool> g_owns_frame_limit{false}; // P1-15: true while SporeKit holds an active override on kFrameLimitMS
+static std::atomic<int> g_owned_written_ms{-1};     // P1-15: value written by SporeKit while holding ownership
 
 // BUG-0865: live 1-360 fps cap with high-resolution waitable timer pacing and borderless windowed mode
 static std::atomic<int> g_frame_target{-1}; // -1: unread from sporekit.ini, 0: auto (game default), 1..360: fps cap
@@ -163,6 +165,28 @@ static HANDLE g_pace_timer = nullptr;
 static bool g_pace_timer_tried = false;
 static bool g_pace_high_res = false;
 static LARGE_INTEGER g_qpc_freq{};
+
+static bool ribosome_present()
+{
+    static std::atomic<int> detected{0};
+    if (detected.load(std::memory_order_acquire) != 0)
+        return true;
+    // Do not permanently cache negative lookups: steam_api/sporekit initializes before version.dll
+    // finishes loading ribosome.dll. Re-check at most once per second until detected.
+    static std::atomic<uint64_t> last_check_ms{0};
+    const uint64_t now_ms = GetTickCount64() | 1ull;
+    uint64_t prev = last_check_ms.load(std::memory_order_relaxed);
+    if (prev != 0 && now_ms >= prev && now_ms - prev < 1000ull)
+        return false;
+    if (!last_check_ms.compare_exchange_strong(prev, now_ms, std::memory_order_acq_rel))
+        return detected.load(std::memory_order_acquire) != 0;
+    if (GetModuleHandleW(L"ribosome.dll") != nullptr) {
+        if (detected.exchange(1, std::memory_order_acq_rel) == 0)
+            SKLOG(SK_INFO, "coexistence: ribosome.dll detected; deferring unmodified frame-limit and borderless settings");
+        return true;
+    }
+    return false;
+}
 
 static void frame_target_ensure_loaded()
 {
@@ -329,10 +353,34 @@ void apply_frame_limit()
     }
     uint32_t mode = game_mode_id();
     bool menu = mode == 0 || mode == 0x2CCD1D2; // startup / GalaxyGameEntry
-    int want = skdisp::desired_frame_ms(g_frame_target.load(std::memory_order_acquire), fixed(g_fix_frametarget),
+    int target_fps = g_frame_target.load(std::memory_order_acquire);
+    const bool override_active =
+        (fixed(g_fix_frametarget) && target_fps > 0) || g_forced >= 0 || (menu && g_menu_ms >= 0);
+    if (ribosome_present() && !override_active) {
+        // P1-15: When relinquishing SporeKit's override back to Auto with Ribosome present, restore the saved
+        // game frame-limit value once if kFrameLimitMS still holds SporeKit's write (preserving any external write).
+        if (g_owns_frame_limit.exchange(false, std::memory_order_acq_rel)) {
+            int written = g_owned_written_ms.exchange(-1, std::memory_order_acq_rel);
+            if (cur == written && *f != game_ms) {
+                *f = game_ms;
+                cur = game_ms;
+                SKLOG(SK_INFO, "frame limit: restored game's %d ms on return to auto (ribosome present)", game_ms);
+            }
+        }
+        g_last_seen.store(cur, std::memory_order_release);
+        return;
+    }
+    int want = skdisp::desired_frame_ms(target_fps, fixed(g_fix_frametarget),
                                         g_forced, g_menu_ms, menu, game_ms);
     if (*f != want)
         *f = want;
+    if (override_active) {
+        g_owns_frame_limit.store(true, std::memory_order_release);
+        g_owned_written_ms.store(want, std::memory_order_release);
+    } else {
+        g_owns_frame_limit.store(false, std::memory_order_release);
+        g_owned_written_ms.store(-1, std::memory_order_release);
+    }
     g_last_seen.store(want, std::memory_order_release);
 }
 
@@ -350,6 +398,8 @@ static void borderless_ensure_loaded()
     g_bl.enabled = ini_int(mods_dirw() + L"\\sporekit.ini", "sporekit", "borderless", 0) != 0;
     if (g_bl.enabled)
         SKLOG(SK_INFO, "borderless: loaded on from sporekit.ini");
+    else if (ribosome_present())
+        SKLOG(SK_INFO, "borderless: ribosome.dll detected and sporekit borderless is off; deferring window style");
 }
 
 static bool monitor_rect_of(HWND w, skdisp::RectI& out)

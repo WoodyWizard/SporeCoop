@@ -51,7 +51,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 STAGES = ('Cell', 'Creature', 'Tribe', 'Civ', 'Space')
-FEATURES = ('ui', 'creations', 'editor', 'rivals', 'adventure', 'world_share', 'settings', 'diag', 'effects')
+FEATURES = ('ui', 'creations', 'editor', 'rivals', 'adventure', 'world_share', 'settings', 'diag', 'effects', 'mods')
 
 STAGE_FILES = {
     'Cell': [
@@ -88,7 +88,7 @@ STAGE_FILES = {
 
 FEATURE_FILES = {
     'ui': [
-        'mods/coop/coop_ui.*', 'mods/coop/ui_layout.h', 'mods/coop/ui_theme.*', 'mods/coop/chat_state.h',
+        'mods/coop/coop_ui.*', 'mods/coop/ui_layout.h', 'mods/coop/ui_mods_layout.h', 'mods/coop/ui_theme.*', 'mods/coop/chat_state.h',
         'mods/coop/sui.*', 'mods/coop/notify.*', 'mods/coop/notify_text.h', 'mods/coop/hud_dock.h',
         'mods/coop/i18n.h', 'mods/coop/i18n.cpp', 'mods/coop/tooltip_wrap.h', 'mods/coop/typed_text.h',
         'mods/coop/recent_servers.h', 'mods/coop/mouse.*', 'mods/coop/fov.*', 'mods/coop/fov_logic.h',
@@ -152,6 +152,12 @@ FEATURE_FILES = {
     ],
     'effects': [
         'mods/coop/effects.*', 'mods/coop/mirror_fx.*', 'mods/coop/audio.*', 'mods/coop/bone_rules.h',
+    ],
+    'mods': [
+        'mods/coop/modsdk.h', 'mods/coop/modsdk.cpp',
+        'mods/coop/modsdk_types.h', 'mods/coop/modsdk_types.cpp',
+        'mods/coop/modsdk_hooks.h', 'mods/coop/modsdk_hooks.cpp',
+        'mods/coop/net/wire/mods.h',
     ],
 }
 
@@ -238,11 +244,12 @@ FEATURE_TOKENS = {
     'diag': {'diag', 'trace', 'census', 'mem', 'report', 'sreport', 'sync', 'perf', 'fix', 'lifecycle',
              'terrain', 'view', 'reset', 'warm', 'fingerprint', 'monitor', 'detect'},
     'effects': {'effect', 'effects', 'fx', 'audio', 'music', 'sound', 'sounds', 'footsteps', 'impacts', 'bone', 'rings'},
+    'mods': {'mod', 'mods', 'modsdk', 'sdk'},
 }
 
 NOTHING = ['docs/*', '*.md', '.agents/*', '.claude/*', '.github/ISSUE_TEMPLATE/*', 'LICENSE', '.gitattributes', '.gitignore']
 LAB_TOOLS = ['tools/lab.py', 'tools/labcov.py', 'tools/labverdict.py', 'tools/labimpact.py', 'tools/loggates.py',
-             'tools/visual_audit.py', 'tools/log_audit.py',
+             'tools/visual_audit.py', 'tools/log_audit.py', 'tools/mod_validate.py',
              'tools/tickets.py', 'tools/docs_lint.py', 'tools/re_lint.py', 'tools/glyph_lint.py', 'tools/wt_gc.py',
              'tools/tests/*_selftest.py', 'tools/tests/test_lint.py', 'tools/tests/state_fields_check.py',
              'tools/tests/shards.py', 'tools/tests/fakepeer_check.py', 'tools/crash_triage.py',

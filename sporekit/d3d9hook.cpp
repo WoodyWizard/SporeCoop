@@ -634,34 +634,83 @@ static bool g_ov_scene;                                // the overlay pass's Beg
 static int g_present_fault;                            // tests (kit.test.presentfault): 1 inside Present, 2 in the overlay pass
 static uint32_t g_overlay_cuts;
 
+using OverlayBracketFn = void(__cdecl*)(int active);
+static std::atomic<OverlayBracketFn> g_overlay_bracket_cb{nullptr};
+static std::atomic<bool> g_d3d_overlay_bracket{false};
+
+static void overlay_bracket_notify(int active) noexcept
+{
+    if (OverlayBracketFn fn = g_overlay_bracket_cb.load(std::memory_order_acquire))
+        fn(active);
+}
+
+static void overlay_bracket_force_clear() noexcept
+{
+    if (g_d3d_overlay_bracket.exchange(false, std::memory_order_acq_rel))
+        overlay_bracket_notify(0);
+}
+
+struct OverlayBracketScope {
+    bool outer;
+    OverlayBracketScope() noexcept
+        : outer(!g_d3d_overlay_bracket.exchange(true, std::memory_order_acq_rel))
+    {
+        if (outer)
+            overlay_bracket_notify(1);
+    }
+    ~OverlayBracketScope() noexcept
+    {
+        if (outer) {
+            g_d3d_overlay_bracket.store(false, std::memory_order_release);
+            overlay_bracket_notify(0);
+        }
+    }
+};
+
+static int d3d_inside_overlay_raw() noexcept
+{
+    return g_d3d_overlay_bracket.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+static void set_overlay_bracket_cb_raw(OverlayBracketFn fn) noexcept
+{
+    g_overlay_bracket_cb.store(fn, std::memory_order_release);
+    if (fn && g_d3d_overlay_bracket.load(std::memory_order_acquire))
+        fn(1);
+}
+
 static void overlay_cut_off()
 {
     if (!g_ov_bb && !g_ov_rt && !g_ov_ds && !g_ov_ds_saved && !g_ov_scene && !g_ov_sb_saved)
         return;
-    g_overlay_cuts++;
-    SKLOG(SK_WARN, "overlay: the overlay pass was cut off by a fault (%u so far): its surfaces are released (BUG-1024)",
-          g_overlay_cuts);
-    // the scene is still open (the game's own BeginScene inside it fails and the game then skips its EndScene: the
-    // overlay pass never began a scene again in the lab) and the render target is still the back buffer: as at the
-    // pass's end. This runs at the start of the next frame, on the device's thread, before the original Present.
-    if (g_ov_sb_saved && g_ov_sb)
-        g_ov_sb->Apply();
-    g_ov_sb_saved = false;
-    if (g_ov_scene && g_dev)
-        g_dev->EndScene();
-    if (g_dev && (g_ov_rt || g_ov_bb))
-        g_dev->SetRenderTarget(0, g_ov_rt ? g_ov_rt : g_ov_bb);
-    if (g_dev && g_ov_ds_saved)
-        g_dev->SetDepthStencilSurface(g_ov_ds);
-    if (g_ov_ds)
-        g_ov_ds->Release();
-    if (g_ov_rt)
-        g_ov_rt->Release();
-    if (g_ov_bb)
-        g_ov_bb->Release();
-    g_ov_ds = g_ov_rt = g_ov_bb = nullptr;
-    g_ov_ds_saved = false;
-    g_ov_scene = false;
+    {
+        OverlayBracketScope bracket;
+        g_overlay_cuts++;
+        SKLOG(SK_WARN, "overlay: the overlay pass was cut off by a fault (%u so far): its surfaces are released (BUG-1024)",
+              g_overlay_cuts);
+        // the scene is still open (the game's own BeginScene inside it fails and the game then skips its EndScene: the
+        // overlay pass never began a scene again in the lab) and the render target is still the back buffer: as at the
+        // pass's end. This runs at the start of the next frame, on the device's thread, before the original Present.
+        if (g_ov_sb_saved && g_ov_sb)
+            g_ov_sb->Apply();
+        g_ov_sb_saved = false;
+        if (g_ov_scene && g_dev)
+            g_dev->EndScene();
+        if (g_dev && (g_ov_rt || g_ov_bb))
+            g_dev->SetRenderTarget(0, g_ov_rt ? g_ov_rt : g_ov_bb);
+        if (g_dev && g_ov_ds_saved)
+            g_dev->SetDepthStencilSurface(g_ov_ds);
+        if (g_ov_ds)
+            g_ov_ds->Release();
+        if (g_ov_rt)
+            g_ov_rt->Release();
+        if (g_ov_bb)
+            g_ov_bb->Release();
+        g_ov_ds = g_ov_rt = g_ov_bb = nullptr;
+        g_ov_ds_saved = false;
+        g_ov_scene = false;
+    }
+    overlay_bracket_force_clear();
 }
 
 static void present_cut_off(uintptr_t sp)
@@ -702,6 +751,7 @@ static bool frame_cut_off(uintptr_t sp)
     g_overlay_active = false;
     if (fixed(g_fix_presentunwind))
         overlay_cut_off(); // BUG-1024
+    overlay_bracket_force_clear();
     g_frames_cut++;
     SKLOG(SK_WARN, "frames: the frame %llu was cut off by a fault the game's handler caught (%u so far); frames go on "
                    "(BUG-0667)", (unsigned long long)g_frame, g_frames_cut);
@@ -778,24 +828,65 @@ static void on_frame_begin_present()
 
     // overlay pass (BUG-1791 VIS-05: skip while device is lost; VIS-06: run even if !g_font so overlay_tris still work)
     if (g_dev && g_dev->TestCooperativeLevel() == D3D_OK) {
+        OverlayBracketScope overlay_bracket;
         font_ensure();
-        IDirect3DSurface9 *bb = nullptr, *old_rt = nullptr, *prev_ds = nullptr;
-        if (SUCCEEDED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+        IDirect3DSurface9 *bb = nullptr, *old_rt = nullptr;
+        if (SUCCEEDED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
             refresh_bb_size(bb);
             g_dev->GetRenderTarget(0, &old_rt);
             // BUG-2009: unbind any active depth-stencil while drawing onto the backbuffer so a
             // smaller shadow/RTT depth-stencil never violates D3D9/DXVK DS >= RT validation.
-            bool has_prev_ds = SUCCEEDED(g_dev->GetDepthStencilSurface(&prev_ds));
-            bool keep = fixed(g_fix_presentunwind);
+            IDirect3DSurface9* raw_ds = nullptr;
+            const bool has_prev_ds = SUCCEEDED(g_dev->GetDepthStencilSurface(&raw_ds)) && raw_ds != nullptr;
+            IDirect3DSurface9* prev_ds = has_prev_ds ? raw_ds : nullptr;
+            const bool keep = fixed(g_fix_presentunwind);
             if (keep) { // BUG-1024: released by overlay_cut_off when a fault cuts this pass off
                 g_ov_bb = bb;
                 g_ov_rt = old_rt;
                 g_ov_ds = prev_ds;
                 g_ov_ds_saved = has_prev_ds;
             }
-            g_dev->SetDepthStencilSurface(nullptr);
+            struct OverlaySurfaceGuard {
+                IDirect3DDevice9* dev;
+                IDirect3DSurface9* bb;
+                IDirect3DSurface9* old_rt;
+                IDirect3DSurface9* prev_ds;
+                bool has_prev_ds;
+                bool rt_changed = false;
+                bool ds_changed = false;
+                bool scene_open = false;
+                bool sb_saved = false;
+                ~OverlaySurfaceGuard()
+                {
+                    g_overlay_active = false;
+                    if (sb_saved && g_ov_sb) {
+                        g_ov_sb->Apply();
+                        g_ov_sb_saved = false;
+                    }
+                    if (scene_open && dev) {
+                        dev->EndScene();
+                        g_ov_scene = false;
+                    }
+                    if (rt_changed && dev)
+                        dev->SetRenderTarget(0, old_rt ? old_rt : bb);
+                    if (ds_changed && dev && has_prev_ds)
+                        dev->SetDepthStencilSurface(prev_ds);
+                    g_ov_bb = g_ov_rt = g_ov_ds = nullptr;
+                    g_ov_ds_saved = false;
+                    if (prev_ds) prev_ds->Release();
+                    if (old_rt) old_rt->Release();
+                    if (bb) bb->Release();
+                }
+            } ov_guard{g_dev, bb, old_rt, prev_ds, has_prev_ds};
+
+            if (has_prev_ds) {
+                g_dev->SetDepthStencilSurface(nullptr);
+                ov_guard.ds_changed = true;
+            }
             g_dev->SetRenderTarget(0, bb);
+            ov_guard.rt_changed = true;
             if (SUCCEEDED(g_dev->BeginScene())) {
+                ov_guard.scene_open = true;
                 g_ov_scene = keep;
                 if (!g_ov_sb && !g_ov_sb_failed) {
                     if (FAILED(g_dev->CreateStateBlock(D3DSBT_ALL, &g_ov_sb))) {
@@ -803,9 +894,8 @@ static void on_frame_begin_present()
                         g_ov_sb_failed = true;
                     }
                 }
-                bool ov_saved = false;
                 if (g_ov_sb && SUCCEEDED(g_ov_sb->Capture())) {
-                    ov_saved = true;
+                    ov_guard.sb_saved = true;
                     g_ov_sb_saved = keep;
                     if (g_bb_w > 0 && g_bb_h > 0) {
                         D3DVIEWPORT9 vp = {0, 0, (DWORD)g_bb_w, (DWORD)g_bb_h, 0.f, 1.f};
@@ -826,22 +916,7 @@ static void on_frame_begin_present()
                     const float xy[6] = {0.f, 0.f, 400.f, 0.f, 0.f, 400.f};
                     overlay_tris(xy, 1, 0xFFFF00FFu);
                 }
-                g_overlay_active = false;
-                if (ov_saved) {
-                    g_ov_sb->Apply();
-                    g_ov_sb_saved = false;
-                }
-                g_dev->EndScene();
-                g_ov_scene = false;
             }
-            g_dev->SetRenderTarget(0, old_rt ? old_rt : bb);
-            if (has_prev_ds)
-                g_dev->SetDepthStencilSurface(prev_ds);
-            g_ov_bb = g_ov_rt = g_ov_ds = nullptr;
-            g_ov_ds_saved = false;
-            if (prev_ds) prev_ds->Release();
-            if (old_rt) old_rt->Release();
-            bb->Release();
         }
     }
     capture_if_requested();
@@ -1006,6 +1081,7 @@ static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
     log_pp("device Reset asks for", pp);
     vsync_apply(pp);
     overlay_cut_off(); // BUG-1756: release any backbuffer left held by an SK_EV_OVERLAY SEH unwind before Reset
+    overlay_bracket_force_clear();
     if (!g_device_lost_notified.exchange(true, std::memory_order_acq_rel))
         fire(SK_EV_DEVICE_LOST, dev);
     ov_sb_release();
@@ -1122,14 +1198,18 @@ static void release_old_device_before_create()
             g_tri_failed = false;
         }
     }
-    if (ov_sb_saved && ov_sb)
-        ov_sb->Apply();
-    if (ov_scene && old_dev)
-        old_dev->EndScene();
-    if (old_dev && (ov_rt || ov_bb))
-        old_dev->SetRenderTarget(0, ov_rt ? ov_rt : ov_bb);
-    if (old_dev && ov_ds_saved)
-        old_dev->SetDepthStencilSurface(ov_ds);
+    if (ov_sb_saved || ov_scene || ov_rt || ov_bb || ov_ds_saved) {
+        OverlayBracketScope bracket;
+        if (ov_sb_saved && ov_sb)
+            ov_sb->Apply();
+        if (ov_scene && old_dev)
+            old_dev->EndScene();
+        if (old_dev && (ov_rt || ov_bb))
+            old_dev->SetRenderTarget(0, ov_rt ? ov_rt : ov_bb);
+        if (old_dev && ov_ds_saved)
+            old_dev->SetDepthStencilSurface(ov_ds);
+    }
+    overlay_bracket_force_clear();
     if (ov_ds) ov_ds->Release();
     if (ov_rt) ov_rt->Release();
     if (ov_bb) ov_bb->Release();
@@ -1366,3 +1446,13 @@ uint64_t frame_index() { return g_frame; }
 double fps() { return g_fps; }
 
 } // namespace sk
+
+extern "C" __declspec(dllexport) int __cdecl sporekit_d3d_inside_overlay()
+{
+    return sk::d3d_inside_overlay_raw();
+}
+
+extern "C" __declspec(dllexport) void __cdecl sporekit_set_overlay_bracket_cb(void(__cdecl* fn)(int))
+{
+    sk::set_overlay_bracket_cb_raw(fn);
+}

@@ -1585,8 +1585,9 @@ static void test_manifest()
     // MSG_CIV_WALLET 74 (WP-M1 of 0.7.17, BUG-1468), MSG_PLAYER_HISTORY 75 (WP-H1, BUG-1470), MSG_PROGRESS 76 (WP-P1 / P2,
     // BUG-1469), MSG_RESCUE 77 (WP-R1, BUG-1472), MSG_UFO_LEAD 78 (WP-S1 of 0.7.17, BUG-1288),
     // MSG_ADVENTURE 79 (WP-A of 0.7.99, BUG-1474 / BUG-0793), MSG_RIVALS 80 (WP-R1, BUG-0794),
-    // MSG_RIVALS_FACTION 81 (Wave 2, BUG-1546..1550), MSG_ADV_EDITOR 82 (WP-AE, BUG-0863)
-    const std::set<int> added_types = {70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82};
+    // MSG_RIVALS_FACTION 81 (Wave 2, BUG-1546..1550), MSG_ADV_EDITOR 82 (WP-AE, BUG-0863),
+    // MSG_MOD_MANIFEST 83, MSG_MOD_NET 84, MSG_MOD_SYNC 85, MSG_MOD_BLOB 86 (Modding SDK Family 11)
+    const std::set<int> added_types = {70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86};
     CHECK(known == (int)(sizeof golden0714::kTypes / sizeof golden0714::kTypes[0] + added_types.size()));
     CHECK(MSG_HOST_BUSY == 70 && msg_info(70).known && msg_dir(70) == MsgDir::Any &&
           host_world::msg_class(70) == host_world::MsgClass::Session && dispatch_route(70, false) == Route::HostBusy &&
@@ -1642,6 +1643,21 @@ static void test_manifest()
           msg_dir(82) == MsgDir::Any && host_world::msg_class(82) == host_world::MsgClass::Module &&
           dispatch_route(82, true) == Route::AdvEditor && dispatch_route(82, false) == Route::AdvEditor &&
           reserved_msg(82) && std::string(reserved_msg(82)->name) == "ADV_EDITOR");
+    // Modding SDK Family 11 (mods 1.1): Session class, Both roles
+    CHECK(family_info((uint8_t)Family::mods) != nullptr && family_info((uint8_t)Family::mods)->rev == 1 &&
+          family_info((uint8_t)Family::mods)->minor == 1);
+    CHECK(MSG_MOD_MANIFEST == 83 && std::string(msg_info(83).name) == "MOD_MANIFEST" && msg_info(83).family == Family::mods &&
+          msg_dir(83) == MsgDir::Any && host_world::msg_class(83) == host_world::MsgClass::Session &&
+          dispatch_route(83, true) == Route::ModManifest && dispatch_route(83, false) == Route::ModManifest);
+    CHECK(MSG_MOD_NET == 84 && std::string(msg_info(84).name) == "MOD_NET" && msg_info(84).family == Family::mods &&
+          msg_dir(84) == MsgDir::Any && host_world::msg_class(84) == host_world::MsgClass::Session &&
+          dispatch_route(84, true) == Route::ModNet && dispatch_route(84, false) == Route::ModNet);
+    CHECK(MSG_MOD_SYNC == 85 && std::string(msg_info(85).name) == "MOD_SYNC" && msg_info(85).family == Family::mods &&
+          msg_dir(85) == MsgDir::Any && host_world::msg_class(85) == host_world::MsgClass::Session &&
+          dispatch_route(85, true) == Route::ModSync && dispatch_route(85, false) == Route::ModSync);
+    CHECK(MSG_MOD_BLOB == 86 && std::string(msg_info(86).name) == "MOD_BLOB" && msg_info(86).family == Family::mods &&
+          msg_dir(86) == MsgDir::Any && host_world::msg_class(86) == host_world::MsgClass::Session &&
+          dispatch_route(86, true) == Route::ModBlob && dispatch_route(86, false) == Route::ModBlob);
     for (int t : added_types)
         for (auto& g : golden0714::kTypes)
             CHECK(g.id != t);

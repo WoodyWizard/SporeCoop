@@ -1,0 +1,43 @@
+{
+  "id": "example.hello_coop",
+  "name": "Hello Co-op Mod",
+  "version": "1.0.0",
+  "author": "SporeCoop SDK",
+  "description": "Example native SporeCoop SDK mod demonstrating F9 options, reliable RPC, stage and DNA hooks, HUD lines, and world-scoped persistence.",
+  "kind": "sdk_dll",
+  "tier": "gameplay_sync",
+  "entry": "hello_coop_mod.dll",
+  "min_coop_version": "0.8.18",
+  "options": [
+    {
+      "key": "ping_toast",
+      "label": "Ping Toast",
+      "kind": "toggle",
+      "default_val": 1,
+      "host_synced": false,
+      "tooltip": "Show a notification toast when a ping or pong RPC arrives on the hello channel."
+    },
+    {
+      "key": "banner_style",
+      "label": "Banner Style",
+      "kind": "choice",
+      "default_val": 0,
+      "choices": [
+        "Compact",
+        "Detailed"
+      ],
+      "host_synced": false,
+      "tooltip": "Choose how the Hello Co-op HUD status line is formatted."
+    },
+    {
+      "key": "bonus_dna",
+      "label": "Bonus DNA",
+      "kind": "int_range",
+      "min_val": 0,
+      "max_val": 50,
+      "default_val": 0,
+      "host_synced": true,
+      "tooltip": "Host-authoritative bonus DNA added to Creature stage DNA gains."
+    }
+  ]
+}

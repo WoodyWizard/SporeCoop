@@ -181,6 +181,10 @@ void Session::start_hello(const Endpoint& ep, uint32_t now)
         h.has_join_proof = true;
         h.join_proof = join_proof(p->conn.conn_id, password);
     }
+    if (send_caps && send_mods && mods_digest) {
+        h.has_mods = true;
+        h.mods = mods_digest();
+    }
     Writer w;
     h.write(w);
     if (!test_hello.empty()) // test seam (BUG-1281): another program's HELLO bytes
@@ -352,6 +356,32 @@ bool Session::host_families(bool& has, std::vector<FamilyRev>& out) const
         if (p->accepted && p->id == 0) {
             has = p->has_families;
             out = p->families;
+            return true;
+        }
+    return false;
+}
+
+bool Session::peer_mods(uint8_t id, bool& has, ModHandshakeDigest& out) const
+{
+    if (role_ != Role::Host)
+        return false;
+    for (auto& p : peers_)
+        if (p->accepted && p->id == id) {
+            has = p->has_mods;
+            out = p->mods;
+            return true;
+        }
+    return false;
+}
+
+bool Session::host_mods(bool& has, ModHandshakeDigest& out) const
+{
+    if (role_ != Role::Client || !welcomed_)
+        return false;
+    for (auto& p : peers_)
+        if (p->accepted && p->id == 0) {
+            has = p->has_mods;
+            out = p->mods;
             return true;
         }
     return false;
@@ -922,12 +952,17 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
                     return;
                 }
             }
-            // BUG-0235 / BUG-1743: validate wire-family compatibility BEFORE dropping a live peer by token
+            // BUG-0235 / BUG-1743: validate wire-family and mod compatibility BEFORE dropping a live peer by token
             const bool by_token = unique_names && rejoin_by_name && g_fix.rejoin_token;
             const compat::Conflict fam_conflict = compat::conflict(families, h.families, h.has_families, mode);
             const bool compat_ok = !(g_fix.family_check && fam_conflict.any);
+            std::string mod_rej_text;
+            const bool mods_ok = !mod_handshake_check ||
+                                 mod_handshake_check(h.name.empty() ? "a player" : h.name, h.has_mods, h.mods,
+                                                     mod_rej_text);
             bool dropped_by_token = false;
-            if (by_token && h.has_token && h.proto == kProtoVersion && !(build && h.build && h.build != build) && compat_ok)
+            if (by_token && h.has_token && h.proto == kProtoVersion && !(build && h.build && h.build != build) &&
+                compat_ok && mods_ok)
                 for (size_t k = 0; k < peers_.size(); k++) {
                     Peer* o = peers_[k].get();
                     if (o != &p && o->accepted && !o->bye && o->has_token && o->token == h.token &&
@@ -956,6 +991,13 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
                 if (cb.compat)
                     cb.compat(0xFF, compat::not_let_in_text(h.name.empty() ? "a player" : h.name, h.version, version, c.family,
                                                             c.theirs, c.mine), true);
+            } else if (!mods_ok) {
+                rej.reason = REJ_VERSION;
+                rej.text = mod_rej_text.empty() ? "mod mismatch (strict host policy)" : mod_rej_text;
+                compat_refused_++;
+                if (cb.compat)
+                    cb.compat(0xFF, (h.name.empty() ? std::string("a player") : h.name) + " was not let in: " + rej.text,
+                              true);
             } else if (alloc_id() == 0xFF) {
                 rej.reason = REJ_FULL;
                 rej.text = "session is full";
@@ -1048,6 +1090,8 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             p.version = h.version;
             p.has_families = h.has_families;
             p.families = h.families;
+            p.has_mods = h.has_mods;
+            p.mods = h.mods;
             Welcome wl;
             wl.your_id = p.id;
             wl.world = world;
@@ -1061,6 +1105,10 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             wl.families = families;
             if (!send_families)
                 wl.caps &= ~(uint32_t)CAP_FAMILIES;
+            if (send_caps && send_mods && mods_digest) {
+                wl.has_mods = true;
+                wl.mods = mods_digest();
+            }
             Writer w;
             wl.write(w);
             if (test_welcome) // test seam (BUG-1281): another program's WELCOME bytes
@@ -1224,6 +1272,8 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         }
         p.has_families = wl.has_families;
         p.families = wl.families;
+        p.has_mods = wl.has_mods;
+        p.mods = wl.mods;
         my_id_ = wl.your_id;
         welcome_world_ = wl.world; // BUG-0231: the host's world before its first state
         welcomed_ = true;
@@ -1668,12 +1718,16 @@ void Session::update_receive()
                              from.masked().c_str(), p->id, replace_refused_);
                     continue;
                 }
-                // BUG-1743: validate HELLO rel_id==0 (via carries_hello), fork, proto, build, and family compat
+                // BUG-1743: validate HELLO rel_id==0 (via carries_hello), fork, proto, build, family, and mod compat
                 // BEFORE evicting an active peer on NAT endpoint replacement
+                std::string mod_rej_unused;
                 bool compat_ok = hello && nh.proto == kProtoVersion && !(build && nh.build && nh.build != build) &&
                                  !(g_fix.refuse_fork && compat::is_fork(nh.version, nh.caps, nh.has_families)) &&
                                  !(g_fix.family_check &&
-                                   compat::conflict(families, nh.families, nh.has_families, mode).any);
+                                   compat::conflict(families, nh.families, nh.has_families, mode).any) &&
+                                 (!mod_handshake_check ||
+                                  mod_handshake_check(nh.name.empty() ? "a player" : nh.name, nh.has_mods, nh.mods,
+                                                      mod_rej_unused));
                 if (!compat_ok) {
                     if (replace_refused_++ < 5 || replace_refused_ % 100 == 0)
                         logf(cb, "a new connection from %s rejected: incompatible HELLO (player %u stays live, %u so far)",

@@ -15,6 +15,7 @@
 // The second layer (a graduation that runs again) is gamefixes' game.destroy_null.
 #include "tribe_internal.h"
 #include "gamefixes.h"
+#include "modsdk_hooks.h"
 
 namespace tribe {
 
@@ -39,6 +40,15 @@ static void __fastcall h_Graduate(void* stage)
     if (!mat && g_graduations_no_mat++ < 5) {
         H->log(M, SK_WARN, "tribe: the end of Tribe runs again (graduation %u) and the player tribe has no food mat any "
                            "more: the City Hall editor came twice (BUG-1325)", g_graduations);
+    }
+    if (modsdk_hooks::has_hooks(SC_HOOK_TRIBE_GRADUATE)) {
+        ScEvTribeGraduate ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.tribe_id = (pt && skg::readable(pt, 0x28)) ? game::object_serial(pt) : 0u;
+        ev.outcome_card = 0u;
+        ev.is_host = is_host() ? 1u : 0u;
+        if (modsdk_hooks::dispatch(SC_HOOK_TRIBE_GRADUATE, &ev) == SC_HOOK_BLOCK)
+            return;
     }
     if (!g_plant.empty()) { // tests (coop.tribe gradcine <name>): the race of lab 20261119-120449 on demand
         uintptr_t get = H->sym("Simulator::cCinematicManager::Get"), play = H->sym("Simulator::cCinematicManager::PlayCinematic");

@@ -80,6 +80,10 @@ inline host_world::MsgClass msg_class(uint8_t type)
     case net::MSG_RIVALS:    // (added in 0.8.0, WP-R1 BUG-0794: a type 0.7.99 did not know)
     case net::MSG_RIVALS_FACTION: // (added in 0.8.0, Wave 2 BUG-1546..1550: a type 0.7.99 did not know)
     case net::MSG_ADV_EDITOR: // (added in 0.8.0, WP-AE BUG-0863: a type 0.7.99 did not know)
+    case net::MSG_MOD_MANIFEST: // (added in Modding SDK: a type 0.8.18 did not know)
+    case net::MSG_MOD_NET:      // (added in Modding SDK: a type 0.8.18 did not know)
+    case net::MSG_MOD_SYNC:     // (added in Modding SDK: a type 0.8.18 did not know)
+    case net::MSG_MOD_BLOB:     // (added in Modding SDK v1.1: a type 0.8.18 did not know)
         return host_world::MsgClass::Unknown;
     }
     return host_world::MsgClass::Unknown;

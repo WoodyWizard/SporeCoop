@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "typed_text.h"
+#include "ui_mods_layout.h"
 
 namespace coop_ui {
 
@@ -250,6 +251,16 @@ inline std::vector<std::string> compute_row_identities(const char* scope, int pa
         ancestors.emplace_back(indent, std::move(norm));
     }
     return out;
+}
+
+// V3-B-01 / REA-B-02: Convert HWND client click coordinates (mouse::last_click) into UTFWin root coordinates
+// (sui::screen_rect) when D3D9/HWND client size diverges from UTFWin's 0xFFFFFFF0 root after resolution changes.
+inline void scale_client_to_utfwin(int& cx, int& cy, int client_w, int client_h, float root_w, float root_h)
+{
+    if (client_w > 0 && client_h > 0 && root_w > 0.f && root_h > 0.f) {
+        cx = (int)std::lround((double)cx * (double)root_w / (double)client_w);
+        cy = (int)std::lround((double)cy * (double)root_h / (double)client_h);
+    }
 }
 
 struct LockedClickRequest {
@@ -806,6 +817,15 @@ struct Api {
     std::function<void(int kind, uint32_t& inst, uint32_t& group)> creation_thumb;
     std::function<std::vector<ModelEntry>(int cat, int sub_slot)> model_gallery;
     std::function<bool(int cat, int sub_slot, uint32_t inst, uint32_t type, uint32_t group, std::string& err)> model_pick;
+    // Modding SDK & F9 Mod Manager (mods/coop/ui_mods_layout.h)
+    std::function<mods_layout::ModsSnapshot()> mods_snapshot;
+    std::function<bool(const std::string& id, bool enable, std::string& err)> mod_toggle;
+    std::function<bool(int policy, std::string& err)> mod_set_policy;
+    std::function<bool(const std::string& id, const std::string& key, int value, std::string& err)> mod_set_option;
+    std::function<void()> mod_rescan;
+    std::function<bool()> mod_copy_list;
+    std::function<bool()> mod_open_folder;
+    std::function<std::string(const std::string&)> localize_compat;
     uint16_t default_port = 0;
 };
 

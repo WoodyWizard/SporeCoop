@@ -5,13 +5,33 @@
 #ifndef SK_MOD_OPS_PORTABLE_ONLY
 #include "core.h"
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 
 namespace sk {
 
 static std::vector<std::unique_ptr<SkMod>> g_mods;
+static std::mutex g_active_modules_mu;
+static std::vector<HMODULE> g_active_modules;
 static int g_gen = 0;
+
+static void register_active_module(HMODULE mod)
+{
+    if (!mod)
+        return;
+    std::lock_guard<std::mutex> lk(g_active_modules_mu);
+    if (std::find(g_active_modules.begin(), g_active_modules.end(), mod) == g_active_modules.end())
+        g_active_modules.push_back(mod);
+}
+
+static void unregister_active_module(HMODULE mod)
+{
+    if (!mod)
+        return;
+    std::lock_guard<std::mutex> lk(g_active_modules_mu);
+    g_active_modules.erase(std::remove(g_active_modules.begin(), g_active_modules.end(), mod), g_active_modules.end());
+}
 static const DWORD kUnloadGraceMs = 50;
 static const DWORD kCmdWaitMs = 10000; // BUG-1018: coop.sample runs up to 30 s; longer ones keep the old image
 
@@ -59,6 +79,8 @@ static void teardown_module(SkMod* m, bool call_on_unload)
 {
     if (!m->module)
         return;
+    // Remove from active export discovery before tearing down hooks or unmapping the shadow image.
+    unregister_active_module(m->module);
     // BUG-1018: a console command of the mod running on another thread (any-thread commands, coop.sample) would come
     // back into unmapped code: no new call starts once its commands are gone, the running ones are waited for before
     // the mod tears down its state; one that does not return in time keeps the old image mapped (a leak of one DLL
@@ -125,9 +147,11 @@ static bool load_into(SkMod* m, std::string& err)
         DeleteFileW(m->live_path.c_str());
         return false;
     }
+    register_active_module(m->module);
     auto main_fn = (SkModMainFn)(void*)GetProcAddress(m->module, "sporekit_mod_main");
     if (!main_fn) {
         err = "export sporekit_mod_main missing";
+        unregister_active_module(m->module);
         FreeLibrary(m->module);
         DeleteFileW(m->live_path.c_str());
         m->module = nullptr;
@@ -288,3 +312,21 @@ void mods_shutdown()
 
 #endif
 } // namespace sk
+
+#ifndef SK_MOD_OPS_PORTABLE_ONLY
+// Exported for external MSVC ModAPI / Ribosome bridge DLLs (sdk/include/sporecoop_mod_sdk.h)
+// to resolve exports such as `sporecoop_get_api` across shadow-copied SporeKit modules (e.g. coop.i1.1.dll).
+extern "C" __declspec(dllexport) void* __cdecl sporekit_find_mod_export(const char* sym_name)
+{
+    if (!sym_name || !*sym_name)
+        return nullptr;
+    std::lock_guard<std::mutex> lk(sk::g_active_modules_mu);
+    for (HMODULE mod : sk::g_active_modules) {
+        if (!mod)
+            continue;
+        if (FARPROC p = GetProcAddress(mod, sym_name))
+            return reinterpret_cast<void*>(p);
+    }
+    return nullptr;
+}
+#endif
