@@ -1291,7 +1291,7 @@ extern "C" SC_MOD_EXPORT const ScModInfo* SC_CDECL sporecoop_mod_main(
     g_mod_info.abi_version = SC_MOD_ABI_VERSION;
     g_mod_info.struct_size = static_cast<uint32_t>(sizeof(ScModInfo));
     g_mod_info.id = kCompatHubModId;
-    g_mod_info.name = "SporeCoop CompatHub (100+ Mods + SporeEat)";
+    g_mod_info.name = "SporeCoop CompatHub";
     g_mod_info.version = kCompatHubVersion;
     g_mod_info.author = "SporeCoop";
     g_mod_info.description = kCompatHubModDescEn;

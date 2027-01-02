@@ -14,14 +14,12 @@
 namespace compathub {
 
 inline constexpr const char* kCompatHubModDescEn =
-    "Bundled compatibility hub detecting 103+ verified Spore mods (including SporeEat, Ribosome, "
-    "Molecular Stage, Dark Injection, SRNS, and EVP), raising cooperative limit guards, and "
-    "activating zero-edit SDK v1.1 runtime shims.";
+    "Detects 103+ verified Spore mods (SporeEat, Ribosome, Dark Injection, Molecular Stage), "
+    "raises co-op limits, and activates SDK v1.1 shims.";
 
 inline constexpr const char* kCompatHubModDescRu =
-    "Встроенный хаб совместимости: определяет 103+ проверенных мода Spore (включая SporeEat, "
-    "Ribosome, Molecular Stage, Dark Injection, SRNS и EVP), автоматически повышает кооперативные "
-    "лимиты и активирует SDK v1.1 шимы без изменения файлов модов.";
+    "Поддерживает 103+ модов Spore (SporeEat, Ribosome, Dark Injection, Molecular Stage), "
+    "повышает лимиты и включает шимы SDK v1.1.";
 
 struct CompatHubOptionSpec {
     const char*        key;
@@ -79,8 +77,8 @@ inline constexpr CompatHubOptionSpec kCompatHubOptionSpecs[] = {
         SC_OPT_TOGGLE,
         1, 0, 1,
         true,
-        "Allow Force-Saved Creations",
-        "Разрешить Force-Save существ",
+        "Allow Force-Save Creations",
+        "Разрешить Force-Save",
         "Allow Force-Saved, over-complexity, and unbounded-scale creations across peers with defensive bone and part fallback guards.",
         "Разрешить творения с Force Save, превышенной сложностью и снятыми лимитами масштаба между игроками с защитой скелета и подменой отсутствующих деталей.",
         0u, nullptr, nullptr,
@@ -91,7 +89,7 @@ inline constexpr CompatHubOptionSpec kCompatHubOptionSpecs[] = {
         1, 0, 1,
         true,
         "Suppress Joker Lock",
-        "Отключить блокировку Джокера",
+        "Снять блок Джокера",
         "Synchronize host No Joker Badge policy so approved console commands do not lock co-op achievements.",
         "Синхронизировать политику хоста No Joker Badge, чтобы разрешенные консольные команды не блокировали достижения в кооперативе.",
         0u, nullptr, nullptr,

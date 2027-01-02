@@ -292,7 +292,7 @@ def run(mods_root):
     ck(not probs, f'host: Mods page on Connect has 0 layout problems ({probs})')
 
     ms = parse_mods_uistate(hc)
-    ck(ms['mem'] is not None and ms['mem']['limit'] >= 1024 and 'RAM' in ms['mem']['text'],
+    ck(ms['mem'] is not None and ms['mem']['limit'] >= 1024 and ('VA' in ms['mem']['text'] or 'RAM' in ms['mem']['text']),
        f'host: 32-bit memory/LAA indicator populated ({ms["mem"]})')
     save_shot(hc, 'mods_connect.png')
 

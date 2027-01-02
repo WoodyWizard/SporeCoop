@@ -1,9 +1,9 @@
 {
   "id": "sporecoop.compathub",
-  "name": "SporeCoop CompatHub (100+ Mods + SporeEat)",
+  "name": "SporeCoop CompatHub",
   "version": "1.0.0",
   "author": "SporeCoop",
-  "description": "Bundled compatibility hub detecting 103+ verified Spore mods (including SporeEat, Ribosome, Molecular Stage, Dark Injection, SRNS, and EVP), raising cooperative limit guards, and activating zero-edit SDK v1.1 runtime shims.",
+  "description": "Detects 103+ verified Spore mods (SporeEat, Ribosome, Dark Injection, Molecular Stage), raises co-op limits, and activates SDK v1.1 shims.",
   "kind": "sdk_dll",
   "tier": "asset_compat",
   "entry": "compathub.dll",
@@ -30,7 +30,7 @@
     },
     {
       "key": "allow_force_save",
-      "label": "Allow Force-Saved Creations",
+      "label": "Allow Force-Save Creations",
       "kind": "toggle",
       "default_val": 1,
       "host_synced": true,

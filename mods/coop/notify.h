@@ -22,6 +22,20 @@ namespace notify {
 constexpr double kIn = 0.25, kOut = 0.35, kDedupWindow = 2.5;
 constexpr size_t kMaxVisible = 4, kMaxRecent = 32;
 
+// Cap normal stacked toasts cleanly at 3 on 720p/600p displays so the right HUD dock stays sleek,
+// while preserving the 4th slot for urgent danger/vote/social_prompt alerts or 1080p+ displays.
+inline bool is_urgent_kind(std::string_view kind)
+{
+    return kind == "danger" || kind == "vote" || kind == "social_prompt";
+}
+
+inline size_t max_visible_for_height(float screen_h, bool incoming_urgent = false)
+{
+    if (screen_h > 0.f && screen_h <= 760.f && !incoming_urgent)
+        return 3u;
+    return kMaxVisible;
+}
+
 struct Pending {
     std::string text;
     std::string kind; // empty => infer via notify_text::kind_of(text)

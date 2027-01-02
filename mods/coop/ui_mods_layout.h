@@ -182,6 +182,80 @@ inline float text_width(const std::string& s)
     return tooltip_wrap::measure(s) + 30.f;
 }
 
+// Only prepend " v" when version begins with an ASCII digit ('0'..'9'), or " " when already
+// prefixed with 'v'/'V' followed by a digit. Eliminates bogus "vinstalled", "vloaded", "vexternal", "vv1.0".
+inline std::string format_version_suffix(const std::string& version)
+{
+    if (version.empty())
+        return {};
+    const unsigned char c0 = (unsigned char)version[0];
+    if (c0 >= '0' && c0 <= '9')
+        return " v" + version;
+    if ((c0 == 'v' || c0 == 'V') && version.size() > 1 &&
+        (unsigned char)version[1] >= '0' && (unsigned char)version[1] <= '9')
+        return " " + version;
+    return {};
+}
+
+// Strip trailing '.' and ASCII whitespace before appending "..." so truncated filenames never show "....".
+inline void strip_trailing_ellipsis_chars(std::string& s)
+{
+    while (!s.empty() && (s.back() == '.' || s.back() == ' '))
+        s.pop_back();
+}
+
+// Pure integer option step (P1-24): steps by +1 or -1 with clean wrap across [lo, hi] so every value is reachable.
+inline int step_int_option(int cur, int min_val, int max_val, int delta = 1)
+{
+    const int lo = std::min(min_val, max_val);
+    const int hi = std::max(min_val, max_val);
+    if (lo == hi)
+        return lo;
+    const int c = std::clamp(cur, lo, hi);
+    if (delta < 0)
+        return c <= lo ? hi : (c - 1);
+    return c >= hi ? lo : (c + 1);
+}
+
+// Pure paginated dropdown slice for choice options with > max_slots (10) entries (P1-23, up to 32 entries).
+// Reserves the final 2 slots for "< Prev" and "Next >" when total_choices > max_slots, making every entry reachable.
+struct ChoiceDropdownPage {
+    bool paginated = false;
+    int page = 0;
+    int pages = 1;
+    int first_idx = 0;
+    int item_count = 0;
+    int prev_slot = -1;
+    int next_slot = -1;
+    int total_slots = 0;
+};
+
+inline ChoiceDropdownPage compute_choice_dropdown_page(int total_choices, int req_page, int max_slots = 10)
+{
+    ChoiceDropdownPage out;
+    if (total_choices <= 0 || max_slots <= 0)
+        return out;
+    if (total_choices <= max_slots) {
+        out.paginated = false;
+        out.page = 0;
+        out.pages = 1;
+        out.first_idx = 0;
+        out.item_count = total_choices;
+        out.total_slots = total_choices;
+        return out;
+    }
+    const int per_page = std::max(1, max_slots - 2);
+    out.paginated = true;
+    out.pages = (total_choices + per_page - 1) / per_page;
+    out.page = std::clamp(req_page, 0, out.pages - 1);
+    out.first_idx = out.page * per_page;
+    out.item_count = std::min(per_page, total_choices - out.first_idx);
+    out.prev_slot = out.item_count;
+    out.next_slot = out.item_count + 1;
+    out.total_slots = out.item_count + 2;
+    return out;
+}
+
 inline bool rect_valid(const Rect& r)
 {
     return r.x2 > r.x1 && r.y2 > r.y1;
@@ -338,8 +412,9 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
     lo.compact_inspector = !lo.two_col && compact_inspector;
     lo.card = sh.body;
 
+    const bool snug_v = sh.compact || (sh.body.h() < 560.f);
     const float pad_x = sh.compact ? 14.f : 18.f;
-    const float pad_y = sh.compact ? 8.f : 12.f;
+    const float pad_y = snug_v ? 8.f : 12.f;
     const float ix1 = sh.body.x1 + pad_x;
     const float ix2 = sh.body.x2 - pad_x;
     const float iy1 = sh.body.y1 + pad_y;
@@ -372,7 +447,7 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
 
     float toolbar_bottom = iy1;
     if (!lo.toolbar_two_rows) {
-        const float tb_h = sh.compact ? 30.f : 32.f;
+        const float tb_h = snug_v ? 30.f : 32.f;
         lo.back_btn = {ix1, iy1, ix1 + back_w, iy1 + tb_h};
         lo.search_lbl = {lo.back_btn.x2 + 10.f, iy1 + 3.f, lo.back_btn.x2 + 10.f + search_lbl_w, iy1 + tb_h - 3.f};
 
@@ -408,7 +483,7 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
     }
 
     // 3. Bottom footer bar: mem_lbl, policy_btn, rescan_btn, copy_btn, folder_btn, prev_btn, page_lbl, next_btn
-    const float f_btn_h = sh.compact ? 28.f : 32.f;
+    const float f_btn_h = snug_v ? 28.f : 32.f;
     const float f_gap = 6.f;
 
     std::array<float, 4> util_min_w = {
@@ -480,8 +555,8 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
         footer_top = my1;
     }
 
-    // 4. Content area split: Wide (~58% list + 12px gap + ~42% inspector) vs Compact (list + detail strip or inspector)
-    const float gap_v = sh.compact ? 6.f : 10.f;
+    // 4. Content area split: Wide (~56% list + 12px gap + ~44% inspector) vs Compact (list + detail strip or inspector)
+    const float gap_v = snug_v ? 6.f : 10.f;
     const float content_top = toolbar_bottom + gap_v;
     const float content_bot = footer_top - gap_v;
 
@@ -491,9 +566,9 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
     lo.detail_desc_count = eff_desc;
 
     auto layout_opt_header_and_rows = [&](float dx1, float dx2, float dy, float dy_max, bool spacious) {
-        const float opt_hdr_h = spacious ? 24.f : 22.f;
-        const float opt_pbtn_w = 36.f;
-        const float opt_plbl_w = 42.f;
+        const float opt_hdr_h = spacious ? 26.f : 24.f;
+        const float opt_pbtn_w = 40.f;
+        const float opt_plbl_w = 54.f;
         lo.detail_opt_next = {dx2 - opt_pbtn_w, dy, dx2, dy + opt_hdr_h};
         lo.detail_opt_page = {lo.detail_opt_next.x1 - 4.f - opt_plbl_w, dy + 2.f,
                               lo.detail_opt_next.x1 - 4.f, dy + opt_hdr_h - 2.f};
@@ -505,13 +580,14 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
         dy += opt_hdr_h + (spacious ? 6.f : 4.f);
 
         const float rem_h = std::max(1.f, dy_max - dy);
-        const float opt_gap = spacious ? 8.f : 4.f;
-        // Visual P1-1: clamp option button height to <= 28 px (native toggle_on_n.png height) so knobs stay round.
+        const float opt_gap = (rem_h < 100.f) ? 2.f : (spacious ? 8.f : 4.f);
+        // Visual P1-1 + VIS-B-14: clamp option button height to <= 28 px (native toggle_on_n.png height) so knobs
+        // stay round while preserving >= 26 px comfortable target height in compact 800x600 inspector.
         const float opt_h = std::clamp(std::floor((rem_h - opt_gap * (float)(kMaxDetailOpts - 1)) /
                                                   (float)kMaxDetailOpts),
-                                       20.f, 28.f);
+                                       18.f, 28.f);
         const float opt_btn_min = std::ceil(caption_width(caps.opt_action) + kButtonPad);
-        const float opt_btn_pref = std::max(106.f, std::ceil(caption_width(caps.opt_action) + btn_pad));
+        const float opt_btn_pref = std::max(86.f, std::ceil(caption_width(caps.opt_action) + btn_pad));
         const float opt_btn_w = std::max(opt_btn_min, std::min(std::floor((dx2 - dx1) * 0.46f), opt_btn_pref));
         for (int k = 0; k < kMaxDetailOpts; ++k) {
             const float oy = dy + (float)k * (opt_h + opt_gap);
@@ -522,7 +598,7 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
 
     if (lo.two_col) {
         const float col_gap = 12.f;
-        const float left_w = std::floor((iw - col_gap) * 0.58f);
+        const float left_w = std::floor((iw - col_gap) * 0.56f);
         lo.list_area = {ix1, content_top, ix1 + left_w, content_bot};
         lo.detail_card = {lo.list_area.x2 + col_gap, content_top, ix2, content_bot};
 
@@ -537,8 +613,8 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
         const float dy_max = lo.detail_card.y2 - dpad_y;
         float dy = lo.detail_card.y1 + dpad_y;
 
-        // Minimum options block height (header 22 + gap 4 + 3x20 buttons + 2x4 gaps = 94px)
-        const float opt_min_h = 94.f;
+        // Minimum options block height (header 24 + gap 4 + 4x22 buttons + 3x4 gaps = 128px)
+        const float opt_min_h = 128.f;
         const float avail_upper = (dy_max - dy) - opt_min_h;
         // Comfortable non-spacious upper height at 21px line pitch (clears 18px font with 3px gap)
         const float comfy_upper = 24.f + 22.f + (float)eff_desc * 19.f + (float)std::max(0, eff_desc - 1) * 2.f +
@@ -606,11 +682,11 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
         lo.list_area = {ix1, content_top, ix2, lo.detail_card.y1 - 6.f};
     } else {
         // Compact inspector/options subview (800x600): expands detail_card over full content area so options are reachable.
-        // Visual V2-P1-3: 3 description lines at 19px height + 2px gap fit comfortably inside 800x600 with 28px spare.
+        // VIS-B-14: cap compact description to 2 crisp lines so all 4 option toggle pills stay >= 26 px tall (never 23 px squish).
         lo.detail_card = {ix1, content_top, ix2, content_bot};
         lo.list_area = lo.detail_card;
         const float dpad_x = 12.f;
-        const float dpad_y = 8.f;
+        const float dpad_y = 6.f;
         const float dx1 = lo.detail_card.x1 + dpad_x;
         const float dx2 = lo.detail_card.x2 - dpad_x;
         const float dy_max = lo.detail_card.y2 - dpad_y;
@@ -619,12 +695,12 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
         const float ob_w = std::max(104.f, std::ceil(caption_width(caps.options) + btn_pad));
         lo.compact_opts_btn = {dx2 - ob_w, dy, dx2, dy + 28.f};
         lo.detail_title = {dx1, dy + 2.f, std::max(dx1 + 100.f, lo.compact_opts_btn.x1 - 10.f), dy + 26.f};
-        dy += 30.f;
+        dy += 29.f;
 
         lo.detail_meta = {dx1, dy, dx2, dy + 19.f};
         dy += 21.f;
 
-        const int comp_desc = std::min(eff_desc, 3);
+        const int comp_desc = std::min(eff_desc, 2);
         lo.detail_desc_count = comp_desc;
         for (int li = 0; li < comp_desc; ++li) {
             lo.detail_desc_lines[li] = {dx1, dy, dx2, dy + 19.f};
@@ -639,10 +715,10 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
 
         lo.detail_peer_count = 1;
         lo.detail_peers[0] = {dx1, dy, dx2, dy + 19.f};
-        dy += 23.f;
+        dy += 22.f;
 
         lo.detail_opts_div = {dx1, dy, dx2, dy + 2.f};
-        dy += 6.f;
+        dy += 5.f;
 
         layout_opt_header_and_rows(dx1, dx2, dy, dy_max, /*spacious=*/false);
     }
@@ -658,7 +734,10 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
     }
 
     // 6. Paged list rows (5..9 dynamically from available height)
-    const float list_h = std::max(1.f, lo.list_area.h());
+    // VIS-B-17: preserve fixed compact list height even while compact Inspector is expanded so opening/closing
+    // the Inspector at 800x600 never changes row_count or resets page 2 back to page 1.
+    const float compact_list_h = std::max(1.f, (content_bot - 56.f - 6.f) - content_top);
+    const float list_h = lo.two_col ? std::max(1.f, lo.list_area.h()) : compact_list_h;
     const float min_pitch = 38.f;
     const float max_pitch = 56.f;
     lo.row_count = std::clamp((int)std::floor(list_h / min_pitch), kMinRows, kMaxRows);
@@ -771,11 +850,13 @@ inline HeaderTabsFitResult verify_header_tabs_fit(
     const float pref_pad = std::max(kButtonPad + 2.f, (float)lang_pad);
     float left_edge = 0.f;
     float total_w = 0.f;
-    float active_gap = 8.f;
-    float active_close_gap = 12.f;
+    // VIS-B-25: 6 px tab gap in compact 800x600 mode gives CO-OP: LOBBY (+8 px) room without losing section title.
+    float active_gap = sh.compact ? 6.f : 8.f;
+    float active_close_gap = sh.compact ? 10.f : 12.f;
 
-    // Pass 1: standard Cosmic Glass spacing (pad=52/56, gap=8, close_gap=12, min_tw=78)
-    bool fits = attempt_layout(res.effective_captions, pref_pad, 8.f, 12.f, 78.f, res.tab_rects, left_edge, total_w);
+    // Pass 1: standard Cosmic Glass spacing (pad=52/56, gap=6/8, close_gap=10/12, min_tw=78)
+    bool fits = attempt_layout(res.effective_captions, pref_pad, active_gap, active_close_gap, 78.f,
+                               res.tab_rects, left_edge, total_w);
 
     // Pass 2: tighten spacing down to BUTTON_PAD (46 px) and 4px gaps without touching captions
     if (!fits) {
@@ -1166,17 +1247,17 @@ inline void recompute_snapshot_counts(ModsSnapshot& snap)
     snap.mem.severity = compute_mem_severity(snap.mem);
 }
 
-// Format concise 32-bit virtual memory bar label, e.g.:
-//   "RAM 1.4/4.0 GB [4GB OK]"
-//   "RAM 1.6/2.0 GB [NO 4GB PATCH!]"
-//   "RAM 3.8/4.0 GB [LOW RAM!]"
+// Format concise 32-bit virtual address space bar label, e.g.:
+//   "32-bit VA 1.4/4.0 GB [4GB OK]"
+//   "32-bit VA 1.6/2.0 GB [NO 4GB PATCH!]"
+//   "32-bit VA 3.8/4.0 GB [LOW VA]"
 inline std::string format_mem_health(const MemHealthUi& mem,
-                                     const std::string& ram_prefix = "RAM",
+                                     const std::string& ram_prefix = "32-bit VA",
                                      const std::string& gb_unit = "GB",
                                      const std::string& ok_tag = "4GB OK",
                                      const std::string& no_laa_tag = "NO 4GB PATCH!",
-                                     const std::string& warn_tag = "LOW RAM",
-                                     const std::string& crit_tag = "CRITICAL RAM!")
+                                     const std::string& warn_tag = "LOW VA",
+                                     const std::string& crit_tag = "CRITICAL VA!")
 {
     const int sev = compute_mem_severity(mem);
     const double used_gb = (double)std::max(0, mem.used_mb) / 1024.0;
@@ -1439,10 +1520,7 @@ inline std::string format_copy_modlist(const ModsSnapshot& snap, const BadgeLabe
     for (const auto& e : snap.entries) {
         out += "- ";
         out += e.name.empty() ? e.id : e.name;
-        if (!e.version.empty()) {
-            out += " v";
-            out += e.version;
-        }
+        out += format_version_suffix(e.version);
         out += " [";
         out += format_badge_text(e, snap.in_session, labels);
         if (!e.hash_short.empty()) {
@@ -1521,10 +1599,7 @@ inline std::vector<std::string> format_mod_tooltip_lines(const ModUiEntry& entry
                                                                 : tip_labels.tier_client;
     std::string raw;
     raw += entry.name.empty() ? entry.id : entry.name;
-    if (!entry.version.empty()) {
-        raw += " v";
-        raw += entry.version;
-    }
+    raw += format_version_suffix(entry.version);
     if (!entry.author.empty()) {
         raw += " ";
         raw += tip_labels.by;
@@ -1553,10 +1628,6 @@ inline std::vector<std::string> format_mod_tooltip_lines(const ModUiEntry& entry
             raw += format_peer_entry(entry.peers[i], peer_labels);
         }
     }
-    if (!entry.description.empty()) {
-        raw += "\n";
-        raw += entry.description;
-    }
     if (!entry.hash_short.empty() || !entry.path_hint.empty()) {
         raw += "\n";
         if (!entry.hash_short.empty()) {
@@ -1568,6 +1639,10 @@ inline std::vector<std::string> format_mod_tooltip_lines(const ModUiEntry& entry
                 raw += " | ";
             raw += entry.path_hint;
         }
+    }
+    if (!entry.description.empty()) {
+        raw += "\n";
+        raw += entry.description;
     }
     return tooltip_wrap::wrap(raw, max_px, max_lines, truncated);
 }

@@ -215,21 +215,21 @@ def dock_glass_card(accent_rgba, border_rgba=None, top_rgba=(8, 19, 38, 166), bo
 def toast(kind):
     (ar, ag, ab), _ = TOASTS[kind]
     if kind == 'danger':
-        rim = (255, 112, 118, 138)
-        top = (26, 13, 22, 180)
-        bot = (15, 7, 14, 196)
+        rim = (255, 112, 118, 148)
+        top = (28, 13, 22, 206)
+        bot = (16, 7, 14, 220)
         wash = 30
     elif kind == 'vote':
-        rim = (248, 206, 94, 128)
-        top = (20, 24, 42, 176)
-        bot = (11, 14, 28, 192)
+        rim = (248, 206, 94, 138)
+        top = (20, 24, 42, 202)
+        bot = (11, 14, 28, 216)
         wash = 26
     else:
-        rim = (112, 188, 246, 78)
-        top = (8, 19, 38, 166)
-        bot = (4, 11, 24, 184)
+        rim = (116, 192, 250, 88)
+        top = (8, 19, 38, 196)
+        bot = (4, 11, 24, 212)
         wash = 20
-    return dock_glass_card((ar, ag, ab, 232), border_rgba=rim, top_rgba=top, bot_rgba=bot,
+    return dock_glass_card((ar, ag, ab, 236), border_rgba=rim, top_rgba=top, bot_rgba=bot,
                            size=64, rad=10, accent_w=3.5, left_wash_alpha=wash)
 
 
@@ -476,12 +476,12 @@ def build_all():
         assets[f'toast_{k}.png'] = toast(k)
         assets[f'toast_icon_{k}.png'] = toast_icon(k)
     assets['hud_dock_host.png'] = dock_glass_card(
-        (246, 202, 86, 228), border_rgba=(114, 190, 248, 82),
-        top_rgba=(8, 19, 38, 166), bot_rgba=(4, 11, 24, 184),
+        (246, 202, 86, 234), border_rgba=(118, 194, 250, 92),
+        top_rgba=(8, 19, 38, 196), bot_rgba=(4, 11, 24, 212),
         size=64, rad=10, accent_w=3.5, left_wash_alpha=20)
     assets['hud_dock_guest.png'] = dock_glass_card(
-        (92, 198, 255, 228), border_rgba=(114, 190, 248, 82),
-        top_rgba=(8, 19, 38, 166), bot_rgba=(4, 11, 24, 184),
+        (92, 198, 255, 234), border_rgba=(118, 194, 250, 92),
+        top_rgba=(8, 19, 38, 196), bot_rgba=(4, 11, 24, 212),
         size=64, rad=10, accent_w=3.5, left_wash_alpha=20)
     assets['hud_dot.png'] = hud_dot()
 
@@ -510,26 +510,26 @@ def build_all():
         sheen_alpha=30, inset=1.5, border_w=1.8, outer_glow_rgba=(78, 206, 255, 105))
     assets['glass_card_locked.png'] = glass_rect(
         64, 64, rad=12,
-        top_rgba=(44, 24, 34, 200), bot_rgba=(28, 15, 24, 218),
-        border_rgba=(232, 108, 102, 175), inner_rgba=(255, 165, 158, 42),
-        sheen_alpha=12, inset=1.5, border_w=1.4)
+        top_rgba=(22, 34, 56, 206), bot_rgba=(14, 22, 38, 222),
+        border_rgba=(76, 106, 138, 155), inner_rgba=(138, 174, 210, 32),
+        sheen_alpha=10, inset=1.5, border_w=1.3)
     assets['glass_input.png'] = glass_rect(
         48, 48, rad=9,
         top_rgba=(6, 14, 30, 232), bot_rgba=(10, 22, 44, 238),
         border_rgba=(98, 176, 244, 155), inner_rgba=(155, 214, 255, 35),
         sheen_alpha=10, inset=1.0, border_w=1.2)
 
-    # Primary Gold CTA button (4 states) - rich burnished amber-gold for crisp white text with Spore drop-shadow
+    # Primary Gold CTA button (4 states) - deep burnished amber-bronze achieving >= 4.5:1 WCAG AA contrast with white text
     assets['btn_gold_n.png'] = glass_rect(
         48, 48, rad=11,
-        top_rgba=(202, 130, 22, 240), bot_rgba=(138, 78, 10, 248),
-        border_rgba=(255, 220, 122, 232), inner_rgba=(255, 242, 195, 88),
-        sheen_alpha=46, inset=1.0, border_w=1.4)
+        top_rgba=(148, 86, 12, 248), bot_rgba=(106, 56, 6, 252),
+        border_rgba=(250, 210, 106, 236), inner_rgba=(255, 236, 178, 72),
+        sheen_alpha=20, inset=1.0, border_w=1.4)
     assets['btn_gold_h.png'] = glass_rect(
         48, 48, rad=11,
-        top_rgba=(230, 154, 34, 246), bot_rgba=(164, 96, 16, 250),
-        border_rgba=(255, 240, 178, 250), inner_rgba=(255, 250, 220, 120),
-        sheen_alpha=62, inset=1.0, border_w=1.6, outer_glow_rgba=(255, 198, 76, 118))
+        top_rgba=(174, 106, 18, 250), bot_rgba=(126, 70, 10, 252),
+        border_rgba=(255, 236, 168, 250), inner_rgba=(255, 248, 210, 100),
+        sheen_alpha=30, inset=1.0, border_w=1.6, outer_glow_rgba=(255, 198, 76, 118))
     assets['btn_gold_p.png'] = glass_rect(
         48, 48, rad=11,
         top_rgba=(148, 88, 12, 244), bot_rgba=(104, 58, 6, 248),

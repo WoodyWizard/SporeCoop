@@ -257,7 +257,7 @@ static float text_width(const std::string& t)
 float caption_width(const std::string& t) { return text_width(t) - 30; }
 
 // BUG-1518: prefix + name, the name cut by whole UTF-8 code points and "..." added until the caption needs at most
-// `room` px (its button's text borders included: +48)
+// `room` px (its button's text borders included: +48). Strips trailing '.'/spaces so filenames never show "....".
 static std::string cut_caption(const std::string& prefix, std::string name, float room)
 {
     if (std::round(caption_width(prefix + name)) + 48 <= room)
@@ -267,9 +267,14 @@ static std::string cut_caption(const std::string& prefix, std::string name, floa
         while (n > 0 && ((unsigned char)name[n] & 0xC0) == 0x80)
             n--; // the start of the last code point
         name.resize(n);
-        if (std::round(caption_width(prefix + name + "...")) + 48 <= room)
+        std::string cand = name;
+        mods_layout::strip_trailing_ellipsis_chars(cand);
+        if (std::round(caption_width(prefix + cand + "...")) + 48 <= room) {
+            name = std::move(cand);
             break;
+        }
     }
+    mods_layout::strip_trailing_ellipsis_chars(name);
     return prefix + name + "...";
 }
 
@@ -304,7 +309,7 @@ static float fit_width(const std::string& t)
 }
 
 // Visual V2-P1-2: trim a left-aligned label so fit_width(s) <= box_w, preserving fit()'s 30 px centering
-// margin so clamped labels never jut left past sibling lines on the same vertical axis.
+// margin so clamped labels never jut left past sibling lines or wrap/clip borders.
 static std::string trim_left_label(std::string s, float box_w)
 {
     if (fit_width(s) <= box_w)
@@ -314,9 +319,14 @@ static std::string trim_left_label(std::string s, float box_w)
         while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
             n--;
         s.resize(n);
-        if (fit_width(s + "...") <= box_w)
+        std::string cand = s;
+        mods_layout::strip_trailing_ellipsis_chars(cand);
+        if (fit_width(cand + "...") <= box_w) {
+            s = std::move(cand);
             break;
+        }
     }
+    mods_layout::strip_trailing_ellipsis_chars(s);
     return s + "...";
 }
 
@@ -623,6 +633,9 @@ struct Dialog {
     uint8_t dd_adv_sources[kDropdownMax] = {};
     std::vector<SavedWorld> dd_worlds;
     std::string dd_mod_id, dd_mod_opt_key;
+    mods_layout::ModUiOption dd_mod_opt_snap;
+    Win dd_mod_opt_anchor = nullptr;
+    int dd_mod_opt_page = 0;
     int dd_game0_idx = -1;
     int dd_count = 0;
     // Cosmic Glass Mods Manager page (mods/coop/ui_mods_layout.h)
@@ -642,8 +655,8 @@ struct Dialog {
     Win mods_opt_lbl[mods_layout::kMaxDetailOpts] = {};
     Win mods_opt_btn[mods_layout::kMaxDetailOpts] = {};
     Win mods_compact_opts = nullptr;
-    Win mods_mem_lbl = nullptr, mods_policy_btn = nullptr, mods_rescan_btn = nullptr, mods_copy_btn = nullptr,
-        mods_folder_btn = nullptr;
+    Win mods_mem_lbl = nullptr, mods_status_lbl = nullptr, mods_policy_btn = nullptr, mods_rescan_btn = nullptr,
+        mods_copy_btn = nullptr, mods_folder_btn = nullptr;
     Win mods_prev = nullptr, mods_pageno = nullptr, mods_next = nullptr;
     // Space page: the rows of the space features (space_ext.h)
     std::vector<Win> page_space;
@@ -671,7 +684,10 @@ struct Dialog {
     float lob_act_x1 = 40.f, lob_act_x2 = 720.f;
     float lob_act_row1_y = 510.f, lob_act_row2_y = 510.f, lob_act_ctx1_y = 558.f, lob_act_ctx2_y = 558.f,
           lob_act_leave_y = 510.f, lob_act_bh = 36.f;
+    float lob_compact_by1 = 0.f;
     float set_hdr_x1 = 40.f, set_label_x1 = 56.f, set_btn_x2 = 584.f, set_top_y = 104.f, set_note_y = 136.f;
+    float set_rows_bot = 520.f;
+    bool set_tabs_two_rows = false;
     float sr_x1 = 40.f, sr_x2 = 720.f;
     // BUG-1760: static labels & Lobby column headers refreshed on live language switch
     struct StaticLabel {
@@ -737,11 +753,11 @@ static void layout_chat_send_row()
         return;
     const float send_w = std::min(196.f, std::max(122.f, std::round(caption_width(T("Send")) + 62.f)));
     const float sx1 = D.lob_chat_x2 - send_w;
-    const float pad = g_shell.two_col ? 4.f : 2.f;
-    const float gap = g_shell.two_col ? 12.f : 8.f;
+    const float pad = g_shell.two_col ? 4.f : 3.f;
+    const float gap = g_shell.two_col ? 12.f : 9.f;
     Rect cer{D.lob_chat_x1 + pad, D.lob_chat_ey1, sx1 - gap, D.lob_chat_ey2};
-    set_panel_rect(D.bg_chat_input, {cer.x1 - (g_shell.two_col ? 4.f : 3.f), cer.y1 - (g_shell.two_col ? 3.f : 2.f),
-                                     cer.x2 + (g_shell.two_col ? 4.f : 3.f), cer.y2 + (g_shell.two_col ? 3.f : 2.f)});
+    set_panel_rect(D.bg_chat_input, {cer.x1 - pad, cer.y1 - (g_shell.two_col ? 3.f : 2.f),
+                                     cer.x2 + pad, cer.y2 + (g_shell.two_col ? 3.f : 2.f)});
     set_rect(D.chat_edit, cer);
     set_rect(D.send_btn, {sx1, D.lob_send_by1, D.lob_chat_x2, D.lob_send_by2});
 }
@@ -856,16 +872,17 @@ static void apply_shell_layout()
     }
     // Step 3b: Join (generous vertical rhythm between Address/Password, IP hint, and Recent servers)
     {
+        const bool cj = c || (avail_ch < 540.f);
         const float jy1 = D.bg_connect_rects[3].y1;
         set_rect(D.join_title, {ix1 + 160.f, jy1 + 18.f, ix2, jy1 + 44.f});
-        const float y0 = jy1 + (c ? 54.f : 64.f);
-        const float lan_step = c ? 32.f : 38.f;
-        const float lan_h = c ? 28.f : 33.f;
+        const float y0 = jy1 + (cj ? 54.f : 64.f);
+        const float lan_step = cj ? 32.f : 38.f;
+        const float lan_h = cj ? 28.f : 33.f;
         set_rect(D.lan_hdr, {ix1, y0 + 2.f, ix2 - 134.f, y0 + 26.f});
         set_rect(D.lan_more, {ix2 - 124.f, y0 - 2.f, ix2, y0 + 28.f});
         for (int i = 0; i < 3; i++)
             set_rect(D.lan_rows[i], {ix1, y0 + 34.f + i * lan_step, ix2, y0 + 34.f + i * lan_step + lan_h});
-        const float y_or = y0 + 34.f + 3.f * lan_step + (c ? 8.f : 18.f);
+        const float y_or = y0 + 34.f + 3.f * lan_step + (cj ? 8.f : 18.f);
         set_rect(D.join_or_lbl, {ix1, y_or, ix2, y_or + 24.f});
         set_rect(D.addr_lbl, {ix1, y_or + 32.f, ix1 + 185.f, y_or + 60.f});
         Rect ar{ix1 + 190.f, y_or + 28.f, ix2 - 196.f, y_or + 60.f};
@@ -878,42 +895,45 @@ static void apply_shell_layout()
         set_rect(D.join_pw_edit, jpr);
         set_rect(D.join_pw_eye, {ix2 - 180.f, y_or + 70.f, ix2, y_or + 106.f});
         set_rect(D.join_ip_hint, {ix1, y_or + 118.f, ix2, y_or + 142.f});
-        const float y_rec = y_or + (c ? 142.f : 158.f);
-        const float rec_step = c ? 26.f : 35.f;
-        const float rec_h = c ? 24.f : 30.f;
+        const float y_rec = y_or + (cj ? 142.f : 158.f);
+        const float rec_step = cj ? 26.f : 35.f;
+        const float rec_h = cj ? 24.f : 30.f;
         set_rect(D.rec_hdr, {ix1, y_rec + 2.f, ix2 - 134.f, y_rec + 26.f});
         set_rect(D.rec_more, {ix2 - 124.f, y_rec - 2.f, ix2, y_rec + 28.f});
         for (int i = 0; i < 3; i++)
             set_rect(D.rec_rows[i], {ix1, y_rec + 34.f + i * rec_step, ix2, y_rec + 34.f + i * rec_step + rec_h});
     }
 
-    // ---- Lobby Page (2-column dashboard at >=960x640, compact single-column at 800x600) ----
+    // ---- Lobby Page (2-column dashboard at >=960x620 including 1280x720, compact single-column at 800x600) ----
     if (sh.two_col) {
         const auto& L = sh.lobby_left;
         const auto& R = sh.lobby_right;
-        // Exact shared top-row card height (286 px) so left and right column seams align cleanly!
-        const float pcard_h = 286.f;
+        const bool tall = sh.body.h() >= 540.f;
+        // Exact shared top-row card height (286 px on 1080p+, 272 px on 720p) so left and right seams align cleanly!
+        const float pcard_h = tall ? 286.f : 272.f;
         set_panel_rect(D.bg_players_card, {L.x1, L.y1, L.x2, L.y1 + pcard_h});
         const float px1 = L.x1 + 16.f, px2 = L.x2 - 16.f, pw = px2 - px1;
         D.lob_players_w = pw;
-        set_rect(D.session, {px1, L.y1 + 14.f, px2, L.y1 + 38.f});
-        set_rect(D.address, {px1, L.y1 + 40.f, px2, L.y1 + 62.f});
+        set_rect(D.session, {px1, L.y1 + (tall ? 14.f : 10.f), px2, L.y1 + (tall ? 38.f : 32.f)});
+        set_rect(D.address, {px1, L.y1 + (tall ? 40.f : 34.f), px2, L.y1 + (tall ? 62.f : 54.f)});
         const float col_name_w = std::floor(pw * 0.34f);
         const float c_col = px1 + col_name_w;
         const float c_cbtn = c_col + 36.f;
         const float c_stage = c_col + (g_layout_fix ? 76.f : 64.f);
-        const float c_ping = px2 - 168.f;
-        const float c_ready = px2 - 92.f;
+        // Reserve >= 80 px for Ping column so "22 ms" / "120 ms" aligns flush with "Ping" header without clamping.
+        const float c_ready = px2 - 88.f;
+        const float c_ping = px2 - 172.f;
         D.lob_color_x1 = c_col;
         D.lob_color_btn_x1 = c_cbtn;
         D.lob_stage_x1 = c_stage;
-        D.lob_row_y0 = L.y1 + 98.f;
-        D.lob_row_pitch = 34.f;
-        set_rect(D.col_player_hdr, {px1, L.y1 + 70.f, c_col - 6.f, L.y1 + 92.f});
-        set_rect(D.col_color_hdr, {c_col, L.y1 + 70.f, c_stage - 6.f, L.y1 + 92.f});
-        set_rect(D.stage_hdr, {c_stage, L.y1 + 70.f, c_ping - 6.f, L.y1 + 92.f});
-        set_rect(D.col_ping_hdr, {c_ping, L.y1 + 70.f, c_ready - 6.f, L.y1 + 92.f});
-        set_rect(D.col_ready_hdr, {c_ready, L.y1 + 70.f, px2, L.y1 + 92.f});
+        D.lob_row_y0 = L.y1 + (tall ? 98.f : 86.f);
+        D.lob_row_pitch = tall ? 34.f : 32.f;
+        const float hdr_y1 = L.y1 + (tall ? 70.f : 60.f);
+        set_rect(D.col_player_hdr, {px1, hdr_y1, c_col - 6.f, hdr_y1 + 22.f});
+        set_rect(D.col_color_hdr, {c_col, hdr_y1, c_stage - 6.f, hdr_y1 + 22.f});
+        set_rect(D.stage_hdr, {c_stage, hdr_y1, c_ping - 6.f, hdr_y1 + 22.f});
+        set_rect(D.col_ping_hdr, {c_ping, hdr_y1, c_ready - 6.f, hdr_y1 + 22.f});
+        set_rect(D.col_ready_hdr, {c_ready, hdr_y1, px2, hdr_y1 + 22.f});
         for (int i = 0; i < 4; i++) {
             const float ry = D.lob_row_y0 + (float)i * D.lob_row_pitch;
             set_rect(D.row_name[i], {px1, ry, c_col - 6.f, ry + 26.f});
@@ -923,53 +943,53 @@ static void apply_shell_layout()
             set_rect(D.row_ping[i], {c_ping, ry, c_ready - 6.f, ry + 26.f});
             set_rect(D.row_ready[i], {c_ready, ry, px2, ry + 26.f});
         }
-        set_rect(D.color_btn, {c_cbtn, D.lob_row_y0 + 1.f, c_cbtn + 28.f, D.lob_row_y0 + 25.f});
-        set_rect(D.world, {px1, L.y1 + 246.f, px2, L.y1 + 274.f});
+        set_rect(D.color_btn, {c_cbtn, D.lob_row_y0 + 1.f, c_cbtn + 30.f, D.lob_row_y0 + 25.f});
+        set_rect(D.world, {px1, L.y1 + pcard_h - 38.f, px2, L.y1 + pcard_h - 10.f});
 
         // Chat Card
         const float ch_y1 = L.y1 + pcard_h + 14.f;
         set_panel_rect(D.bg_chat_card, {L.x1, ch_y1, L.x2, L.y2});
         const float chx1 = L.x1 + 16.f, chx2 = L.x2 - 16.f;
-        set_rect(D.chat_hdr, {chx1, ch_y1 + 10.f, chx2 - 60.f, ch_y1 + 32.f});
+        set_rect(D.chat_hdr, {chx1, ch_y1 + (tall ? 10.f : 8.f), chx2 - 60.f, ch_y1 + (tall ? 32.f : 28.f)});
         D.lob_chat_x1 = chx1;
         D.lob_chat_x2 = chx2;
-        D.lob_chat_ey1 = L.y2 - 46.f;
-        D.lob_chat_ey2 = L.y2 - 14.f;
-        D.lob_send_by1 = L.y2 - 48.f;
-        D.lob_send_by2 = L.y2 - 12.f;
+        D.lob_chat_ey1 = L.y2 - (tall ? 46.f : 42.f);
+        D.lob_chat_ey2 = L.y2 - (tall ? 14.f : 12.f);
+        D.lob_send_by1 = L.y2 - (tall ? 48.f : 44.f);
+        D.lob_send_by2 = L.y2 - (tall ? 12.f : 10.f);
         layout_chat_send_row();
-        const float cl_top = ch_y1 + 38.f;
-        const float cl_bot = L.y2 - 58.f;
-        const float line_pitch = 24.f;
+        const float cl_top = ch_y1 + (tall ? 38.f : 32.f);
+        const float cl_bot = L.y2 - (tall ? 58.f : 50.f);
+        const float line_pitch = tall ? 24.f : 22.f;
         D.lob_chat_max_lines = std::clamp((int)std::floor((cl_bot - cl_top) / line_pitch), 3, kMaxChatLines);
         D.lob_chat_wrap_w = std::max(280.f, (chx2 - 42.f) - chx1 - 24.f);
         for (int i = 0; i < kMaxChatLines; i++) {
             const float ly = cl_top + (float)i * line_pitch;
-            set_rect(D.chat_lines[i], {chx1, ly, chx2 - 38.f, ly + 22.f});
+            set_rect(D.chat_lines[i], {chx1, ly, chx2 - 38.f, ly + 21.f});
         }
         set_rect(D.chat_up, {chx2 - 32.f, cl_top, chx2, cl_top + 28.f});
         set_rect(D.chat_down, {chx2 - 32.f, cl_bot - 28.f, chx2, cl_bot});
 
-        // Right Column Top: Creation & Stage Spotlight Card (exact same height 286 px as Players card!)
+        // Right Column Top: Creation & Stage Spotlight Card (exact same height as Players card!)
         const float split_y = R.y1 + pcard_h;
         set_panel_rect(D.bg_creation_card, {R.x1, R.y1, R.x2, split_y});
         const float rx1 = R.x1 + 16.f, rx2 = R.x2 - 16.f;
         D.lob_spot_x1 = rx1;
         D.lob_spot_x2 = rx2;
-        set_rect(D.spot_hdr, {rx1, R.y1 + 10.f, rx2, R.y1 + 32.f});
-        const float frame_sz = 100.f;
+        set_rect(D.spot_hdr, {rx1, R.y1 + (tall ? 10.f : 8.f), rx2, R.y1 + (tall ? 32.f : 28.f)});
+        const float frame_sz = tall ? 100.f : 90.f;
         const float fx1 = std::floor(rx1 + (rx2 - rx1 - frame_sz) * 0.5f);
-        const float fy1 = R.y1 + 36.f;
+        const float fy1 = R.y1 + (tall ? 36.f : 32.f);
         set_panel_rect(D.bg_spot_frame, {fx1, fy1, fx1 + frame_sz, fy1 + frame_sz});
         set_panel_rect(D.spot_thumb, {fx1 + 7.f, fy1 + 7.f, fx1 + frame_sz - 7.f, fy1 + frame_sz - 7.f});
-        const float ty = fy1 + frame_sz + 8.f;
-        set_rect(D.creation_up, {rx1, ty, rx2 - 96.f, ty + 22.f});
+        const float ty = fy1 + frame_sz + (tall ? 8.f : 6.f);
+        set_rect(D.creation_up, {rx1, ty, rx2 - 96.f, ty + 20.f});
         set_rect(D.cup_prev, {rx2 - 88.f, ty - 1.f, rx2 - 48.f, ty + 23.f});
         set_rect(D.cup_next, {rx2 - 42.f, ty - 1.f, rx2, ty + 23.f});
-        // 46 px tall 2-line wrapping label so long creation/explain hints never clip ("make one in an editor")!
-        set_rect(D.creation, {rx1, ty + 24.f, rx2, ty + 70.f});
-        const float spot_by = split_y - 48.f;
+        // 42..46 px tall 2-line wrapping label so long creation/explain hints never clip ("make one in an editor")!
+        set_rect(D.creation, {rx1, ty + 22.f, rx2, ty + (tall ? 68.f : 64.f)});
         const float spot_bh = 34.f;
+        const float spot_by = split_y - (tall ? 48.f : 44.f);
         D.lob_spot_by = spot_by;
         D.lob_spot_bh = spot_bh;
         set_rect(D.creation_prev, {rx1, spot_by, rx1 + 46.f, spot_by + spot_bh});
@@ -979,13 +999,14 @@ static void apply_shell_layout()
         set_rect(D.give_next, {rx2 - 216.f, spot_by, rx2 - 176.f, spot_by + spot_bh});
         set_rect(D.jump_btn, {rx1, spot_by, rx1 + 160.f, spot_by + spot_bh});
 
-        // Right Column Bottom: Session Actions Card
+        // Right Column Bottom: Session Actions Card (fits all 5 stacked rows cleanly at both 720p and 1080p!)
         const float ay1 = split_y + 14.f;
         set_panel_rect(D.bg_actions_card, {R.x1, ay1, R.x2, R.y2});
         const float ax1 = R.x1 + 16.f, ax2 = R.x2 - 16.f;
-        const float inner_top = ay1 + 16.f, inner_bot = R.y2 - 16.f, ah = inner_bot - inner_top;
-        const float abh = ah >= 260.f ? 38.f : 32.f;
-        const float agap = ah >= 260.f ? 12.f : 7.f;
+        const float apad = tall ? 16.f : 12.f;
+        const float inner_top = ay1 + apad, inner_bot = R.y2 - apad, ah = inner_bot - inner_top;
+        const float abh = ah >= 260.f ? 38.f : (ah >= 210.f ? 32.f : 30.f);
+        const float agap = ah >= 260.f ? 12.f : 6.f;
         D.lob_act_x1 = ax1;
         D.lob_act_x2 = ax2;
         D.lob_act_bh = abh;
@@ -1010,18 +1031,20 @@ static void apply_shell_layout()
         set_rect(D.civ_send_next, {ax2 - 40.f, D.lob_act_ctx2_y, ax2, D.lob_act_ctx2_y + abh});
         set_rect(D.leave_btn, {ax1, D.lob_act_leave_y, ax2, D.lob_act_leave_y + abh});
     } else {
-        // Compact single-column fallback (800x600)
+        // Compact single-column fallback (800x600 / 1024x768)
+        D.lob_compact_by1 = by1;
         set_panel_rect(D.bg_players_card, {bx1, by1, bx2, by1 + 196.f});
         set_panel_rect(D.bg_chat_card, {bx1, by1 + 204.f, bx2, by1 + 372.f});
-        set_panel_rect(D.bg_actions_card, {bx1, by1 + 380.f, bx2, by2});
+        set_panel_rect(D.bg_actions_card, {bx1, by1 + 378.f, bx2, by2});
         const float px1 = bx1 + 12.f, px2 = bx2 - 12.f, pw = px2 - px1;
         D.lob_players_w = pw;
         set_rect(D.session, {px1, by1 + 6.f, px2, by1 + 28.f});
         const float c_col = px1 + 235.f;
         const float c_cbtn = c_col + 36.f;
-        const float c_stage = c_col + (g_layout_fix ? 74.f : 62.f);
-        const float c_ping = px2 - 154.f;
-        const float c_ready = px2 - 84.f;
+        const float c_stage = c_col + (g_layout_fix ? 76.f : 62.f);
+        // Reserve 80 px for Ping column so "21 ms" / "20 мс" aligns cleanly with "Ping" header.
+        const float c_ready = px2 - 82.f;
+        const float c_ping = px2 - 166.f;
         D.lob_color_x1 = c_col;
         D.lob_color_btn_x1 = c_cbtn;
         D.lob_stage_x1 = c_stage;
@@ -1041,7 +1064,7 @@ static void apply_shell_layout()
             set_rect(D.row_ping[i], {c_ping, ry, c_ready - 4.f, ry + 22.f});
             set_rect(D.row_ready[i], {c_ready, ry, px2, ry + 22.f});
         }
-        set_rect(D.color_btn, {c_cbtn, D.lob_row_y0, c_cbtn + 28.f, D.lob_row_y0 + 22.f});
+        set_rect(D.color_btn, {c_cbtn, D.lob_row_y0, c_cbtn + 30.f, D.lob_row_y0 + 23.f});
         set_rect(D.address, {px1, by1 + 150.f, px2, by1 + 170.f});
         set_rect(D.world, {px1, by1 + 172.f, px2, by1 + 194.f});
 
@@ -1061,10 +1084,10 @@ static void apply_shell_layout()
         set_rect(D.creation_up, {px1, by1 + 274.f, px2 - 148.f, by1 + 298.f});
         set_rect(D.cup_prev, {px2 - 140.f, by1 + 274.f, px2 - 74.f, by1 + 298.f});
         set_rect(D.cup_next, {px2 - 68.f, by1 + 274.f, px2, by1 + 298.f});
-        set_rect(D.creation, {px1, by1 + 302.f, px2 - 220.f, by1 + 328.f});
-        set_rect(D.creation_prev, {px2 - 214.f, by1 + 300.f, px2 - 178.f, by1 + 328.f});
-        set_rect(D.creation_next, {px2 - 172.f, by1 + 300.f, px2 - 136.f, by1 + 328.f});
-        set_rect(D.browse_models_btn, {px2 - 130.f, by1 + 300.f, px2, by1 + 328.f});
+        set_rect(D.creation, {px1, by1 + 302.f, px2 - 268.f, by1 + 328.f});
+        set_rect(D.creation_prev, {px2 - 260.f, by1 + 300.f, px2 - 226.f, by1 + 328.f});
+        set_rect(D.creation_next, {px2 - 220.f, by1 + 300.f, px2 - 186.f, by1 + 328.f});
+        set_rect(D.browse_models_btn, {px2 - 180.f, by1 + 300.f, px2, by1 + 328.f});
         set_rect(D.give_btn, {px2 - 150.f, by1 + 300.f, px2, by1 + 328.f});
         set_rect(D.give_next, {px2 - 194.f, by1 + 300.f, px2 - 156.f, by1 + 328.f});
         set_rect(D.jump_btn, {px2 - 330.f, by1 + 300.f, px2 - 200.f, by1 + 328.f});
@@ -1076,29 +1099,31 @@ static void apply_shell_layout()
         D.lob_send_by2 = by1 + 368.f;
         layout_chat_send_row();
 
-        // Compact Actions
+        // Compact Actions (keep >= 6 px bottom margin inside bg_actions_card at 800x600!)
+        const float act_y1 = by1 + 384.f;
+        const float act_y2 = by1 + 420.f;
         D.lob_act_x1 = px1;
         D.lob_act_x2 = px2;
         D.lob_act_bh = 30.f;
-        D.lob_act_row1_y = by1 + 388.f;
-        D.lob_act_row2_y = by1 + 388.f;
-        D.lob_act_leave_y = by1 + 388.f;
-        D.lob_act_ctx1_y = by1 + 424.f;
-        D.lob_act_ctx2_y = by1 + 424.f;
-        set_rect(D.ready_btn, {px1, by1 + 388.f, px1 + 200.f, by1 + 418.f});
-        set_rect(D.vote_reject_btn, {px1 + 210.f, by1 + 388.f, px1 + 430.f, by1 + 418.f});
-        set_rect(D.share_btn, {px1 + 210.f, by1 + 388.f, px1 + 430.f, by1 + 418.f});
-        set_rect(D.share_more, {px1 + 396.f, by1 + 388.f, px1 + 430.f, by1 + 418.f});
-        set_rect(D.leave_btn, {px2 - 200.f, by1 + 388.f, px2, by1 + 418.f});
-        set_rect(D.ask_btn, {px1, by1 + 424.f, px1 + 380.f, by1 + 452.f});
-        set_rect(D.lineage_btn, {px1 + 220.f, by1 + 424.f, px2, by1 + 452.f});
-        set_rect(D.rask, {px1, by1 + 426.f, px1 + 360.f, by1 + 450.f});
-        set_rect(D.rsend, {px1 + 370.f, by1 + 424.f, px1 + 520.f, by1 + 452.f});
-        set_rect(D.rnosend, {px1 + 530.f, by1 + 424.f, px2, by1 + 452.f});
-        set_rect(D.rline, {px1 + 390.f, by1 + 426.f, px2, by1 + 450.f});
-        set_rect(D.vote_mode_btn, {px1 + 390.f, by1 + 424.f, px2, by1 + 452.f});
-        set_rect(D.civ_send_btn, {px1 + 390.f, by1 + 424.f, px2 - 44.f, by1 + 452.f});
-        set_rect(D.civ_send_next, {px2 - 40.f, by1 + 424.f, px2, by1 + 452.f});
+        D.lob_act_row1_y = act_y1;
+        D.lob_act_row2_y = act_y1;
+        D.lob_act_leave_y = act_y1;
+        D.lob_act_ctx1_y = act_y2;
+        D.lob_act_ctx2_y = act_y2;
+        set_rect(D.ready_btn, {px1, act_y1, px1 + 200.f, act_y1 + 30.f});
+        set_rect(D.vote_reject_btn, {px1 + 210.f, act_y1, px1 + 430.f, act_y1 + 30.f});
+        set_rect(D.share_btn, {px1 + 210.f, act_y1, px1 + 430.f, act_y1 + 30.f});
+        set_rect(D.share_more, {px1 + 396.f, act_y1, px1 + 430.f, act_y1 + 30.f});
+        set_rect(D.leave_btn, {px2 - 200.f, act_y1, px2, act_y1 + 30.f});
+        set_rect(D.ask_btn, {px1, act_y2, px1 + 380.f, act_y2 + 28.f});
+        set_rect(D.lineage_btn, {px1 + 220.f, act_y2, px2, act_y2 + 28.f});
+        set_rect(D.rask, {px1, act_y2 + 2.f, px1 + 360.f, act_y2 + 26.f});
+        set_rect(D.rsend, {px1 + 370.f, act_y2, px1 + 520.f, act_y2 + 28.f});
+        set_rect(D.rnosend, {px1 + 530.f, act_y2, px2, act_y2 + 28.f});
+        set_rect(D.rline, {px1 + 390.f, act_y2 + 2.f, px2, act_y2 + 26.f});
+        set_rect(D.vote_mode_btn, {px1 + 390.f, act_y2, px2, act_y2 + 28.f});
+        set_rect(D.civ_send_btn, {px1 + 390.f, act_y2, px2 - 44.f, act_y2 + 28.f});
+        set_rect(D.civ_send_next, {px2 - 40.f, act_y2, px2, act_y2 + 28.f});
     }
 
     // ---- Creations & Models Gallery Page ----
@@ -1143,13 +1168,16 @@ static void apply_shell_layout()
     {
         set_panel_rect(D.bg_set_card, {bx1, by1, bx2, by2});
         const float sx1 = bx1 + 18.f, sx2 = bx2 - 18.f;
-        const float sy1 = by1 + (c ? 8.f : 12.f);
+        const bool snug = c || sh.body.h() < 560.f;
+        const float sy1 = by1 + (snug ? 8.f : 12.f);
         D.set_top_y = sy1;
-        D.set_note_y = sy1 + (c ? 30.f : 36.f);
+        D.set_note_y = sy1 + (snug ? 32.f : 36.f);
         set_rect(D.set_title, {sx1, sy1 + 2.f, sx1 + 280.f, sy1 + 28.f});
         set_rect(D.set_note, {sx1, D.set_note_y + 2.f, sx2, D.set_note_y + 24.f});
-        const float rows_top = sy1 + (c ? 58.f : 72.f);
-        const float rows_bot = by2 - (c ? 64.f : 78.f);
+        const float rows_top = sy1 + (snug ? 62.f : 72.f);
+        const float rows_bot = by2 - (snug ? 64.f : 78.f);
+        D.set_rows_bot = rows_bot;
+        D.set_tabs_two_rows = false;
         const float pitch = std::floor((rows_bot - rows_top) / (float)kSetRows);
         const float rh = std::max(21.f, std::min(30.f, pitch - 4.f));
         const float tag_x2 = sx2 - 4.f;
@@ -1165,8 +1193,8 @@ static void apply_shell_layout()
             set_rect(D.set_tag[i], {tag_x1, y + 1.f, tag_x2, y + rh});
         }
         set_rect(D.set_line, {sx1, rows_bot + 4.f, sx2, rows_bot + 26.f});
-        const float py = by2 - (c ? 36.f : 44.f);
-        const float ph = c ? 30.f : 36.f;
+        const float py = by2 - (snug ? 36.f : 44.f);
+        const float ph = snug ? 30.f : 36.f;
         set_rect(D.set_back, {sx1, py, sx1 + 180.f, py + ph});
         set_rect(D.set_prev, {sx2 - 208.f, py, sx2 - 144.f, py + ph});
         set_rect(D.set_pageno, {sx2 - 140.f, py + 4.f, sx2 - 68.f, py + ph - 4.f});
@@ -1215,7 +1243,8 @@ static int g_dd_row = -1;
 static int g_dd_id = -1;
 static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worlds, const std::string& non_default_slot);
 static void open_adv_invites_dropdown(Win anchor, const std::vector<adventure::InviteChoice>& offers);
-static void open_mod_option_dropdown(Win anchor, const std::string& mod_id, const mods_layout::ModUiOption& opt);
+static void open_mod_option_dropdown(Win anchor, const std::string& mod_id, const mods_layout::ModUiOption& opt,
+                                     int page = 0);
 static void do_mod_select_row(int row);
 static void do_mod_row_action(int row);
 static void do_mod_opt_click(int slot);
@@ -2485,8 +2514,9 @@ static void build_dialog()
         set_status("", kYellow);
     }, ui_theme::BtnStyle::Blue);
     D.choose_host_sub = add_static_label(C, {40, 272, 360, 296}, "Play your world, friends join you",
-                                         "Ваш мир, друзья входят к вам", kDim);
-    D.choose_join_sub = add_static_label(C, {400, 272, 720, 296}, "Play in a friend's world", "Игра в мире друга", kDim);
+                                         "Ваш мир, друзья входят к вам", kDim, sui::kAlignCenter);
+    D.choose_join_sub = add_static_label(C, {400, 272, 720, 296}, "Play in a friend's world",
+                                         "Игра в мире друга", kDim, sui::kAlignCenter);
     D.choose_req = add_static_label(C, {40, 330, 720, 354},
                                     "Everyone needs SporeCoop and Spore with Galactic Adventures.",
                                     "Всем нужны SporeCoop и Spore с Galactic Adventures.", kDim);
@@ -3142,7 +3172,9 @@ static void build_dialog()
         g_dirty = true;
     }, ui_theme::BtnStyle::Blue);
     // Bottom Status & Utility Actions Bar
-    D.mods_mem_lbl = add_label(MD, {40, 520, 720, 542}, "", kGreen);
+    D.mods_mem_lbl = add_label(MD, {40, 520, 720, 542}, "", kDim);
+    D.mods_status_lbl = add_label(MD, {360, 520, 720, 542}, "", kGreen);
+    g_named["modsstatus"] = D.mods_status_lbl;
     D.mods_policy_btn = add_button(MD, "modspolicy", {40, 548, 200, 580}, T("Policy: Warn"),
                                    do_mod_policy_click, ui_theme::BtnStyle::Blue);
     D.mods_rescan_btn = add_button(MD, "modsrescan", {206, 548, 304, 580}, T("Rescan"),
@@ -3285,7 +3317,7 @@ static void build_dialog()
     }
     D.dd_bg = sui::label(D.root, {0, 0, 200, 120}, "", D.font_body, 0, sui::kAlignLeft);
     if (D.dd_bg) {
-        sui::set_fill_color(D.dd_bg, 0xF5091527u);
+        sui::set_fill_color(D.dd_bg, 0xFA081324u);
         if (ch.shell)
             sui::set_drawable(D.dd_bg, ch.shell);
         sui::set_flag(D.dd_bg, sui::kFlagIgnoreMouse, false);
@@ -3527,7 +3559,7 @@ static void do_gal_pick(int slot)
     std::string err;
     bool ok = A.model_pick && A.model_pick(g_gal_cat, g_gal_sub, item.instance, item.type, item.group, err);
     if (ok) {
-        g_gal_status = std::string(T("Selected: ")) + (item.world_default ? T("World's own") : item.name);
+        g_gal_status = std::string(T("Selected: ")) + item.name;
         g_gal_status_color = kGreen;
     } else {
         g_gal_status = err.empty() ? T("Cannot select this model right now") : err;
@@ -3543,28 +3575,39 @@ static void refresh_creations()
     const float gx1 = g_shell.body.x1 + 16.f;
     const float gx2 = g_shell.body.x2 - 16.f;
     const float gy1 = g_shell.body.y1 + 12.f;
+    const float tab_h = g_shell.compact ? 28.f : 32.f;
+    // Align Gallery search input vertically with category tabs (VIS-A-22).
+    if (D.gal_search) {
+        Rect cur_sr = sui::area(D.gal_search);
+        Rect sr{cur_sr.x1, gy1 + 1.f, cur_sr.x2, gy1 + tab_h - 1.f};
+        set_panel_rect(D.bg_gal_search, {sr.x1 - 4.f, sr.y1 - 2.f, sr.x2 + 4.f, sr.y2 + 2.f});
+        set_rect(D.gal_search, sr);
+    }
     const float search_box_x1 = D.gal_search ? sui::area(D.gal_search).x1 : gx2;
     float search_x1 = search_box_x1 - 12.f;
     if (D.gal_search_lbl) {
         std::string sl = T("Search:");
         float slw = std::max(56.f, std::round(text_width(sl) + 12.f));
         float lx1 = search_box_x1 - 10.f - slw;
-        set_rect(D.gal_search_lbl, {lx1, gy1 + 4.f, search_box_x1 - 10.f, gy1 + 30.f});
+        set_rect(D.gal_search_lbl, {lx1, gy1 + 4.f, search_box_x1 - 10.f, gy1 + tab_h - 2.f});
         text(D.gal_search_lbl, sl);
         search_x1 = lx1 - 10.f;
     }
     static const char* const kGalCatEn[5] = {"Cells", "Creatures", "Spaceships", "Civ Models", "Outfits & Captains"};
     float tx = gx1;
-    const float tab_h = g_shell.compact ? 28.f : 32.f;
     const float tab_pad = i18n::lang() == i18n::Lang::En ? 48.f : 52.f;
     // Fit all 5 category tabs cleanly left of the search input without clipping or overlap.
-    float widths[5];
-    float total_w = 0.f;
+    std::array<float, 5> widths{};
+    std::array<float, 5> min_widths{};
     for (int i = 0; i < 5; i++) {
-        widths[i] = std::max(72.f, std::round(caption_width(T(kGalCatEn[i])) + tab_pad));
-        total_w += widths[i] + (i ? 6.f : 0.f);
+        min_widths[i] = std::max(60.f, std::ceil(caption_width(T(kGalCatEn[i])) + 46.f));
+        widths[i] = std::max(72.f, std::ceil(caption_width(T(kGalCatEn[i])) + tab_pad));
     }
     const float avail_w = std::max(260.f, search_x1 - gx1);
+    mods_layout::fit_button_strip_widths(widths, min_widths, 6.f, avail_w);
+    float total_w = 24.f;
+    for (int i = 0; i < 5; i++)
+        total_w += widths[i];
     if (total_w > avail_w) {
         float scale = (avail_w - 24.f) / std::max(1.f, total_w - 24.f);
         for (int i = 0; i < 5; i++)
@@ -3616,6 +3659,18 @@ static void refresh_creations()
     g_gal_first = ui_layout::clamp_page_first(g_gal_first, g_gal_total, per_page);
     const int pages = std::max(1, (g_gal_total + per_page - 1) / per_page);
 
+    // VIS-A-20: Adapt single-page visual rows (e.g. 2x4 for <=8 creations) so thumbnails grow to 106-112 px!
+    const int gal_cols = std::max(1, g_shell.gal_cols);
+    const int vis_rows = ui_layout::adaptive_gallery_rows(g_gal_total, gal_cols, g_shell.gal_rows);
+    const float gal_gap = g_shell.compact ? 8.f : 12.f;
+    const ui_layout::Box gal_grid{gx1, sy + 36.f, gx2, g_shell.body.y2 - (g_shell.compact ? 46.f : 52.f)};
+
+    int locked_cnt = 0;
+    for (int fidx : filtered)
+        if (all_items[(size_t)fidx].locked)
+            locked_cnt++;
+    const int avail_cnt = g_gal_total - locked_cnt;
+
     std::string st_txt = g_gal_status;
     uint32_t st_col = g_gal_status_color;
     const bool is_empty = all_items.empty();
@@ -3629,6 +3684,11 @@ static void refresh_creations()
     if (st_txt.empty()) {
         if (is_empty) {
             st_txt.clear();
+        } else if (locked_cnt > 0) {
+            char sb[160];
+            snprintf(sb, sizeof sb, T("%d models found (%d available, %d locked)"), g_gal_total, avail_cnt, locked_cnt);
+            st_txt = sb;
+            st_col = kDim;
         } else if (g_gal_total == 1) {
             st_txt = T("1 model found - click the card to select");
             st_col = kDim;
@@ -3641,8 +3701,7 @@ static void refresh_creations()
     }
     auto it_st = g_cache.find(D.gal_status);
     const float status_w = (it_st != g_cache.end() && it_st->second.box.w() > 40.f) ? it_st->second.box.w() : (gx2 - gx1);
-    if (text_width(st_txt) > status_w)
-        st_txt = cut_caption("", st_txt, status_w + 48.f);
+    st_txt = trim_left_label(std::move(st_txt), status_w);
     text(D.gal_status, st_txt);
     color(D.gal_status, st_col);
 
@@ -3658,21 +3717,32 @@ static void refresh_creations()
             g_locked_click.set_binding(D.gal_card[i], "");
             continue;
         }
+        // Apply adaptive card geometry so 2x4 single-page galleries display crisp large creature portraits.
+        const ui_layout::Box cr = ui_layout::gallery_card_rect(gal_grid, gal_cols, vis_rows, i, gal_gap);
+        set_rect(D.gal_card[i], {cr.x1, cr.y1, cr.x2, cr.y2});
+        const float thumb_sz = std::min(112.f, std::min(cr.w() - 28.f, std::max(48.f, cr.h() - 66.f)));
+        const float tx1 = std::floor(cr.x1 + (cr.w() - thumb_sz) * 0.5f);
+        const float ty1 = cr.y1 + std::floor(std::max(6.f, (cr.h() - 60.f - thumb_sz) * 0.5f));
+        set_panel_rect(D.gal_thumb[i], {tx1, ty1, tx1 + thumb_sz, ty1 + thumb_sz});
+        set_rect(D.gal_name[i], {cr.x1 + 8.f, cr.y2 - 54.f, cr.x2 - 8.f, cr.y2 - 32.f});
+        set_rect(D.gal_badge[i], {cr.x1 + 8.f, cr.y2 - 28.f, cr.x2 - 8.f, cr.y2 - 8.f});
+
         const ModelEntry& item = all_items[filtered[idx]];
         D.gal_slot_item[i] = item;
         ui_theme::BtnStyle card_st = item.selected ? ui_theme::BtnStyle::CardSelected
                                      : item.locked ? ui_theme::BtnStyle::CardLocked
                                                    : ui_theme::BtnStyle::CardIdle;
         ui_theme::style_button(D.gal_card[i], card_st);
-        enable(D.gal_card[i], true);
+        // Calm slate locked cards are non-interactive (VIS-A-05 / VIS-A-21).
+        enable(D.gal_card[i], !item.locked);
         ui_theme::set_thumb_image(D.gal_thumb[i], D.gal_thumb_drw[i], item.instance, item.group, item.world_default);
 
-        std::string disp_name = item.world_default ? std::string(T("World's own")) : item.name;
-        const float card_w = D.gal_card[i] ? sui::area(D.gal_card[i]).w() - 18.f : 180.f;
-        if (caption_width(disp_name) > card_w)
-            disp_name = cut_caption("", disp_name, card_w + 48.f);
+        // VIS-A-06: display item.name ("World's species" / "Host's species") consistently with search index.
+        std::string disp_name = item.name;
+        const float card_w = cr.w() - 18.f;
+        disp_name = trim_left_label(std::move(disp_name), card_w);
         text(D.gal_name[i], disp_name);
-        color(D.gal_name[i], item.selected ? kGold : item.locked ? kOrange : kWhite);
+        color(D.gal_name[i], item.selected ? kGold : item.locked ? 0xFFC1D2E4u : kWhite);
 
         std::string badge;
         uint32_t bcol = kDim;
@@ -3680,8 +3750,8 @@ static void refresh_creations()
             badge = T("Active");
             bcol = kGreen;
         } else if (item.locked) {
-            badge = T("Starter locked");
-            bcol = kOrange;
+            badge = T("Higher tier");
+            bcol = 0xFFE5B46Cu;
         } else if (item.world_default) {
             badge = T("Default");
             bcol = kDim;
@@ -3689,8 +3759,11 @@ static void refresh_creations()
         text(D.gal_badge[i], badge);
         color(D.gal_badge[i], bcol);
 
-        g_locked_click.set_binding(D.gal_card[i], "gal:" + std::to_string(g_gal_cat) + ":" + std::to_string(g_gal_sub) +
-                                                      ":" + std::to_string(item.instance) + ":" + disp_name);
+        g_locked_click.set_binding(
+            D.gal_card[i],
+            item.locked ? std::string{}
+                        : ("gal:" + std::to_string(g_gal_cat) + ":" + std::to_string(g_gal_sub) +
+                           ":" + std::to_string(item.instance) + ":" + disp_name));
     }
 
     show(D.gal_prev, pages > 1);
@@ -3774,13 +3847,14 @@ static void refresh_lobby()
         }
         if (p.me && D.color_btn) {
             float ry = D.lob_row_y0 + (float)i * D.lob_row_pitch;
-            set_rect(D.color_btn, {D.lob_color_btn_x1, ry + 1.f, D.lob_color_btn_x1 + 28.f, ry + (two_col ? 25.f : 22.f)});
+            set_rect(D.color_btn, {D.lob_color_btn_x1, ry + (two_col ? 1.f : 0.f),
+                                   D.lob_color_btn_x1 + 30.f, ry + (two_col ? 25.f : 23.f)});
         }
         text(D.row_stage[i], p.stage);
         text(D.row_ping[i], p.me ? "-" : (p.ping_ms >= 0 ? std::to_string(p.ping_ms) + T(" ms") : "?"));
         color(D.row_ping[i], p.me ? kDim : kWhite);
-        text(D.row_ready[i], p.ready ? T("ready") : "-");
-        color(D.row_ready[i], p.ready ? kGreen : kDim);
+        text(D.row_ready[i], p.ready ? T("ready") : (p.host ? T("Host") : "-"));
+        color(D.row_ready[i], p.ready ? kGreen : (p.host ? kGold : kDim));
     }
     show(D.color_btn, own_row >= 0 && A.color_next);
     std::string wl = A.world_line ? A.world_line() : "";
@@ -3790,9 +3864,7 @@ static void refresh_lobby()
                  ? T("Start or load a game now: friends can join any time")
              : share_why == 2 ? T("Nobody has joined yet: friends who join get your world by themselves")
                               : "";
-    std::string wtxt = wl.empty() ? g_status : wl;
-    if (text_width(wtxt) > players_w)
-        wtxt = cut_caption("", wtxt, players_w + 48.f);
+    std::string wtxt = trim_left_label(wl.empty() ? g_status : wl, players_w);
     text(D.world, wtxt);
 
     // ---- Creation Spotlight & Stage Action Row ----
@@ -3921,14 +3993,18 @@ static void refresh_lobby()
             cu.box.x2 = ux2;
             fit(D.creation_up, cu);
         }
-        if (text_width(up_row) > ux2 - sx1)
-            up_row = cut_caption("", up_row, (ux2 - sx1) + 48.f);
+        up_row = trim_left_label(std::move(up_row), ux2 - sx1);
     }
     text(D.creation_up, up_row);
     color(D.creation_up, warn_up ? kOrange : kGold);
     show(D.creation_up, two_rows);
     show(D.cup_prev, two_rows && !warn_up && !space_ship_up);
     show(D.cup_next, two_rows && !warn_up && !space_ship_up);
+    if (!two_col && D.chat_down) {
+        // VIS-B-03: keep compact chat_down >= 6 px above cup_next when two_rows is active.
+        const float dy = ui_layout::compact_chat_down_y1(D.lob_compact_by1, two_rows);
+        set_rect(D.chat_down, {sx2 - 32.f, dy, sx2, dy + 26.f});
+    }
 
     std::string give_prefix = T("Give to ");
     if (space) {
@@ -3953,20 +4029,6 @@ static void refresh_lobby()
     bool arrows_enabled = roles
                               ? role_logic::ui_role_arrows_enabled((uint8_t)cur_civ_role, role_cd, g_civ_reclaim_role)
                               : (g_row_creation ? !creation_locked : true);
-
-    if (D.creation) {
-        auto& c = g_cache[D.creation];
-        float cx2 = two_col ? sx2 : ((hint && !giving && !roles && !show_give_row) ? sx2 : (sx2 - 220.f));
-        if (std::abs(c.box.x2 - cx2) > 0.5f && c.left) {
-            c.box.x2 = cx2;
-            fit(D.creation, c);
-        }
-        // In 2-column Spotlight card D.creation is 46 px tall (2 wrapping lines), so never truncate full hints!
-        if (!two_col && text_width(cl) > cx2 - sx1)
-            cl = cut_caption("", cl, (cx2 - sx1) + 48.f);
-    }
-    text(D.creation, cl);
-    color(D.creation, (g_creation_starter_warn && !giving && !roles) ? kOrange : space_ship_up ? kDim : kGold);
 
     auto place_btn = [](Win w, const Rect& r) {
         if (w && (std::abs(sui::area(w).x1 - r.x1) > 0.5f || std::abs(sui::area(w).x2 - r.x2) > 0.5f ||
@@ -4013,28 +4075,61 @@ static void refresh_lobby()
     enable(D.cup_prev, !creation_locked);
     enable(D.cup_next, !creation_locked);
 
-    // Prominent "Browse Models" CTA on the Creation Spotlight card when not showing Give/Jump buttons
+    // Prominent "Browse Models" CTA on the Creation Spotlight card when not showing Give/Jump buttons.
+    // VIS-B-01 + VIS-B-05: size Browse Models + < > FIRST (without 180px cap so RU 'Выбрать модель' stays 1-line),
+    // then strictly clamp D.creation x2 left of the leftmost visible control and trim with trim_left_label().
     const bool show_browse = !show_give_row && (two_col || !hint);
-    if (D.browse_models_btn) {
-        show(D.browse_models_btn, show_browse);
-        if (show_browse) {
-            if (two_col) {
+    float compact_cx2 = sx2;
+    if (two_col) {
+        if (D.browse_models_btn) {
+            show(D.browse_models_btn, show_browse);
+            if (show_browse) {
                 float bx1 = can ? (sx1 + 106.f) : sx1;
                 place_btn(D.browse_models_btn, {bx1, sby, sx2, sby + sbh});
-            } else {
-                float bw = std::max(126.f, std::min(180.f, std::round(caption_width(T("Browse Models")) + 52.f)));
-                place_btn(D.browse_models_btn, {sx2 - bw, sby, sx2, sby + sbh});
-                if (can) {
-                    place_btn(D.creation_next, {sx2 - bw - 40.f, sby, sx2 - bw - 6.f, sby + sbh});
-                    place_btn(D.creation_prev, {sx2 - bw - 80.f, sby, sx2 - bw - 46.f, sby + sbh});
-                }
             }
         }
+        if (can) {
+            place_btn(D.creation_prev, {sx1, sby, sx1 + 46.f, sby + sbh});
+            place_btn(D.creation_next, {sx1 + 52.f, sby, sx1 + 98.f, sby + sbh});
+        }
+    } else {
+        if (D.browse_models_btn)
+            show(D.browse_models_btn, show_browse);
+        if (show_give_row) {
+            float leftmost = sx2;
+            if (giving && gn > 0)
+                leftmost = std::min(leftmost, r_give.x1);
+            if (show_next)
+                leftmost = std::min(leftmost, r_next.x1);
+            if (jump)
+                leftmost = std::min(leftmost, r_jump.x1);
+            compact_cx2 = std::max(sx1 + 60.f, leftmost - 8.f);
+        } else {
+            const auto crl = ui_layout::compute_compact_creation_row(
+                sx1, sx2, sby, sbh, caption_width(T("Browse Models")), show_browse, can);
+            if (show_browse && D.browse_models_btn)
+                place_btn(D.browse_models_btn, to_sui_rect(crl.browse_rect));
+            if (can) {
+                place_btn(D.creation_prev, to_sui_rect(crl.prev_rect));
+                place_btn(D.creation_next, to_sui_rect(crl.next_rect));
+            }
+            compact_cx2 = crl.label_rect.x2;
+        }
     }
-    if (two_col && can) {
-        place_btn(D.creation_prev, {sx1, sby, sx1 + 46.f, sby + sbh});
-        place_btn(D.creation_next, {sx1 + 52.f, sby, sx1 + 98.f, sby + sbh});
+
+    if (D.creation) {
+        auto& c = g_cache[D.creation];
+        float cx2 = two_col ? sx2 : compact_cx2;
+        if (std::abs(c.box.x2 - cx2) > 0.5f && c.left) {
+            c.box.x2 = cx2;
+            fit(D.creation, c);
+        }
+        // In 2-column Spotlight card D.creation is 42..46 px tall (2 wrapping lines), so never truncate full hints!
+        if (!two_col)
+            cl = trim_left_label(std::move(cl), cx2 - sx1);
     }
+    text(D.creation, cl);
+    color(D.creation, (g_creation_starter_warn && !giving && !roles) ? kOrange : space_ship_up ? kDim : kGold);
 
     // ---- Chat history (up to 7 spacious lines at 1080p, wrapped to card width) ----
     static const std::vector<ChatWrapCache::Line> kEmptyChat;
@@ -4168,11 +4263,15 @@ static void refresh_lobby()
             show(D.vote_reject_btn, true);
         } else {
             place_btn(D.ready_btn, {ax1, sy1, ax1 + 210.f, sy2});
-            float sx_end = show_more ? (ax2 - 258.f) : (ax2 - 220.f);
-            share_room = sx_end - (ax1 + 220.f);
-            place_btn(D.share_btn, {ax1 + 220.f, sy1, sx_end, sy2});
+            // Cap center Send my world button width (<= 320 px) on wide compact viewports so I'm ready stays anchored.
+            const float avail_mid = (ax2 - 220.f) - (ax1 + 220.f) - (show_more ? 38.f : 0.f);
+            const float share_w = std::min(320.f, std::max(140.f, avail_mid));
+            const float group_w = share_w + (show_more ? 38.f : 0.f);
+            const float gx1 = std::floor((ax1 + 220.f) + std::max(0.f, ((ax2 - 220.f) - (ax1 + 220.f) - group_w) * 0.5f));
+            share_room = share_w;
+            place_btn(D.share_btn, {gx1, sy1, gx1 + share_w, sy2});
             if (D.share_more)
-                place_btn(D.share_more, {ax2 - 254.f, sy1, ax2 - 220.f, sy2});
+                place_btn(D.share_more, {gx1 + share_w + 4.f, sy1, gx1 + share_w + 38.f, sy2});
             place_btn(D.leave_btn, {ax2 - 210.f, sy1, ax2, sy2});
             show(D.vote_reject_btn, false);
         }
@@ -4281,9 +4380,7 @@ static void refresh_lobby()
     std::string addr = A.host_address ? A.host_address() : "";
     if (!g_demo_addr.empty() && !addr.empty())
         addr = g_demo_addr;
-    std::string addr_line = format_address_line(host, addr);
-    if (text_width(addr_line) > players_w)
-        addr_line = cut_caption("", addr_line, players_w + 18.f);
+    std::string addr_line = trim_left_label(format_address_line(host, addr), players_w);
     text(D.address, addr_line);
 }
 
@@ -4727,7 +4824,7 @@ static void open_dropdown(int row, int id)
     float pad = i18n::lang() == i18n::Lang::En ? 68.f : 78.f;
     float max_w = br.x2 - br.x1;
     for (int i = 0; i < n; i++) {
-        std::string cap = (opts[i].selected ? "* " : "") + opts[i].label;
+        std::string cap = (opts[i].selected ? "> " : "") + opts[i].label;
         max_w = std::max(max_w, std::round(caption_width(cap) + pad));
     }
     float bw = std::min(280.f, std::max(br.w(), max_w));
@@ -4736,8 +4833,15 @@ static void open_dropdown(int row, int id)
     constexpr float kStepH = 28.f;
     float ph = (float)n * kStepH + 12.f;
     const auto& sh = g_shell.shell;
-    // Symmetric 7 px Cosmic Glass bezel aligned directly to the trigger button's left edge, with 6 px vertical clearance
-    float px1 = std::max(sh.x1 + 16.f, std::min(sh.x2 - 16.f - pw, br.x1 - 7.f));
+    // Right-align open dropdown menu against trigger right edge (clamped strictly left of the 'live' scope column)
+    // so wider option labels expand leftward and NEVER clip the right-hand scope tag column (P0-5 / VIS-A-02).
+    float right_lim = br.x2 + 4.f;
+    if (row >= 0 && row < kSetRows && D.set_tag[row] && sui::visible(D.set_tag[row])) {
+        const float tag_x1 = sui::area(D.set_tag[row]).x1;
+        if (tag_x1 > br.x1)
+            right_lim = std::min(right_lim, tag_x1 - 4.f);
+    }
+    float px1 = std::max(sh.x1 + 16.f, std::min(sh.x2 - 16.f - pw, right_lim - pw));
     float py1 = br.y2 + 6.f;
     if (py1 + ph > sh.y2 - 22.f)
         py1 = std::max(sh.y1 + 16.f, br.y1 - ph - 6.f);
@@ -4765,7 +4869,8 @@ static void open_dropdown(int row, int id)
             float iy1 = py1 + 7.f + (float)i * kStepH;
             sui::set_area(D.dd_opt[i], {px1 + 7.f, iy1, px1 + 7.f + bw, iy1 + kItemH});
             ui_theme::style_button(D.dd_opt[i], opts[i].selected ? ui_theme::BtnStyle::Gold : ui_theme::BtnStyle::Blue);
-            text(D.dd_opt[i], (opts[i].selected ? "* " : "") + opts[i].label);
+            // Use "> " for the active dropdown selection so "*" exclusively means "* differs from the default" (VIS-A-03).
+            text(D.dd_opt[i], (opts[i].selected ? "> " : "") + opts[i].label);
             bool opt_ok = is_local_setting(id) || set_refusal(id, opts[i].val) == settings::Refusal::None;
             enable(D.dd_opt[i], opt_ok);
             sui::bring_to_front(D.root, D.dd_opt[i]);
@@ -4906,7 +5011,7 @@ static void open_adv_invites_dropdown(Win anchor, const std::vector<adventure::I
         std::string partner = offers[i].partner;
         if (utf8::count(partner) > 14)
             partner = utf8::head(partner, 13) + ".";
-        std::string lb = (offers[i].selected ? "* " : "") + (partner.empty() ? ttl : (partner + ": " + ttl));
+        std::string lb = (offers[i].selected ? "> " : "") + (partner.empty() ? ttl : (partner + ": " + ttl));
         labels.push_back(std::move(lb));
     }
     Rect br = sui::area(anchor);
@@ -4991,6 +5096,14 @@ static void do_dropdown_pick(int idx)
         const std::string mod_id = D.dd_mod_id;
         const std::string opt_key = D.dd_mod_opt_key;
         const int val = D.dd_vals[idx];
+        if (val == -1001 || val == -1002) {
+            const int next_page = D.dd_mod_opt_page + (val == -1002 ? 1 : -1);
+            const mods_layout::ModUiOption snap_opt = D.dd_mod_opt_snap;
+            Win anchor = D.dd_mod_opt_anchor;
+            open_mod_option_dropdown(anchor, mod_id, snap_opt, next_page);
+            g_dirty = true;
+            return;
+        }
         close_dropdown();
         if (!mod_id.empty() && !opt_key.empty() && A.mod_set_option) {
             std::string err;
@@ -5097,40 +5210,55 @@ static void refresh_settings()
     const float sx2 = g_shell.body.x2 - 18.f;
     const bool c = g_shell.compact;
 
-    // Lay out Settings category filter chips right-to-left on Row 1
+    // Lay out Settings category filter chips dynamically from measured captions (ZERO 130 px clamp, ZERO mid-word wrap!)
     static const char* const kSetTabEn[ui_layout::kSetTabCount] = {
         "All", "Gameplay", "Stages", "Display & UI", "Network & Library"};
-    const float tab_h = c ? 26.f : 28.f;
+    const float tab_h = 28.f;
     const float tab_pad = i18n::lang() == i18n::Lang::En ? 48.f : 52.f;
-    float tab_x = sx2;
-    for (int i = ui_layout::kSetTabCount - 1; i >= 0; i--) {
+    std::string ttl = g_set_tab == ui_layout::kSetTabDisplay   ? T("Display & UI")
+                      : g_set_tab == ui_layout::kSetTabNetwork ? T("Network & Library")
+                                                               : T("Session settings");
+    float tab_cap_w[ui_layout::kSetTabCount];
+    for (int i = 0; i < ui_layout::kSetTabCount; i++)
+        tab_cap_w[i] = caption_width(T(kSetTabEn[i]));
+    const float title_min_w = std::min(220.f, std::max(140.f, std::ceil(text_width(ttl))));
+    const auto stabs = ui_layout::compute_settings_tabs_layout(
+        sx1, sx2, D.set_top_y, tab_h, tab_cap_w, title_min_w, tab_pad, 46.f, 6.f);
+
+    for (int i = 0; i < ui_layout::kSetTabCount; i++) {
         if (!D.set_tab_btn[i])
             continue;
-        std::string cap = T(kSetTabEn[i]);
-        float tw = std::max(64.f, std::round(caption_width(cap) + tab_pad));
-        if (c)
-            tw = std::min(tw, 130.f);
-        tab_x -= tw;
-        set_rect(D.set_tab_btn[i], {tab_x, D.set_top_y, tab_x + tw, D.set_top_y + tab_h});
-        text(D.set_tab_btn[i], cap);
+        set_rect(D.set_tab_btn[i], to_sui_rect(stabs.tab_rects[i]));
+        text(D.set_tab_btn[i], T(kSetTabEn[i]));
         ui_theme::style_button(D.set_tab_btn[i], i == g_set_tab ? ui_theme::BtnStyle::TabOn : ui_theme::BtnStyle::TabOff);
-        tab_x -= 6.f;
     }
     const bool local_only_tab = (g_set_tab == ui_layout::kSetTabDisplay || g_set_tab == ui_layout::kSetTabNetwork);
     if (D.set_title) {
-        float title_x2 = std::max(sx1 + 90.f, tab_x - 6.f);
-        set_rect(D.set_title, {sx1, D.set_top_y + 2.f, title_x2, D.set_top_y + tab_h});
-        std::string ttl = g_set_tab == ui_layout::kSetTabDisplay   ? T("Display & UI")
-                          : g_set_tab == ui_layout::kSetTabNetwork ? T("Network & Library")
-                                                                   : T("Session settings");
-        if (text_width(ttl) > title_x2 - sx1)
-            ttl = cut_caption("", ttl, (title_x2 - sx1) + 48.f);
+        set_rect(D.set_title, to_sui_rect(stabs.title_rect));
+        ttl = trim_left_label(std::move(ttl), stabs.title_rect.w());
         text(D.set_title, ttl);
+    }
+    const float eff_note_y = stabs.bottom_y + (stabs.two_rows ? 4.f : 4.f);
+    if (D.set_tabs_two_rows != stabs.two_rows || std::abs(D.set_note_y - eff_note_y) > 0.5f) {
+        D.set_tabs_two_rows = stabs.two_rows;
+        D.set_note_y = eff_note_y;
+        const float rows_top = eff_note_y + 28.f;
+        const float pitch = std::floor((D.set_rows_bot - rows_top) / (float)kSetRows);
+        const float rh = std::max(20.f, std::min(30.f, pitch - 4.f));
+        const float tag_x2 = sx2 - 4.f;
+        const float tag_x1 = tag_x2 - 166.f;
+        const float btn_x2 = tag_x1 - 10.f;
+        for (int i = 0; i < kSetRows; i++) {
+            const float y = rows_top + (float)i * pitch;
+            set_rect(D.set_label[i], {D.set_label_x1, y + 1.f, btn_x2 - 164.f, y + rh});
+            set_rect(D.set_btn[i], {btn_x2 - 156.f, y, btn_x2, y + rh});
+            set_rect(D.set_tag[i], {tag_x1, y + 1.f, tag_x2, y + rh});
+        }
     }
 
     // Host Rule Presets strip right-to-left on Row 2 (shown for host on session-rule tabs, hidden on local-only tabs)
     bool guest = A.role() == 2, started = settings::started();
-    const bool show_presets = !guest && !c && g_set_tab <= ui_layout::kSetTabStages;
+    const bool show_presets = !guest && !c && !stabs.two_rows && g_set_tab <= ui_layout::kSetTabStages;
     float preset_left = sx2;
     if (D.preset_reset_btn) {
         show(D.preset_reset_btn, show_presets);
@@ -5184,8 +5312,7 @@ static void refresh_settings()
                        : guest        ? T("The host decides these settings: you see them here.")
                        : started      ? T("Live settings change now; the others are locked in play.")
                                       : T("Click to change. Live settings can change in play too.");
-    if (text_width(note) > note_x2 - sx1)
-        note = cut_caption("", note, (note_x2 - sx1) + 48.f);
+    note = trim_left_label(std::move(note), note_x2 - sx1);
     text(D.set_note, note);
 
     auto fit_set_btn = [&](int row, const std::string& cap, bool is_toggle) {
@@ -5377,7 +5504,7 @@ static void refresh_settings()
                            : locked ? T("locked")
                            : live   ? T("live")
                                     : T("session"));
-        color(D.set_tag[i], off_riv ? kDim : locked ? kRed : live ? kGreen : kDim);
+        color(D.set_tag[i], off_riv ? kDim : locked ? kRed : live ? 0xFF7AD8A8u : kDim);
     }
     text(D.set_line, !g_set_line.empty() ? g_set_line
                      : local_only_tab    ? T("* differs from the default. Local: applies only to this PC.")
@@ -5721,14 +5848,23 @@ static mods_layout::ModsSnapshot query_mods_snapshot()
     return snap;
 }
 
-static void open_mod_option_dropdown(Win anchor, const std::string& mod_id, const mods_layout::ModUiOption& opt)
+static void open_mod_option_dropdown(Win anchor, const std::string& mod_id, const mods_layout::ModUiOption& opt,
+                                     int page)
 {
     if (!anchor || !D.dd_bg || !D.dd_catch) {
         close_dropdown();
         return;
     }
-    int n = std::min((int)opt.choices.size(), Dialog::kDropdownMax);
-    if (n <= 2) {
+    const int total = (int)opt.choices.size();
+    if (total <= 2) {
+        close_dropdown();
+        return;
+    }
+    // P1-23: Paginate choice options with > kDropdownMax (10) entries across pages of 8 + Prev/Next
+    // so all entries (11..32) are directly reachable!
+    const auto pg = mods_layout::compute_choice_dropdown_page(total, page, Dialog::kDropdownMax);
+    const int n = pg.total_slots;
+    if (n <= 0) {
         close_dropdown();
         return;
     }
@@ -5737,12 +5873,24 @@ static void open_mod_option_dropdown(Win anchor, const std::string& mod_id, cons
         sui::set_visible(D.tip_bg, false);
     if (D.tip_win)
         sui::set_visible(D.tip_win, false);
+
+    char prev_lbl[64] = {}, next_lbl[64] = {};
+    if (pg.paginated) {
+        snprintf(prev_lbl, sizeof prev_lbl, T("< Prev (%d/%d)"), pg.page + 1, pg.pages);
+        snprintf(next_lbl, sizeof next_lbl, T("Next (%d/%d) >"), pg.page + 1, pg.pages);
+    }
+
     Rect br = sui::area(anchor);
     float pad = i18n::lang() == i18n::Lang::En ? 68.f : 78.f;
     float max_w = br.x2 - br.x1;
-    for (int i = 0; i < n; i++) {
-        std::string cap = (opt.value == i ? "* " : "") + opt.choices[(size_t)i];
+    for (int i = 0; i < pg.item_count; i++) {
+        const int abs_i = pg.first_idx + i;
+        std::string cap = (opt.value == abs_i ? "> " : "") + opt.choices[(size_t)abs_i];
         max_w = std::max(max_w, std::round(caption_width(cap) + pad));
+    }
+    if (pg.paginated) {
+        max_w = std::max(max_w, std::round(caption_width(prev_lbl) + pad));
+        max_w = std::max(max_w, std::round(caption_width(next_lbl) + pad));
     }
     float bw = std::min(300.f, std::max(br.w(), max_w));
     float pw = bw + 14.f;
@@ -5750,7 +5898,8 @@ static void open_mod_option_dropdown(Win anchor, const std::string& mod_id, cons
     constexpr float kStepH = 28.f;
     float ph = (float)n * kStepH + 12.f;
     const auto& sh = g_shell.shell;
-    float px1 = std::max(sh.x1 + 16.f, std::min(sh.x2 - 16.f - pw, br.x1 - 7.f));
+    // Right-align against trigger right edge so wider labels expand leftward inside the Inspector cleanly.
+    float px1 = std::max(sh.x1 + 16.f, std::min(sh.x2 - 16.f - pw, br.x2 + 4.f - pw));
     float py1 = br.y2 + 6.f;
     if (py1 + ph > sh.y2 - 22.f)
         py1 = std::max(sh.y1 + 16.f, br.y1 - ph - 6.f);
@@ -5766,6 +5915,9 @@ static void open_mod_option_dropdown(Win anchor, const std::string& mod_id, cons
     D.dd_game0_idx = -1;
     D.dd_mod_id = mod_id;
     D.dd_mod_opt_key = opt.key;
+    D.dd_mod_opt_snap = opt;
+    D.dd_mod_opt_anchor = anchor;
+    D.dd_mod_opt_page = pg.page;
     D.dd_count = n;
     sui::set_area(D.dd_catch, {0.f, 0.f, g_shell.sw, g_shell.sh});
     sui::bring_to_front(D.root, D.dd_catch);
@@ -5776,21 +5928,39 @@ static void open_mod_option_dropdown(Win anchor, const std::string& mod_id, cons
     for (int i = 0; i < Dialog::kDropdownMax; i++) {
         if (!D.dd_opt[i])
             continue;
-        if (i < n) {
-            D.dd_vals[i] = i;
+        if (i < pg.item_count) {
+            const int abs_i = pg.first_idx + i;
+            D.dd_vals[i] = abs_i;
             float iy1 = py1 + 7.f + (float)i * kStepH;
             sui::set_area(D.dd_opt[i], {px1 + 7.f, iy1, px1 + 7.f + bw, iy1 + kItemH});
-            bool active_ch = (opt.value == i);
+            bool active_ch = (opt.value == abs_i);
             ui_theme::style_button(D.dd_opt[i], active_ch ? ui_theme::BtnStyle::Gold : ui_theme::BtnStyle::Blue);
-            std::string cap = (active_ch ? "* " : "") + opt.choices[(size_t)i];
+            std::string cap = (active_ch ? "> " : "") + opt.choices[(size_t)abs_i];
             if (std::round(caption_width(cap)) + 48.f > bw)
-                cap = cut_caption(active_ch ? "* " : "", opt.choices[(size_t)i], bw);
+                cap = cut_caption(active_ch ? "> " : "", opt.choices[(size_t)abs_i], bw);
             text(D.dd_opt[i], cap);
             enable(D.dd_opt[i], true);
             sui::bring_to_front(D.root, D.dd_opt[i]);
             show(D.dd_opt[i], true);
             g_locked_click.set_binding(
-                D.dd_opt[i], "dd:modopt:" + mod_id + ":" + opt.key + ":" + std::to_string(i) + "\n" + cap);
+                D.dd_opt[i], "dd:modopt:" + mod_id + ":" + opt.key + ":" + std::to_string(abs_i) + "\n" + cap);
+        } else if (pg.paginated && (i == pg.prev_slot || i == pg.next_slot)) {
+            const bool is_prev = (i == pg.prev_slot);
+            const bool can_nav = is_prev ? (pg.page > 0) : (pg.page + 1 < pg.pages);
+            D.dd_vals[i] = is_prev ? -1001 : -1002;
+            float iy1 = py1 + 7.f + (float)i * kStepH;
+            sui::set_area(D.dd_opt[i], {px1 + 7.f, iy1, px1 + 7.f + bw, iy1 + kItemH});
+            ui_theme::style_button(D.dd_opt[i], ui_theme::BtnStyle::TabOff);
+            const std::string nav_cap = is_prev ? std::string(prev_lbl) : std::string(next_lbl);
+            text(D.dd_opt[i], nav_cap);
+            enable(D.dd_opt[i], can_nav);
+            sui::bring_to_front(D.root, D.dd_opt[i]);
+            show(D.dd_opt[i], true);
+            g_locked_click.set_binding(
+                D.dd_opt[i],
+                can_nav ? ("dd:modopt_page:" + mod_id + ":" + opt.key + ":" + std::to_string(pg.page) +
+                           (is_prev ? ":prev" : ":next"))
+                        : std::string{});
         } else {
             show(D.dd_opt[i], false);
             g_locked_click.set_binding(D.dd_opt[i], "");
@@ -5864,7 +6034,9 @@ static void do_mod_opt_click(int slot)
     }
     if (opt.kind == mods_layout::kOptChoice && opt.choices.size() > 2 && slot < mods_layout::kMaxDetailOpts &&
         D.mods_opt_btn[slot]) {
-        open_mod_option_dropdown(D.mods_opt_btn[slot], g_mods_sel_id, opt);
+        const int per_pg = std::max(1, Dialog::kDropdownMax - 2);
+        const int start_pg = (int)opt.choices.size() > Dialog::kDropdownMax ? std::max(0, opt.value / per_pg) : 0;
+        open_mod_option_dropdown(D.mods_opt_btn[slot], g_mods_sel_id, opt, start_pg);
         return;
     }
     close_dropdown();
@@ -5876,13 +6048,18 @@ static void do_mod_opt_click(int slot)
             return;
         nv = (opt.value + 1) % (int)opt.choices.size();
     } else {
-        const int lo = std::min(opt.min_val, opt.max_val);
-        const int hi = std::max(opt.min_val, opt.max_val);
-        const int span = hi - lo;
-        const int step = span >= 100 ? 25 : (span >= 30 ? 5 : 1);
-        nv = opt.value + step;
-        if (nv > hi)
-            nv = lo;
+        // P1-24 + VIS-B-13: step cleanly by 1 (wrapping lo..hi) so every integer value is reachable;
+        // clicking the left '<' region (< 45% width) decrements (-1), center/right '>' increments (+1).
+        int delta = 1;
+        if (slot < mods_layout::kMaxDetailOpts && D.mods_opt_btn[slot]) {
+            Rect sr = sui::screen_rect(D.mods_opt_btn[slot]);
+            int cx = -1, cy = -1;
+            mouse::last_click(cx, cy);
+            if ((float)cx >= sr.x1 && (float)cx < sr.x1 + sr.w() * 0.45f &&
+                (float)cy >= sr.y1 && (float)cy <= sr.y2)
+                delta = -1;
+        }
+        nv = mods_layout::step_int_option(opt.value, opt.min_val, opt.max_val, delta);
     }
     std::string err;
     if (!A.mod_set_option(g_mods_sel_id, opt.key, nv, err))
@@ -5924,13 +6101,14 @@ static void do_mod_copy()
     close_dropdown();
     if (g_mods_snap.entries.empty())
         return;
-    // Code P2-2: A.mod_copy_list() (modsdk::ui_copy_modlist) already writes the Win32 clipboard.
-    if (A.mod_copy_list) {
-        (void)A.mod_copy_list();
-    } else {
-        copy_text_to_clipboard(mods_layout::format_copy_modlist(g_mods_snap));
-    }
-    flash_status(T("Mod list copied to clipboard"), false, 4.0);
+    // P2-2: report real Win32 clipboard outcome instead of claiming success unconditionally.
+    const bool ok = A.mod_copy_list
+                        ? A.mod_copy_list()
+                        : copy_text_to_clipboard(mods_layout::format_copy_modlist(g_mods_snap));
+    if (ok)
+        flash_status(T("Mod list copied to clipboard"), false, 4.0);
+    else
+        flash_status(T("Could not copy mod list to clipboard"), true, 6.0);
     g_dirty = true;
 }
 
@@ -6022,14 +6200,44 @@ static void refresh_mods()
 
     // Build description lines & dedicated [hash | path] subline before Pass 2 so inspector height fits snugly.
     const bool show_inspector = lo.two_col || (!lo.two_col && g_mods_compact_opts && sel != nullptr);
-    const int max_desc_avail = lo.two_col ? mods_layout::kMaxDescLines : 3;
+    const int max_desc_avail = lo.two_col ? mods_layout::kMaxDescLines : 2;
     const float est_desc_w = std::max(140.f, lo.detail_card.w() - (lo.two_col ? 28.f : 24.f) - 34.f);
     std::vector<std::string> desc_wrapped;
     std::string meta_sub_str;
+    auto build_mismatch_summary = [&](const mods_layout::ModUiEntry& entry) -> std::string {
+        if (!entry.conflict_reason.empty())
+            return {};
+        const mods_layout::ModPeerEntry* bad_peer = nullptr;
+        for (const auto& p : entry.peers) {
+            if (p.status_code == mods_layout::kPeerMissing || p.status_code == mods_layout::kPeerMismatch) {
+                bad_peer = &p;
+                break;
+            }
+        }
+        if (!bad_peer)
+            return {};
+        const std::string mname = entry.name.empty() ? entry.id : entry.name;
+        char mbuf[220];
+        if (bad_peer->status_code == mods_layout::kPeerMissing)
+            snprintf(mbuf, sizeof mbuf, T("%s is missing %s."), bad_peer->peer_name.c_str(), mname.c_str());
+        else
+            snprintf(mbuf, sizeof mbuf, T("%s has a mismatched version of %s."), bad_peer->peer_name.c_str(),
+                     mname.c_str());
+        const char* pol_note = g_mods_snap.mismatch_policy == mods_layout::kPolicyStrict
+                                   ? T("Strict mode requires matching mods.")
+                               : g_mods_snap.mismatch_policy == mods_layout::kPolicyPermissive
+                                   ? T("Allow mode permits joining.")
+                                   : T("Warn mode allows joining.");
+        return std::string(mbuf) + " " + pol_note;
+    };
+    std::string mismatch_summary;
     if (sel) {
+        mismatch_summary = build_mismatch_summary(*sel);
         std::string desc;
         if (!sel->conflict_reason.empty())
             desc += std::string(T("Conflict: ")) + sel->conflict_reason + "\n";
+        else if (!mismatch_summary.empty())
+            desc += mismatch_summary + "\n";
         if (!sel->description.empty())
             desc += sel->description;
         if (!sel->claims.empty()) {
@@ -6049,6 +6257,8 @@ static void refresh_mods()
             std::string ph = sel->path_hint;
             if (ph.rfind("mods\\", 0) == 0 || ph.rfind("mods/", 0) == 0)
                 ph.erase(0, 5);
+            if (ph.rfind("coop_mods\\", 0) == 0 || ph.rfind("coop_mods/", 0) == 0)
+                ph.erase(0, 10);
             if (!sel->hash_short.empty())
                 meta_sub_str += sel->hash_short;
             if (!sel->hash_short.empty() && !ph.empty())
@@ -6065,7 +6275,8 @@ static void refresh_mods()
         };
     }
 
-    // Clamp option page & widen opt_action for the visible options page (e.g. "< 0 / 50 >").
+    // Clamp option page & size opt_action strictly from visible options on this page (P0-6 / VIS-B-10:
+    // toggle-only pages measure On/Off instead of unused "Change"/"Изменить", giving labels ~55 px more room!).
     int opt_pages = 1;
     int opt_first = 0;
     if (sel && !sel->options.empty()) {
@@ -6073,18 +6284,27 @@ static void refresh_mods()
         g_mods_opt_page = std::clamp(g_mods_opt_page, 0, opt_pages - 1);
         opt_first = g_mods_opt_page * mods_layout::kMaxDetailOpts;
         if (show_inspector) {
-            std::string widest_opt = caps.opt_action;
-            float best_w = caption_width(widest_opt);
+            std::string widest_opt;
+            float best_w = -1.f;
             const float max_opt_cap = std::max(64.f, lo.detail_card.w() * 0.44f - 48.f);
-            for (int k = 0; k < mods_layout::kMaxDetailOpts && (opt_first + k) < (int)sel->options.size(); k++) {
-                std::string vcap = mods_layout::format_option_value(sel->options[(size_t)(opt_first + k)], T("On"), T("Off"));
-                float vw = caption_width(vcap);
+            auto consider = [&](const std::string& cand) {
+                float vw = caption_width(cand);
                 if (vw > best_w && vw <= max_opt_cap) {
                     best_w = vw;
-                    widest_opt = vcap;
+                    widest_opt = cand;
+                }
+            };
+            for (int k = 0; k < mods_layout::kMaxDetailOpts && (opt_first + k) < (int)sel->options.size(); k++) {
+                const auto& o = sel->options[(size_t)(opt_first + k)];
+                if (o.kind == mods_layout::kOptToggle) {
+                    consider(T("On"));
+                    consider(T("Off"));
+                } else {
+                    consider(mods_layout::format_option_value(o, T("On"), T("Off")));
                 }
             }
-            caps.opt_action = widest_opt;
+            if (!widest_opt.empty())
+                caps.opt_action = widest_opt;
         }
     } else {
         g_mods_opt_page = 0;
@@ -6107,6 +6327,8 @@ static void refresh_mods()
         std::string desc;
         if (!sel->conflict_reason.empty())
             desc += std::string(T("Conflict: ")) + sel->conflict_reason + "\n";
+        else if (!mismatch_summary.empty())
+            desc += mismatch_summary + "\n";
         if (!sel->description.empty())
             desc += sel->description;
         if (!sel->claims.empty()) {
@@ -6135,9 +6357,7 @@ static void refresh_mods()
             if (show_ph) {
                 Rect phr{sr.x1 + 4.f, sr.y1 + 2.f, sr.x2 - 4.f, sr.y2 - 2.f};
                 set_rect(D.mods_search_ph, phr);
-                std::string ph = T("Search mods...");
-                if (text_width(ph) > phr.w())
-                    ph = cut_caption("", ph, phr.w() + 48.f);
+                std::string ph = trim_left_label(T("Search mods..."), phr.w());
                 text(D.mods_search_ph, ph);
                 color(D.mods_search_ph, kDim);
             }
@@ -6158,16 +6378,17 @@ static void refresh_mods()
         text(D.mods_filter[i], filter_labels[(size_t)i]);
         const bool is_cur = ((int)g_mods_view.filter == i);
         const bool is_issue_alert = (i == 4 && g_mods_snap.issue_count > 0);
-        if (is_issue_alert && !is_cur) {
+        if (is_issue_alert) {
             ui_theme::style_button(D.mods_filter[i], ui_theme::BtnStyle::Red);
+            if (is_cur)
+                sui::set_button_colors(D.mods_filter[i], 0xFFFFF2EAu, 0xFFFFFFFFu, 0xFFFFDEC9u, 0xFF8A9AB0u);
         } else {
             ui_theme::style_button(D.mods_filter[i], is_cur ? ui_theme::BtnStyle::TabOn : ui_theme::BtnStyle::TabOff);
-            if (is_issue_alert && is_cur)
-                sui::set_button_colors(D.mods_filter[i], kRed, 0xFFFFAAA0u, kRed, 0xFF8A9AB0u);
         }
     }
 
-    // Localized status badge, peer, and tooltip dictionaries (Visual P1-6)
+    // Localized status badge, peer, and tooltip dictionaries (Visual P1-6 + singular RU External badge)
+    const char* ext_singular = (i18n::lang() == i18n::Lang::En) ? "External" : T("External mod");
     mods_layout::BadgeLabels badge_labels;
     badge_labels.active = T("Active");
     badge_labels.synced = T("Synced");
@@ -6178,7 +6399,7 @@ static void refresh_mods()
     badge_labels.mismatch = T("Mismatch");
     badge_labels.conflict = T("Conflict");
     badge_labels.error = T("Error");
-    badge_labels.external = T("External");
+    badge_labels.external = ext_singular;
 
     mods_layout::PeerLabels peer_labels;
     peer_labels.ok = T("OK");
@@ -6260,20 +6481,17 @@ static void refresh_mods()
                                                            : ui_theme::BtnStyle::CardIdle);
         g_locked_click.set_binding(D.mods_row_btn[i], "modsel:" + row_ids[(size_t)i]);
 
-        // Name + version label
+        // Name + version label (P0-2 / VIS-B-02: trim_left_label preserves 30 px UTFWin margin so rows NEVER wrap!)
         std::string disp = e.name.empty() ? e.id : e.name;
-        if (!e.version.empty())
-            disp += " v" + e.version;
-        if (text_width(disp) > rr.name_lbl.w())
-            disp = cut_caption("", disp, rr.name_lbl.w() + 48.f);
+        disp += mods_layout::format_version_suffix(e.version);
+        disp = trim_left_label(std::move(disp), rr.name_lbl.w());
         set_rect(D.mods_name[i], to_sui_rect(rr.name_lbl));
         text(D.mods_name[i], disp);
         color(D.mods_name[i], is_sel ? kGold : (e.enabled ? kWhite : kDim));
 
         // Visual P1-4 + P1-7: accurate in-session Synced/Active/Pending badge, right-aligned flush inside row card
         auto bi = mods_layout::format_badge(e, g_mods_snap.in_session, badge_labels);
-        if (text_width(bi.text) > rr.badge_lbl.w())
-            bi.text = cut_caption("", bi.text, rr.badge_lbl.w() + 48.f);
+        bi.text = trim_left_label(std::move(bi.text), rr.badge_lbl.w());
         set_rect(D.mods_badge[i], to_sui_rect(mods_layout::align_right_label_rect(rr.badge_lbl, bi.text)));
         text(D.mods_badge[i], bi.text);
         color(D.mods_badge[i], mods_layout::semantic_argb(bi.color));
@@ -6318,12 +6536,12 @@ static void refresh_mods()
     // Detail Inspector (Wide mode or Compact Inspector subview) vs Compact 2-line Bottom Strip
     g_mods_sel_id = sel ? sel->id : std::string{};
     g_mods_sel_opts.clear();
-    auto kind_label = [](int kind) -> const char* {
+    auto kind_label = [ext_singular](int kind) -> const char* {
         if (kind == mods_layout::kModKindSdk)
             return T("Co-op SDK");
         if (kind == mods_layout::kModKindPackage)
             return T("Package");
-        return T("External");
+        return ext_singular;
     };
     auto tier_label = [](int tier) -> const char* {
         if (tier == mods_layout::kTierRequired)
@@ -6362,8 +6580,7 @@ static void refresh_mods()
 
         if (sel) {
             std::string ttl = sel->name.empty() ? sel->id : sel->name;
-            if (!sel->version.empty())
-                ttl += " v" + sel->version;
+            ttl += mods_layout::format_version_suffix(sel->version);
             ttl = trim_left_label(std::move(ttl), lo.detail_title.w());
             text(D.mods_detail_title, ttl);
             color(D.mods_detail_title, kGold);
@@ -6375,8 +6592,9 @@ static void refresh_mods()
             text(D.mods_detail_meta, meta);
             color(D.mods_detail_meta, kCyan);
 
-            // Visual P0-3 + P2-7: top-anchored per-line left-aligned description labels
-            const uint32_t desc_col = !sel->conflict_reason.empty() ? kRed : kWhite;
+            // Visual P0-3 + P2-7 + VIS-B-12: top-anchored per-line left-aligned description labels,
+            // highlighting conflict or peer-mismatch cause + policy consequence in red at top of Inspector.
+            const bool has_alert_hdr = !sel->conflict_reason.empty() || !mismatch_summary.empty();
             for (int li = 0; li < mods_layout::kMaxDescLines; li++) {
                 const bool have_l = (li < lo.detail_desc_count) && (li < (int)desc_wrapped.size());
                 show(D.mods_detail_desc_lines[li], have_l);
@@ -6385,7 +6603,8 @@ static void refresh_mods()
                 set_rect(D.mods_detail_desc_lines[li], to_sui_rect(lo.detail_desc_lines[(size_t)li]));
                 text(D.mods_detail_desc_lines[li],
                      trim_left_label(desc_wrapped[(size_t)li], lo.detail_desc_lines[(size_t)li].w()));
-                color(D.mods_detail_desc_lines[li], (li == 0 && !sel->conflict_reason.empty()) ? kRed : desc_col);
+                const bool red_line = !sel->conflict_reason.empty() ? true : (has_alert_hdr && li < 2);
+                color(D.mods_detail_desc_lines[li], red_line ? kRed : kWhite);
             }
 
             // Dedicated dim [hash | path] subline
@@ -6500,10 +6719,17 @@ static void refresh_mods()
                     const bool can_edit = opt.editable && A.mod_set_option &&
                                           (!opt.host_synced || !g_mods_snap.in_session || g_mods_snap.is_host);
                     set_rect(D.mods_opt_lbl[k], to_sui_rect(lo.detail_opt_lbl[(size_t)k]));
+                    // VIS-B-10: reserve "(Host)" / "(Хост)" suffix width before trimming so host ownership never clips!
                     std::string olbl = opt.label.empty() ? opt.key : opt.label;
-                    if (opt.host_synced)
-                        olbl += std::string(" (") + T("Host") + ")";
-                    olbl = trim_left_label(std::move(olbl), lo.detail_opt_lbl[(size_t)k].w());
+                    const float lbl_box_w = lo.detail_opt_lbl[(size_t)k].w();
+                    if (opt.host_synced) {
+                        const std::string host_suf = std::string(" (") + T("Host") + ")";
+                        const float suf_w = caption_width(host_suf);
+                        if (fit_width(olbl + host_suf) > lbl_box_w && lbl_box_w > suf_w + 54.f)
+                            olbl = trim_left_label(std::move(olbl), lbl_box_w - suf_w);
+                        olbl += host_suf;
+                    }
+                    olbl = trim_left_label(std::move(olbl), lbl_box_w);
                     text(D.mods_opt_lbl[k], olbl);
                     color(D.mods_opt_lbl[k], can_edit ? (opt.host_synced ? kCyan : kWhite) : kDim);
 
@@ -6530,10 +6756,14 @@ static void refresh_mods()
                 }
             }
         } else {
-            // Visual P2-6: Empty inspector panel shows concise 3-tier overview (no duplicate path instructions)
-            text(D.mods_detail_title, T("Mod Inspector"));
+            // VIS-A-07: calm helpful empty guidance when 0 mods are installed (never tell user to "Select a mod"!).
+            const bool zero_mods = g_mods_snap.entries.empty();
+            text(D.mods_detail_title, zero_mods ? T("No third-party mods installed") : T("Mod Inspector"));
             color(D.mods_detail_title, kGold);
-            text(D.mods_detail_meta, T("Select a mod to inspect sync & options"));
+            text(D.mods_detail_meta,
+                 trim_left_label(zero_mods ? T("SporeCoop works cleanly with vanilla Spore.")
+                                           : T("Select a mod to inspect sync & options"),
+                                 lo.detail_meta.w()));
             color(D.mods_detail_meta, kCyan);
             for (int li = 0; li < mods_layout::kMaxDescLines; li++) {
                 const bool have_l = (li < lo.detail_desc_count) && (li < (int)desc_wrapped.size());
@@ -6584,9 +6814,10 @@ static void refresh_mods()
         }
         if (sel) {
             std::string l1 = (sel->name.empty() ? sel->id : sel->name);
-            if (!sel->version.empty())
-                l1 += " v" + sel->version;
-            l1 += " | " + std::string(kind_label(sel->kind)) + " | " + tier_label(sel->tier);
+            l1 += mods_layout::format_version_suffix(sel->version);
+            const std::string l1_meta = " | " + std::string(kind_label(sel->kind)) + " | " + tier_label(sel->tier);
+            if (fit_width(l1 + l1_meta) <= lo.detail_title.w())
+                l1 += l1_meta;
             text(D.mods_detail_title, trim_left_label(std::move(l1), lo.detail_title.w()));
             color(D.mods_detail_title, kGold);
 
@@ -6608,23 +6839,52 @@ static void refresh_mods()
             // Visual P1-3: color compact detail meta semantically (kRed on conflict/missing/mismatch, kGreen on OK)
             color(D.mods_detail_meta, mods_layout::semantic_argb(mods_layout::compact_detail_meta_color(*sel)));
         } else {
-            text(D.mods_detail_title, T("Mod Inspector"));
+            const bool zero_mods = g_mods_snap.entries.empty();
+            text(D.mods_detail_title, zero_mods ? T("No third-party mods installed") : T("Mod Inspector"));
             color(D.mods_detail_title, kGold);
-            text(D.mods_detail_meta, T("Select a mod to view details"));
+            text(D.mods_detail_meta,
+                 trim_left_label(zero_mods ? T("SporeCoop works cleanly with vanilla Spore.")
+                                           : T("Select a mod to view details"),
+                                 lo.detail_meta.w()));
             color(D.mods_detail_meta, kDim);
         }
     }
 
     // Bottom Status & Utility Actions Bar
     {
-        set_rect(D.mods_mem_lbl, to_sui_rect(lo.mem_lbl));
         std::string mtxt = mods_layout::format_mem_health(
-            g_mods_snap.mem, T("RAM"), T("GB"), T("4GB OK"), T("NO 4GB PATCH!"), T("LOW RAM"), T("CRITICAL RAM!"));
-        text(D.mods_mem_lbl, trim_left_label(std::move(mtxt), lo.mem_lbl.w()));
-        uint32_t mcol = (!g_mods_snap.mem.laa_enabled && g_mods_snap.mem.severity == mods_layout::kMemOk)
-                            ? kOrange
-                            : mods_layout::semantic_argb(mods_layout::mem_severity_color(g_mods_snap.mem.severity));
+            g_mods_snap.mem, T("32-bit VA"), T("GB"), T("4GB OK"), T("NO 4GB PATCH!"), T("LOW VA"), T("CRITICAL VA!"));
+        mtxt = trim_left_label(std::move(mtxt), lo.mem_lbl.w());
+        const uint32_t mcol =
+            (!g_mods_snap.mem.laa_enabled && g_mods_snap.mem.severity == mods_layout::kMemOk)
+                ? kOrange
+                : (g_mods_snap.mem.severity == mods_layout::kMemOk
+                       ? kDim
+                       : mods_layout::semantic_argb(mods_layout::mem_severity_color(g_mods_snap.mem.severity)));
+
+        // P2-1 / VIS-B-19: Render visible Mods-page transient status feedback inline right of the 32-bit VA readout
+        // (or temporarily over mem_lbl on narrow 800x600 when horizontal room < 90 px).
+        const bool have_mod_status = !g_status.empty();
+        const float mem_used_w = fit_width(mtxt);
+        const float status_x1 = lo.mem_lbl.x1 + mem_used_w + 14.f;
+        const bool status_beside = have_mod_status && (lo.mem_lbl.x2 - status_x1 >= 90.f);
+        const bool status_replace = have_mod_status && !status_beside;
+
+        set_rect(D.mods_mem_lbl, to_sui_rect(lo.mem_lbl));
+        text(D.mods_mem_lbl, mtxt);
         color(D.mods_mem_lbl, mcol);
+        show(D.mods_mem_lbl, !status_replace);
+
+        if (D.mods_status_lbl) {
+            show(D.mods_status_lbl, have_mod_status);
+            if (have_mod_status) {
+                Rect sr = status_beside ? Rect{status_x1, lo.mem_lbl.y1, lo.mem_lbl.x2, lo.mem_lbl.y2}
+                                        : to_sui_rect(lo.mem_lbl);
+                set_rect(D.mods_status_lbl, sr);
+                text(D.mods_status_lbl, trim_left_label(g_status, sr.w()));
+                color(D.mods_status_lbl, g_status_color == kRed ? kRed : kGreen);
+            }
+        }
 
         // Visual V2-P1-1: Policy is a 3-way cycle button, never a toggle switch (always Blue, let enable() dim it).
         const bool can_policy = A.mod_set_policy && (!g_mods_snap.in_session || g_mods_snap.is_host);
@@ -6869,12 +7129,26 @@ static std::string tooltip_for(const std::string& name)
         return T("Previous options page");
     if (name == "modsoptnext")
         return T("Next options page");
+    if (name == "modsprev")
+        return T("Previous mods page");
+    if (name == "modsnext")
+        return T("Next mods page");
+    if (name == "modsfilter0")
+        return T("Show all installed mods");
+    if (name == "modsfilter1")
+        return T("Show Co-op SDK mods");
+    if (name == "modsfilter2")
+        return T("Show DBPF .package mods");
+    if (name == "modsfilter3")
+        return T("Show external mod loaders");
+    if (name == "modsfilter4")
+        return T("Show mod mismatches and issues");
     if (name == "modsmem" && g_mods_page) {
         const auto& mem = g_mods_snap.mem;
         const char* tag = !mem.laa_enabled
-                              ? (mem.severity >= mods_layout::kMemCritical ? T("CRITICAL RAM!") : T("NO 4GB PATCH!"))
-                              : (mem.severity >= mods_layout::kMemCritical ? T("CRITICAL RAM!")
-                                 : mem.severity == mods_layout::kMemWarn   ? T("LOW RAM")
+                              ? (mem.severity >= mods_layout::kMemCritical ? T("CRITICAL VA!") : T("NO 4GB PATCH!"))
+                              : (mem.severity >= mods_layout::kMemCritical ? T("CRITICAL VA!")
+                                 : mem.severity == mods_layout::kMemWarn   ? T("LOW VA")
                                                                            : T("4GB OK"));
         char l1[160], l2[160], l3[160];
         snprintf(l1, sizeof l1, "%s (%s)", T("32-bit Virtual Memory"), tag);
@@ -7707,12 +7981,10 @@ static void refresh()
             text(tab_wins[i], hfit.effective_captions[(size_t)i]);
             set_rect(tab_wins[i], to_sui_rect(hfit.tab_rects[(size_t)i]));
             if (i == 2 && mods_alert) {
-                if (tab_active[i]) {
-                    ui_theme::style_button(tab_wins[i], ui_theme::BtnStyle::TabOn);
-                    sui::set_button_colors(tab_wins[i], kRed, 0xFFFFAAA0u, kRed, 0xFF8A9AB0u);
-                } else {
-                    ui_theme::style_button(tab_wins[i], ui_theme::BtnStyle::Red);
-                }
+                // P1-7 / VIS-B-20: WCAG AAA (>= 8:1) contrast on active Mods (N!) alert tab via rich crimson pill + bright warm text.
+                ui_theme::style_button(tab_wins[i], ui_theme::BtnStyle::Red);
+                if (tab_active[i])
+                    sui::set_button_colors(tab_wins[i], 0xFFFFF2EAu, 0xFFFFFFFFu, 0xFFFFDEC9u, 0xFF8A9AB0u);
             } else {
                 ui_theme::style_button(tab_wins[i],
                                        tab_active[i] ? ui_theme::BtnStyle::TabOn : ui_theme::BtnStyle::TabOff);
@@ -7726,14 +7998,23 @@ static void refresh()
                               : cpage ? T("CO-OP: CREATIONS")
                               : lobby ? T("CO-OP: LOBBY")
                                       : T("CO-OP");
+        std::string sub_short = mpage   ? T("Mods")
+                                : spage ? T("Space")
+                                : rpage ? T("Rivals")
+                                : sett  ? T("Settings")
+                                : cpage ? T("Creations")
+                                : lobby ? T("Lobby")
+                                        : T("CO-OP");
         if (!hfit.subtitle_visible) {
             show(D.subtitle, false);
         } else {
             show(D.subtitle, true);
+            // VIS-B-25: fall back to section name (e.g. "Lobby" / "Лобби") before bare "CO-OP".
+            if (text_width(sub_txt) > hfit.sub_avail)
+                sub_txt = sub_short;
             if (text_width(sub_txt) > hfit.sub_avail)
                 sub_txt = T("CO-OP");
-            if (text_width(sub_txt) > hfit.sub_avail)
-                sub_txt = cut_caption("", sub_txt, hfit.sub_avail + 48.f);
+            sub_txt = trim_left_label(std::move(sub_txt), hfit.sub_avail);
             set_rect(D.subtitle, to_sui_rect(hfit.subtitle_rect));
             text(D.subtitle, sub_txt);
         }
@@ -7965,7 +8246,11 @@ void tick()
         if (g_dialog.open && !g_dd_open && (A.role() != 0 || g_mods_page)) {
             const int step = acc > 0 ? -1 : 1; // wheel up -> previous page / older chat
             if (g_mods_page) {
-                g_mods_view.wheel(acc, g_mods_total, std::max(1, g_mods_per_page));
+                // VIS-B-17: when compact Inspector is open, wheel steps option pages instead of scrolling hidden list!
+                if (g_mods_compact_opts)
+                    g_mods_opt_page = std::max(0, g_mods_opt_page + step);
+                else
+                    g_mods_view.wheel(acc, g_mods_total, std::max(1, g_mods_per_page));
             } else if (g_creations_page) {
                 const int per = std::max(1, g_shell.gal_per_page);
                 g_gal_first = ui_layout::clamp_page_first(g_gal_first + step * per, g_gal_total, per);

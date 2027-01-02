@@ -44,22 +44,26 @@ inline ShellMetrics compute_shell(int screen_w, int screen_h)
     const float w = std::min(m.sw - (m.sw >= 840.f ? 32.f : 8.f),
                              std::clamp(m.sw * 0.90f, 760.f, 1320.f));
     const float h = std::min(m.sh - (m.sh >= 640.f ? 28.f : 8.f),
-                             std::clamp(m.sh * 0.88f, 576.f, 860.f));
+                             std::clamp(m.sh * 0.90f, 576.f, 860.f));
     const float x = std::floor(std::max(0.f, (m.sw - w) * 0.5f));
     const float y = std::floor(std::max(0.f, (m.sh - h) * 0.5f));
     m.shell = {x, y, x + std::floor(w), y + std::floor(h)};
-    m.compact = (m.shell.h() < 670.f || m.shell.w() < 940.f);
-    m.two_col = (m.shell.w() >= 960.f && m.shell.h() >= 640.f);
+    m.compact = (m.shell.h() < 620.f || m.shell.w() < 940.f);
+    m.two_col = (m.shell.w() >= 960.f && m.shell.h() >= 620.f);
 
+    const bool tall = (m.shell.h() >= 720.f);
     const float pad_x = m.compact ? 18.f : 26.f;
-    const float hdr_h = m.compact ? 50.f : 62.f;
-    const float foot_h = m.compact ? 38.f : 44.f;
-    m.header = {m.shell.x1 + pad_x, m.shell.y1 + (m.compact ? 8.f : 12.f),
-                m.shell.x2 - pad_x, m.shell.y1 + (m.compact ? 8.f : 12.f) + hdr_h};
-    m.footer = {m.shell.x1 + pad_x, m.shell.y2 - foot_h - (m.compact ? 6.f : 10.f),
-                m.shell.x2 - pad_x, m.shell.y2 - (m.compact ? 6.f : 10.f)};
-    m.body = {m.shell.x1 + pad_x, m.header.y2 + (m.compact ? 8.f : 12.f),
-              m.shell.x2 - pad_x, m.footer.y1 - (m.compact ? 8.f : 12.f)};
+    const float hdr_h = m.compact ? 50.f : (tall ? 62.f : 52.f);
+    const float foot_h = m.compact ? 38.f : (tall ? 44.f : 38.f);
+    const float hdr_pad = m.compact ? 8.f : (tall ? 12.f : 8.f);
+    const float foot_pad = m.compact ? 6.f : (tall ? 10.f : 8.f);
+    const float body_gap = m.compact ? 8.f : (tall ? 12.f : 8.f);
+    m.header = {m.shell.x1 + pad_x, m.shell.y1 + hdr_pad,
+                m.shell.x2 - pad_x, m.shell.y1 + hdr_pad + hdr_h};
+    m.footer = {m.shell.x1 + pad_x, m.shell.y2 - foot_h - foot_pad,
+                m.shell.x2 - pad_x, m.shell.y2 - foot_pad};
+    m.body = {m.shell.x1 + pad_x, m.header.y2 + body_gap,
+              m.shell.x2 - pad_x, m.footer.y1 - body_gap};
 
     if (m.two_col) {
         const float gap = 18.f;
@@ -75,6 +79,15 @@ inline ShellMetrics compute_shell(int screen_w, int screen_h)
     m.gal_rows = m.body.h() >= 470.f ? 3 : 2;
     m.gal_per_page = m.gal_cols * m.gal_rows;
     return m;
+}
+
+inline int adaptive_gallery_rows(int total, int cols, int max_rows)
+{
+    if (cols <= 0 || max_rows <= 0)
+        return 1;
+    if (total > 0 && total <= cols * max_rows)
+        return std::clamp((total + cols - 1) / cols, std::min(2, max_rows), max_rows);
+    return max_rows;
 }
 
 inline Box gallery_card_rect(const Box& grid, int cols, int rows, int idx, float gap = 12.f)
@@ -93,7 +106,7 @@ inline Box gallery_card_rect(const Box& grid, int cols, int rows, int idx, float
 // Glass opacity presets (0 = Light, 1 = Medium, 2 = Deep) -> ARGB shade color multiplier for scrim & shell.
 inline uint32_t scrim_shade(int opacity_level, float fade = 1.f)
 {
-    static constexpr uint8_t kBase[3] = {0x98u, 0xCAu, 0xEAu};
+    static constexpr uint8_t kBase[3] = {0xAEu, 0xDCu, 0xF2u};
     const int idx = std::clamp(opacity_level, 0, 2);
     const float clamped = std::clamp(fade, 0.f, 1.f);
     const uint32_t a = (uint32_t)std::lround((float)kBase[idx] * clamped);
@@ -241,6 +254,127 @@ enum SettingsTab : int {
     kSetTabNetwork = 4,
     kSetTabCount = 5
 };
+
+// Pure Settings category filter tab layout: sizes every tab from its measured caption width + BUTTON_PAD (46 px)
+// with zero hard width clamping so no tab ever wraps mid-word. Drops the filter strip onto a dedicated row below
+// the title when title + 5 tabs exceed the available card width (e.g. narrow 800x600 or verbose locales).
+struct SettingsTabsLayout {
+    bool two_rows = false;
+    Box title_rect;
+    Box tab_rects[kSetTabCount];
+    float bottom_y = 0.f;
+};
+
+inline SettingsTabsLayout compute_settings_tabs_layout(float sx1, float sx2, float top_y, float tab_h,
+                                                       const float cap_widths[kSetTabCount], float title_min_w,
+                                                       float pref_pad = 50.f, float min_pad = 46.f, float gap = 6.f)
+{
+    SettingsTabsLayout out;
+    const float iw = std::max(1.f, sx2 - sx1);
+    float w[kSetTabCount];
+    float mw[kSetTabCount];
+    float pref_sum = gap * (float)(kSetTabCount - 1);
+    float min_sum = pref_sum;
+    for (int i = 0; i < kSetTabCount; ++i) {
+        mw[i] = std::max(60.f, std::ceil(cap_widths[i] + min_pad));
+        w[i] = std::max(64.f, std::ceil(cap_widths[i] + std::max(min_pad, pref_pad)));
+        pref_sum += w[i];
+        min_sum += mw[i];
+    }
+    auto shrink_to = [&](float max_w) {
+        float tot = gap * (float)(kSetTabCount - 1);
+        for (int i = 0; i < kSetTabCount; ++i)
+            tot += w[i];
+        if (tot <= max_w)
+            return;
+        const float excess = tot - min_sum;
+        if (excess <= 0.f) {
+            for (int i = 0; i < kSetTabCount; ++i)
+                w[i] = mw[i];
+            return;
+        }
+        const float cut = std::min(excess, tot - max_w);
+        const float keep = std::max(0.f, (excess - cut) / excess);
+        for (int i = 0; i < kSetTabCount; ++i)
+            w[i] = mw[i] + std::floor((w[i] - mw[i]) * keep);
+    };
+
+    const float one_row_avail = iw - title_min_w - 10.f;
+    if (min_sum <= one_row_avail) {
+        out.two_rows = false;
+        shrink_to(one_row_avail);
+        float tx = sx2;
+        for (int i = kSetTabCount - 1; i >= 0; --i) {
+            tx -= w[i];
+            out.tab_rects[i] = {tx, top_y, tx + w[i], top_y + tab_h};
+            tx -= gap;
+        }
+        const float title_x2 = std::max(sx1 + 80.f, out.tab_rects[0].x1 - 8.f);
+        out.title_rect = {sx1, top_y + 2.f, title_x2, top_y + tab_h};
+        out.bottom_y = top_y + tab_h;
+    } else {
+        out.two_rows = true;
+        out.title_rect = {sx1, top_y, sx2, top_y + 24.f};
+        const float y2 = top_y + 26.f;
+        shrink_to(iw);
+        float tot = gap * (float)(kSetTabCount - 1);
+        for (int i = 0; i < kSetTabCount; ++i)
+            tot += w[i];
+        if (tot > iw) {
+            // Ultra-narrow viewport fallback: tighten gap to 3px before touching widths.
+            const float tight_gap = 3.f;
+            float tx = sx1;
+            for (int i = 0; i < kSetTabCount; ++i) {
+                out.tab_rects[i] = {tx, y2, tx + w[i], y2 + tab_h};
+                tx += w[i] + tight_gap;
+            }
+        } else {
+            float tx = sx1;
+            for (int i = 0; i < kSetTabCount; ++i) {
+                out.tab_rects[i] = {tx, y2, tx + w[i], y2 + tab_h};
+                tx += w[i] + gap;
+            }
+        }
+        out.bottom_y = y2 + tab_h;
+    }
+    return out;
+}
+
+// Pure compact-Lobby geometry helpers (800x600 safety: zero creature/< overlap and zero chat_down/cup_next overlap).
+struct CompactCreationRowLayout {
+    Box label_rect;
+    Box prev_rect;
+    Box next_rect;
+    Box browse_rect;
+};
+
+inline CompactCreationRowLayout compute_compact_creation_row(float sx1, float sx2, float by, float bh,
+                                                             float browse_cap_w, bool show_browse, bool show_arrows)
+{
+    CompactCreationRowLayout r;
+    const float max_bw = std::max(126.f, std::floor((sx2 - sx1) * 0.45f));
+    const float bw = show_browse ? std::min(max_bw, std::max(126.f, std::ceil(browse_cap_w + 52.f))) : 0.f;
+    float left_edge = sx2;
+    if (show_browse) {
+        r.browse_rect = {sx2 - bw, by, sx2, by + bh};
+        left_edge = r.browse_rect.x1;
+    }
+    if (show_arrows) {
+        const float gap_r = show_browse ? 6.f : 0.f;
+        r.next_rect = {left_edge - gap_r - 34.f, by, left_edge - gap_r, by + bh};
+        r.prev_rect = {r.next_rect.x1 - 6.f - 34.f, by, r.next_rect.x1 - 6.f, by + bh};
+        left_edge = r.prev_rect.x1;
+    }
+    const float lbl_x2 = (show_browse || show_arrows) ? std::max(sx1 + 60.f, left_edge - 8.f) : sx2;
+    r.label_rect = {sx1, by + 2.f, lbl_x2, by + bh};
+    return r;
+}
+
+inline float compact_chat_down_y1(float body_y1, bool two_rows)
+{
+    // cup_next occupies [body_y1 + 274, body_y1 + 298]; keep chat_down (26px tall) >= 6px above cup_next.
+    return body_y1 + (two_rows ? 242.f : 266.f);
+}
 
 // Host session rule presets (applied through settings::can_set so locked in-play settings stay respected).
 enum RulePresetId : int {

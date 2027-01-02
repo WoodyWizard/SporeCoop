@@ -5989,8 +5989,13 @@ void scan_packages_in_dir(const std::wstring& dir, ScPackageSource src, const st
             continue;
         auto rec = std::make_unique<ModRecord>();
         rec->manifest.id = id;
-        rec->manifest.name = cls.label.empty() ? fname : (cls.label + " (" + fname + ")");
-        rec->manifest.version = "1.0.0";
+        // Show clean .package filenames directly for CustomPackage (distinguishing multi-file packs like
+        // SporeEat_Parts.package / SporeEat_Water.package), and clean DLC labels without redundant filename suffix.
+        if (cls.cls == FileClassification::CustomPackage || cls.label.empty())
+            rec->manifest.name = fname;
+        else
+            rec->manifest.name = cls.label;
+        rec->manifest.version.clear();
         rec->manifest.kind = ModKind::Package;
         rec->manifest.tier = eff_tier;
         rec->manifest.description =
@@ -6026,7 +6031,7 @@ void add_external_entry_locked(const std::string& id, const std::string& name, c
     auto rec = std::make_unique<ModRecord>();
     rec->manifest.id = id;
     rec->manifest.name = name;
-    rec->manifest.version = version.empty() ? "external" : version;
+    rec->manifest.version = (version == "installed" || version == "loaded" || version == "external") ? std::string() : version;
     rec->manifest.description = desc;
     rec->manifest.kind = ModKind::ExternalLoader;
     rec->manifest.tier = ModTier::ClientOnly;
@@ -9731,6 +9736,9 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
             if (kit != lit->second.end() && !kit->second.empty())
                 return kit->second;
         }
+        const char* core_tr = i18n::tr(key.c_str());
+        if (core_tr && *core_tr)
+            return core_tr;
         return key;
     };
 
@@ -9924,10 +9932,10 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                 e.toggleable = false;
                 e.restart_needed = false;
                 e.hash_short = hash64_short(d.host_hash64);
-                e.path_hint = "Host mod (not installed locally)";
+                e.path_hint = i18n::tr("Host mod (not installed locally)");
                 e.conflict_reason = (d.tier == ModTier::GameplaySync)
-                                        ? "Required by host (missing locally)"
-                                        : "Installed on host (missing locally)";
+                                        ? i18n::tr("Required by host (missing locally)")
+                                        : i18n::tr("Installed on host (missing locally)");
                 ModPeerEntry pe;
                 pe.peer_name = host_name;
                 pe.status_code = kPeerMissing;
@@ -10064,7 +10072,7 @@ void ui_rescan()
     }
 }
 
-std::string ui_copy_modlist()
+bool ui_copy_modlist(std::string* out_text)
 {
     std::string text;
     {
@@ -10077,26 +10085,35 @@ std::string ui_copy_modlist()
                                                             (int)g_mem_status.largest_free_block_mb,
                                                             g_mem_status.laa_enabled != 0);
         text += coop_ui::mods_layout::format_mem_health(
-                    ui_mem, i18n::tr("RAM"), i18n::tr("GB"), i18n::tr("4GB OK"), i18n::tr("NO 4GB PATCH!"),
-                    i18n::tr("LOW RAM"), i18n::tr("CRITICAL RAM!")) +
+                    ui_mem, i18n::tr("32-bit VA"), i18n::tr("GB"), i18n::tr("4GB OK"), i18n::tr("NO 4GB PATCH!"),
+                    i18n::tr("LOW VA"), i18n::tr("CRITICAL VA!")) +
                 "\n";
     }
+    if (out_text)
+        *out_text = text;
+    bool copied = false;
     std::wstring wtext = widen_utf8(text);
     if (!wtext.empty() && OpenClipboard(nullptr)) {
         EmptyClipboard();
         size_t bytes = (wtext.size() + 1u) * sizeof(wchar_t);
         HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if (hmem) {
-            if (void* ptr = GlobalLock(hmem)) {
+            void* ptr = GlobalLock(hmem);
+            if (ptr) {
                 memcpy(ptr, wtext.c_str(), bytes);
                 GlobalUnlock(hmem);
-            }
-            if (!SetClipboardData(CF_UNICODETEXT, hmem))
+                if (SetClipboardData(CF_UNICODETEXT, hmem)) {
+                    copied = true;
+                } else {
+                    GlobalFree(hmem);
+                }
+            } else {
                 GlobalFree(hmem);
+            }
         }
         CloseClipboard();
     }
-    return text;
+    return copied;
 }
 
 void ui_open_folder()

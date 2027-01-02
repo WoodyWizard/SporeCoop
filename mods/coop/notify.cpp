@@ -526,7 +526,7 @@ static void sync_hud_task(void*)
         if (pr.stage && !p.stage.empty()) {
             std::string st = fit_text(p.stage, stage_room);
             stage_box_w = notify_text::text_width_px(st);
-            sui::set_label_color(pr.stage, p.highlight_stage ? 0xFFF5C86Au : 0xFF95BADC);
+            sui::set_label_color(pr.stage, p.highlight_stage ? 0xFFF5C86Au : 0xFFC3DBF4u);
             fit_right_label(pr.stage, std::max(26.f, hr.w - stage_box_w - 8.f), ry - 1.f, hr.w - 8.f,
                             ry + hud_dock::kRowH + 1.f, st);
         }
@@ -556,10 +556,12 @@ static void sync_hud_task(void*)
         if (!vis || !fw)
             continue;
         const auto& fl = snap.footer[i];
-        const float foot_room = std::max(80.f, hr.w - 36.f);
+        // Align Pack/footer text on the exact same left text axis (lx1 = 26) and right margin (hr.w - 12)
+        // as CO-OP header, player names, and docked toast notifications.
+        const float foot_room = std::max(80.f, hr.w - 58.f);
         std::string ft = fit_text(fl.text, foot_room);
         sui::set_label_color(fw, fl.color);
-        fit_left_label(fw, 10.f, ry - 1.f, hr.w - 8.f, ry + hud_dock::kFooterH + 1.f, ft);
+        fit_left_label(fw, 26.f, ry - 1.f, hr.w - 12.f, ry + hud_dock::kFooterH + 1.f, ft);
         ry += hud_dock::kFooterH;
     }
 
@@ -651,8 +653,8 @@ static sui::Win create_toast_panel(sui::Win root, const std::string& kind, float
     }
     const uint32_t txt_col = kind == "danger" ? 0xFFFFECECu : 0xFFF4FAFFu;
     for (size_t li = 0; li < lines.size(); li++) {
-        float y0 = lines.size() == 1 ? 0.f : (lines.size() == 2 ? (li == 0 ? 4.f : 25.f) : (4.f + (float)li * 20.f));
-        float h = lines.size() == 1 ? card_h : (lines.size() == 2 ? 23.f : 22.f);
+        float y0 = lines.size() == 1 ? 0.f : (lines.size() == 2 ? (li == 0 ? 5.f : 26.f) : (4.f + (float)li * 20.f));
+        float h = lines.size() == 1 ? card_h : (lines.size() == 2 ? 22.f : 22.f);
         // Align toast text on the exact same visual left rail (~41 px) as HUD header & player names:
         // UTFWin adds ~14 px internal left margin inside fitted label rects (BUG-0905), so lx1 = 26 matches HUD x1 = 26.
         const float lx1 = 26.f;
@@ -774,12 +776,12 @@ static void build(void*)
             g_shown++;
             continue;
         }
-        while (g_toasts.size() >= kMaxVisible) {
+        const size_t cap = max_visible_for_height(sh, is_urgent_kind(kind));
+        while (g_toasts.size() >= cap) {
             // Prefer evicting the oldest routine card so active danger/vote/social_prompt alerts survive bursts.
             size_t victim = 0;
             for (size_t i = 0; i < g_toasts.size(); ++i) {
-                const std::string& k = g_toasts[i].kind;
-                if (k != "danger" && k != "vote" && k != "social_prompt") {
+                if (!is_urgent_kind(g_toasts[i].kind)) {
                     victim = i;
                     break;
                 }

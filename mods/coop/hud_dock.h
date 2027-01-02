@@ -18,8 +18,8 @@ constexpr float kTopY = 58.f;   // <= 120 so find layout distinguishes HUD card 
 constexpr float kDockGap = 4.f; // tight seam connecting HUD header card and docked notification cards
 constexpr float kHeaderH = 26.f;
 constexpr float kRowH = 20.f;
-constexpr float kFooterH = 19.f;
-constexpr float kPadBottom = 6.f;
+constexpr float kFooterH = 20.f;
+constexpr float kPadBottom = 8.f;
 constexpr size_t kMaxPlayers = 8;
 constexpr size_t kMaxFooterLines = 2;
 

@@ -2262,7 +2262,7 @@ static void handle_chat_message(uint8_t id, const std::string& t)
         if (rc == SC_HOOK_MODIFIED && ev.text)
             text = utf8::clean_text(ev.text, 400);
     }
-    feed_kind("<" + sender + "> " + text, "chat"); // never guessed from the words (BUG-0129)
+    feed_kind(sender + ": " + text, "chat"); // never guessed from the words (BUG-0129)
     chat_log(sender + ": " + text, pfind::color_of(id), id, MessageType::Player); // F2 / BUG-2002
 }
 

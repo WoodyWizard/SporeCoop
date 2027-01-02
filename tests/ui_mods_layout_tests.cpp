@@ -347,9 +347,48 @@ static void test_compute_mods_layout_all_resolutions_and_locales()
                     CHECK_MSG(text_width(worst_mem) <= lo.mem_lbl.w() + 0.01f,
                               "%s: mem_lbl (w=%.1f) too narrow for '%s' (need=%.1f)",
                               ctx, lo.mem_lbl.w(), worst_mem.c_str(), text_width(worst_mem));
+
+                    // VIS-B-14: compact 800x600 inspector option buttons MUST stay >= 26 px tall (no 23 px squish).
+                    if (res.first == 800 && res.second == 600 && lo.compact_inspector) {
+                        for (int k = 0; k < kMaxDetailOpts; ++k) {
+                            CHECK_MSG(lo.detail_opt_btn[k].h() >= 26.f,
+                                      "%s: compact inspector option[%d] height %.1f < 26 px",
+                                      ctx, k, lo.detail_opt_btn[k].h());
+                        }
+                    }
                 }
             }
         }
+    }
+
+    // VIS-B-17: opening/closing compact Inspector at 800x600 MUST preserve row_count (stable background pagination!)
+    {
+        const auto sh800 = ui_layout::compute_shell(800, 600);
+        const auto& en = locale_packs()[0];
+        const auto lo_list = compute_mods_layout(sh800, en.filters, en.body_pad, en.caps, 1, 3, true, false);
+        const auto lo_insp = compute_mods_layout(sh800, en.filters, en.body_pad, en.caps, 1, 3, true, true);
+        CHECK(!lo_list.two_col && !lo_insp.two_col);
+        CHECK_MSG(lo_list.row_count == lo_insp.row_count,
+                  "800x600 compact row_count drifted on inspector open (%d vs %d)",
+                  lo_list.row_count, lo_insp.row_count);
+    }
+
+    // P0-6 / VIS-B-10: toggle-only option pill width MUST be strictly narrower than "Change"/"Изменить" width!
+    {
+        const auto sh720 = ui_layout::compute_shell(1280, 720);
+        const auto& ru = locale_packs()[1];
+        auto caps_toggle = ru.caps;
+        caps_toggle.opt_action = "Выкл";
+        auto caps_change = ru.caps;
+        caps_change.opt_action = "Изменить";
+        const auto lo_tog = compute_mods_layout(sh720, ru.filters, ru.body_pad, caps_toggle, 1, 3, true, false);
+        const auto lo_chg = compute_mods_layout(sh720, ru.filters, ru.body_pad, caps_change, 1, 3, true, false);
+        CHECK_MSG(lo_tog.detail_opt_btn[0].w() < lo_chg.detail_opt_btn[0].w() - 25.f,
+                  "toggle option width (%.1f) must be much narrower than Change width (%.1f)",
+                  lo_tog.detail_opt_btn[0].w(), lo_chg.detail_opt_btn[0].w());
+        CHECK_MSG(lo_tog.detail_opt_lbl[0].w() > lo_chg.detail_opt_lbl[0].w() + 25.f,
+                  "toggle option label room (%.1f) must expand over Change (%.1f)",
+                  lo_tog.detail_opt_lbl[0].w(), lo_chg.detail_opt_lbl[0].w());
     }
 
     // Verify 3-arg default call signature compiles and yields valid layout, and dynamic peer height shrinks chasm
@@ -638,7 +677,7 @@ static void test_memory_badges_peers_options_and_tooltips()
         CHECK(ok_laa.severity == kMemOk);
         CHECK(mem_severity_color(ok_laa.severity) == SemanticColor::Green);
         const std::string s_ok = format_mem_health(ok_laa);
-        CHECK(s_ok == "RAM 1.4/4.0 GB [4GB OK]");
+        CHECK(s_ok == "32-bit VA 1.4/4.0 GB [4GB OK]");
         CHECK(s_ok.find("\xE2\x80\x94") == std::string::npos);
 
         // Exact boundary 80.0% used + 350 MB free + 64 MB largest block -> still OK
@@ -649,7 +688,7 @@ static void test_memory_badges_peers_options_and_tooltips()
         auto warn_pct = make_mem_health(1601, 2000, 399, 256, true);
         CHECK(warn_pct.severity == kMemWarn);
         CHECK(mem_severity_color(warn_pct.severity) == SemanticColor::Amber);
-        CHECK(format_mem_health(warn_pct).find("[LOW RAM]") != std::string::npos);
+        CHECK(format_mem_health(warn_pct).find("[LOW VA]") != std::string::npos);
 
         // <350 MB free (exact boundary 349 MB) -> warn
         auto warn_free = make_mem_health(1500, 4096, 349, 128, true);
@@ -658,13 +697,13 @@ static void test_memory_badges_peers_options_and_tooltips()
         // No 4GB patch (2048 MB limit, 1.6 GB used, 400 MB free -> warn or ok, shows [NO 4GB PATCH!])
         auto no_laa = make_mem_health(1638, 2048, 410, 180, false);
         CHECK(no_laa.severity == kMemOk);
-        CHECK(format_mem_health(no_laa) == "RAM 1.6/2.0 GB [NO 4GB PATCH!]");
+        CHECK(format_mem_health(no_laa) == "32-bit VA 1.6/2.0 GB [NO 4GB PATCH!]");
 
         // <180 MB free (179 MB) -> critical
         auto crit_free = make_mem_health(3917, 4096, 179, 100, true);
         CHECK(crit_free.severity == kMemCritical);
         CHECK(mem_severity_color(crit_free.severity) == SemanticColor::Red);
-        CHECK(format_mem_health(crit_free).find("[CRITICAL RAM!]") != std::string::npos);
+        CHECK(format_mem_health(crit_free).find("[CRITICAL VA!]") != std::string::npos);
 
         // <64 MB largest block (63 MB) -> critical even when total free_mb >= 350 (fragmentation!)
         auto crit_frag = make_mem_health(1500, 4096, 800, 63, true);
@@ -766,8 +805,65 @@ static void test_memory_badges_peers_options_and_tooltips()
 
         const std::string copied = format_copy_modlist(snap);
         CHECK(copied.find("Shared Radar v1.2.0 [Synced, a1b2c3d4]") != std::string::npos);
-        CHECK(copied.find("RAM 1.4/4.0 GB [4GB OK]") != std::string::npos);
+        CHECK(copied.find("32-bit VA 1.4/4.0 GB [4GB OK]") != std::string::npos);
         CHECK(copied.find("\xE2\x80\x94") == std::string::npos);
+    }
+
+    // P1-2 / VIS-B-07: format_version_suffix NEVER prepends "v" to non-digit words ("vinstalled", "vloaded", "vv")
+    {
+        CHECK(format_version_suffix("") == "");
+        CHECK(format_version_suffix("installed") == "");
+        CHECK(format_version_suffix("loaded") == "");
+        CHECK(format_version_suffix("external") == "");
+        CHECK(format_version_suffix("vinstalled") == "");
+        CHECK(format_version_suffix("1.0.0") == " v1.0.0");
+        CHECK(format_version_suffix("0.8.99") == " v0.8.99");
+        CHECK(format_version_suffix("v1.2.3") == " v1.2.3");
+        CHECK(format_version_suffix("V2.0") == " V2.0");
+
+        std::string fn = "DarkInjection_9r.";
+        strip_trailing_ellipsis_chars(fn);
+        CHECK(fn == "DarkInjection_9r");
+        std::string sp = "Mod Name . . ";
+        strip_trailing_ellipsis_chars(sp);
+        CHECK(sp == "Mod Name");
+    }
+
+    // P1-23: Choice options with > 10 entries paginate cleanly so EVERY entry (0..31) is directly reachable!
+    {
+        auto pg10 = compute_choice_dropdown_page(10, 0, 10);
+        CHECK(!pg10.paginated && pg10.item_count == 10 && pg10.total_slots == 10);
+
+        for (int total : {11, 12, 20, 32}) {
+            std::vector<bool> seen((size_t)total, false);
+            const auto first_pg = compute_choice_dropdown_page(total, 0, 10);
+            CHECK(first_pg.paginated && first_pg.pages >= 2);
+            for (int p = 0; p < first_pg.pages; ++p) {
+                const auto pg = compute_choice_dropdown_page(total, p, 10);
+                CHECK(pg.total_slots <= 10);
+                CHECK(pg.prev_slot == pg.item_count && pg.next_slot == pg.item_count + 1);
+                for (int i = 0; i < pg.item_count; ++i) {
+                    const int abs_i = pg.first_idx + i;
+                    CHECK(abs_i >= 0 && abs_i < total);
+                    seen[(size_t)abs_i] = true;
+                }
+            }
+            for (int idx = 0; idx < total; ++idx)
+                CHECK_MSG(seen[(size_t)idx], "choice %d of %d unreachable in paginated dropdown", idx, total);
+        }
+    }
+
+    // P1-24: Integer option steps cleanly by +1 / -1 wrapping lo..hi so EVERY integer value is reachable!
+    {
+        int v = 0;
+        for (int expected = 1; expected <= 50; ++expected) {
+            v = step_int_option(v, 0, 50, +1);
+            CHECK(v == expected);
+        }
+        CHECK(step_int_option(50, 0, 50, +1) == 0);   // wrap high -> low
+        CHECK(step_int_option(0, 0, 50, -1) == 50);   // wrap low -> high
+        CHECK(step_int_option(25, 0, 50, -1) == 24);
+        CHECK(step_int_option(7, 7, 7, +1) == 7);
     }
 
     // Hover tooltip wrapping & 5-locale localization via tooltip_wrap::wrap (Visual P1-6)

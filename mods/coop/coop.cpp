@@ -2449,7 +2449,7 @@ void on_overlay(void*, int, void* dev)
     }
 
     const float card_w = hud_dock::dock_width(sw_f, civ_inset);
-    const float foot_wrap_w = std::max(120.f, card_w - 36.f);
+    const float foot_wrap_w = std::max(120.f, card_w - 58.f);
     std::string legacy_pack_unwrapped;
     const bool has_partner = g_sess.players().size() > 1;
     if (g_sess.connected() && g_mode == modes::kCreature) {
@@ -3481,7 +3481,7 @@ void init_ui()
     a.mod_set_policy = modsdk::ui_set_policy;
     a.mod_set_option = modsdk::ui_set_option;
     a.mod_rescan = modsdk::ui_rescan;
-    a.mod_copy_list = modsdk::ui_copy_modlist;
+    a.mod_copy_list = [] { return modsdk::ui_copy_modlist(); };
     a.mod_open_folder = modsdk::ui_open_folder;
     a.default_port = default_port();
     coop_ui::init(H, M, std::move(a));

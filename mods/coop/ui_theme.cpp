@@ -235,10 +235,10 @@ void style_button(sui::Win w, BtnStyle style)
         break;
     case BtnStyle::CardLocked:
         drw = ch.card_btn_locked;
-        idle = 0xFFFFA59Eu;
-        hover = 0xFFFFBCB6u;
-        pressed = 0xFFFFA59Eu;
-        dis = 0xFF9C7678u;
+        idle = 0xFFC1D2E4u;
+        hover = 0xFFD0DEECu;
+        pressed = 0xFFC1D2E4u;
+        dis = 0xFF8EA2B8u;
         break;
     case BtnStyle::Swatch:
         drw = ch.swatch;

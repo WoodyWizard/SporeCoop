@@ -951,9 +951,67 @@ static void test_cosmic_glass_layout_and_gallery()
     }
     CHECK(!ui_layout::compute_shell(800, 600).two_col);
     CHECK(ui_layout::compute_shell(800, 600).compact);
+    // 1280x720 unlocks 2-column Lobby + visible Lobby header tab + Host Rule Presets!
+    CHECK(ui_layout::compute_shell(1280, 720).two_col);
+    CHECK(!ui_layout::compute_shell(1280, 720).compact);
     CHECK(ui_layout::compute_shell(1440, 1080).two_col);
     CHECK(!ui_layout::compute_shell(1440, 1080).compact);
     CHECK(ui_layout::compute_shell(1440, 1080).gal_per_page == 12);
+
+    // 1b. Settings filter tabs: ZERO mid-word wraps across 800x600..1440x1080 and all 5 languages!
+    {
+        static constexpr const char* kSetTabs[ui_layout::kSetTabCount] = {
+            "All", "Gameplay", "Stages", "Display & UI", "Network & Library"};
+        const i18n::Lang kLangs[5] = {
+            i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+        for (const auto& res : kRes) {
+            const auto sh = ui_layout::compute_shell(res.first, res.second);
+            const float sx1 = sh.body.x1 + 18.f, sx2 = sh.body.x2 - 18.f;
+            for (i18n::Lang l : kLangs) {
+                float cap_w[ui_layout::kSetTabCount];
+                for (int i = 0; i < ui_layout::kSetTabCount; ++i)
+                    cap_w[i] = tooltip_wrap::measure(i18n::tr_lang(l, kSetTabs[i]));
+                const auto lo = ui_layout::compute_settings_tabs_layout(
+                    sx1, sx2, sh.body.y1 + 10.f, 28.f, cap_w, 180.f, l == i18n::Lang::En ? 48.f : 52.f, 46.f, 6.f);
+                for (int i = 0; i < ui_layout::kSetTabCount; ++i) {
+                    const auto& r = lo.tab_rects[i];
+                    CHECK(r.w() + 0.01f >= cap_w[i] + 46.f); // BUTTON_PAD=46 strictly respected (no Gamepla/y wrap!)
+                    if (i > 0)
+                        CHECK(lo.tab_rects[i - 1].x2 <= r.x1 + 0.01f); // zero overlap between adjacent tabs
+                }
+                if (!lo.two_rows)
+                    CHECK(lo.title_rect.x2 <= lo.tab_rects[0].x1 + 0.01f);
+                if (res.first == 1280 && res.second == 720 && l == i18n::Lang::En)
+                    CHECK(!lo.two_rows); // 1280x720 EN fits cleanly on 1 row
+            }
+        }
+    }
+
+    // 1c. 800x600 compact Lobby creation row & chat_down vs cup_next: ZERO overlap in EN and RU!
+    {
+        const auto sh800 = ui_layout::compute_shell(800, 600);
+        const float px1 = sh800.body.x1 + 12.f, px2 = sh800.body.x2 - 12.f;
+        const float sby = sh800.body.y1 + 300.f;
+        for (i18n::Lang l : {i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh}) {
+            const float bw_cap = tooltip_wrap::measure(i18n::tr_lang(l, "Browse Models"));
+            const auto crl = ui_layout::compute_compact_creation_row(px1, px2, sby, 28.f, bw_cap, true, true);
+            CHECK(crl.browse_rect.w() + 0.01f >= bw_cap + 46.f); // RU 'Выбрать модель' fits single line!
+            CHECK(crl.label_rect.x2 + 7.5f <= crl.prev_rect.x1); // zero creature / '<' overlap!
+            CHECK(crl.prev_rect.x2 < crl.next_rect.x1 && crl.next_rect.x2 < crl.browse_rect.x1);
+            CHECK(crl.browse_rect.x2 <= px2 + 0.01f);
+        }
+        // chat_down vs cup_next (cup_next sits at body.y1 + 274..298 when two_rows is true)
+        const float down_y1 = ui_layout::compact_chat_down_y1(sh800.body.y1, true);
+        const float down_y2 = down_y1 + 26.f;
+        const float cup_y1 = sh800.body.y1 + 274.f;
+        CHECK(down_y2 + 5.5f <= cup_y1); // >= 6 px separation!
+    }
+
+    // 1d. Adaptive gallery rows: 8 cards in 4x3 grid -> 2x4 larger portraits
+    CHECK(ui_layout::adaptive_gallery_rows(8, 4, 3) == 2);
+    CHECK(ui_layout::adaptive_gallery_rows(12, 4, 3) == 3);
+    CHECK(ui_layout::adaptive_gallery_rows(20, 4, 3) == 3);
+    CHECK(ui_layout::adaptive_gallery_rows(1, 4, 3) == 2);
 
     // 2. Gallery card grid: strictly inside grid box with non-overlapping cells
     {
@@ -1356,6 +1414,10 @@ static void test_unified_hud_dock_and_coalescing()
         CHECK(notify_text::life_of("info", "autosave") < notify_text::life_of("info"));
         CHECK(notify_text::life_of("danger") == 10.0);
         CHECK(notify_text::life_of("vote") == 10.0);
+        // 720p caps normal stacked toasts at 3 while preserving 4th slot for urgent alerts and 1080p+.
+        CHECK(notify::max_visible_for_height(720.f, false) == 3u);
+        CHECK(notify::max_visible_for_height(720.f, true) == 4u);
+        CHECK(notify::max_visible_for_height(1080.f, false) == 4u);
     }
 
     // 5. Dynamic row width allocation preserves ", other world" and long localized editor/connecting tags untruncated.
@@ -1483,6 +1545,32 @@ static void test_mods_tab_i18n_and_locked_click_integration()
         "Return to the mod list",
         "Previous options page",
         "Next options page",
+        "Previous mods page",
+        "Next mods page",
+        "Show all installed mods",
+        "Show Co-op SDK mods",
+        "Show DBPF .package mods",
+        "Show external mod loaders",
+        "Show mod mismatches and issues",
+        "32-bit VA",
+        "LOW VA",
+        "CRITICAL VA!",
+        "External mod",
+        "Host mod (not installed locally)",
+        "Required by host (missing locally)",
+        "Installed on host (missing locally)",
+        "%s is missing %s.",
+        "%s has a mismatched version of %s.",
+        "Warn mode allows joining.",
+        "Strict mode requires matching mods.",
+        "Allow mode permits joining.",
+        "No third-party mods installed",
+        "SporeCoop works cleanly with vanilla Spore.",
+        "Could not copy mod list to clipboard",
+        "%d models found (%d available, %d locked)",
+        "Higher tier",
+        "< Prev (%d/%d)",
+        "Next (%d/%d) >",
         "Mods folder: SporebinEP1\\mods\\coop_mods",
     };
 
@@ -1612,9 +1700,9 @@ static void test_mods_tab_i18n_and_locked_click_integration()
                 i18n::tr_lang(l, "Place SDK mods in mods/coop_mods/ or add .package files");
             CHECK(tooltip_wrap::measure(empty_sub) <= lo.empty_sub.w() + 0.01f);
             std::string mem_warn = format_mem_health(
-                make_mem_health(1638, 2048, 410, 180, false), i18n::tr_lang(l, "RAM"), i18n::tr_lang(l, "GB"),
-                i18n::tr_lang(l, "4GB OK"), i18n::tr_lang(l, "NO 4GB PATCH!"), i18n::tr_lang(l, "LOW RAM"),
-                i18n::tr_lang(l, "CRITICAL RAM!"));
+                make_mem_health(1638, 2048, 410, 180, false), i18n::tr_lang(l, "32-bit VA"), i18n::tr_lang(l, "GB"),
+                i18n::tr_lang(l, "4GB OK"), i18n::tr_lang(l, "NO 4GB PATCH!"), i18n::tr_lang(l, "LOW VA"),
+                i18n::tr_lang(l, "CRITICAL VA!"));
             CHECK(text_width(mem_warn) <= lo.mem_lbl.w() + 0.01f);
         }
     }
