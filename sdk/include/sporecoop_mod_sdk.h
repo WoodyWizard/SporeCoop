@@ -51,9 +51,10 @@ extern "C" {
 #define SC_MOD_ABI_VERSION 1u
 #define SC_MOD_ABI_MINOR   1u
 
-#define SC_MOD_MAIN_SYMBOL       "sporecoop_mod_main"
-#define SC_MOD_CAN_UNLOAD_SYMBOL "sporecoop_mod_can_unload"
-#define SC_GET_API_SYMBOL        "sporecoop_get_api"
+#define SC_MOD_MAIN_SYMBOL            "sporecoop_mod_main"
+#define SC_MOD_CAN_UNLOAD_SYMBOL      "sporecoop_mod_can_unload"
+#define SC_GET_API_SYMBOL             "sporecoop_get_api"
+#define SC_SPOREKIT_FIND_EXPORT_SYMBOL "sporekit_find_mod_export"
 
 #if defined(_WIN32) || defined(__CYGWIN__)
 #  define SC_CDECL __cdecl
@@ -93,6 +94,7 @@ extern "C" {
 #define SC_PEER_INVALID            0xFFu
 #define SC_MAX_PLAYERS             4u
 #define SC_MAX_MOD_ID_LEN          36u
+#define SC_MAX_MOD_VERSION_LEN     31u
 #define SC_NET_MAX_RELIABLE_BYTES  65535u
 #define SC_NET_MAX_UNRELIABLE_BYTES 1140u
 #define SC_STORE_MAX_MOD_BYTES     32768u
@@ -1574,18 +1576,32 @@ static inline const ScModApi* sporecoop_try_connect_ex(uint32_t min_abi_version,
         *out_abi_version = 0u;
 #if defined(_WIN32) && !defined(SC_NO_WINDOWS_H)
     {
-        HMODULE mod = GetModuleHandleA("coop.dll");
-        FARPROC raw = NULL;
+        typedef void* (SC_CDECL *ScSporekitFindExportFn)(const char* sym_name);
+        HMODULE kit = GetModuleHandleA("sporekit.dll");
         ScGetApiFn get_api = NULL;
         const ScModApi* api = NULL;
         uint32_t host_ver = 0u;
 
-        if (!mod)
-            return NULL;
-        raw = GetProcAddress(mod, SC_GET_API_SYMBOL);
-        if (!raw)
-            return NULL;
-        memcpy(&get_api, &raw, sizeof(get_api));
+        if (kit) {
+            FARPROC find_raw = GetProcAddress(kit, SC_SPOREKIT_FIND_EXPORT_SYMBOL);
+            if (find_raw) {
+                ScSporekitFindExportFn find_export = NULL;
+                void* sym_ptr = NULL;
+                memcpy(&find_export, &find_raw, sizeof(find_export));
+                if (find_export)
+                    sym_ptr = find_export(SC_GET_API_SYMBOL);
+                if (sym_ptr)
+                    memcpy(&get_api, &sym_ptr, sizeof(get_api));
+            }
+        }
+        if (!get_api) {
+            HMODULE mod = GetModuleHandleA("coop.dll");
+            if (mod) {
+                FARPROC raw = GetProcAddress(mod, SC_GET_API_SYMBOL);
+                if (raw)
+                    memcpy(&get_api, &raw, sizeof(get_api));
+            }
+        }
         if (!get_api)
             return NULL;
         api = get_api(min_abi_version, &host_ver);

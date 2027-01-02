@@ -1027,6 +1027,73 @@ SemVer parse_semver(std::string_view s)
     return v;
 }
 
+bool is_valid_mod_version(std::string_view s)
+{
+    if (s.empty() || s.size() > kMaxModVersionLen)
+        return false;
+    return parse_semver(s).valid;
+}
+
+static bool is_ascii_digits(std::string_view s)
+{
+    if (s.empty())
+        return false;
+    for (char c : s) {
+        if (c < '0' || c > '9')
+            return false;
+    }
+    return true;
+}
+
+static int compare_numeric_sv(std::string_view a, std::string_view b)
+{
+    while (a.size() > 1 && a.front() == '0')
+        a.remove_prefix(1);
+    while (b.size() > 1 && b.front() == '0')
+        b.remove_prefix(1);
+    if (a.size() != b.size())
+        return a.size() < b.size() ? -1 : 1;
+    int cmp = a.compare(b);
+    return cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+}
+
+static int compare_semver_prerelease(std::string_view a, std::string_view b)
+{
+    size_t pa = 0;
+    size_t pb = 0;
+    while (pa <= a.size() && pb <= b.size()) {
+        const size_t da = a.find('.', pa);
+        const size_t db = b.find('.', pb);
+        const std::string_view ta = (da == std::string_view::npos) ? a.substr(pa) : a.substr(pa, da - pa);
+        const std::string_view tb = (db == std::string_view::npos) ? b.substr(pb) : b.substr(pb, db - pb);
+
+        const bool na = is_ascii_digits(ta);
+        const bool nb = is_ascii_digits(tb);
+        if (na && nb) {
+            int cmp = compare_numeric_sv(ta, tb);
+            if (cmp != 0)
+                return cmp;
+        } else if (na != nb) {
+            // SemVer 2.0.0 section 11.4.3: numeric identifiers always have lower precedence than non-numeric.
+            return na ? -1 : 1;
+        } else if (ta != tb) {
+            return ta < tb ? -1 : 1;
+        }
+
+        const bool end_a = (da == std::string_view::npos);
+        const bool end_b = (db == std::string_view::npos);
+        if (end_a || end_b) {
+            if (end_a && end_b)
+                return 0;
+            // SemVer 2.0.0 section 11.4.4: a larger set of prerelease fields has higher precedence.
+            return end_a ? -1 : 1;
+        }
+        pa = da + 1;
+        pb = db + 1;
+    }
+    return 0;
+}
+
 int compare_semver(const SemVer& a, const SemVer& b)
 {
     if (a.major != b.major)
@@ -1040,9 +1107,9 @@ int compare_semver(const SemVer& a, const SemVer& b)
     // Release (empty prerelease) is newer than any prerelease of same major.minor.patch.hotfix.
     if (a.prerelease.empty() != b.prerelease.empty())
         return a.prerelease.empty() ? 1 : -1;
-    if (a.prerelease != b.prerelease)
-        return a.prerelease < b.prerelease ? -1 : 1;
-    return 0;
+    if (a.prerelease.empty())
+        return 0;
+    return compare_semver_prerelease(a.prerelease, b.prerelease);
 }
 
 bool version_satisfies(std::string_view actual, std::string_view min_required)
@@ -1095,6 +1162,8 @@ bool parse_mod_json(std::string_view json_text, ModManifest& out, std::string* e
         return fail(local_err);
     if (!req_str("version", out.version))
         return fail(local_err);
+    if (out.version.size() > kMaxModVersionLen)
+        return fail("version '" + out.version + "' exceeds maximum length of 31 bytes");
     if (!parse_semver(out.version).valid)
         return fail("invalid semver version '" + out.version + "'");
 
@@ -1535,7 +1604,7 @@ ModManifest modinfo_to_manifest(const SporeModXmlInfo& xml)
         sid = "sporemod_pkg";
     m.id = sid;
     m.name = !xml.display_name.empty() ? xml.display_name : xml.unique_id;
-    m.version = parse_semver(xml.version).valid ? xml.version : "1.0.0";
+    m.version = is_valid_mod_version(xml.version) ? xml.version : "1.0.0";
     m.description = xml.description;
 
     bool has_dll = !xml.dlls_build.empty();
@@ -2166,6 +2235,213 @@ net::ModHandshakeDigest build_handshake_digest(const std::vector<wire::mods::Mod
     d.optional_count = (uint16_t)std::min<uint32_t>(opt, 0xFFFFu);
     d.required_set_hash = compute_required_set_hash(entries, upe_audits);
     return d;
+}
+
+bool evaluate_strict_handshake(const net::ModHandshakeDigest& local, bool peer_has_mods,
+                               const net::ModHandshakeDigest& peer, std::string& reject_reason)
+{
+    if (!peer_has_mods) {
+        if (local.required_count == 0 && local.required_set_hash == 0)
+            return true; // Compatible with legacy 0.8.6-0.8.18 vanilla peers only when no required mods or gameplay audits exist
+        if (local.required_count > 0) {
+            reject_reason = "host requires " + std::to_string(local.required_count) +
+                            " gameplay mod(s) under Strict policy; update SporeCoop and install the host's mod list";
+        } else {
+            reject_reason =
+                "host has active gameplay property overrides under Strict policy; update SporeCoop and install the host's mod list";
+        }
+        return false;
+    }
+
+    if (peer.required_count == local.required_count && peer.required_set_hash == local.required_set_hash)
+        return true;
+
+    if (local.required_count == 0 && local.required_set_hash == 0) {
+        if (peer.required_count > 0) {
+            reject_reason = "host runs vanilla (strict mod policy), guest has " +
+                            std::to_string(peer.required_count) + " required mod(s)";
+        } else {
+            reject_reason = "host runs vanilla (strict mod policy), guest has active gameplay property overrides";
+        }
+        return false;
+    }
+    if (local.required_count == 0 && peer.required_count == 0) {
+        reject_reason = "gameplay property override mismatch under Strict host policy";
+        return false;
+    }
+    reject_reason = "required mod list mismatch under Strict host policy (host requires " +
+                    std::to_string(local.required_count) + " mod(s))";
+    return false;
+}
+
+uint32_t end_path_to_sdk_reason(uint8_t end_path, bool was_kicked)
+{
+    // coop_core::EndPath: 0=Leave, 1=Unload, 2=Restart, 3=Disconnect
+    switch (end_path) {
+    case 0u: return kSdkSessionEndLeave;
+    case 1u: return kSdkSessionEndUnload;
+    case 2u: return kSdkSessionEndLeave;
+    case 3u: return was_kicked ? kSdkSessionEndKicked : kSdkSessionEndDisconnect;
+    default: return kSdkSessionEndDisconnect;
+    }
+}
+
+size_t utf8_cut_bytes_sv(std::string_view src, size_t max_bytes)
+{
+    if (max_bytes == 0 || src.empty())
+        return 0;
+    const size_t limit = std::min(src.size(), max_bytes);
+    size_t i = 0;
+    while (i < limit) {
+        const unsigned char c = static_cast<unsigned char>(src[i]);
+        size_t cp_len = 1;
+        if (c < 0x80u) {
+            cp_len = 1;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            cp_len = 2;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            cp_len = 3;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            cp_len = 4;
+        } else {
+            cp_len = 1;
+        }
+        if (i + cp_len > limit)
+            break;
+        bool cont_ok = true;
+        for (size_t k = 1; k < cp_len; k++) {
+            if ((static_cast<unsigned char>(src[i + k]) & 0xC0u) != 0x80u) {
+                cont_ok = false;
+                break;
+            }
+        }
+        if (!cont_ok) {
+            i += 1u;
+            continue;
+        }
+        i += cp_len;
+    }
+    return i;
+}
+
+size_t copy_utf8_trunc(char* dst, size_t cap, std::string_view src)
+{
+    if (!dst || cap == 0)
+        return 0;
+    const size_t n = utf8_cut_bytes_sv(src, cap - 1u);
+    if (n > 0)
+        std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+    return n;
+}
+
+std::vector<std::string> encode_disabled_id_chunks(const std::set<std::string>& ids, size_t max_chunk_chars)
+{
+    std::vector<std::string> chunks;
+    if (max_chunk_chars == 0)
+        max_chunk_chars = kDisabledChunkMaxChars;
+    std::string cur;
+    for (const auto& id : ids) {
+        if (id.empty())
+            continue;
+        const size_t add_len = cur.empty() ? id.size() : (1u + id.size());
+        if (!cur.empty() && cur.size() + add_len > max_chunk_chars) {
+            chunks.push_back(std::move(cur));
+            cur.clear();
+        }
+        if (!cur.empty())
+            cur.push_back(',');
+        cur += id;
+    }
+    if (!cur.empty())
+        chunks.push_back(std::move(cur));
+    return chunks;
+}
+
+void decode_disabled_id_csv(std::string_view csv, std::set<std::string>& out)
+{
+    size_t i = 0;
+    while (i < csv.size()) {
+        size_t j = csv.find(',', i);
+        if (j == std::string_view::npos)
+            j = csv.size();
+        std::string_view tok = trim_ws(csv.substr(i, j - i));
+        if (!tok.empty())
+            out.insert(std::string(tok));
+        if (j == csv.size())
+            break;
+        i = j + 1;
+    }
+}
+
+StoreCacheBinding::HydrateAction StoreCacheBinding::decide_hydrate(bool store_open, uint32_t cur_serial,
+                                                                   std::string_view cur_world, bool from_opened_cb)
+{
+    if (!store_open || cur_serial == 0 || cur_world.empty()) {
+        if (from_opened_cb)
+            awaiting_tick = false;
+        if (!world.empty() || serial != 0)
+            return HydrateAction::ClearClosed;
+        return HydrateAction::None;
+    }
+    if (from_opened_cb) {
+        const bool was_awaiting = awaiting_tick;
+        awaiting_tick = false;
+        if (!was_awaiting && serial == 0 && world.empty())
+            return HydrateAction::MergeUnbound;
+        if (serial == cur_serial && world == cur_world)
+            return HydrateAction::None;
+        return HydrateAction::ClearAndLoad;
+    }
+    if (awaiting_tick)
+        return HydrateAction::None;
+    if (serial == cur_serial && world == cur_world)
+        return HydrateAction::None;
+    return HydrateAction::ClearAndLoad;
+}
+
+void StoreCacheBinding::commit_hydrated(uint32_t cur_serial, std::string_view cur_world)
+{
+    serial = cur_serial;
+    world.assign(cur_world.data(), cur_world.size());
+    awaiting_tick = false;
+}
+
+void StoreCacheBinding::commit_closed()
+{
+    serial = 0;
+    world.clear();
+}
+
+DepCheckResult check_runtime_dep_activation(const ModManifest& mod,
+                                            const std::map<std::string, DepActivationState>& dep_states)
+{
+    DepCheckResult res;
+    bool any_pending_pkg = false;
+    for (const auto& dep : mod.dependencies) {
+        if (dep.optional)
+            continue;
+        auto it = dep_states.find(dep.id);
+        DepActivationState st = (it == dep_states.end()) ? DepActivationState::Missing : it->second;
+        if (st == DepActivationState::Active)
+            continue;
+        if (st == DepActivationState::PendingPackage) {
+            any_pending_pkg = true;
+            continue;
+        }
+        res.ready = false;
+        res.deferred_for_package = false;
+        res.failed_dep_id = dep.id;
+        res.reason = (st == DepActivationState::Failed)
+                         ? ("Required dependency '" + dep.id + "' failed to load")
+                         : ("Required dependency '" + dep.id + "' is not active");
+        return res;
+    }
+    if (any_pending_pkg) {
+        res.ready = false;
+        res.deferred_for_package = true;
+    }
+    return res;
 }
 
 // ---------------------------------------------------------------- Peer Compatibility Diff Engine
