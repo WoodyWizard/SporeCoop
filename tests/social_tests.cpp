@@ -1368,5 +1368,57 @@ int main()
         assert(!impress_event_progressed(true, false, 0u, true, 2u, 0u)); // newly created record with no progress
         assert(impress_event_progressed(false, true, 0u, true, 2u, 0u));  // fix switch off preserves old behavior
     }
+    // P1-11: Elevated SC_LIMIT_PACK_SIZE ceiling flows through can_recruit, PackOwners::add, and pack_limit_for_brain,
+    // while keeping default cap = 3 when unraised.
+    {
+        using social_logic::can_recruit;
+        using social_logic::kMaxPackSize;
+        using social_logic::pack_limit_for_brain;
+        using social_logic::PackOwners;
+        using social_logic::RecruitFail;
+
+        // Default ceiling (3): 4th recruit fails with PackFull even when guest reports max_pack >= 4.
+        assert(pack_limit_for_brain(4) == kMaxPackSize);
+        assert(can_recruit(true, true, false, 2, 4) == RecruitFail::Ok);
+        assert(can_recruit(true, true, false, 3, 4) == RecruitFail::PackFull);
+
+        // Elevated ceiling (>= 4): 4th recruit succeeds when guest max_pack >= 4, and 5th fails at max_pack == 4.
+        assert(pack_limit_for_brain(4, 4) == 4);
+        assert(pack_limit_for_brain(6, 5) == 5);
+        assert(can_recruit(true, true, false, 3, 4, 4) == RecruitFail::Ok);
+        assert(can_recruit(true, true, false, 3, 4, 8) == RecruitFail::Ok);
+        assert(can_recruit(true, true, false, 4, 4, 4) == RecruitFail::PackFull);
+        assert(can_recruit(true, true, false, 4, 4, 8) == RecruitFail::PackFull);
+        // Guest whose own native posse cap is still 3 cannot exceed 3 even when hard_cap is raised.
+        assert(can_recruit(true, true, false, 3, 3, 8) == RecruitFail::PackFull);
+
+        // PackOwners::add enforces default 3 unless elevated hard_cap is threaded through.
+        PackOwners po_default;
+        assert(po_default.add(101, 1, 4));
+        assert(po_default.add(102, 1, 4));
+        assert(po_default.add(103, 1, 4));
+        assert(!po_default.add(104, 1, 4)); // blocked at default ceiling 3
+        assert(po_default.count_of(1) == 3);
+
+        PackOwners po_elevated;
+        assert(po_elevated.add(201, 1, 4, 4));
+        assert(po_elevated.add(202, 1, 4, 4));
+        assert(po_elevated.add(203, 1, 4, 4));
+        assert(po_elevated.add(204, 1, 4, 4)); // 4th member succeeds with elevated cap 4
+        assert(!po_elevated.add(205, 1, 4, 4)); // 5th blocked by max_pack 4
+        assert(po_elevated.count_of(1) == 4);
+    }
+    // P1-12: Social DNA reward sanitization keeps hook-approved amounts within sane_result_dna() bounds.
+    {
+        using social_logic::sane_result_dna;
+        using social_logic::sanitize_social_dna_reward;
+
+        assert(sanitize_social_dna_reward(0.f) == 0.f && sane_result_dna(sanitize_social_dna_reward(0.f)));
+        assert(sanitize_social_dna_reward(-25.f) == 0.f && sane_result_dna(sanitize_social_dna_reward(-25.f)));
+        assert(sanitize_social_dna_reward(std::numeric_limits<float>::quiet_NaN()) == 0.f);
+        assert(sanitize_social_dna_reward(std::numeric_limits<float>::infinity()) == 0.f);
+        assert(sanitize_social_dna_reward(35.f) == 35.f && sane_result_dna(sanitize_social_dna_reward(35.f)));
+        assert(sanitize_social_dna_reward(10000.f) == 9999.f && sane_result_dna(sanitize_social_dna_reward(10000.f)));
+    }
     std::puts("social_tests: OK");
 }

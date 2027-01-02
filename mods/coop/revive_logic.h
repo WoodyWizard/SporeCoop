@@ -354,6 +354,7 @@ struct Watch {
     Price charged{};
     double state_received_at = -1; // Host time of the latest accepted PlayerState.
     double verdict_at = -1;
+    bool wiped = false; // P1-10: explicit forced expiration from party_wipe() for any window length
 
     // A state gap hides the line, but the guest is still down until a verdict or cancellation.
     bool pending() const { return active || interrupted; }
@@ -380,15 +381,17 @@ struct Watch {
             gave_up = true;
     }
 
-    void party_wipe(double now)
+    void party_wipe(double now, double window = kWindowS)
     {
-        if (pending())
-            begin = now - kWindowS;
+        if (pending()) {
+            wiped = true;
+            begin = now - std::max(kWindowS, window);
+        }
     }
 
     void finish(bool lethal, double now, bool dead = false, Price price = {})
     {
-        active = interrupted = false;
+        active = interrupted = wiped = false;
         // now can be frame start, before this frame's receive phase. Exclude its cached state too.
         verdict_at = std::max(now, state_received_at);
         retry_at = lethal && !dead ? now + kRequestS : -1;
@@ -404,14 +407,15 @@ struct Watch {
         near_since = -1;
     }
 
-    bool awaiting_retry(double now) const
+    bool awaiting_retry(double now, double window = kWindowS) const
     {
-        return interrupted && now >= begin && now - begin < kWindowS + kNoHostS;
+        return interrupted && !wiped && now >= begin && now - begin < std::max(kWindowS, window) + kNoHostS;
     }
 
-    bool resume(uint32_t retry, const std::string& key, uint32_t world, double now, bool has_peer = true)
+    bool resume(uint32_t retry, const std::string& key, uint32_t world, double now, bool has_peer = true,
+                double window = kWindowS)
     {
-        if (!has_peer || !awaiting_retry(now) || retry != id || guest.key != key || guest.world != world)
+        if (!has_peer || !awaiting_retry(now, window) || retry != id || guest.key != key || guest.world != world)
             return false;
         interrupted = false;
         active = true;
@@ -421,7 +425,7 @@ struct Watch {
     void cancel()
     {
         death_confirmed();
-        active = interrupted = gave_up = false;
+        active = interrupted = gave_up = wiped = false;
         near_since = -1;
     }
 };
@@ -463,7 +467,7 @@ inline bool non_downed_sea_monster_respawn(bool same_world, bool was_baby, int32
 
 inline bool interrupted_expired(const Watch& w, double now, double window)
 {
-    return w.interrupted && (w.gave_up || (now >= w.begin && now - w.begin >= window));
+    return w.interrupted && (w.gave_up || w.wiped || (now >= w.begin && now - w.begin >= window));
 }
 // a new knockout of that player starts (a repeated or older request does not; a strictly newer id replaces an orphaned active watch)
 inline bool begin_ok(const Watch& w, uint32_t id) { return id && (!w.id || int32_t(id - w.id) > 0); }
@@ -472,6 +476,8 @@ inline Step step(Watch& w, bool helper_nearby, double now, double window)
 {
     if (!w.active)
         return Step::Waiting;
+    if (w.wiped)
+        return Step::Expired;
     if (!helper_nearby)
         w.near_since = -1;
     else if (w.near_since < 0)
@@ -491,7 +497,7 @@ inline float revive_progress(const Watch& w, double now)
 }
 inline double seconds_left(const Watch& w, double now, double window)
 {
-    return w.active ? std::max(0.0, w.begin + window - now) : 0.0;
+    return (w.active && !w.wiped) ? std::max(0.0, w.begin + window - now) : 0.0;
 }
 
 // BUG-1708 (CRE-01): Host in Creature Editor (kEditor/kEdit) matches Creature-stage guests in the same world.

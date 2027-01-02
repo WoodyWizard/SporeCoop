@@ -24,6 +24,7 @@
 #include "net/dbpf.h"
 #include "net/manifest.h"
 #include "net/protocol.h"
+#include "net/utf8.h"
 #include "net/wire/mods.h"
 
 static int g_fail = 0;
@@ -2311,6 +2312,357 @@ static void test_sync_v11_payloads_and_stores()
     }
 }
 
+static void test_wave6c_audit_fixes()
+{
+    printf("wave 6c sdk core audit regression tests (P0-2..P0-6, P1-3..P1-9, P1-16, P1-22, P1-27)\n");
+    using namespace modsdk;
+
+    // 1. P0-2: StoreCacheBinding prevents World A cache from hydrating/leaking into World B.
+    {
+        StoreCacheBinding bind;
+        using Act = StoreCacheBinding::HydrateAction;
+
+        // Open World A
+        CHECK(bind.decide_hydrate(true, 1u, "slot0/PlanetA", false) == Act::ClearAndLoad);
+        bind.commit_hydrated(1u, "slot0/PlanetA");
+        CHECK(bind.can_save_to("slot0/PlanetA"));
+        CHECK(!bind.can_save_to("slot1/PlanetB"));
+        CHECK(bind.decide_hydrate(true, 1u, "slot0/PlanetA", false) == Act::None);
+
+        // Early kWorldChange fires while store::world() is still World A: must block stale rehydration & saves.
+        bind.on_world_change();
+        CHECK(!bind.can_save_to("slot0/PlanetA"));
+        CHECK(!bind.can_save_to("slot1/PlanetB"));
+        CHECK(bind.decide_hydrate(true, 1u, "slot0/PlanetA", false) == Act::None);
+
+        // After store::tick opens World B and modsdk::tick calls on_tick_ready(): clears & hydrates B.
+        bind.on_tick_ready();
+        CHECK(bind.decide_hydrate(true, 2u, "slot1/PlanetB", false) == Act::ClearAndLoad);
+        bind.commit_hydrated(2u, "slot1/PlanetB");
+        CHECK(bind.can_save_to("slot1/PlanetB"));
+        CHECK(!bind.can_save_to("slot0/PlanetA"));
+
+        // Direct store_opened_cb switch from bound World B to World C must ClearAndLoad (never merge B into C).
+        CHECK(bind.decide_hydrate(true, 3u, "slot2/PlanetC", true) == Act::ClearAndLoad);
+        bind.commit_hydrated(3u, "slot2/PlanetC");
+        CHECK(bind.can_save_to("slot2/PlanetC"));
+        CHECK(!bind.can_save_to("slot1/PlanetB"));
+
+        // Menu closure unbinds and clears cache.
+        CHECK(bind.decide_hydrate(false, 3u, "", false) == Act::ClearClosed);
+        bind.commit_closed();
+        CHECK(!bind.can_save_to("slot2/PlanetC"));
+        CHECK(bind.decide_hydrate(false, 3u, "", false) == Act::None);
+
+        // BUG-1499 first-save path on fresh unbound world: preserves unbound writes when store_opened_cb runs.
+        bind.on_world_change();
+        bind.on_tick_ready();
+        CHECK(bind.decide_hydrate(false, 0u, "", false) == Act::None);
+        CHECK(bind.decide_hydrate(true, 4u, "slot3/BrandNew", true) == Act::MergeUnbound);
+        bind.commit_hydrated(4u, "slot3/BrandNew");
+        CHECK(bind.can_save_to("slot3/BrandNew"));
+
+        // Early store_opened_cb immediately after kWorldChange (before tick) clears and loads new world cleanly.
+        bind.on_world_change();
+        CHECK(bind.decide_hydrate(true, 5u, "slot4/ImmediateSave", true) == Act::ClearAndLoad);
+        bind.commit_hydrated(5u, "slot4/ImmediateSave");
+        CHECK(bind.can_save_to("slot4/ImmediateSave"));
+    }
+
+    // 2. P0-3: Effective runtime activation for Strict compatibility manifests.
+    {
+        CHECK(is_runtime_active_for_manifest(false, true));   // loaded mod stays in manifest even if toggled off
+        CHECK(!is_runtime_active_for_manifest(false, false)); // unloaded mod excluded
+        CHECK(!is_runtime_active_for_manifest(true, true));   // external metadata info excluded
+        CHECK(!is_runtime_active_for_manifest(true, false));
+    }
+
+    // 3. P0-5: Strict handshake checks BOTH required_count AND required_set_hash (even when required_count == 0).
+    {
+        wire::mods::ModManifestEntry asset_mod;
+        asset_mod.id = "demo.asset";
+        asset_mod.version = "1.0.0";
+        asset_mod.kind = (uint8_t)ModKind::SdkDll;
+        asset_mod.tier = (uint8_t)ModTier::AssetCompat;
+        asset_mod.content_hash64 = 0x12345678ull;
+        asset_mod.flags = wire::mods::EF_ENABLED | wire::mods::EF_LOADED;
+
+        PropAuditEntry host_audit{0x02B9F662u, 0x1001u, 0x55AAu, {1, 0, 0, 0}};
+        PropAuditEntry peer_audit_same{0x02B9F662u, 0x1001u, 0x55AAu, {1, 0, 0, 0}};
+        PropAuditEntry peer_audit_diff{0x02B9F662u, 0x1001u, 0x55AAu, {2, 0, 0, 0}};
+
+        auto d_host_audited = build_handshake_digest({asset_mod}, MismatchPolicy::Strict, {host_audit});
+        auto d_peer_same = build_handshake_digest({asset_mod}, MismatchPolicy::Strict, {peer_audit_same});
+        auto d_peer_diff = build_handshake_digest({asset_mod}, MismatchPolicy::Strict, {peer_audit_diff});
+        auto d_vanilla = build_handshake_digest({}, MismatchPolicy::Strict, {});
+
+        CHECK(d_host_audited.required_count == 0 && d_host_audited.required_set_hash != 0);
+        CHECK(d_peer_same.required_count == 0 && d_peer_same.required_set_hash == d_host_audited.required_set_hash);
+        CHECK(d_peer_diff.required_count == 0 && d_peer_diff.required_set_hash != d_host_audited.required_set_hash);
+        CHECK(d_vanilla.required_count == 0 && d_vanilla.required_set_hash == 0);
+
+        std::string why;
+        // Differing gameplay property audits with required_count == 0 MUST be rejected!
+        CHECK(!evaluate_strict_handshake(d_host_audited, true, d_peer_diff, why) && !why.empty());
+        // Matching gameplay property audits with required_count == 0 MUST pass.
+        why.clear();
+        CHECK(evaluate_strict_handshake(d_host_audited, true, d_peer_same, why));
+        // Legacy vanilla peer rejected when local has audited gameplay overrides (required_set_hash != 0).
+        why.clear();
+        CHECK(!evaluate_strict_handshake(d_host_audited, false, net::ModHandshakeDigest{}, why) && !why.empty());
+        // Legacy vanilla peer accepted ONLY when local has required_count == 0 && required_set_hash == 0.
+        why.clear();
+        CHECK(evaluate_strict_handshake(d_vanilla, false, net::ModHandshakeDigest{}, why));
+        // Vanilla host rejects capable peer that has gameplay property overrides (required_count == 0, hash != 0).
+        why.clear();
+        CHECK(!evaluate_strict_handshake(d_vanilla, true, d_peer_diff, why) && !why.empty());
+    }
+
+    // 4. P0-6: Consistent max version length <= 31 bytes (zero wire / ScModQueryInfo truncation).
+    {
+        const std::string v31 = "1.0.0+" + std::string(25, 'a');
+        const std::string v32 = "1.0.0+" + std::string(26, 'a');
+        const std::string v38 = "1.0.0+" + std::string(32, 'a');
+        CHECK(v31.size() == kMaxModVersionLen);
+        CHECK(is_valid_mod_version(v31));
+        CHECK(!is_valid_mod_version(v32));
+        CHECK(!is_valid_mod_version(v38));
+        CHECK(!is_valid_mod_version(""));
+        CHECK(!is_valid_mod_version("not-a-semver"));
+
+        ModManifest mf;
+        std::string err;
+        const std::string j31 =
+            "{\"id\":\"demo.ver31\",\"name\":\"V31\",\"version\":\"" + v31 + "\",\"kind\":\"sdk_dll\",\"entry\":\"a.dll\"}";
+        const std::string j32 =
+            "{\"id\":\"demo.ver32\",\"name\":\"V32\",\"version\":\"" + v32 + "\",\"kind\":\"sdk_dll\",\"entry\":\"a.dll\"}";
+        const std::string j38 =
+            "{\"id\":\"demo.ver38\",\"name\":\"V38\",\"version\":\"" + v38 + "\",\"kind\":\"sdk_dll\",\"entry\":\"a.dll\"}";
+        CHECK(parse_mod_json(j31, mf, &err) && mf.version == v31);
+        CHECK(!parse_mod_json(j32, mf, &err) && !err.empty());
+        CHECK(!parse_mod_json(j38, mf, &err) && !err.empty());
+
+        // Wire round-trip + Strict diff for max valid 31-byte version has zero truncation and matches cleanly.
+        wire::mods::ModManifestEntry e;
+        e.id = "demo.ver31";
+        e.version = v31;
+        e.kind = (uint8_t)ModKind::SdkDll;
+        e.tier = (uint8_t)ModTier::GameplaySync;
+        e.content_hash64 = 0xCAFEBABEull;
+        e.flags = wire::mods::EF_ENABLED | wire::mods::EF_LOADED;
+        net::Writer w;
+        e.write(w);
+        net::Reader r(w.data.data(), w.size());
+        wire::mods::ModManifestEntry decoded;
+        CHECK(decoded.read(r) && decoded.version == v31);
+        auto rep = compute_mod_diff({e}, {decoded}, MismatchPolicy::Strict);
+        CHECK(rep.allow_join && rep.overall_status == OverallMatchStatus::Matched);
+
+        // ModInfo.xml oversized version falls back cleanly to "1.0.0".
+        SporeModXmlInfo xi;
+        xi.unique_id = "longver_mod";
+        xi.display_name = "Long Ver";
+        xi.version = v38;
+        ModManifest conv = modinfo_to_manifest(xi);
+        CHECK(conv.version == "1.0.0" && is_valid_mod_version(conv.version));
+    }
+
+    // 5. P1-3: Explicit EndPath -> ScEvSessionEnd::reason ABI mapping.
+    {
+        CHECK(end_path_to_sdk_reason(0u, false) == kSdkSessionEndLeave);      // EndPath::Leave -> 0
+        CHECK(end_path_to_sdk_reason(1u, false) == kSdkSessionEndUnload);     // EndPath::Unload -> 3
+        CHECK(end_path_to_sdk_reason(2u, false) == kSdkSessionEndLeave);      // EndPath::Restart -> 0
+        CHECK(end_path_to_sdk_reason(3u, false) == kSdkSessionEndDisconnect); // EndPath::Disconnect -> 1
+        CHECK(end_path_to_sdk_reason(3u, true) == kSdkSessionEndKicked);      // EndPath::Disconnect (kicked) -> 2
+    }
+
+    // 6. P1-4: Duplicate IDs across two manifests block activation and dependents.
+    {
+        ModManifest a1, a2, dep;
+        a1.id = "dup.same"; a1.name = "A1"; a1.version = "1.0.0";
+        a2.id = "dup.same"; a2.name = "A2"; a2.version = "1.0.0";
+        dep.id = "dup.consumer"; dep.name = "C"; dep.version = "1.0.0";
+        dep.dependencies.push_back({"dup.same", "", false});
+        auto ord = resolve_load_order({a1, a2, dep});
+        CHECK(!ord.ok());
+        CHECK(ord.order.empty());
+        CHECK(ord.blocked.size() == 2);
+        bool saw_dup = false;
+        for (const auto& iss : ord.issues)
+            if (iss.kind == LoadIssueKind::DuplicateId && iss.mod_id == "dup.same")
+                saw_dup = true;
+        CHECK(saw_dup);
+    }
+
+    // 7. P1-5: Runtime required-dependency activation check & transitive failure propagation.
+    {
+        ModManifest mod_b, mod_c, mod_opt;
+        mod_b.id = "chain.b";
+        mod_b.dependencies.push_back({"chain.a", "1.0.0", false});
+        mod_c.id = "chain.c";
+        mod_c.dependencies.push_back({"chain.b", "1.0.0", false});
+        mod_opt.id = "chain.opt";
+        mod_opt.dependencies.push_back({"chain.a", "1.0.0", true});
+
+        std::map<std::string, DepActivationState> states;
+        states["chain.a"] = DepActivationState::Failed;
+
+        // B fails because required dependency A failed.
+        auto rb = check_runtime_dep_activation(mod_b, states);
+        CHECK(!rb.ready && !rb.deferred_for_package && rb.failed_dep_id == "chain.a");
+        states["chain.b"] = DepActivationState::Failed;
+
+        // C fails transitively because B failed.
+        auto rc = check_runtime_dep_activation(mod_c, states);
+        CHECK(!rc.ready && !rc.deferred_for_package && rc.failed_dep_id == "chain.b");
+
+        // Optional dependency failure does NOT block mod_opt.
+        auto ropt = check_runtime_dep_activation(mod_opt, states);
+        CHECK(ropt.ready && !ropt.deferred_for_package);
+
+        // Pending managed package defers dependent DLL cleanly.
+        states["chain.a"] = DepActivationState::PendingPackage;
+        auto rpend = check_runtime_dep_activation(mod_b, states);
+        CHECK(!rpend.ready && rpend.deferred_for_package);
+
+        // Hard failure on another required dep takes precedence over pending package deferral.
+        ModManifest mod_mixed;
+        mod_mixed.id = "chain.mixed";
+        mod_mixed.dependencies.push_back({"chain.a", "", false});
+        mod_mixed.dependencies.push_back({"chain.b", "", false});
+        auto rmix = check_runtime_dep_activation(mod_mixed, states);
+        CHECK(!rmix.ready && !rmix.deferred_for_package && rmix.failed_dep_id == "chain.b");
+
+        // Once package activates, dependent becomes ready.
+        states["chain.a"] = DepActivationState::Active;
+        auto ract = check_runtime_dep_activation(mod_b, states);
+        CHECK(ract.ready && !ract.deferred_for_package);
+    }
+
+    // 8. P1-6: Managed package load_after / load_before ordering preserved regardless of discovery order.
+    {
+        ModManifest pkg_a, pkg_b;
+        pkg_a.id = "pkg.alpha"; pkg_a.name = "A"; pkg_a.version = "1.0.0"; pkg_a.kind = ModKind::Package;
+        pkg_b.id = "pkg.beta";  pkg_b.name = "B"; pkg_b.version = "1.0.0"; pkg_b.kind = ModKind::Package;
+        pkg_b.load_after.push_back("pkg.alpha");
+        // Enumerate B before A: resolved order must still place pkg.alpha before pkg.beta.
+        auto ord = resolve_load_order({pkg_b, pkg_a});
+        CHECK(ord.ok() && ord.order.size() == 2 && ord.order[0] == "pkg.alpha" && ord.order[1] == "pkg.beta");
+    }
+
+    // 9. P1-8: Disabled mod ID chunked INI codec handles 45+ long IDs with zero truncation.
+    {
+        std::set<std::string> disabled;
+        for (int i = 0; i < 45; i++) {
+            char buf[64];
+            snprintf(buf, sizeof buf, "author.long-mod-identifier-num-%04d", i);
+            disabled.insert(buf);
+        }
+        auto chunks = encode_disabled_id_chunks(disabled);
+        CHECK(chunks.size() >= 2);
+        std::set<std::string> decoded;
+        for (const auto& ch : chunks) {
+            CHECK(ch.size() < 800u);
+            decode_disabled_id_csv(ch, decoded);
+        }
+        CHECK(decoded == disabled);
+        CHECK(encode_disabled_id_chunks({}).empty());
+
+        // Legacy CSV decoding with spaces.
+        std::set<std::string> leg;
+        decode_disabled_id_csv(" mod.a , mod.b,mod.c ", leg);
+        CHECK(leg.size() == 3 && leg.count("mod.a") && leg.count("mod.b") && leg.count("mod.c"));
+    }
+
+    // 10. P1-9: UTF-8 code-point boundary-aware truncation (Cyrillic, CJK, emoji, malformed tails).
+    {
+        // Exact Astra reproduction: 48 Cyrillic 'Я' (2 bytes each = 96 bytes) into char[96].
+        std::string cyr;
+        for (int i = 0; i < 48; i++)
+            cyr += "\xD0\xAF";
+        CHECK(cyr.size() == 96u);
+        char buf96[96];
+        std::memset(buf96, 0x55, sizeof buf96);
+        size_t n = copy_utf8_trunc(buf96, sizeof buf96, cyr);
+        CHECK(n == 94u && buf96[94] == '\0');
+        CHECK(utf8::valid(std::string(buf96, n)));
+
+        // 3-byte CJK '中' (\xE4\xB8\xAD): 10 chars = 30 bytes into char[10] (cap-1=9 -> 9 bytes) and char[9] (cap-1=8 -> 6 bytes).
+        std::string cjk;
+        for (int i = 0; i < 10; i++)
+            cjk += "\xE4\xB8\xAD";
+        char buf10[10], buf9[9];
+        size_t n10 = copy_utf8_trunc(buf10, sizeof buf10, cjk);
+        size_t n9 = copy_utf8_trunc(buf9, sizeof buf9, cjk);
+        CHECK(n10 == 9u && utf8::valid(std::string(buf10, n10)));
+        CHECK(n9 == 6u && utf8::valid(std::string(buf9, n9)));
+
+        // 4-byte emoji '🌱' (\xF0\x9F\x8C\xB1): 5 emojis = 20 bytes into char[10] (cap-1=9 -> 8 bytes = 2 emojis).
+        std::string emo;
+        for (int i = 0; i < 5; i++)
+            emo += "\xF0\x9F\x8C\xB1";
+        size_t ne = copy_utf8_trunc(buf10, sizeof buf10, emo);
+        CHECK(ne == 8u && utf8::valid(std::string(buf10, ne)));
+
+        // Orphan lead byte at tail is dropped even when input fits in buffer.
+        std::string orphan = std::string("abc") + "\xD0";
+        size_t no = copy_utf8_trunc(buf10, sizeof buf10, orphan);
+        CHECK(no == 3u && std::string(buf10) == "abc" && utf8::valid(std::string(buf10, no)));
+    }
+
+    // 11. P1-16: Metadata-only ModInfo.xml records exposed as ExternalLoader (never Hybrid/ModApiBridge).
+    {
+        CHECK(effective_query_mod_kind(ModKind::Hybrid, true) == ModKind::ExternalLoader);
+        CHECK(effective_query_mod_kind(ModKind::ModApiBridge, true) == ModKind::ExternalLoader);
+        CHECK(effective_query_mod_kind(ModKind::Package, true) == ModKind::ExternalLoader);
+        CHECK(effective_query_mod_kind(ModKind::Hybrid, false) == ModKind::Hybrid);
+        CHECK(effective_query_mod_kind(ModKind::SdkDll, false) == ModKind::SdkDll);
+        CHECK(effective_query_mod_kind(ModKind::ModApiBridge, false) == ModKind::ModApiBridge);
+    }
+
+    // 12. P1-22: Effective mismatch policy returns host policy on Client, local policy on Host/Solo.
+    {
+        CHECK(effective_mismatch_policy(true, false, MismatchPolicy::Warn, MismatchPolicy::Strict) ==
+              MismatchPolicy::Strict);
+        CHECK(effective_mismatch_policy(true, true, MismatchPolicy::Warn, MismatchPolicy::Strict) ==
+              MismatchPolicy::Warn);
+        CHECK(effective_mismatch_policy(false, false, MismatchPolicy::Warn, MismatchPolicy::Strict) ==
+              MismatchPolicy::Warn);
+    }
+
+    // 13. P1-27: SemVer 2.0.0 dot-separated prerelease identifier comparison (matches tools/mod_validate.py).
+    {
+        const std::vector<std::string> ordered = {
+            "1.0.0-1",        "1.0.0-2",      "1.0.0-10",      "1.0.0-alpha",
+            "1.0.0-alpha.1",  "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2",
+            "1.0.0-beta.10",  "1.0.0-beta.11", "1.0.0-rc.1",   "1.0.0",
+        };
+        for (size_t i = 0; i < ordered.size(); i++) {
+            SemVer a = parse_semver(ordered[i]);
+            CHECK(a.valid);
+            CHECK(compare_semver(a, a) == 0);
+            for (size_t j = i + 1; j < ordered.size(); j++) {
+                SemVer b = parse_semver(ordered[j]);
+                CHECK(b.valid);
+                CHECK(compare_semver(a, b) < 0);
+                CHECK(compare_semver(b, a) > 0);
+                CHECK(version_satisfies(ordered[j], ordered[i]));
+                CHECK(!version_satisfies(ordered[i], ordered[j]));
+            }
+        }
+        // Huge numeric identifier comparison must not overflow 64-bit integers.
+        CHECK(compare_semver(parse_semver("1.0.0-beta.999999999999999999999"),
+                             parse_semver("1.0.0-beta.10")) > 0);
+        // Dependency resolution uses updated SemVer 2.0.0 prerelease ordering.
+        ModManifest dep_a, dep_b;
+        dep_a.id = "dep.a"; dep_a.name = "A"; dep_a.version = "1.0.0-beta.10";
+        dep_b.id = "dep.b"; dep_b.name = "B"; dep_b.version = "1.0.0";
+        dep_b.dependencies.push_back({"dep.a", "1.0.0-beta.2", false});
+        auto ord = resolve_load_order({dep_a, dep_b});
+        CHECK(ord.ok() && ord.order.size() == 2);
+    }
+}
+
 int main()
 {
     test_cap_mods_handshake();
@@ -2324,6 +2676,7 @@ int main()
     test_mod_diff_and_clipboard();
     test_rate_limiter_and_store_feature();
     test_p0_p1_hardening_and_bem_strip();
+    test_wave6c_audit_fixes();
     printf("modsdk_core_tests: %s\n", g_fail ? "FAIL" : "OK");
     return g_fail ? 1 : 0;
 }

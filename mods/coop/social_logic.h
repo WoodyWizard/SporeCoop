@@ -111,14 +111,16 @@ constexpr uint16_t kPackMinor = 4; // creature 1.4 (0.7.99): K_PACK, K_DISMISS, 
 constexpr int kMaxPackSize = 3;
 constexpr uint8_t kNoOwner = 0xFF;
 
-inline int pack_limit_for_brain(int brain_level)
+inline int pack_limit_for_brain(int brain_level, int hard_cap = kMaxPackSize)
 {
-    return std::clamp(brain_level, 0, kMaxPackSize);
+    const int hi = std::max(kMaxPackSize, hard_cap);
+    return std::clamp(brain_level, 0, hi);
 }
 
 enum class RecruitFail : uint8_t { Ok = 0, Disabled = 1, NotAllied = 2, AlreadyInPack = 3, PackFull = 4 };
 
-inline RecruitFail can_recruit(bool fix, bool allied_or_kin, bool already_in_pack, int current_pack, int max_pack)
+inline RecruitFail can_recruit(bool fix, bool allied_or_kin, bool already_in_pack, int current_pack, int max_pack,
+                               int hard_cap = kMaxPackSize)
 {
     if (!fix)
         return RecruitFail::Disabled;
@@ -126,7 +128,8 @@ inline RecruitFail can_recruit(bool fix, bool allied_or_kin, bool already_in_pac
         return RecruitFail::NotAllied;
     if (already_in_pack)
         return RecruitFail::AlreadyInPack;
-    int cap = std::clamp(max_pack, 0, kMaxPackSize);
+    const int hi = std::max(kMaxPackSize, hard_cap);
+    int cap = std::clamp(max_pack, 0, hi);
     if (cap <= 0 || current_pack >= cap)
         return RecruitFail::PackFull;
     return RecruitFail::Ok;
@@ -151,11 +154,12 @@ struct PackOwners {
         return it != owners.end() ? it->second : kNoOwner;
     }
 
-    bool add(uint16_t id, uint8_t player, int max_pack)
+    bool add(uint16_t id, uint8_t player, int max_pack, int hard_cap = kMaxPackSize)
     {
         if (player == 0 || player >= 8 || owners.count(id))
             return false;
-        int cap = std::clamp(max_pack, 0, kMaxPackSize);
+        const int hi = std::max(kMaxPackSize, hard_cap);
+        int cap = std::clamp(max_pack, 0, hi);
         if (cap <= 0 || count_of(player) >= cap)
             return false;
         owners[id] = player;
@@ -282,6 +286,14 @@ inline void encode_progress_bytes(float score, float needed, bool won, uint8_t& 
 inline bool sane_result_dna(float dna)
 {
     return std::isfinite(dna) && dna >= 0.f && dna < 10000.f;
+}
+
+// P1-12: Sanitize proposed / hook-modified social win DNA reward into sane_result_dna() bounds [0, 9999].
+inline float sanitize_social_dna_reward(float dna)
+{
+    if (!std::isfinite(dna) || dna <= 0.f)
+        return 0.f;
+    return std::min(dna, 9999.f);
 }
 
 // BUG-1841: Effective open social meter NPC after pending queue tasks execute (op 0 = open, op 3 = close).

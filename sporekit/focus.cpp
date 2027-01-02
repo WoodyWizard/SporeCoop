@@ -154,6 +154,8 @@ static int g_menu_ms = -1;
 static std::atomic<int> g_game_ms{33};       // the game's own value, read before the first change
 static std::atomic<int> g_last_seen{-1};     // the value after SporeKit's last look / write (-1: never)
 static std::atomic<unsigned> g_others{0};    // changes by someone else seen
+static std::atomic<bool> g_owns_frame_limit{false}; // P1-15: true while SporeKit holds an active override on kFrameLimitMS
+static std::atomic<int> g_owned_written_ms{-1};     // P1-15: value written by SporeKit while holding ownership
 
 // BUG-0865: live 1-360 fps cap with high-resolution waitable timer pacing and borderless windowed mode
 static std::atomic<int> g_frame_target{-1}; // -1: unread from sporekit.ini, 0: auto (game default), 1..360: fps cap
@@ -352,8 +354,19 @@ void apply_frame_limit()
     uint32_t mode = game_mode_id();
     bool menu = mode == 0 || mode == 0x2CCD1D2; // startup / GalaxyGameEntry
     int target_fps = g_frame_target.load(std::memory_order_acquire);
-    if (ribosome_present() && target_fps <= 0 && g_forced < 0 && g_menu_ms < 0) {
-        // Leave kFrameLimitMS to Ribosome when the user did not explicitly configure a SporeKit override.
+    const bool override_active =
+        (fixed(g_fix_frametarget) && target_fps > 0) || g_forced >= 0 || (menu && g_menu_ms >= 0);
+    if (ribosome_present() && !override_active) {
+        // P1-15: When relinquishing SporeKit's override back to Auto with Ribosome present, restore the saved
+        // game frame-limit value once if kFrameLimitMS still holds SporeKit's write (preserving any external write).
+        if (g_owns_frame_limit.exchange(false, std::memory_order_acq_rel)) {
+            int written = g_owned_written_ms.exchange(-1, std::memory_order_acq_rel);
+            if (cur == written && *f != game_ms) {
+                *f = game_ms;
+                cur = game_ms;
+                SKLOG(SK_INFO, "frame limit: restored game's %d ms on return to auto (ribosome present)", game_ms);
+            }
+        }
         g_last_seen.store(cur, std::memory_order_release);
         return;
     }
@@ -361,6 +374,13 @@ void apply_frame_limit()
                                         g_forced, g_menu_ms, menu, game_ms);
     if (*f != want)
         *f = want;
+    if (override_active) {
+        g_owns_frame_limit.store(true, std::memory_order_release);
+        g_owned_written_ms.store(want, std::memory_order_release);
+    } else {
+        g_owns_frame_limit.store(false, std::memory_order_release);
+        g_owned_written_ms.store(-1, std::memory_order_release);
+    }
     g_last_seen.store(want, std::memory_order_release);
 }
 

@@ -223,12 +223,7 @@ std::string hash64_full(uint64_t h)
 
 void copy_str_trunc(char* dst, size_t cap, std::string_view src)
 {
-    if (!dst || cap == 0)
-        return;
-    size_t n = std::min(src.size(), cap - 1u);
-    if (n > 0)
-        memcpy(dst, src.data(), n);
-    dst[n] = '\0';
+    copy_utf8_trunc(dst, cap, src);
 }
 
 uint16_t channel_id_from_name(std::string_view name)
@@ -631,6 +626,11 @@ struct ModTaskBox {
     bool cancelled = false;
 };
 
+struct PackageRecord {
+    ScPackageInfo info{};
+    std::wstring full_path;
+};
+
 struct ModRecord {
     ScModHandle handle = SC_MOD_HANDLE_INVALID;
     ModManifest manifest;
@@ -639,6 +639,7 @@ struct ModRecord {
     std::wstring src_dll_w;
     std::wstring shadow_dll_w;
     std::vector<std::wstring> pkg_files_w;
+    std::vector<PackageRecord> running_pkg_records;
     std::string path_hint;
     HMODULE module = nullptr;
     uintptr_t img_base = 0;
@@ -656,11 +657,16 @@ struct ModRecord {
     bool loaded = false;
     bool toggleable = true;
     bool restart_needed = false;
+    bool disk_update_pending = false;
+    bool deferred_for_pkg_deps = false;
     bool has_conflict = false;
     std::string conflict_reason;
     uint32_t flags = 0;
     uint64_t content_hash64 = 0;
     uint64_t asset_hash64 = 0;
+    uint64_t pending_content_hash64 = 0;
+    uint64_t pending_asset_hash64 = 0;
+    std::string pending_version;
     int load_order_index = -1;
     bool inhibit_autosave = false;
     std::string inhibit_reason;
@@ -670,11 +676,6 @@ struct ModRecord {
     std::vector<OptionRuntime> options;
     std::map<std::string, std::map<std::string, std::string>> i18n_strings;
     std::shared_ptr<CallbackBox<ScDiagContextFn>> diag_cb;
-};
-
-struct PackageRecord {
-    ScPackageInfo info{};
-    std::wstring full_path;
 };
 
 struct PropKeyLess {
@@ -887,10 +888,12 @@ const SkHost* g_H = nullptr;
 SkMod* g_M = nullptr;
 Ctx g_ctx{};
 std::atomic<bool> g_initialized{false};
+std::atomic<bool> g_shutting_down{false};
 std::atomic<bool> g_in_overlay{false};
 std::atomic<uint32_t> g_hotkey_count{0u};
 std::atomic<bool> g_pending_pkg_mount{false};
 std::atomic<bool> g_pkg_mount_queued{false};
+std::atomic<bool> g_pending_dll_after_pkg{false};
 
 // Verified Spore engine symbols for managed .package DBPF mounting & App::IPropManager bridge
 uintptr_t a_RmPtr = 0;
@@ -903,10 +906,12 @@ uintptr_t a_PropGetFloat = 0;
 
 std::mutex g_mu;
 std::vector<std::unique_ptr<ModRecord>> g_mods;
+std::vector<std::string> g_resolved_load_order;
 std::vector<PackageRecord> g_packages;
 std::map<std::wstring, void*> g_mounted_mod_dbs; // canonical lowercase path -> Resource::DatabasePackedFile*
 int g_next_pkg_prio_off = 0;
 std::set<std::string> g_disabled_ids;
+int g_last_disabled_chunks = 0;
 MismatchPolicy g_policy = MismatchPolicy::Warn;
 uint32_t g_next_mod_handle = 1u;
 uint32_t g_next_sub_handle = 1u;
@@ -960,7 +965,14 @@ std::map<uint32_t, std::map<uint32_t, std::map<std::string, std::vector<uint8_t>
 uint64_t g_session_tick = 0;
 bool g_session_started = false;
 uint32_t g_last_world_id = 0;
-uint32_t g_last_store_serial = 0;
+StoreCacheBinding g_store_cache;
+
+struct PendingWorldTransition {
+    bool pending = false;
+    int8_t to_stage = -1;
+    uint32_t to_world_serial = 0;
+};
+PendingWorldTransition g_pending_world_transition;
 
 // Mod KV store cache: mod_id -> (key -> bytes) for world, and mod_id -> player_key -> (key -> bytes)
 std::map<std::string, std::map<std::string, std::vector<uint8_t>>> g_world_store_cache;
@@ -994,6 +1006,8 @@ int32_t clamp_option_value(const ModOptionDecl& d, int32_t val);
 ModRecord* find_mod_by_id_locked(std::string_view id);
 
 void mount_pending_managed_packages();
+void load_sdk_dlls_in_order(const std::vector<std::string>& order, bool deferred_pass);
+MismatchPolicy effective_policy_locked();
 void restore_props_for_mod(ScModHandle owner);
 void teardown_loaded_mod(ScModHandle handle, void(SC_CDECL *on_unload)(void), HMODULE module,
                          const std::wstring& shadow_path, const std::string& id, bool clear_record_fields);
@@ -1418,6 +1432,39 @@ int mount_managed_dbpf_file(const std::wstring& full_path, int priority, std::st
 
 ModRecord* find_mod_by_id_locked(std::string_view id);
 
+bool all_mod_packages_mounted_locked(const ModRecord& rec)
+{
+    for (const auto& pf : rec.pkg_files_w) {
+        if (!g_mounted_mod_dbs.count(to_lower_w(pf)))
+            return false;
+    }
+    return true;
+}
+
+std::map<std::string, DepActivationState> build_dep_activation_states_locked()
+{
+    const bool pkg_pending = g_pending_pkg_mount.load(std::memory_order_acquire);
+    std::map<std::string, DepActivationState> states;
+    for (const auto& m : g_mods) {
+        if (!m || m->is_external_info)
+            continue;
+        DepActivationState st = DepActivationState::Missing;
+        if (m->load_failed || m->has_conflict) {
+            st = DepActivationState::Failed;
+        } else if (m->loaded) {
+            if (!m->pkg_files_w.empty() && !all_mod_packages_mounted_locked(*m) && pkg_pending)
+                st = DepActivationState::PendingPackage;
+            else
+                st = DepActivationState::Active;
+        } else if (m->enabled && pkg_pending &&
+                   ((!m->pkg_files_w.empty() && !all_mod_packages_mounted_locked(*m)) || m->deferred_for_pkg_deps)) {
+            st = DepActivationState::PendingPackage;
+        }
+        states[m->manifest.id] = st;
+    }
+    return states;
+}
+
 void mount_pending_managed_packages()
 {
     if (!get_resource_manager()) {
@@ -1433,9 +1480,12 @@ void mount_pending_managed_packages()
     std::vector<PkgWork> work;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (const auto& m : g_mods) {
-            if (!m->enabled || m->has_conflict || m->pkg_files_w.empty())
-                continue;
+        std::set<std::string> visited;
+        auto maybe_enqueue = [&](const ModRecord* m) {
+            if (!m || !visited.insert(m->manifest.id).second)
+                return;
+            if (!m->enabled || m->has_conflict || m->load_failed || m->pkg_files_w.empty())
+                return;
             bool need_any = false;
             for (const auto& pf : m->pkg_files_w) {
                 if (!g_mounted_mod_dbs.count(to_lower_w(pf))) {
@@ -1443,37 +1493,71 @@ void mount_pending_managed_packages()
                     break;
                 }
             }
-            if (need_any)
+            if (need_any) {
                 work.push_back({m->manifest.id, m->pkg_files_w,
                                 m->manifest.kind == ModKind::Package || m->is_managed_pkg});
+            }
+        };
+
+        // P1-6: Preserve resolved topological load order (dependencies, load_after, load_before).
+        for (const auto& id : g_resolved_load_order) {
+            maybe_enqueue(find_mod_by_id_locked(id));
         }
+        // Deterministically include any remaining managed packages not in g_resolved_load_order.
+        std::vector<const ModRecord*> extras;
+        for (const auto& m : g_mods) {
+            if (m && !visited.count(m->manifest.id) && !m->pkg_files_w.empty())
+                extras.push_back(m.get());
+        }
+        std::sort(extras.begin(), extras.end(),
+                  [](const ModRecord* a, const ModRecord* b) { return a->manifest.id < b->manifest.id; });
+        for (const ModRecord* m : extras)
+            maybe_enqueue(m);
     }
 
     bool any_deferred = false;
     bool any_newly_mounted = false;
     for (const auto& w : work) {
-        bool all_ok = true;
+        // P1-5: Verify no required dependency failed earlier in this mount pass before mounting dependents.
+        std::string dep_fail_reason;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (ModRecord* rec = find_mod_by_id_locked(w.id)) {
+                for (const auto& dep : rec->manifest.dependencies) {
+                    if (dep.optional)
+                        continue;
+                    ModRecord* dep_rec = find_mod_by_id_locked(dep.id);
+                    if (dep_rec && (dep_rec->load_failed || dep_rec->has_conflict)) {
+                        dep_fail_reason = "Required dependency '" + dep.id + "' failed to load";
+                        break;
+                    }
+                }
+            }
+        }
+        bool all_ok = dep_fail_reason.empty();
         bool deferred = false;
-        std::string first_err;
-        for (const auto& pf : w.files) {
-            int prio = 0;
-            {
-                std::lock_guard<std::mutex> lk(g_mu);
-                prio = kManagedPkgBasePrio + (++g_next_pkg_prio_off);
-            }
-            std::string err;
-            int rc = mount_managed_dbpf_file(pf, prio, err);
-            if (rc == 0) {
-                deferred = true;
-                any_deferred = true;
-                break;
-            }
-            if (rc == 2)
-                any_newly_mounted = true;
-            if (rc < 0) {
-                all_ok = false;
-                if (first_err.empty())
-                    first_err = err;
+        std::string first_err = dep_fail_reason;
+        if (all_ok) {
+            for (const auto& pf : w.files) {
+                int prio = 0;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    prio = kManagedPkgBasePrio + (++g_next_pkg_prio_off);
+                }
+                std::string err;
+                int rc = mount_managed_dbpf_file(pf, prio, err);
+                if (rc == 0) {
+                    deferred = true;
+                    any_deferred = true;
+                    break;
+                }
+                if (rc == 2)
+                    any_newly_mounted = true;
+                if (rc < 0) {
+                    all_ok = false;
+                    if (first_err.empty())
+                        first_err = err;
+                }
             }
         }
         if (deferred)
@@ -1519,6 +1603,14 @@ void mount_pending_managed_packages()
                                 true);
     }
     g_pending_pkg_mount.store(any_deferred, std::memory_order_release);
+    if (!any_deferred && g_pending_dll_after_pkg.exchange(false, std::memory_order_acq_rel)) {
+        std::vector<std::string> order;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            order = g_resolved_load_order;
+        }
+        load_sdk_dlls_in_order(order, true);
+    }
     if (any_newly_mounted && g_ctx.on_package_mounted)
         g_ctx.on_package_mounted();
 }
@@ -1884,15 +1976,26 @@ bool decode_kv_blob(const std::vector<uint8_t>& data, std::map<std::string, std:
     return r.end();
 }
 
-void hydrate_store_from_disk_locked()
+void hydrate_store_from_disk_locked(bool from_opened_cb = false)
 {
     pstore::Store* st = store::world();
-    uint32_t ser = store::serial();
-    if (!st || ser == 0)
+    const uint32_t ser = store::serial();
+    const bool open = (st != nullptr && ser != 0 && !st->world.empty());
+    const auto action = g_store_cache.decide_hydrate(
+        open, ser, open ? std::string_view(st->world) : std::string_view{}, from_opened_cb);
+    if (action == StoreCacheBinding::HydrateAction::None)
         return;
-    if (ser == g_last_store_serial)
+    if (action == StoreCacheBinding::HydrateAction::ClearClosed) {
+        g_world_store_cache.clear();
+        g_player_store_cache.clear();
+        g_store_cache.commit_closed();
         return;
-    g_last_store_serial = ser;
+    }
+    if (action == StoreCacheBinding::HydrateAction::ClearAndLoad) {
+        g_world_store_cache.clear();
+        g_player_store_cache.clear();
+    }
+    g_store_cache.commit_hydrated(ser, st->world);
     for (const auto& [feat, rec] : st->wrecs) {
         if (feat.rfind("mod.", 0) != 0 || rec.ver != 1)
             continue;
@@ -1922,6 +2025,8 @@ void hydrate_store_from_disk_locked()
 void store_save_cb(pstore::Store& s, int64_t now)
 {
     std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_store_cache.can_save_to(s.world))
+        return;
     for (const auto& [mod_id, kv] : g_world_store_cache) {
         std::string feat = store_feature_name(mod_id);
         if (feat.empty())
@@ -1935,6 +2040,8 @@ void store_save_cb(pstore::Store& s, int64_t now)
         if (feat.empty())
             continue;
         for (const auto& [pkey, kv] : pmap) {
+            if (!pstore::key_ok(pkey))
+                continue;
             std::vector<uint8_t> blob;
             if (encode_kv_blob(kv, blob)) {
                 std::string pname = s.name_of(pkey);
@@ -1961,7 +2068,7 @@ void store_adopt_cb(const std::string& from, const std::string& to)
 void store_opened_cb()
 {
     std::lock_guard<std::mutex> lk(g_mu);
-    hydrate_store_from_disk_locked();
+    hydrate_store_from_disk_locked(true);
 }
 
 static const bool g_store_reg = store::add({"modsdk", store_save_cb, store_adopt_cb, store_opened_cb, nullptr});
@@ -1973,53 +2080,40 @@ void on_lifecycle_event(const lifecycle::Ctx& c)
     if (!g_initialized.load(std::memory_order_acquire))
         return;
     if (c.event == lifecycle::kSessionEnd) {
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_session_started = false;
+        }
         modsdk_hooks::set_session_authority(SC_ROLE_SOLO, SC_PEER_INVALID);
         if (modsdk_hooks::has_hooks(SC_HOOK_SESSION_END)) {
             ScEvSessionEnd ev{};
             ev.struct_size = sizeof(ev);
-            ev.reason = c.path;
+            ev.reason = end_path_to_sdk_reason(c.path, false);
             modsdk_hooks::dispatch(SC_HOOK_SESSION_END, &ev);
         }
         return;
     }
     if (c.event == lifecycle::kWorldChange) {
-        uint32_t prev_w = 0;
-        uint32_t new_w = g_ctx.world ? g_ctx.world() : c.to_world;
+        // P0-2 & P1-2: Do NOT hydrate the still-open previous store or dispatch WORLD_CHANGE/WORLD_ENTER
+        // during early frame_observe (before frame_local_update refreshes g_mode/g_world and store::tick()).
+        // Clear stale caches, mark store awaiting tick, and defer SDK world hook dispatch to modsdk::tick().
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g_world_store_cache.clear();
             g_player_store_cache.clear();
             g_world_objects.clear_all();
-            g_last_store_serial = 0;
-            hydrate_store_from_disk_locked();
-            prev_w = g_last_world_id;
-            g_last_world_id = new_w;
-        }
-        std::string wname = g_ctx.world_name ? g_ctx.world_name() : std::string();
-        if (modsdk_hooks::has_hooks(SC_HOOK_WORLD_CHANGE)) {
-            ScEvWorldChange ev{};
-            ev.struct_size = sizeof(ev);
-            ev.prev_world_id = prev_w;
-            ev.new_world_id = new_w;
-            ev.new_world_name = wname.c_str();
-            modsdk_hooks::dispatch(SC_HOOK_WORLD_CHANGE, &ev);
-        }
-        if (new_w != 0 && modsdk_hooks::has_hooks(SC_HOOK_WORLD_ENTER)) {
-            ScEvWorldEnter ev{};
-            ev.struct_size = sizeof(ev);
-            ev.world_id = new_w;
-            ev.stage = (uint32_t)stage_from_mode(g_ctx.mode ? g_ctx.mode() : 0u);
-            ev.is_host = (g_ctx.sess && g_ctx.sess->connected() && g_ctx.sess->role() == net::Role::Host) ? 1u : 0u;
-            ev.is_resumed = 0u;
-            ev.world_name = wname.c_str();
-            modsdk_hooks::dispatch(SC_HOOK_WORLD_ENTER, &ev);
+            g_store_cache.on_world_change();
+            g_pending_world_transition = {true, c.to_stage, c.to_world};
         }
         return;
     }
     if (c.event == lifecycle::kPlayerJoin) {
         if (modsdk_hooks::has_hooks(SC_HOOK_PLAYER_JOIN)) {
             std::string pname = g_ctx.sess ? g_ctx.sess->name_of(c.player) : std::string();
-            std::string pkey = g_ctx.sess ? g_ctx.sess->player_key(c.player) : std::string();
+            // P1-1: Expose host persistent store key ("host" / "s:<hex>") consistent with api_get_peer_info().
+            std::string pkey = store::key_of(c.player);
+            if (pkey.empty() && g_ctx.sess)
+                pkey = g_ctx.sess->player_key(c.player);
             bool has_m = false;
             net::ModHandshakeDigest dm{};
             if (g_ctx.sess)
@@ -2037,7 +2131,9 @@ void on_lifecycle_event(const lifecycle::Ctx& c)
     }
     if (c.event == lifecycle::kPlayerLeave) {
         if (modsdk_hooks::has_hooks(SC_HOOK_PLAYER_LEAVE)) {
-            std::string pkey = g_ctx.sess ? g_ctx.sess->player_key(c.player) : std::string();
+            std::string pkey = store::key_of(c.player);
+            if (pkey.empty() && g_ctx.sess)
+                pkey = g_ctx.sess->player_key(c.player);
             ScEvPlayerLeave ev{};
             ev.struct_size = sizeof(ev);
             ev.peer_id = c.player;
@@ -2223,6 +2319,7 @@ ModRecord* find_mod_by_hash_locked(uint32_t id_hash)
 void load_ini_prefs_locked()
 {
     g_disabled_ids.clear();
+    g_last_disabled_chunks = 0;
     g_policy = MismatchPolicy::Warn;
     if (!g_H || !g_M)
         return;
@@ -2232,22 +2329,44 @@ void load_ini_prefs_locked()
     if (parse_mismatch_policy(pol, parsed))
         g_policy = parsed;
 
-    char dis[2048] = {};
-    g_H->config_str(g_M, "mods", "disabled", "", dis, sizeof dis);
-    std::string_view sv(dis);
-    size_t i = 0;
-    while (i < sv.size()) {
-        size_t j = sv.find(',', i);
-        if (j == std::string_view::npos)
-            j = sv.size();
-        std::string_view tok = sv.substr(i, j - i);
-        while (!tok.empty() && std::isspace((unsigned char)tok.front()))
-            tok.remove_prefix(1);
-        while (!tok.empty() && std::isspace((unsigned char)tok.back()))
-            tok.remove_suffix(1);
-        if (!tok.empty())
-            g_disabled_ids.insert(std::string(tok));
-        i = j + 1;
+    // P1-8: Read numbered INI chunks (`disabled_0`, `disabled_1`, ... each < 800 chars) so 30+ disabled
+    // mod IDs never truncate at SporeKit's 1,024-char INI read buffer.
+    char cnt_buf[32] = {};
+    g_H->config_str(g_M, "mods", "disabled_count", "", cnt_buf, sizeof cnt_buf);
+    if (cnt_buf[0] != '\0') {
+        char* endp = nullptr;
+        long cnt = strtol(cnt_buf, &endp, 10);
+        if (endp && *endp == '\0' && cnt >= 0) {
+            int n = (int)std::min<long>(cnt, kMaxDisabledChunks);
+            g_last_disabled_chunks = n;
+            for (int i = 0; i < n; i++) {
+                char key[32];
+                snprintf(key, sizeof key, "disabled_%d", i);
+                char chunk[1024] = {};
+                g_H->config_str(g_M, "mods", key, "", chunk, sizeof chunk);
+                if (chunk[0] != '\0')
+                    decode_disabled_id_csv(chunk, g_disabled_ids);
+            }
+        }
+    } else {
+        for (int i = 0; i < kMaxDisabledChunks; i++) {
+            char key[32];
+            snprintf(key, sizeof key, "disabled_%d", i);
+            char chunk[1024] = {};
+            g_H->config_str(g_M, "mods", key, "", chunk, sizeof chunk);
+            if (chunk[0] == '\0')
+                break;
+            decode_disabled_id_csv(chunk, g_disabled_ids);
+            g_last_disabled_chunks = i + 1;
+        }
+    }
+
+    // One-time backward-compatible migration of legacy single `disabled` CSV key.
+    char legacy[1024] = {};
+    g_H->config_str(g_M, "mods", "disabled", "", legacy, sizeof legacy);
+    if (legacy[0] != '\0') {
+        decode_disabled_id_csv(legacy, g_disabled_ids);
+        persist_disabled_ids_locked();
     }
 }
 
@@ -2255,13 +2374,26 @@ void persist_disabled_ids_locked()
 {
     if (!g_H || !g_M || !sk_host_has(g_H, config_set_str))
         return;
-    std::string csv;
-    for (const auto& id : g_disabled_ids) {
-        if (!csv.empty())
-            csv += ',';
-        csv += id;
+    std::vector<std::string> chunks = encode_disabled_id_chunks(g_disabled_ids, kDisabledChunkMaxChars);
+    if ((int)chunks.size() > kMaxDisabledChunks)
+        chunks.resize((size_t)kMaxDisabledChunks);
+    const int cur_n = (int)chunks.size();
+    char cnt_buf[32];
+    snprintf(cnt_buf, sizeof cnt_buf, "%d", cur_n);
+    g_H->config_set_str(g_M, "mods", "disabled_count", cnt_buf);
+    for (int i = 0; i < cur_n; i++) {
+        char key[32];
+        snprintf(key, sizeof key, "disabled_%d", i);
+        g_H->config_set_str(g_M, "mods", key, chunks[(size_t)i].c_str());
     }
-    g_H->config_set_str(g_M, "mods", "disabled", csv.c_str());
+    const int clear_to = std::max(g_last_disabled_chunks, cur_n == 0 ? 1 : cur_n);
+    for (int i = cur_n; i < clear_to && i < kMaxDisabledChunks; i++) {
+        char key[32];
+        snprintf(key, sizeof key, "disabled_%d", i);
+        g_H->config_set_str(g_M, "mods", key, "");
+    }
+    g_H->config_set_str(g_M, "mods", "disabled", "");
+    g_last_disabled_chunks = cur_n;
 }
 
 void persist_policy_locked()
@@ -2421,6 +2553,10 @@ int32_t SC_CDECL api_register_mod(const ScModInfo* info, const ScModDescriptor* 
         return SC_ERR_INVALID_ARG;
     if (info->abi_version == 0 || info->abi_version > SC_MOD_ABI_VERSION)
         return SC_ERR_UNSUPPORTED;
+    const char* info_ver =
+        (SC_STRUCT_HAS(info, ScModInfo, version) && info->version && *info->version) ? info->version : "0.0.0";
+    if (!is_valid_mod_version(info_ver))
+        return SC_ERR_INVALID_ARG;
     *out_handle = SC_MOD_HANDLE_INVALID;
 
     // Validate minimum SporeCoop version if provided.
@@ -2449,7 +2585,7 @@ int32_t SC_CDECL api_register_mod(const ScModInfo* info, const ScModDescriptor* 
             if (has_min_vers && desc->dep_min_versions[i])
                 dep.min_version = desc->dep_min_versions[i];
             ModRecord* target = find_mod_by_id_locked(dep.id);
-            if (!target || !target->enabled || !target->loaded)
+            if (!target || !target->loaded)
                 return SC_ERR_NOT_FOUND;
             if (!dep.min_version.empty() && !version_satisfies(target->manifest.version, dep.min_version))
                 return SC_ERR_CONFLICT;
@@ -2465,7 +2601,7 @@ int32_t SC_CDECL api_register_mod(const ScModInfo* info, const ScModDescriptor* 
                 continue;
             std::string cl = to_lower_ascii(desc->claims[i]);
             for (const auto& existing : g_mods) {
-                if (!existing->enabled || !existing->loaded)
+                if (!existing->loaded)
                     continue;
                 for (const auto& ecl : existing->manifest.claims) {
                     if (to_lower_ascii(ecl) == cl) {
@@ -2479,8 +2615,6 @@ int32_t SC_CDECL api_register_mod(const ScModInfo* info, const ScModDescriptor* 
     }
 
     const char* info_name = (SC_STRUCT_HAS(info, ScModInfo, name) && info->name && *info->name) ? info->name : info->id;
-    const char* info_ver =
-        (SC_STRUCT_HAS(info, ScModInfo, version) && info->version && *info->version) ? info->version : "0.0.0";
     const char* info_author = (SC_STRUCT_HAS(info, ScModInfo, author) && info->author) ? info->author : "";
     const char* info_desc = (SC_STRUCT_HAS(info, ScModInfo, description) && info->description) ? info->description : "";
     const uint32_t info_kind = SC_STRUCT_HAS(info, ScModInfo, kind) ? info->kind : (uint32_t)ModKind::ModApiBridge;
@@ -2805,7 +2939,9 @@ void fill_query_info(const ModRecord& rec, ScModQueryInfo* out)
     uint32_t sz = std::min<uint32_t>(out->struct_size, (uint32_t)sizeof(*out));
     memset(out, 0, sizeof(*out));
     out->struct_size = sz;
-    out->kind = (uint32_t)rec.manifest.kind;
+    // P1-16: Expose metadata-only ModInfo.xml / external records as SC_MOD_KIND_EXTERNAL_LOADER
+    // so they never trigger CompatHub Native-First Auto-Yield.
+    out->kind = (uint32_t)effective_query_mod_kind(rec.manifest.kind, rec.is_external_info);
     out->tier = (uint32_t)rec.manifest.tier;
     out->flags = rec.flags;
     out->content_hash64 = rec.content_hash64;
@@ -2840,7 +2976,7 @@ int32_t SC_CDECL api_find_mod(const char* mod_id, ScModQueryInfo* out_info)
             return SC_ERR_INVALID_ARG;
         std::lock_guard<std::mutex> lk(g_mu);
         for (const auto& rec : g_mods) {
-            if (!rec || !rec->enabled || !rec->loaded)
+            if (!rec || !rec->loaded)
                 continue;
             if (rec->manifest.kind != ModKind::SdkDll &&
                 rec->manifest.kind != ModKind::ModApiBridge &&
@@ -2915,6 +3051,13 @@ int32_t SC_CDECL api_peer_mod_status(uint32_t peer_id, const char* mod_id, ScPee
     return SC_OK;
 }
 
+MismatchPolicy effective_policy_locked()
+{
+    const bool in_sess = g_ctx.sess && g_ctx.sess->connected();
+    const bool is_host = in_sess && g_ctx.sess->role() == net::Role::Host;
+    return effective_mismatch_policy(in_sess, is_host, g_policy, g_host_policy);
+}
+
 // ---- Domain 2: Session, Roster, Authority & Stage ----
 
 int32_t SC_CDECL api_get_session_info(ScSessionInfo* out_info)
@@ -2947,7 +3090,7 @@ int32_t SC_CDECL api_get_session_info(ScSessionInfo* out_info)
         copy_str_trunc(out_info->world_name, sizeof(out_info->world_name), g_ctx.world_name());
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        out_info->mismatch_policy = (uint32_t)g_policy;
+        out_info->mismatch_policy = (uint32_t)effective_policy_locked();
         out_info->session_tick = g_session_tick;
     }
     return SC_OK;
@@ -3651,9 +3794,29 @@ int32_t SC_CDECL api_store_put_world(ScModHandle self, const char* key, const vo
             return SC_ERR_TOO_LARGE;
         }
         if (pstore::Store* st = store::world()) {
+            if (!g_store_cache.can_save_to(st->world)) {
+                if (had_old)
+                    map[key] = std::move(old_val);
+                else
+                    map.erase(key);
+                return SC_ERR_INTERNAL;
+            }
             std::string feat = store_feature_name(mod->manifest.id);
-            if (!feat.empty())
-                st->put_world(feat, 1, std::move(blob));
+            if (feat.empty()) {
+                if (had_old)
+                    map[key] = std::move(old_val);
+                else
+                    map.erase(key);
+                return SC_ERR_INVALID_ARG;
+            }
+            auto ps = st->put_world_checked(feat, 1, std::move(blob));
+            if (ps == pstore::Store::PutStatus::Invalid || ps == pstore::Store::PutStatus::TooLarge) {
+                if (had_old)
+                    map[key] = std::move(old_val);
+                else
+                    map.erase(key);
+                return ps == pstore::Store::PutStatus::TooLarge ? SC_ERR_TOO_LARGE : SC_ERR_INVALID_ARG;
+            }
         }
     }
     if (g_ctx.sess && g_ctx.sess->connected() && g_ctx.sess->role() == net::Role::Host) {
@@ -3700,7 +3863,7 @@ int32_t SC_CDECL api_store_get_world(ScModHandle self, const char* key, void* ou
 int32_t SC_CDECL api_store_put_player(ScModHandle self, const char* player_key, const char* key, const void* data,
                                       uint32_t len)
 {
-    if (!player_key || !*player_key || !key || !*key || strlen(key) > 128u)
+    if (!player_key || !*player_key || !pstore::key_ok(player_key) || !key || !*key || strlen(key) > 128u)
         return SC_ERR_INVALID_ARG;
     if (len > SC_STORE_MAX_MOD_BYTES || (len > 0 && !data))
         return len > SC_STORE_MAX_MOD_BYTES ? SC_ERR_TOO_LARGE : SC_ERR_INVALID_ARG;
@@ -3714,7 +3877,7 @@ int32_t SC_CDECL api_store_put_player(ScModHandle self, const char* player_key, 
     ModRecord* mod = find_mod_by_handle_locked(self);
     if (!mod)
         return SC_ERR_NOT_FOUND;
-    hydrate_store_from_disk_locked();
+    hydrate_store_from_disk_locked(false);
     auto& map = g_player_store_cache[mod->manifest.id][player_key];
     auto prev = map.find(key);
     std::vector<uint8_t> old_val;
@@ -3723,18 +3886,36 @@ int32_t SC_CDECL api_store_put_player(ScModHandle self, const char* player_key, 
         old_val = prev->second;
     map[key] = bytes;
 
-    std::vector<uint8_t> blob;
-    if (!encode_kv_blob(map, blob)) {
+    auto rollback_cache = [&]() {
         if (had_old)
             map[key] = std::move(old_val);
         else
             map.erase(key);
+    };
+
+    std::vector<uint8_t> blob;
+    if (!encode_kv_blob(map, blob)) {
+        rollback_cache();
         return SC_ERR_TOO_LARGE;
     }
     if (pstore::Store* st = store::world()) {
+        if (!g_store_cache.can_save_to(st->world)) {
+            rollback_cache();
+            return SC_ERR_INTERNAL;
+        }
         std::string feat = store_feature_name(mod->manifest.id);
-        if (!feat.empty())
-            st->put(player_key, st->name_of(player_key), feat, 1, std::move(blob), store::now_unix());
+        if (feat.empty()) {
+            rollback_cache();
+            return SC_ERR_INVALID_ARG;
+        }
+        auto ps = st->put_checked(player_key, st->name_of(player_key), feat, 1, std::move(blob), store::now_unix());
+        if (ps == pstore::Store::PutStatus::Invalid || ps == pstore::Store::PutStatus::TooLarge) {
+            rollback_cache();
+            return ps == pstore::Store::PutStatus::TooLarge ? SC_ERR_TOO_LARGE : SC_ERR_INVALID_ARG;
+        }
+    } else if (store::unreadable()) {
+        rollback_cache();
+        return SC_ERR_INTERNAL;
     }
     return SC_OK;
 }
@@ -5979,273 +6160,14 @@ void scan_external_loaders_and_hazards(const std::wstring& bin_dir, const std::w
         scan_modinfo_in(bin_dir + L"\\ModAPI", "SporebinEP1\\ModAPI\\");
 }
 
-void scan_and_load_disk_mods(bool allow_load_dlls)
+void load_sdk_dlls_in_order(const std::vector<std::string>& order, bool deferred_pass)
 {
-    std::wstring cm_dir = coop_mods_dir_w();
-    std::wstring bin_dir = module_dir_of(GetModuleHandleW(nullptr));
-    std::wstring game_root = parent_dir(bin_dir);
-
-    std::set<std::string> declared_pkg_lower;
-
-    // 1. Preserve already-loaded managed DLLs and dynamic bridge mods; clear stale static package/external entries.
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        g_packages.clear();
-        g_mods.erase(std::remove_if(g_mods.begin(), g_mods.end(), [](const std::unique_ptr<ModRecord>& r) {
-            return r->is_package_entry || r->is_external_info || (r->from_disk && !r->loaded);
-        }), g_mods.end());
-    }
-
-    // 2. Scan mods/coop_mods/*/mod.json (silently handles missing directory).
-    if (!cm_dir.empty() && GetFileAttributesW(cm_dir.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        WIN32_FIND_DATAW fd{};
-        HANDLE h = FindFirstFileW((cm_dir + L"\\*").c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-                    continue;
-                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
-                    continue;
-                std::wstring sub_dir = cm_dir + L"\\" + fd.cFileName;
-                std::wstring mj_path = sub_dir + L"\\mod.json";
-                if (GetFileAttributesW(mj_path.c_str()) == INVALID_FILE_ATTRIBUTES)
-                    continue;
-
-                std::string json_text;
-                if (!read_file_bytes_capped(mj_path, kMaxJsonReadBytes, json_text))
-                    continue;
-
-                ModManifest mf;
-                std::string perr;
-                bool ok = parse_mod_json(json_text, mf, &perr);
-                std::string folder_name = narrow_utf8(fd.cFileName);
-                if (!ok) {
-                    std::lock_guard<std::mutex> lk(g_mu);
-                    std::string err_id = "err." + sanitize_id_part(folder_name, 28);
-                    if (!find_mod_by_id_locked(err_id)) {
-                        auto rec = std::make_unique<ModRecord>();
-                        rec->manifest.id = err_id;
-                        rec->manifest.name = folder_name + " (invalid mod.json)";
-                        rec->manifest.version = "0.0.0";
-                        rec->manifest.kind = ModKind::SdkDll;
-                        rec->id_hash = mod_id_hash(err_id);
-                        rec->from_disk = true;
-                        rec->enabled = false;
-                        rec->loaded = false;
-                        rec->toggleable = false;
-                        rec->has_conflict = true;
-                        rec->conflict_reason = perr.empty() ? "Invalid mod.json" : perr;
-                        rec->path_hint = "mods\\coop_mods\\" + folder_name + "\\mod.json";
-                        g_mods.push_back(std::move(rec));
-                    }
-                    continue;
-                }
-
-                uint64_t content_h = 0;
-                uint64_t asset_h = 0;
-                std::vector<std::wstring> pkg_paths_w;
-                if (!mf.entry.empty() && is_safe_rel_path(mf.entry, ".dll")) {
-                    std::wstring ep = sub_dir + L"\\" + widen_utf8(mf.entry);
-                    content_h = hash_file_stream_fnv64(ep);
-                }
-                for (const auto& pkg_rel : mf.packages) {
-                    if (!is_safe_rel_path(pkg_rel, ".package"))
-                        continue;
-                    std::wstring pp = sub_dir + L"\\" + widen_utf8(pkg_rel);
-                    pkg_paths_w.push_back(pp);
-                    size_t sl = pkg_rel.find_last_of("/\\");
-                    declared_pkg_lower.insert(to_lower_ascii(sl == std::string::npos ? pkg_rel : pkg_rel.substr(sl + 1)));
-                    PackageHashSummary sum{};
-                    uint64_t fsz = 0;
-                    uint32_t rcnt = 0;
-                    if (stream_hash_dbpf_file(pp, sum, &fsz, &rcnt)) {
-                        if (sum.gameplay_hash)
-                            content_h = content_h ? fnv1a_64(reinterpret_cast<const uint8_t*>(&sum.gameplay_hash), 8, content_h)
-                                                  : sum.gameplay_hash;
-                        if (sum.asset_hash)
-                            asset_h = asset_h ? fnv1a_64(reinterpret_cast<const uint8_t*>(&sum.asset_hash), 8, asset_h)
-                                              : sum.asset_hash;
-                        PackageRecord pr;
-                        pr.full_path = pp;
-                        pr.info.struct_size = sizeof(ScPackageInfo);
-                        pr.info.source = SC_PKG_SRC_MANAGED;
-                        pr.info.tier = (uint32_t)mf.tier;
-                        pr.info.record_count = rcnt;
-                        pr.info.file_size_bytes = fsz;
-                        pr.info.gameplay_hash64 = sum.gameplay_hash;
-                        pr.info.asset_hash64 = sum.asset_hash;
-                        pr.info.is_stock = 0u;
-                        copy_str_trunc(pr.info.filename, sizeof(pr.info.filename), pkg_rel);
-                        std::lock_guard<std::mutex> lk(g_mu);
-                        pr.info.enabled = g_disabled_ids.count(mf.id) == 0 ? 1u : 0u;
-                        g_packages.push_back(std::move(pr));
-                    }
-                }
-                if (content_h == 0)
-                    content_h = fnv1a_64_str(mf.id + "@" + mf.version);
-
-                std::lock_guard<std::mutex> lk(g_mu);
-                if (ModRecord* existing = find_mod_by_id_locked(mf.id)) {
-                    // Already loaded (on rescan): refresh hash/package list without reloading DLL.
-                    existing->content_hash64 = content_h;
-                    existing->asset_hash64 = asset_h;
-                    existing->pkg_files_w = std::move(pkg_paths_w);
-                    continue;
-                }
-                auto rec = std::make_unique<ModRecord>();
-                rec->manifest = std::move(mf);
-                rec->id_hash = mod_id_hash(rec->manifest.id);
-                rec->dir_w = sub_dir;
-                if (!rec->manifest.entry.empty() && is_safe_rel_path(rec->manifest.entry, ".dll"))
-                    rec->src_dll_w = sub_dir + L"\\" + widen_utf8(rec->manifest.entry);
-                rec->pkg_files_w = std::move(pkg_paths_w);
-                rec->path_hint = "mods\\coop_mods\\" + folder_name;
-                rec->from_disk = true;
-                rec->is_managed_pkg = (rec->manifest.kind == ModKind::Package);
-                rec->enabled = g_disabled_ids.count(rec->manifest.id) == 0;
-                // Managed .package mods become `loaded = true` only once actually mounted into Spore DBPF.
-                if (rec->manifest.kind == ModKind::Package && rec->enabled && !rec->pkg_files_w.empty()) {
-                    bool all_mounted = true;
-                    for (const auto& pf : rec->pkg_files_w) {
-                        if (!g_mounted_mod_dbs.count(to_lower_w(pf))) {
-                            all_mounted = false;
-                            break;
-                        }
-                    }
-                    rec->loaded = all_mounted;
-                } else {
-                    rec->loaded = false;
-                }
-                rec->toggleable = true;
-                rec->content_hash64 = content_h;
-                rec->asset_hash64 = asset_h;
-                init_options_from_manifest_locked(*rec);
-                g_mods.push_back(std::move(rec));
-            } while (FindNextFileW(h, &fd));
-            FindClose(h);
-        }
-    }
-
-    // 3. Scan loose .package files in mods/coop_mods/, Data/, DataEP1/, mLibs/, and AppData\Roaming\Spore.
-    std::set<std::wstring> seen_pkg_paths;
-    std::set<std::string> seen_pkg_names;
-    if (!cm_dir.empty())
-        scan_packages_in_dir(cm_dir, SC_PKG_SRC_MANAGED, "mods\\coop_mods\\", true, false, declared_pkg_lower,
-                             seen_pkg_paths, seen_pkg_names);
-    if (!game_root.empty()) {
-        scan_packages_in_dir(game_root + L"\\Data", SC_PKG_SRC_DATA, "Data\\", false, false, declared_pkg_lower,
-                             seen_pkg_paths, seen_pkg_names);
-        scan_packages_in_dir(game_root + L"\\DataEP1", SC_PKG_SRC_DATA_EP1, "DataEP1\\", false, false,
-                             declared_pkg_lower, seen_pkg_paths, seen_pkg_names);
-    }
-    // SDK v1.1: Discover ModAPI Launcher Kit mLibs/*.package archives across SporebinEP1 and ModAPI install paths.
-    if (!bin_dir.empty())
-        scan_packages_in_dir(bin_dir + L"\\mLibs", SC_PKG_SRC_MODAPI, "SporebinEP1\\mLibs\\", false, true,
-                             declared_pkg_lower, seen_pkg_paths, seen_pkg_names);
-    if (!game_root.empty())
-        scan_packages_in_dir(game_root + L"\\mLibs", SC_PKG_SRC_MODAPI, "mLibs\\", false, true, declared_pkg_lower,
-                             seen_pkg_paths, seen_pkg_names);
-    wchar_t progdata[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, progdata)) && progdata[0]) {
-        scan_packages_in_dir(std::wstring(progdata) + L"\\Spore ModAPI Launcher Kit\\mLibs", SC_PKG_SRC_MODAPI,
-                             "ProgramData\\ModAPI\\mLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
-                             seen_pkg_names);
-    }
-    wchar_t localdata[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localdata)) && localdata[0]) {
-        scan_packages_in_dir(std::wstring(localdata) + L"\\Spore ModAPI Launcher Kit\\mLibs", SC_PKG_SRC_MODAPI,
-                             "LocalAppData\\ModAPI\\mLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
-                             seen_pkg_names);
-    }
-    wchar_t appdata[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata)) && appdata[0]) {
-        std::wstring sp = std::wstring(appdata) + L"\\Spore";
-        scan_packages_in_dir(sp, SC_PKG_SRC_APPDATA, "AppData\\Spore\\", false, false, declared_pkg_lower,
-                             seen_pkg_paths, seen_pkg_names);
-        scan_packages_in_dir(sp + L"\\Data", SC_PKG_SRC_APPDATA, "AppData\\Spore\\Data\\", false, false,
-                             declared_pkg_lower, seen_pkg_paths, seen_pkg_names);
-        scan_packages_in_dir(std::wstring(appdata) + L"\\Spore ModAPI Launcher Kit\\mLibs", SC_PKG_SRC_MODAPI,
-                             "AppData\\ModAPI\\mLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
-                             seen_pkg_names);
-    }
-
-    // 4. Detect external loaders, ModInfo.xml, Ribosome, ModAPI, and crash hazards (RTSSHooks.dll).
-    scan_external_loaders_and_hazards(bin_dir, cm_dir);
-
-    // 5. Clear prior resolved dependency/claims conflicts (preserving real load/JSON/hazard errors)
-    //    so repeated Rescans never duplicate conflict text, then resolve deterministic load order.
-    std::vector<ModManifest> to_resolve;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& m : g_mods) {
-            if (!m->is_hazard && m->manifest.id.rfind("err.", 0) != 0) {
-                m->has_conflict = m->load_failed;
-                m->conflict_reason = m->load_failed ? m->load_error : std::string();
-            }
-            if ((m->from_disk || m->is_bridge) && m->enabled)
-                to_resolve.push_back(m->manifest);
-        }
-    }
-    LoadOrderResult ord = resolve_load_order(to_resolve, COOP_VERSION);
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (const auto& iss : ord.issues) {
-            if (ModRecord* m = find_mod_by_id_locked(iss.mod_id)) {
-                m->has_conflict = true;
-                if (!m->conflict_reason.empty())
-                    m->conflict_reason += "; ";
-                m->conflict_reason += iss.detail;
-            }
-            if (iss.kind == LoadIssueKind::ClaimsConflict)
-                g_hook_collisions++;
-        }
-    }
-
-    // 5b. Mount enabled managed .package mods via Spore DBPF (only outside Present; defers automatically
-    //     to the first tick() outside Present() if IResourceManager is not initialized yet).
-    if (allow_load_dlls) {
-        if (!sk_inside_frame(g_H) && get_resource_manager() != nullptr) {
-            mount_pending_managed_packages();
-        } else {
-            bool has_unmounted = false;
-            {
-                std::lock_guard<std::mutex> lk(g_mu);
-                for (const auto& m : g_mods) {
-                    if (!m->enabled || m->has_conflict || m->pkg_files_w.empty())
-                        continue;
-                    for (const auto& pf : m->pkg_files_w) {
-                        if (!g_mounted_mod_dbs.count(to_lower_w(pf))) {
-                            has_unmounted = true;
-                            break;
-                        }
-                    }
-                    if (has_unmounted)
-                        break;
-                }
-            }
-            if (has_unmounted)
-                g_pending_pkg_mount.store(true, std::memory_order_release);
-        }
-    }
-
-    if (!allow_load_dlls) {
-        // Mid-session rescans never LoadLibraryW or mount managed packages live;
-        // mark enabled-vs-loaded disk mods and loose managed .packages as restart-required.
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& m : g_mods) {
-            if ((m->from_disk || m->is_managed_pkg) && !m->has_conflict && m->enabled != m->loaded)
-                m->restart_needed = true;
-        }
-        return;
-    }
-
-    // 6. Shadow-copy and LoadLibraryW each enabled SDK DLL in resolved topological order.
     std::wstring sdir = shadow_dir_w();
     if (!sdir.empty())
         CreateDirectoryW(sdir.c_str(), nullptr);
     int inst = g_H ? g_H->instance_id() : 1;
 
-    for (const auto& mid : ord.order) {
+    for (const auto& mid : order) {
         std::wstring src_dll;
         ScModHandle handle = SC_MOD_HANDLE_INVALID;
         {
@@ -6255,6 +6177,32 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
                 continue;
             if (rec->manifest.kind != ModKind::SdkDll && rec->manifest.kind != ModKind::Hybrid)
                 continue;
+            if (deferred_pass && !rec->deferred_for_pkg_deps)
+                continue;
+
+            // P1-5: Verify every required (non-optional) dependency actually loaded & activated.
+            // Propagate failed-dependency status transitively and defer consumers whose required
+            // managed package mounts are still pending.
+            auto dep_states = build_dep_activation_states_locked();
+            DepCheckResult dep_chk = check_runtime_dep_activation(rec->manifest, dep_states);
+            if (!dep_chk.ready) {
+                if (dep_chk.deferred_for_package && !deferred_pass) {
+                    rec->deferred_for_pkg_deps = true;
+                    g_pending_dll_after_pkg.store(true, std::memory_order_release);
+                    continue;
+                }
+                rec->deferred_for_pkg_deps = false;
+                rec->load_failed = true;
+                rec->load_error = dep_chk.reason.empty() ? "Required dependency failed to activate" : dep_chk.reason;
+                rec->has_conflict = true;
+                rec->conflict_reason = rec->load_error;
+                if (g_H && g_M)
+                    g_H->log(g_M, SK_WARN, "modsdk: skipping '%s': %s", rec->manifest.id.c_str(),
+                             rec->load_error.c_str());
+                continue;
+            }
+            rec->deferred_for_pkg_deps = false;
+
             if (rec->src_dll_w.empty() || GetFileAttributesW(rec->src_dll_w.c_str()) == INVALID_FILE_ATTRIBUTES) {
                 rec->load_failed = true;
                 rec->load_error = "Entry DLL not found: " + rec->manifest.entry;
@@ -6374,6 +6322,7 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
                     rec->flags |= info->flags;
                 rec->loaded = true;
                 rec->restart_needed = false;
+                rec->disk_update_pending = false;
                 rec->load_failed = false;
                 rec->load_error.clear();
                 rec->load_order_index = ++g_load_seq;
@@ -6386,13 +6335,416 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
     }
 }
 
+void scan_and_load_disk_mods(bool allow_load_dlls)
+{
+    std::wstring cm_dir = coop_mods_dir_w();
+    std::wstring bin_dir = module_dir_of(GetModuleHandleW(nullptr));
+    std::wstring game_root = parent_dir(bin_dir);
+
+    std::set<std::string> declared_pkg_lower;
+    std::map<std::string, std::string> seen_disk_ids_this_pass;
+    std::map<std::string, std::vector<std::string>> dup_disk_origins;
+    std::vector<ModManifest> duplicate_manifests_this_pass;
+
+    // 1. Preserve already-loaded managed DLLs/packages and dynamic bridge mods; clear stale static entries.
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_packages.clear();
+        g_mods.erase(std::remove_if(g_mods.begin(), g_mods.end(), [](const std::unique_ptr<ModRecord>& r) {
+            return r->is_package_entry || r->is_external_info || (r->from_disk && !r->loaded);
+        }), g_mods.end());
+        // Preserve running package records of already-loaded disk mods so Rescan never replaces their
+        // active hashes/paths with unmounted disk edits.
+        for (const auto& m : g_mods) {
+            if (m->from_disk && m->loaded) {
+                for (const auto& pr : m->running_pkg_records) {
+                    PackageRecord copy = pr;
+                    copy.info.enabled = 1u;
+                    g_packages.push_back(std::move(copy));
+                }
+                for (const auto& pkg_rel : m->manifest.packages) {
+                    size_t sl = pkg_rel.find_last_of("/\\");
+                    declared_pkg_lower.insert(
+                        to_lower_ascii(sl == std::string::npos ? pkg_rel : pkg_rel.substr(sl + 1)));
+                }
+            }
+        }
+    }
+
+    auto make_unique_diag_id_locked = [](const std::string& pfx, const std::string& folder_name) -> std::string {
+        std::string base = pfx + sanitize_id_part(folder_name, 26);
+        if (!find_mod_by_id_locked(base))
+            return base;
+        for (int idx = 2; idx < 100; idx++) {
+            std::string cand = base + "." + std::to_string(idx);
+            if (cand.size() > 36)
+                cand.resize(36);
+            if (!find_mod_by_id_locked(cand))
+                return cand;
+        }
+        return base;
+    };
+
+    // 2. Scan mods/coop_mods/*/mod.json (silently handles missing directory).
+    if (!cm_dir.empty() && GetFileAttributesW(cm_dir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((cm_dir + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                    continue;
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+                    continue;
+                std::wstring sub_dir = cm_dir + L"\\" + fd.cFileName;
+                std::wstring mj_path = sub_dir + L"\\mod.json";
+                if (GetFileAttributesW(mj_path.c_str()) == INVALID_FILE_ATTRIBUTES)
+                    continue;
+
+                std::string json_text;
+                if (!read_file_bytes_capped(mj_path, kMaxJsonReadBytes, json_text))
+                    continue;
+
+                ModManifest mf;
+                std::string perr;
+                bool ok = parse_mod_json(json_text, mf, &perr);
+                std::string folder_name = narrow_utf8(fd.cFileName);
+                std::string cur_hint = "mods\\coop_mods\\" + folder_name;
+                if (!ok) {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    std::string err_id = make_unique_diag_id_locked("err.", folder_name);
+                    auto rec = std::make_unique<ModRecord>();
+                    rec->manifest.id = err_id;
+                    rec->manifest.name = folder_name + " (invalid mod.json)";
+                    rec->manifest.version = "0.0.0";
+                    rec->manifest.kind = ModKind::SdkDll;
+                    rec->id_hash = mod_id_hash(err_id);
+                    rec->from_disk = true;
+                    rec->enabled = false;
+                    rec->loaded = false;
+                    rec->toggleable = false;
+                    rec->has_conflict = true;
+                    rec->conflict_reason = perr.empty() ? "Invalid mod.json" : perr;
+                    rec->path_hint = cur_hint + "\\mod.json";
+                    g_mods.push_back(std::move(rec));
+                    continue;
+                }
+
+                // P1-4: Detect duplicate IDs across two distinct directories within the same discovery pass
+                // separately from previously loaded records. Never combine or overwrite their state.
+                if (auto sit = seen_disk_ids_this_pass.find(mf.id); sit != seen_disk_ids_this_pass.end()) {
+                    duplicate_manifests_this_pass.push_back(mf);
+                    dup_disk_origins[mf.id].push_back(cur_hint);
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    std::string dup_id = make_unique_diag_id_locked("dup.", folder_name);
+                    auto rec = std::make_unique<ModRecord>();
+                    rec->manifest.id = dup_id;
+                    rec->manifest.name = mf.name + " (duplicate id: " + mf.id + ")";
+                    rec->manifest.version = mf.version;
+                    rec->manifest.kind = mf.kind;
+                    rec->manifest.tier = mf.tier;
+                    rec->id_hash = mod_id_hash(dup_id);
+                    rec->dir_w = sub_dir;
+                    rec->from_disk = true;
+                    rec->enabled = false;
+                    rec->loaded = false;
+                    rec->toggleable = false;
+                    rec->has_conflict = true;
+                    rec->conflict_reason =
+                        "Duplicate mod id '" + mf.id + "' (also in " + sit->second + ")";
+                    rec->path_hint = cur_hint;
+                    g_mods.push_back(std::move(rec));
+                    continue;
+                }
+                seen_disk_ids_this_pass[mf.id] = cur_hint;
+
+                uint64_t content_h = 0;
+                uint64_t asset_h = 0;
+                std::vector<std::wstring> pkg_paths_w;
+                std::vector<PackageRecord> pkg_records;
+                if (!mf.entry.empty() && is_safe_rel_path(mf.entry, ".dll")) {
+                    std::wstring ep = sub_dir + L"\\" + widen_utf8(mf.entry);
+                    content_h = hash_file_stream_fnv64(ep);
+                }
+                for (const auto& pkg_rel : mf.packages) {
+                    if (!is_safe_rel_path(pkg_rel, ".package"))
+                        continue;
+                    std::wstring pp = sub_dir + L"\\" + widen_utf8(pkg_rel);
+                    pkg_paths_w.push_back(pp);
+                    size_t sl = pkg_rel.find_last_of("/\\");
+                    declared_pkg_lower.insert(to_lower_ascii(sl == std::string::npos ? pkg_rel : pkg_rel.substr(sl + 1)));
+                    PackageHashSummary sum{};
+                    uint64_t fsz = 0;
+                    uint32_t rcnt = 0;
+                    if (stream_hash_dbpf_file(pp, sum, &fsz, &rcnt)) {
+                        if (sum.gameplay_hash)
+                            content_h = content_h ? fnv1a_64(reinterpret_cast<const uint8_t*>(&sum.gameplay_hash), 8, content_h)
+                                                  : sum.gameplay_hash;
+                        if (sum.asset_hash)
+                            asset_h = asset_h ? fnv1a_64(reinterpret_cast<const uint8_t*>(&sum.asset_hash), 8, asset_h)
+                                              : sum.asset_hash;
+                        PackageRecord pr;
+                        pr.full_path = pp;
+                        pr.info.struct_size = sizeof(ScPackageInfo);
+                        pr.info.source = SC_PKG_SRC_MANAGED;
+                        pr.info.tier = (uint32_t)mf.tier;
+                        pr.info.record_count = rcnt;
+                        pr.info.file_size_bytes = fsz;
+                        pr.info.gameplay_hash64 = sum.gameplay_hash;
+                        pr.info.asset_hash64 = sum.asset_hash;
+                        pr.info.is_stock = 0u;
+                        copy_str_trunc(pr.info.filename, sizeof(pr.info.filename), pkg_rel);
+                        pkg_records.push_back(std::move(pr));
+                    }
+                }
+                if (content_h == 0)
+                    content_h = fnv1a_64_str(mf.id + "@" + mf.version);
+
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (ModRecord* existing = find_mod_by_id_locked(mf.id)) {
+                    if (existing->is_bridge) {
+                        std::string dup_id = make_unique_diag_id_locked("dup.", folder_name);
+                        auto rec = std::make_unique<ModRecord>();
+                        rec->manifest.id = dup_id;
+                        rec->manifest.name = mf.name + " (duplicate id: " + mf.id + ")";
+                        rec->manifest.version = mf.version;
+                        rec->manifest.kind = mf.kind;
+                        rec->manifest.tier = mf.tier;
+                        rec->id_hash = mod_id_hash(dup_id);
+                        rec->dir_w = sub_dir;
+                        rec->from_disk = true;
+                        rec->enabled = false;
+                        rec->loaded = false;
+                        rec->toggleable = false;
+                        rec->has_conflict = true;
+                        rec->conflict_reason = "Duplicate mod id '" + mf.id + "' (already active via ModAPI Bridge)";
+                        rec->path_hint = cur_hint;
+                        g_mods.push_back(std::move(rec));
+                        continue;
+                    }
+                    // P0-4: Already loaded (on Rescan): preserve the running generation's hashes, manifest,
+                    // and package paths. Record any disk change as pending restart without mutating advertised hashes.
+                    bool pkg_changed = (pkg_paths_w.size() != existing->pkg_files_w.size());
+                    if (!pkg_changed) {
+                        for (size_t pi = 0; pi < pkg_paths_w.size(); pi++) {
+                            if (canonical_path_lower(pkg_paths_w[pi]) != canonical_path_lower(existing->pkg_files_w[pi])) {
+                                pkg_changed = true;
+                                break;
+                            }
+                        }
+                    }
+                    const bool changed = (content_h != existing->content_hash64) ||
+                                         (asset_h != existing->asset_hash64) ||
+                                         (mf.version != existing->manifest.version) ||
+                                         (mf.kind != existing->manifest.kind) ||
+                                         (mf.tier != existing->manifest.tier) ||
+                                         (canonical_path_lower(sub_dir) != canonical_path_lower(existing->dir_w)) ||
+                                         pkg_changed;
+                    existing->disk_update_pending = changed;
+                    if (changed) {
+                        existing->pending_content_hash64 = content_h;
+                        existing->pending_asset_hash64 = asset_h;
+                        existing->pending_version = mf.version;
+                        existing->restart_needed = true;
+                    } else {
+                        existing->pending_content_hash64 = 0;
+                        existing->pending_asset_hash64 = 0;
+                        existing->pending_version.clear();
+                        existing->restart_needed = (existing->enabled != existing->loaded);
+                    }
+                    continue;
+                }
+
+                const bool is_enabled = g_disabled_ids.count(mf.id) == 0;
+                for (auto& pr : pkg_records) {
+                    pr.info.enabled = is_enabled ? 1u : 0u;
+                    g_packages.push_back(pr);
+                }
+
+                auto rec = std::make_unique<ModRecord>();
+                rec->manifest = std::move(mf);
+                rec->id_hash = mod_id_hash(rec->manifest.id);
+                rec->dir_w = sub_dir;
+                if (!rec->manifest.entry.empty() && is_safe_rel_path(rec->manifest.entry, ".dll"))
+                    rec->src_dll_w = sub_dir + L"\\" + widen_utf8(rec->manifest.entry);
+                rec->pkg_files_w = std::move(pkg_paths_w);
+                rec->running_pkg_records = std::move(pkg_records);
+                rec->path_hint = cur_hint;
+                rec->from_disk = true;
+                rec->is_managed_pkg = (rec->manifest.kind == ModKind::Package);
+                rec->enabled = is_enabled;
+                // Managed .package mods become `loaded = true` only once actually mounted into Spore DBPF.
+                if (rec->manifest.kind == ModKind::Package && rec->enabled && !rec->pkg_files_w.empty()) {
+                    rec->loaded = all_mod_packages_mounted_locked(*rec);
+                } else {
+                    rec->loaded = false;
+                }
+                rec->toggleable = true;
+                rec->content_hash64 = content_h;
+                rec->asset_hash64 = asset_h;
+                init_options_from_manifest_locked(*rec);
+                g_mods.push_back(std::move(rec));
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+
+    // Mark already-loaded disk mods whose folder disappeared on disk as needing restart while preserving running hashes.
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& m : g_mods) {
+            if (m->from_disk && m->loaded && !seen_disk_ids_this_pass.count(m->manifest.id)) {
+                m->disk_update_pending = true;
+                m->restart_needed = true;
+            }
+        }
+    }
+
+    // 3. Scan loose .package files in mods/coop_mods/, Data/, DataEP1/, mLibs/, and AppData\Roaming\Spore.
+    std::set<std::wstring> seen_pkg_paths;
+    std::set<std::string> seen_pkg_names;
+    if (!cm_dir.empty())
+        scan_packages_in_dir(cm_dir, SC_PKG_SRC_MANAGED, "mods\\coop_mods\\", true, false, declared_pkg_lower,
+                             seen_pkg_paths, seen_pkg_names);
+    if (!game_root.empty()) {
+        scan_packages_in_dir(game_root + L"\\Data", SC_PKG_SRC_DATA, "Data\\", false, false, declared_pkg_lower,
+                             seen_pkg_paths, seen_pkg_names);
+        scan_packages_in_dir(game_root + L"\\DataEP1", SC_PKG_SRC_DATA_EP1, "DataEP1\\", false, false,
+                             declared_pkg_lower, seen_pkg_paths, seen_pkg_names);
+    }
+    // SDK v1.1: Discover ModAPI Launcher Kit mLibs/*.package archives across SporebinEP1 and ModAPI install paths.
+    if (!bin_dir.empty())
+        scan_packages_in_dir(bin_dir + L"\\mLibs", SC_PKG_SRC_MODAPI, "SporebinEP1\\mLibs\\", false, true,
+                             declared_pkg_lower, seen_pkg_paths, seen_pkg_names);
+    if (!game_root.empty())
+        scan_packages_in_dir(game_root + L"\\mLibs", SC_PKG_SRC_MODAPI, "mLibs\\", false, true, declared_pkg_lower,
+                             seen_pkg_paths, seen_pkg_names);
+    wchar_t progdata[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, progdata)) && progdata[0]) {
+        scan_packages_in_dir(std::wstring(progdata) + L"\\Spore ModAPI Launcher Kit\\mLibs", SC_PKG_SRC_MODAPI,
+                             "ProgramData\\ModAPI\\mLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
+                             seen_pkg_names);
+    }
+    wchar_t localdata[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localdata)) && localdata[0]) {
+        scan_packages_in_dir(std::wstring(localdata) + L"\\Spore ModAPI Launcher Kit\\mLibs", SC_PKG_SRC_MODAPI,
+                             "LocalAppData\\ModAPI\\mLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
+                             seen_pkg_names);
+    }
+    wchar_t appdata[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata)) && appdata[0]) {
+        std::wstring sp = std::wstring(appdata) + L"\\Spore";
+        scan_packages_in_dir(sp, SC_PKG_SRC_APPDATA, "AppData\\Spore\\", false, false, declared_pkg_lower,
+                             seen_pkg_paths, seen_pkg_names);
+        scan_packages_in_dir(sp + L"\\Data", SC_PKG_SRC_APPDATA, "AppData\\Spore\\Data\\", false, false,
+                             declared_pkg_lower, seen_pkg_paths, seen_pkg_names);
+        scan_packages_in_dir(std::wstring(appdata) + L"\\Spore ModAPI Launcher Kit\\mLibs", SC_PKG_SRC_MODAPI,
+                             "AppData\\ModAPI\\mLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
+                             seen_pkg_names);
+    }
+
+    // 4. Detect external loaders, ModInfo.xml, Ribosome, ModAPI, and crash hazards (RTSSHooks.dll).
+    scan_external_loaders_and_hazards(bin_dir, cm_dir);
+
+    // 5. Clear prior resolved dependency/claims conflicts (preserving real load/JSON/dup/hazard errors)
+    //    so repeated Rescans never duplicate conflict text, then resolve deterministic load order.
+    std::vector<ModManifest> to_resolve;
+    std::set<std::string> in_resolve_ids;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& m : g_mods) {
+            const bool is_diag_rec =
+                m->manifest.id.rfind("err.", 0) == 0 || m->manifest.id.rfind("dup.", 0) == 0;
+            if (!m->is_hazard && !is_diag_rec) {
+                m->has_conflict = m->load_failed;
+                m->conflict_reason = m->load_failed ? m->load_error : std::string();
+            }
+            if (!is_diag_rec && (m->from_disk || m->is_bridge || m->is_managed_pkg) && (m->enabled || m->loaded)) {
+                to_resolve.push_back(m->manifest);
+                in_resolve_ids.insert(m->manifest.id);
+            }
+        }
+        for (const auto& dm : duplicate_manifests_this_pass) {
+            if (in_resolve_ids.count(dm.id))
+                to_resolve.push_back(dm);
+        }
+    }
+    LoadOrderResult ord = resolve_load_order(to_resolve, COOP_VERSION);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_resolved_load_order = ord.order;
+        for (const auto& iss : ord.issues) {
+            if (ModRecord* m = find_mod_by_id_locked(iss.mod_id)) {
+                m->has_conflict = true;
+                std::string detail = iss.detail;
+                if (iss.kind == LoadIssueKind::DuplicateId) {
+                    auto oit = dup_disk_origins.find(iss.mod_id);
+                    if (oit != dup_disk_origins.end() && !oit->second.empty()) {
+                        detail += " (folders: " + m->path_hint;
+                        for (const auto& oh : oit->second)
+                            detail += ", " + oh;
+                        detail += ")";
+                    }
+                    if (m->loaded)
+                        m->restart_needed = true;
+                }
+                if (!m->conflict_reason.empty())
+                    m->conflict_reason += "; ";
+                m->conflict_reason += detail;
+            }
+            if (iss.kind == LoadIssueKind::ClaimsConflict)
+                g_hook_collisions++;
+        }
+    }
+
+    // 5b. Mount enabled managed .package mods via Spore DBPF in resolved load order (only outside Present;
+    //     defers automatically to the first tick() outside Present() if IResourceManager is not initialized yet).
+    if (allow_load_dlls) {
+        if (!sk_inside_frame(g_H) && get_resource_manager() != nullptr) {
+            mount_pending_managed_packages();
+        } else {
+            bool has_unmounted = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                for (const auto& m : g_mods) {
+                    if (!m->enabled || m->has_conflict || m->load_failed || m->pkg_files_w.empty())
+                        continue;
+                    if (!all_mod_packages_mounted_locked(*m)) {
+                        has_unmounted = true;
+                        break;
+                    }
+                }
+            }
+            if (has_unmounted)
+                g_pending_pkg_mount.store(true, std::memory_order_release);
+        }
+    }
+
+    if (!allow_load_dlls) {
+        // Mid-session rescans never LoadLibraryW or mount managed packages live;
+        // mark enabled-vs-loaded disk mods and loose managed .packages as restart-required.
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& m : g_mods) {
+            if ((m->from_disk || m->is_managed_pkg) && !m->has_conflict &&
+                (m->enabled != m->loaded || m->disk_update_pending))
+                m->restart_needed = true;
+        }
+        return;
+    }
+
+    // 6. Shadow-copy and LoadLibraryW each enabled SDK DLL in resolved topological order
+    //    (verifying required dependencies actually activated before initializing dependents).
+    load_sdk_dlls_in_order(ord.order, false);
+}
+
 // ---------------------------------------------------------------- Family 11 Networking Helpers
 
 std::vector<wire::mods::ModManifestEntry> build_local_manifest_entries_locked()
 {
     std::vector<wire::mods::ModManifestEntry> entries;
     for (const auto& m : g_mods) {
-        if (m->is_external_info || !m->enabled || !m->loaded)
+        // P0-3: Build compatibility manifests from effective runtime activation (still-loaded DLLs and
+        // mounted packages stay in the manifest until restart/unload even if toggled enabled=false).
+        if (!is_runtime_active_for_manifest(m->is_external_info, m->loaded))
             continue;
         wire::mods::ModManifestEntry e;
         e.id = m->manifest.id;
@@ -7741,6 +8093,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
             "coop.mods [list | enable <id> | disable <id> | rescan | policy <warn|strict|allow> | diff | diag | test_rpc <msg>] - SporeCoop Modding SDK manager",
             cmd_coop_mods, nullptr, SK_CMD_MAIN_THREAD);
     }
+    g_shutting_down.store(false, std::memory_order_release);
     g_initialized.store(true, std::memory_order_release);
 }
 
@@ -7777,12 +8130,48 @@ void tick(double now, float dt)
         poll_memory_status_now();
     }
 
-    // 2. Keep store cache hydrated whenever a world store opens.
+    // 2. Keep store cache hydrated whenever a world store opens/closes (after frame_local_update -> store::tick),
+    //    and dispatch any deferred SC_HOOK_WORLD_CHANGE / SC_HOOK_WORLD_ENTER against resolved current-frame state.
+    PendingWorldTransition pending_world{};
+    uint32_t prev_world_id = 0;
     {
-        const uint32_t cur_ser = store::serial();
         std::lock_guard<std::mutex> lk(g_mu);
-        if (cur_ser != g_last_store_serial)
-            hydrate_store_from_disk_locked();
+        g_store_cache.on_tick_ready();
+        hydrate_store_from_disk_locked(false);
+        if (g_pending_world_transition.pending) {
+            pending_world = g_pending_world_transition;
+            g_pending_world_transition = {};
+            prev_world_id = g_last_world_id;
+        }
+    }
+    if (pending_world.pending) {
+        const bool is_closing = (pending_world.to_stage < 0);
+        const uint32_t new_w =
+            is_closing ? 0u : (g_ctx.world ? g_ctx.world() : pending_world.to_world_serial);
+        const uint32_t raw_m = g_ctx.mode ? g_ctx.mode() : 0u;
+        const std::string wname = is_closing ? std::string() : (g_ctx.world_name ? g_ctx.world_name() : std::string());
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_last_world_id = new_w;
+        }
+        if (modsdk_hooks::has_hooks(SC_HOOK_WORLD_CHANGE)) {
+            ScEvWorldChange ev{};
+            ev.struct_size = sizeof(ev);
+            ev.prev_world_id = prev_world_id;
+            ev.new_world_id = new_w;
+            ev.new_world_name = wname.c_str();
+            modsdk_hooks::dispatch(SC_HOOK_WORLD_CHANGE, &ev);
+        }
+        if (!is_closing && new_w != 0 && modsdk_hooks::has_hooks(SC_HOOK_WORLD_ENTER)) {
+            ScEvWorldEnter ev{};
+            ev.struct_size = sizeof(ev);
+            ev.world_id = new_w;
+            ev.stage = (uint32_t)stage_from_mode(raw_m);
+            ev.is_host = (g_ctx.sess && g_ctx.sess->connected() && g_ctx.sess->role() == net::Role::Host) ? 1u : 0u;
+            ev.is_resumed = 0u;
+            ev.world_name = wname.c_str();
+            modsdk_hooks::dispatch(SC_HOOK_WORLD_ENTER, &ev);
+        }
     }
 
     // 3. Fire SC_HOOK_SESSION_START once when entering a connected session.
@@ -8047,8 +8436,28 @@ void on_stage_change(uint32_t prev_mode, uint32_t new_mode)
 
 void shutdown()
 {
-    if (!g_initialized.exchange(false, std::memory_order_acq_rel))
+    if (!g_initialized.load(std::memory_order_acquire))
         return;
+    if (g_shutting_down.exchange(true, std::memory_order_acq_rel))
+        return;
+
+    // P1-3: Emit SC_HOOK_SESSION_END with reason=3 (unload) BEFORE tearing down SDK hooks/mods when in-session.
+    bool was_in_session = (g_ctx.sess && g_ctx.sess->connected());
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        was_in_session = was_in_session || g_session_started;
+        g_session_started = false;
+        g_pending_world_transition = {};
+    }
+    if (was_in_session && modsdk_hooks::has_hooks(SC_HOOK_SESSION_END)) {
+        modsdk_hooks::set_session_authority(SC_ROLE_SOLO, SC_PEER_INVALID);
+        ScEvSessionEnd ev{};
+        ev.struct_size = sizeof(ev);
+        ev.reason = kSdkSessionEndUnload;
+        modsdk_hooks::dispatch(SC_HOOK_SESSION_END, &ev);
+    }
+
+    g_initialized.store(false, std::memory_order_release);
 
     // Clean up any simulated native bridge mods registered via `coop.mods sim_native`.
     {
@@ -8107,6 +8516,7 @@ void shutdown()
 
     g_pending_pkg_mount.store(false, std::memory_order_release);
     g_pkg_mount_queued.store(false, std::memory_order_release);
+    g_pending_dll_after_pkg.store(false, std::memory_order_release);
     g_hotkey_count.store(0u, std::memory_order_release);
     modsdk_hooks::set_creation_transfer_observer(nullptr);
     modsdk_hooks::clear_all();
@@ -8160,6 +8570,7 @@ void shutdown()
             }
         }
         g_mods.clear();
+        g_resolved_load_order.clear();
         g_packages.clear();
         g_channels.clear();
         g_kv_subs.clear();
@@ -8192,6 +8603,8 @@ void shutdown()
         g_entity_ext.clear();
         g_world_store_cache.clear();
         g_player_store_cache.clear();
+        g_store_cache.reset();
+        g_pending_world_transition = {};
         g_prop_saved.clear();
         g_upe_audits.clear();
     }
@@ -8220,28 +8633,7 @@ bool check_incoming_handshake(const std::string& peer_name, bool peer_has_mods,
     if (pol != MismatchPolicy::Strict)
         return true;
 
-    if (local.required_count == 0) {
-        if (!peer_has_mods)
-            return true; // 100% compat with 0.8.6-0.8.18 peers when host has no required mods
-        if (peer_mods.required_count > 0) {
-            reject_reason = "host runs vanilla (strict mod policy), guest has " +
-                            std::to_string(peer_mods.required_count) + " required mod(s)";
-            return false;
-        }
-        return true;
-    }
-
-    if (!peer_has_mods) {
-        reject_reason = "host requires " + std::to_string(local.required_count) +
-                        " gameplay mod(s) under Strict policy; update SporeCoop and install the host's mod list";
-        return false;
-    }
-    if (peer_mods.required_count != local.required_count || peer_mods.required_set_hash != local.required_set_hash) {
-        reject_reason = "required mod list mismatch under Strict host policy (host requires " +
-                        std::to_string(local.required_count) + " mod(s))";
-        return false;
-    }
-    return true;
+    return evaluate_strict_handshake(local, peer_has_mods, peer_mods, reject_reason);
 }
 
 void on_peer_connected(uint8_t peer_id)
@@ -8250,16 +8642,26 @@ void on_peer_connected(uint8_t peer_id)
         return;
     sync_session_authority();
     if (g_ctx.sess->role() == net::Role::Client && peer_id == 0u) {
-        // Clear any solo-mode state before receiving Host's authoritative snapshot so
-        // solo g_puppet_ext[0], solo world objects, or solo sidecars never impersonate Host.
+        // P1-7: Clear solo-mode replicated state (including g_sync_kv and g_entity_ext) before receiving
+        // Host's authoritative snapshot while keeping subscription callbacks (g_kv_subs / g_ext_subs) intact.
+        bool host_has_m = false;
+        net::ModHandshakeDigest hdm{};
+        const bool got_host_mods = g_ctx.sess->host_mods(host_has_m, hdm) && host_has_m;
         {
             std::lock_guard<std::mutex> lk(g_mu);
+            if (got_host_mods && hdm.policy_flags <= (uint16_t)MismatchPolicy::Allow)
+                g_host_policy = (MismatchPolicy)hdm.policy_flags;
             g_local_puppet_ext = {};
             g_peer_puppet_ext_seq.clear();
             g_world_objects.clear_all();
             g_sidecars.clear_all();
             g_sidecar_owners.clear();
             g_sidecars_by_creation.clear();
+            g_sync_kv.clear();
+            g_entity_ext.clear();
+            g_world_store_cache.clear();
+            g_player_store_cache.clear();
+            g_store_cache.reset();
         }
         modsdk_hooks::clear_all_peer_puppet_ext();
     }
@@ -8371,7 +8773,7 @@ void on_mod_net(uint8_t from, net::Reader& r)
             if (!is_diag) {
                 bool known_active = false;
                 if (ModRecord* mod = find_mod_by_hash_locked(pkt.mod_id_hash))
-                    known_active = (mod->enabled && mod->loaded);
+                    known_active = mod->loaded;
                 for (const auto& ch : g_channels) {
                     if (ch.mod_id_hash == pkt.mod_id_hash) {
                         known_active = true;
@@ -9314,7 +9716,7 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
         players = g_ctx.sess->players();
 
     std::lock_guard<std::mutex> lk(g_mu);
-    snap.mismatch_policy = (int)g_policy;
+    snap.mismatch_policy = (int)effective_policy_locked();
     snap.mem = make_mem_health((int)g_mem_status.used_va_mb, (int)g_mem_status.total_va_mb,
                                (int)g_mem_status.free_va_mb, (int)g_mem_status.largest_free_block_mb,
                                g_mem_status.laa_enabled != 0);
@@ -9371,16 +9773,16 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                 // so skip other Guests unless we actually hold a comparison report for them.
                 if (!is_host && p.id != 0u && rit == g_peer_reports.end())
                     continue;
-                // On Host or for active local mods, show every connected peer; for locally disabled/unloaded
+                // On Host or for active loaded mods, show every connected peer; for locally unloaded
                 // mods on Guest, still check whether Host requires this mod!
-                if (!m->enabled || !m->loaded) {
+                if (!m->loaded) {
                     if (!peer_is_host_from_guest)
                         continue;
                 }
                 ModPeerEntry pe;
                 pe.peer_name = p.name;
                 if (rit == g_peer_reports.end()) {
-                    if (!m->enabled || !m->loaded)
+                    if (!m->loaded)
                         continue;
                     pe.status_code = kPeerPending;
                     pe.detail = p.name + ": Pending";
@@ -9440,7 +9842,7 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                         }
                     }
                     if (!found_d) {
-                        if (!m->enabled || !m->loaded)
+                        if (!m->loaded)
                             continue;
                         pe.status_code = m->manifest.tier == ModTier::ClientOnly ? kPeerOptional : kPeerOk;
                         pe.detail = p.name + (m->manifest.tier == ModTier::ClientOnly ? ": Client-Only" : ": OK");
@@ -9558,7 +9960,7 @@ bool ui_toggle_mod(const std::string& id, bool enable, std::string& err)
         g_disabled_ids.erase(id);
     else
         g_disabled_ids.insert(id);
-    mod->restart_needed = (mod->enabled != mod->loaded);
+    mod->restart_needed = (mod->enabled != mod->loaded) || mod->disk_update_pending;
     persist_disabled_ids_locked();
     return true;
 }

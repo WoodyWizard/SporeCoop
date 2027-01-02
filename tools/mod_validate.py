@@ -29,6 +29,7 @@ from typing import Any
 EM_DASH = chr(0x2014)
 
 MOD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,35}$")
+MAX_VERSION_LEN = 31
 SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
@@ -178,6 +179,8 @@ def validate_manifest_dict(data: Any, label: str = "mod.json") -> list[str]:
     version = data.get("version")
     if not isinstance(version, str) or parse_semver(version) is None:
         err("field 'version' must be valid semver (e.g. '1.0.0')")
+    elif len(version.encode("utf-8")) > MAX_VERSION_LEN:
+        err(f"field 'version' exceeds {MAX_VERSION_LEN} UTF-8 bytes")
 
     # author / authors / description (optional)
     if "author" in data:
@@ -748,6 +751,21 @@ def run_self_test() -> int:
           "empty min_coop_version should pass (parity with C++ parse_mod_json)")
     check(semver_gte("0.8.18.1", "0.8.18") and semver_gte("0.8.18.2", "0.8.18.1") and not semver_gte("0.8.18", "0.8.18.1"),
           "4-component hotfix semver_gte failed")
+    # 5d. P0-6 max version length (31 bytes max so wire & ScModQueryInfo::version[32] never truncate)
+    #     and P1-27 SemVer 2.0 prerelease identifier precedence parity with C++ compare_semver().
+    ver_31 = "1.0.0+" + ("a" * 25)
+    ver_32 = "1.0.0+" + ("a" * 26)
+    check(len(ver_31) == 31 and validate_manifest_dict(dict(valid_pkg, version=ver_31), "ver_31") == [],
+          "31-byte version should pass")
+    ver_32_errs = validate_manifest_dict(dict(valid_pkg, version=ver_32), "ver_32")
+    check(len(ver_32_errs) >= 1 and any("31" in e for e in ver_32_errs),
+          f"32-byte version should be rejected, got {ver_32_errs}")
+    check(semver_gte("1.0.0-beta.10", "1.0.0-beta.2") and not semver_gte("1.0.0-beta.2", "1.0.0-beta.10"),
+          "SemVer 2.0 numeric prerelease ordering failed (beta.10 > beta.2)")
+    check(semver_gte("1.0.0-alpha.beta", "1.0.0-alpha.1") and not semver_gte("1.0.0-alpha.1", "1.0.0-alpha.beta"),
+          "SemVer 2.0 numeric-vs-alnum prerelease ordering failed (alpha.beta > alpha.1)")
+    check(semver_gte("1.0.0", "1.0.0-rc.1") and not semver_gte("1.0.0-rc.1", "1.0.0"),
+          "SemVer 2.0 release-vs-prerelease ordering failed")
     p_col_errs, p_order = validate_collection([("sdk", valid_sdk), ("pkg", valid_pkg), ("par", parity_mod), ("hyb", valid_hybrid)])
     check(p_col_errs == [], f"parity collection (missing optional dep) should pass, got {p_col_errs}")
     check(

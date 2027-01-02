@@ -35,6 +35,9 @@ constexpr bool is_abi_pod_v = std::is_standard_layout_v<T> && std::is_trivially_
 
 static_assert(SC_MOD_ABI_VERSION == 1u);
 static_assert(SC_MOD_ABI_MINOR == 1u);
+static_assert(SC_MAX_MOD_VERSION_LEN == 31u);
+static_assert(sizeof(ScModQueryInfo::version) == SC_MAX_MOD_VERSION_LEN + 1u);
+static_assert(sizeof(ScPeerModInfo::peer_version) == SC_MAX_MOD_VERSION_LEN + 1u);
 static_assert(SC_BLOB_MAX_BYTES == 8u * 1024u * 1024u);
 static_assert(SC_WORLD_FILE_MAX_BYTES == 4u * 1024u * 1024u);
 static_assert(SC_WORLD_FILE_MAX_MOD_BYTES == 32u * 1024u * 1024u);
@@ -1993,6 +1996,16 @@ static void test_v11_peer_puppet_ext_cache()
     modsdk_hooks::clear_all();
 }
 
+static void test_wave6c_connector_and_constants()
+{
+    // P0-1: Verify sporekit export lookup symbol macro and inline connector safely return NULL on Linux host.
+    CHECK(std::strcmp(SC_SPOREKIT_FIND_EXPORT_SYMBOL, "sporekit_find_mod_export") == 0);
+    uint32_t ver = 99u;
+    CHECK(sporecoop_try_connect_ex(SC_MOD_ABI_VERSION, &ver) == nullptr);
+    CHECK(ver == 0u);
+    CHECK(sporecoop_try_connect(SC_MOD_ABI_VERSION) == nullptr);
+}
+
 int main()
 {
     test_sdk_has_forward_compat();
@@ -2006,6 +2019,7 @@ int main()
     test_v11_cpp_wrappers_and_raii();
     test_v11_atomic_concurrency();
     test_v11_peer_puppet_ext_cache();
+    test_wave6c_connector_and_constants();
     printf("modsdk_abi_tests: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;
 }

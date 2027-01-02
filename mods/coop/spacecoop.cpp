@@ -5440,22 +5440,25 @@ void tick(double now)
     star_species_tick(now);  // BUG-1626
     peer_replay_tick(now);   // BUG-1736: paced per-peer unicast join replays
     adv_dbpf_tx_tick();      // SGA-14: bounded per-tick paced adventure DBPF chunk transmission
-    static uint32_t s_last_local_star = 0u;
+    // P1-14: Track full tagged space_place (including 0 galaxy view and planets) so both planet entries
+    // and repeated entries into the same star system fire SC_HOOK_SPACE_STAR_ENTER with decoded star/planet IDs.
+    static uint32_t s_last_local_place = 0u;
     if (!in_space()) {
-        s_last_local_star = 0u;
+        s_last_local_place = 0u;
     } else if (C.my_place) {
         const uint32_t place = C.my_place();
-        const uint32_t star = star_of(place);
-        if (star != 0u && star != s_last_local_star) {
-            s_last_local_star = star;
-            if (modsdk_hooks::has_hooks(SC_HOOK_SPACE_STAR_ENTER)) {
+        if (place != s_last_local_place) {
+            s_last_local_place = place;
+            const uint32_t star = star_of(place);
+            const uint32_t planet = (place & 0x40000000u) ? (place & 0x3FFFFFFFu) : 0u;
+            if ((star != 0u || planet != 0u) && modsdk_hooks::has_hooks(SC_HOOK_SPACE_STAR_ENTER)) {
                 ScEvSpaceStarEnter ev{};
                 ev.struct_size = static_cast<uint32_t>(sizeof(ev));
                 ev.peer_id = (C.sess && C.sess->connected()) ? static_cast<uint32_t>(C.sess->my_id()) : 0u;
                 ev.star_id = star;
-                ev.planet_id = (place & 0x40000000u) ? place : 0u;
+                ev.planet_id = planet;
                 ev.planet_count = 0u;
-                if (void* sr = star_record(star); sr && skg::readable(sr, 0x9C)) {
+                if (void* sr = star ? star_record(star) : nullptr; sr && skg::readable(sr, 0x9C)) {
                     void** pb = F<void**>(sr, 0x90);
                     void** pe = F<void**>(sr, 0x94);
                     if (pb && pe >= pb && (pe - pb) <= 256)

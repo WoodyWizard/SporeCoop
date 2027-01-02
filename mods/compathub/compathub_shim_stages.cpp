@@ -150,7 +150,8 @@ ScHookResult SC_CDECL on_space_badge(void* /*user*/, ScHookId /*hook_id*/, void*
     if (ev->is_joker_lock == 0u)
         return SC_HOOK_CONTINUE;
 
-    if (g.rt->opts.allow_no_joker) {
+    // Gate No Joker lock suppression strictly on the active non-yielded #89 no-joker-badge shim.
+    if ((g.mask & SHIM_NO_JOKER) != 0u && (g.mask & SHIM_SPACE_BADGE) != 0u && g.rt->opts.allow_no_joker) {
         ev->is_joker_lock = 0u;
         g.joker_suppressed++;
         update_diag(*g.rt);
@@ -512,12 +513,16 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     constexpr uint32_t kStageShimMask =
         SHIM_CREATURE_STAGE | SHIM_TRIBE_STAGE | SHIM_CIV_STAGE |
         SHIM_SPACE_STAGE | SHIM_SPACE_ECONOMY | SHIM_SPACE_BADGE |
-        SHIM_GA_STAGE | SHIM_CHEAT_GUARD | SHIM_SAVE_STRIP;
+        SHIM_NO_JOKER | SHIM_GA_STAGE | SHIM_CHEAT_GUARD | SHIM_SAVE_STRIP;
 
     const uint32_t active_mask = rt.active() ? (summary.active_shims & kStageShimMask) : 0u;
     g.mask = active_mask;
 
-    const bool want_badge    = (active_mask & SHIM_SPACE_BADGE) != 0u;
+    // Gate SC_HOOK_SPACE_BADGE No Joker suppression strictly on SHIM_NO_JOKER (#89 no-joker-badge)
+    // AND non-yielded SHIM_SPACE_BADGE so unrelated profiles (#41 RattlerSPORE, #46 Grox, #49)
+    // never suppress Joker lock.
+    const bool want_no_joker = (active_mask & SHIM_NO_JOKER) != 0u &&
+                               (active_mask & SHIM_SPACE_BADGE) != 0u;
     const bool want_ga       = (active_mask & SHIM_GA_STAGE) != 0u;
     const bool want_space    = (active_mask & SHIM_SPACE_STAGE) != 0u;
     const bool want_econ     = (active_mask & SHIM_SPACE_ECONOMY) != 0u;
@@ -527,7 +532,7 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     const bool want_cheat    = (active_mask & SHIM_CHEAT_GUARD) != 0u;
     const bool want_strip    = (active_mask & SHIM_SAVE_STRIP) != 0u;
 
-    sync_hook(rt, g.h_space_badge,     want_badge,                 SC_HOOK_SPACE_BADGE,            kCompatHubFallbackPriority, &on_space_badge);
+    sync_hook(rt, g.h_space_badge,     want_no_joker,              SC_HOOK_SPACE_BADGE,            kCompatHubFallbackPriority, &on_space_badge);
     sync_hook(rt, g.h_adv_editor_op,   want_ga,                    SC_HOOK_ADV_EDITOR_OP,          kCompatHubFallbackPriority, &on_adv_editor_op);
     sync_hook(rt, g.h_adv_checkpoint,  want_ga,                    SC_HOOK_ADV_CHECKPOINT,         kCompatHubFallbackPriority, &on_adv_checkpoint);
     sync_hook(rt, g.h_adv_goal,        want_ga,                    SC_HOOK_ADV_GOAL,               kCompatHubFallbackPriority, &on_adv_goal);

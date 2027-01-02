@@ -425,10 +425,12 @@ void on_player_leave(uint8_t id)
         // BUG-1708 (CRE-12): unconditionally reset g_watch[id] (including inactive w.id) so a newcomer
         // reusing slot id starting at g_serial=0 is never locked out by the departed player's old w.id.
         const Watch departed = g_watch[id];
+        const double departed_win = watch_window(id);
         g_watch[id] = {};
+        g_watch_window[id] = 0.0;
         const double now = H ? H->time_seconds() : 0.0;
         // BUG-1924: a timeout can arrive after the last position has already gone stale.
-        if (departed.active || departed.awaiting_retry(now)) {
+        if (departed.active || departed.awaiting_retry(now, departed_win)) {
             // GD-07 (BUG-1808): disconnecting while downed cannot escape death DNA fee or revive cooldown.
             const std::string& key = departed.guest.key; // BUG-1923: the slot no longer identifies its owner.
             if (now > 0.0)
@@ -977,8 +979,8 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
             standing_any = true;
         }
     if (wipe_due(g_wipe_since, any, standing_any, now)) {
-        for (auto& w : g_watch)
-            w.party_wipe(now);
+        for (uint8_t v = 0; v < kMaxPlayers; ++v)
+            g_watch[v].party_wipe(now, watch_window(v));
         g_wipes++;
         note(i18n::tr("The whole party is down: everyone dies and respawns at the nest."), true);
     }
@@ -1339,7 +1341,7 @@ void on_message(uint8_t from, net::Reader& r)
                     }
                 }
             }
-            if (w.resume(id, pkey, world, now, has_peer))
+            if (w.resume(id, pkey, world, now, has_peer, watch_window(from)))
                 g_lines_next = 0;
             return;
         }

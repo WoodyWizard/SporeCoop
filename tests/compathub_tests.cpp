@@ -5,13 +5,21 @@
 // collisions, all 11 real SporeEat 0.19.429 files, multi-mod limit/digest
 // aggregation, CSV round-trip, peer diffing, and fuzz/edge inputs.
 #include "../mods/compathub/compathub_catalog.h"
+#include "../mods/compathub/compathub_options.h"
+#include "../mods/compathub/compathub_shims.h"
+#include "../mods/compathub/compathub_sporeeat_logic.h"
 #include "test_kit.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <limits>
+#include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1054,6 +1062,651 @@ void test_native_first_auto_yield_priority()
     }
 }
 
+// =========================================================================
+// Mock ScModApi Harness for Runtime Shim Tests (P1-17 & P1-18)
+// =========================================================================
+
+struct MockHookEntry {
+    ScHookHandle handle   = SC_HOOK_HANDLE_INVALID;
+    ScHookId     hook_id  = SC_HOOK_TICK;
+    int32_t      priority = 0;
+    ScHookFn     fn       = nullptr;
+    void*        user     = nullptr;
+};
+
+struct MockSdkEnv {
+    ScModApi                      api{};
+    ScHookHandle                  next_hook = 1u;
+    std::vector<MockHookEntry>    hooks;
+    uint32_t                      part_hint_reg_calls = 0u;
+
+    static MockSdkEnv* current;
+
+    static ScHookHandle SC_CDECL mock_hook_add(ScModHandle /*self*/, ScHookId hook_id, int32_t priority,
+                                               ScHookFn fn, void* user, ScDestroyFn /*destroy*/)
+    {
+        MockSdkEnv* env = current;
+        if (!env || !fn)
+            return SC_HOOK_HANDLE_INVALID;
+        const ScHookHandle h = env->next_hook++;
+        env->hooks.push_back(MockHookEntry{h, hook_id, priority, fn, user});
+        return h;
+    }
+
+    static uint8_t SC_CDECL mock_hook_remove(ScHookHandle handle)
+    {
+        MockSdkEnv* env = current;
+        if (!env)
+            return 0u;
+        for (auto it = env->hooks.begin(); it != env->hooks.end(); ++it) {
+            if (it->handle == handle) {
+                env->hooks.erase(it);
+                return 1u;
+            }
+        }
+        return 0u;
+    }
+
+    static int32_t SC_CDECL mock_part_register_fallback_hint(ScModHandle /*self*/, const ScPartFallbackHint* /*hint*/)
+    {
+        if (current)
+            current->part_hint_reg_calls++;
+        return SC_OK;
+    }
+
+    MockSdkEnv()
+    {
+        api.abi_version = SC_MOD_ABI_VERSION;
+        api.struct_size = static_cast<uint32_t>(sizeof(ScModApi));
+        api.hook_add = &mock_hook_add;
+        api.hook_remove = &mock_hook_remove;
+        api.part_register_fallback_hint = &mock_part_register_fallback_hint;
+        current = this;
+    }
+
+    ~MockSdkEnv()
+    {
+        if (current == this)
+            current = nullptr;
+    }
+
+    bool has_hook(ScHookId id) const
+    {
+        for (const auto& h : hooks) {
+            if (h.hook_id == id)
+                return true;
+        }
+        return false;
+    }
+
+    ScHookResult dispatch(ScHookId id, void* ev) const
+    {
+        ScHookResult overall = SC_HOOK_CONTINUE;
+        for (const auto& h : hooks) {
+            if (h.hook_id != id)
+                continue;
+            const ScHookResult rc = h.fn(h.user, id, ev);
+            if (rc == SC_HOOK_BLOCK)
+                return SC_HOOK_BLOCK;
+            if (rc == SC_HOOK_MODIFIED)
+                overall = SC_HOOK_MODIFIED;
+        }
+        return overall;
+    }
+};
+
+MockSdkEnv* MockSdkEnv::current = nullptr;
+
+// P1-17: No Joker suppression MUST be gated strictly on active non-yielded #89 no-joker-badge.
+void test_no_joker_gating_and_stage_shim()
+{
+    // Catalog invariant: ONLY #89 no-joker-badge carries SHIM_NO_JOKER across all 103 profiles.
+    const auto all = all_profiles();
+    uint32_t no_joker_profiles = 0u;
+    for (const ModProfile* p : all) {
+        if ((p->shim_flags & SHIM_NO_JOKER) != 0u) {
+            ++no_joker_profiles;
+            CHECK_EQ(p->index, 89u);
+            CHECK_EQ(std::string_view(p->slug), std::string_view("no-joker-badge"));
+        }
+    }
+    CHECK_EQ(no_joker_profiles, 1u);
+
+    // RattlerSPORE (#41) alone sets SHIM_SPACE_BADGE but MUST NOT set SHIM_NO_JOKER.
+    const MatchSummary rattler = evaluate_inventory({DetectedItem{"mLibs/Rattler.dll", true, 0u}});
+    CHECK(has_matched_slug(rattler, "rattlerspore"));
+    CHECK(has_shim(rattler, SHIM_SPACE_BADGE));
+    CHECK(!has_shim(rattler, SHIM_NO_JOKER));
+
+    // Grox Archetype (#46) and Always100AdventurePoints (#49) MUST NOT set SHIM_NO_JOKER.
+    const MatchSummary grox = evaluate_inventory({DetectedItem{"DataEP1/Grox_Archetype.package", false, SC_PKG_SRC_DATA_EP1}});
+    CHECK(has_matched_slug(grox, "grox-archetype-mod"));
+    CHECK(has_shim(grox, SHIM_SPACE_BADGE));
+    CHECK(!has_shim(grox, SHIM_NO_JOKER));
+
+    const MatchSummary pts100 = evaluate_inventory({DetectedItem{"mLibs/Spore-Always100AdventurePoints.dll", true, 0u}});
+    CHECK(has_matched_slug(pts100, "spore-always-100-adventure-points"));
+    CHECK(has_shim(pts100, SHIM_SPACE_BADGE));
+    CHECK(!has_shim(pts100, SHIM_NO_JOKER));
+
+    // #89 no-joker-badge DOES set SHIM_NO_JOKER + SHIM_SPACE_BADGE.
+    const MatchSummary no_joker = evaluate_inventory({DetectedItem{"DataEP1/No_Joker_Badge.package", false, SC_PKG_SRC_DATA_EP1}});
+    CHECK(has_matched_slug(no_joker, "no-joker-badge"));
+    CHECK(has_shim(no_joker, SHIM_SPACE_BADGE));
+    CHECK(has_shim(no_joker, SHIM_NO_JOKER));
+
+    // Runtime stage shim verification with mock ScModApi.
+    MockSdkEnv env;
+    CompatHubRuntime rt{};
+    rt.api = &env.api;
+    rt.self = 1u;
+    rt.opts.enabled = true;
+    rt.opts.allow_no_joker = true;
+
+    shim_stages::init(rt);
+
+    // 1. RattlerSPORE alone: SC_HOOK_SPACE_BADGE is NOT registered; Joker lock stays 1.
+    rt.summary = rattler;
+    shim_stages::apply_matches(rt, rt.summary);
+    CHECK(!env.has_hook(SC_HOOK_SPACE_BADGE));
+    {
+        ScEvSpaceBadge ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.badge_id = 0x1Du;
+        ev.is_joker_lock = 1u;
+        CHECK_EQ(env.dispatch(SC_HOOK_SPACE_BADGE, &ev), SC_HOOK_CONTINUE);
+        CHECK_EQ(ev.is_joker_lock, 1u);
+    }
+
+    // 2. Grox Archetype alone: SC_HOOK_SPACE_BADGE is NOT registered.
+    rt.summary = grox;
+    shim_stages::apply_matches(rt, rt.summary);
+    CHECK(!env.has_hook(SC_HOOK_SPACE_BADGE));
+
+    // 3. #89 no-joker-badge active: SC_HOOK_SPACE_BADGE IS registered at +500 and clears Joker lock.
+    rt.summary = no_joker;
+    shim_stages::apply_matches(rt, rt.summary);
+    CHECK(env.has_hook(SC_HOOK_SPACE_BADGE));
+    {
+        ScEvSpaceBadge ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.badge_id = 0x1Du;
+        ev.is_joker_lock = 1u;
+        CHECK_EQ(env.dispatch(SC_HOOK_SPACE_BADGE, &ev), SC_HOOK_MODIFIED);
+        CHECK_EQ(ev.is_joker_lock, 0u);
+    }
+
+    // 4. allow_no_joker=false preserves Joker lock even when #89 is matched.
+    rt.opts.allow_no_joker = false;
+    {
+        ScEvSpaceBadge ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.badge_id = 0x1Du;
+        ev.is_joker_lock = 1u;
+        CHECK_EQ(env.dispatch(SC_HOOK_SPACE_BADGE, &ev), SC_HOOK_CONTINUE);
+        CHECK_EQ(ev.is_joker_lock, 1u);
+    }
+    rt.opts.allow_no_joker = true;
+
+    // 5. Yielding #89 via native mod or subsystem claims ("space.no_joker" / "space.badges") removes the hook.
+    {
+        NativeSdkMod native_nj{};
+        native_nj.id = "davo.no-joker-badge";
+        native_nj.name = "No Joker Badge Native";
+        native_nj.kind = SC_MOD_KIND_SDK_DLL;
+        native_nj.enabled = true;
+        native_nj.loaded = true;
+        rt.summary = evaluate_inventory_with_native(
+            {DetectedItem{"DataEP1/No_Joker_Badge.package", false, SC_PKG_SRC_DATA_EP1}}, {native_nj});
+        CHECK(has_yielded_slug(rt.summary, "no-joker-badge"));
+        CHECK(!has_shim(rt.summary, SHIM_NO_JOKER));
+        shim_stages::apply_matches(rt, rt.summary);
+        CHECK(!env.has_hook(SC_HOOK_SPACE_BADGE));
+    }
+    {
+        NativeSdkMod claim_nj{};
+        claim_nj.id = "acme.badge_mgr";
+        claim_nj.name = "Acme Badge Manager";
+        claim_nj.kind = SC_MOD_KIND_SDK_DLL;
+        claim_nj.enabled = true;
+        claim_nj.loaded = true;
+        claim_nj.claims = {"space.no_joker"};
+        rt.summary = evaluate_inventory_with_native(
+            {DetectedItem{"DataEP1/No_Joker_Badge.package", false, SC_PKG_SRC_DATA_EP1}}, {claim_nj});
+        CHECK(!has_shim(rt.summary, SHIM_NO_JOKER));
+        shim_stages::apply_matches(rt, rt.summary);
+        CHECK(!env.has_hook(SC_HOOK_SPACE_BADGE));
+    }
+    {
+        NativeSdkMod claim_badges{};
+        claim_badges.id = "acme.all_badges";
+        claim_badges.name = "Acme Space Badges";
+        claim_badges.kind = SC_MOD_KIND_SDK_DLL;
+        claim_badges.enabled = true;
+        claim_badges.loaded = true;
+        claim_badges.claims = {"space.badges"};
+        rt.summary = evaluate_inventory_with_native(
+            {DetectedItem{"DataEP1/No_Joker_Badge.package", false, SC_PKG_SRC_DATA_EP1}}, {claim_badges});
+        CHECK(!has_shim(rt.summary, SHIM_SPACE_BADGE));
+        shim_stages::apply_matches(rt, rt.summary);
+        CHECK(!env.has_hook(SC_HOOK_SPACE_BADGE));
+    }
+
+    shim_stages::shutdown(rt);
+    CHECK(env.hooks.empty());
+}
+
+// P1-18: shim_editor MUST NOT call persistent part_register_fallback_hint; all 6 known connector
+// parts are omitted strictly inside the removable SC_HOOK_PART_SUBSTITUTE callback.
+void test_editor_shim_removable_part_fallback()
+{
+    MockSdkEnv env;
+    CompatHubRuntime rt{};
+    rt.api = &env.api;
+    rt.self = 1u;
+    rt.opts.enabled = true;
+    rt.opts.allow_force_save = true;
+    rt.summary = evaluate_inventory({DetectedItem{"DataEP1/DarkInjection_9r.package", false, SC_PKG_SRC_DATA_EP1}});
+    CHECK(has_shim(rt.summary, SHIM_PART_FALLBACK));
+
+    shim_editor::init(rt);
+    shim_editor::apply_matches(rt, rt.summary);
+
+    // Zero persistent part_register_fallback_hint calls!
+    CHECK_EQ(env.part_hint_reg_calls, 0u);
+    CHECK(env.has_hook(SC_HOOK_PART_SUBSTITUTE));
+
+    // All 6 known invisible/effect/shader part IDs are omitted when active.
+    static constexpr uint32_t kKnownIds[6] = {
+        0x04A3F110u, 0x04A3F111u, 0x0619D201u, 0x0619D202u, 0x0741C301u, 0x0741C302u
+    };
+    for (uint32_t pid : kKnownIds) {
+        ScEvPartSubstitute ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.missing_part = {pid, 0x00B1B104u, 0x40626000u};
+        ev.hint_flags = SC_PART_HINT_NONE;
+        ev.omit_part = 0u;
+        CHECK_EQ(env.dispatch(SC_HOOK_PART_SUBSTITUTE, &ev), SC_HOOK_MODIFIED);
+        CHECK_EQ(ev.omit_part, 1u);
+    }
+
+    // Wrong group does not falsely omit.
+    {
+        ScEvPartSubstitute ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.missing_part = {0x04A3F110u, 0x00B1B104u, 0x11111111u};
+        CHECK_EQ(env.dispatch(SC_HOOK_PART_SUBSTITUTE, &ev), SC_HOOK_CONTINUE);
+        CHECK_EQ(ev.omit_part, 0u);
+    }
+
+    // Unrelated part with no hint_flags is untouched.
+    {
+        ScEvPartSubstitute ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.missing_part = {0x12345678u, 0x00B1B104u, 0x40626000u};
+        CHECK_EQ(env.dispatch(SC_HOOK_PART_SUBSTITUTE, &ev), SC_HOOK_CONTINUE);
+        CHECK_EQ(ev.omit_part, 0u);
+    }
+
+    // Fallback law (+500): respect prior native mod replacement even on a known connector ID.
+    {
+        ScEvPartSubstitute ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.missing_part = {0x04A3F110u, 0x00B1B104u, 0x40626000u};
+        ev.replacement_part = {0xCAFE0001u, 0x00B1B104u, 0x40626000u};
+        CHECK_EQ(env.dispatch(SC_HOOK_PART_SUBSTITUTE, &ev), SC_HOOK_CONTINUE);
+        CHECK_EQ(ev.omit_part, 0u);
+    }
+
+    // Disabling CompatHub removes SC_HOOK_PART_SUBSTITUTE completely, leaving zero fallback influence.
+    rt.opts.enabled = false;
+    shim_editor::apply_matches(rt, rt.summary);
+    CHECK(!env.has_hook(SC_HOOK_PART_SUBSTITUTE));
+    CHECK_EQ(env.part_hint_reg_calls, 0u);
+    {
+        ScEvPartSubstitute ev{};
+        ev.struct_size = static_cast<uint32_t>(sizeof(ev));
+        ev.missing_part = {0x04A3F110u, 0x00B1B104u, 0x40626000u};
+        CHECK_EQ(env.dispatch(SC_HOOK_PART_SUBSTITUTE, &ev), SC_HOOK_CONTINUE);
+        CHECK_EQ(ev.omit_part, 0u);
+    }
+
+    // Re-enabling then yielding editor.part_fallback removes SC_HOOK_PART_SUBSTITUTE cleanly.
+    rt.opts.enabled = true;
+    shim_editor::apply_matches(rt, rt.summary);
+    CHECK(env.has_hook(SC_HOOK_PART_SUBSTITUTE));
+
+    NativeSdkMod yield_fb{};
+    yield_fb.id = "acme.part_fallback";
+    yield_fb.name = "Acme Part Fallback";
+    yield_fb.kind = SC_MOD_KIND_SDK_DLL;
+    yield_fb.enabled = true;
+    yield_fb.loaded = true;
+    yield_fb.claims = {"editor.part_fallback"};
+    rt.summary = evaluate_inventory_with_native(
+        {DetectedItem{"DataEP1/DarkInjection_9r.package", false, SC_PKG_SRC_DATA_EP1}}, {yield_fb});
+    CHECK(!has_shim(rt.summary, SHIM_PART_FALLBACK));
+    shim_editor::apply_matches(rt, rt.summary);
+    CHECK(!env.has_hook(SC_HOOK_PART_SUBSTITUTE));
+    CHECK_EQ(env.part_hint_reg_calls, 0u);
+
+    shim_editor::shutdown(rt);
+    CHECK(env.hooks.empty());
+}
+
+// P1-19: SporeEat per-world file sync manifest transport codec & security quotas.
+void test_sporeeat_world_files_manifest_transport()
+{
+    using namespace compathub::sporeeat_logic;
+
+    // Allowlist positive & negative checks.
+    std::string k;
+    CHECK(make_world_file_key(true, "game_01.txt", k));
+    CHECK_EQ(k, std::string("se_save_game_01.txt"));
+    bool in_saves = false;
+    std::string fname;
+    CHECK(parse_world_file_key(k, in_saves, fname));
+    CHECK(in_saves);
+    CHECK_EQ(fname, std::string("game_01.txt"));
+
+    CHECK(make_world_file_key(false, "foods_alpha.json", k));
+    CHECK_EQ(k, std::string("se_root_foods_alpha.json"));
+    CHECK(parse_world_file_key(k, in_saves, fname));
+    CHECK(!in_saves);
+    CHECK_EQ(fname, std::string("foods_alpha.json"));
+
+    CHECK(!is_allowlisted_world_filename("../game_01.txt"));
+    CHECK(!is_allowlisted_world_filename("game_01..txt"));
+    CHECK(!is_allowlisted_world_filename("game_01.exe"));
+    CHECK(!is_allowlisted_world_filename("CON.txt"));
+    CHECK(!is_allowlisted_world_filename("COM1.txt"));
+    CHECK(!is_allowlisted_world_filename("random_01.txt"));
+    CHECK(!parse_world_file_key("other_game_01.txt", in_saves, fname));
+
+    // Round-trip normal + 0-byte empty + 4 MiB max file.
+    const std::vector<WfileManifestEntry> valid_entries = {
+        {"se_save_game_01.txt", 0x0123456789ABCDEFull, 1024u},
+        {"se_root_foods_01.txt", 0ull, 0u},
+        {"se_save_creatures_99.dat", 0xFEDCBA9876543210ull, SC_WORLD_FILE_MAX_BYTES},
+    };
+    const std::string encoded = encode_wfiles_manifest(valid_entries);
+    CHECK_EQ(encoded, std::string(
+        "se_save_game_01.txt:0123456789ABCDEF:1024;"
+        "se_root_foods_01.txt:0000000000000000:0;"
+        "se_save_creatures_99.dat:FEDCBA9876543210:4194304"));
+
+    std::vector<WfileManifestEntry> decoded;
+    size_t rejected = 0u;
+    parse_wfiles_manifest(encoded, decoded, &rejected);
+    CHECK_EQ(rejected, 0u);
+    CHECK(decoded == valid_entries);
+
+    // Malformed / malicious / duplicate entries are strictly rejected while valid entries survive.
+    const std::string mixed =
+        "se_save_game_01.txt:0123456789abcdef:512;"
+        "se_save_game_01.txt:1111111111111111:512;"          // duplicate key
+        "se_save_../evil.txt:1111111111111111:10;"           // path traversal
+        "se_save_game_02.exe:1111111111111111:10;"           // bad extension
+        "se_save_game_03.txt:1234:10;"                       // short hex hash
+        "se_save_game_04.txt:0000000000000000:10;"           // non-empty with zero hash
+        "se_save_game_05.txt:1111111111111111:0;"            // zero size with non-zero hash
+        "se_save_game_06.txt:1111111111111111:4194305;"      // > 4 MiB
+        "bad_entry_no_colons;"                               // syntax error
+        "se_root_world_01.bin:AABBCCDDEEFF0011:256";
+    parse_wfiles_manifest(mixed, decoded, &rejected);
+    CHECK_EQ(rejected, 8u);
+    CHECK_EQ(decoded.size(), 2u);
+    if (decoded.size() == 2u) {
+        CHECK_EQ(decoded[0].key, std::string("se_save_game_01.txt"));
+        CHECK_EQ(decoded[0].blob_hash64, 0x0123456789ABCDEFull);
+        CHECK_EQ(decoded[0].size_bytes, 512u);
+        CHECK_EQ(decoded[1].key, std::string("se_root_world_01.bin"));
+        CHECK_EQ(decoded[1].blob_hash64, 0xAABBCCDDEEFF0011ull);
+        CHECK_EQ(decoded[1].size_bytes, 256u);
+    }
+
+    // Strict 16-file cap: 20 valid entries -> capped at 16, 4 rejected.
+    std::string twenty;
+    for (uint32_t i = 0u; i < 20u; ++i) {
+        if (i > 0u)
+            twenty.push_back(';');
+        char buf[96] = {};
+        std::snprintf(buf, sizeof(buf), "se_save_game_%02u.txt:%016llX:128",
+                      static_cast<unsigned>(i), static_cast<unsigned long long>(0x1000ull + i));
+        twenty += buf;
+    }
+    parse_wfiles_manifest(twenty, decoded, &rejected);
+    CHECK_EQ(decoded.size(), kMaxWorldFiles);
+    CHECK_EQ(rejected, 4u);
+
+    // Strict 32 MiB cumulative quota: 10 x 4 MiB files -> first 8 accepted (32 MiB), 2 rejected.
+    std::string forty_mib;
+    for (uint32_t i = 0u; i < 10u; ++i) {
+        if (i > 0u)
+            forty_mib.push_back(';');
+        char buf[96] = {};
+        std::snprintf(buf, sizeof(buf), "se_save_world_%02u.bin:%016llX:%u",
+                      static_cast<unsigned>(i), static_cast<unsigned long long>(0x2000ull + i),
+                      static_cast<unsigned>(SC_WORLD_FILE_MAX_BYTES));
+        forty_mib += buf;
+    }
+    parse_wfiles_manifest(forty_mib, decoded, &rejected);
+    CHECK_EQ(decoded.size(), 8u);
+    CHECK_EQ(rejected, 2u);
+}
+
+// P1-20: OP_SPOREEAT_STATE "SEWO" world-object relay codec validation.
+void test_sporeeat_sewo_codec()
+{
+    using namespace compathub::sporeeat_logic;
+
+    ScWorldObjectState st{};
+    st.struct_size = static_cast<uint32_t>(sizeof(st));
+    st.obj_id = 0x1122334455667788ull;
+    st.type_id = 7u;
+    st.model_instance = 0xABCD1234u;
+    st.model_group = 0x40626000u;
+    st.flags = 0x3u;
+    st.pos[0] = 10.5f;
+    st.pos[1] = -20.25f;
+    st.pos[2] = 30.0f;
+    st.quat[0] = 0.0f;
+    st.quat[1] = 0.0f;
+    st.quat[2] = 0.0f;
+    st.quat[3] = 1.0f;
+    st.scale = 2.5f;
+    st.planet_id = 0x55AAu;
+    st.stage_mode = SC_STAGE_CREATURE;
+
+    const std::vector<uint8_t> custom = {1u, 2u, 3u, 4u, 5u};
+    std::vector<uint8_t> wire;
+    CHECK(encode_sewo_upsert(st, custom.data(), static_cast<uint32_t>(custom.size()), wire));
+
+    SewoPacket out{};
+    CHECK(decode_sewo_packet(wire.data(), wire.size(), out));
+    CHECK_EQ(out.subop, static_cast<uint8_t>(SE_STATE_WOBJ_UPSERT));
+    CHECK_EQ(out.state.obj_id, st.obj_id);
+    CHECK_EQ(out.state.model_instance, st.model_instance);
+    CHECK_EQ(out.state.planet_id, st.planet_id);
+    CHECK_EQ(out.state.scale, st.scale);
+    CHECK(out.custom == custom);
+
+    // Truncated or trailing bytes must be rejected.
+    CHECK(!decode_sewo_packet(wire.data(), wire.size() - 1u, out));
+    wire.push_back(0u);
+    CHECK(!decode_sewo_packet(wire.data(), wire.size(), out));
+
+    // Remove packet round-trip.
+    CHECK(encode_sewo_remove(st.obj_id, wire));
+    CHECK(decode_sewo_packet(wire.data(), wire.size(), out));
+    CHECK_EQ(out.subop, static_cast<uint8_t>(SE_STATE_WOBJ_REMOVE));
+    CHECK_EQ(out.state.obj_id, st.obj_id);
+
+    // Reject invalid obj_id, NaN, negative scale, and oversized custom payload.
+    st.obj_id = 0ull;
+    CHECK(!encode_sewo_upsert(st, nullptr, 0u, wire));
+    st.obj_id = 99ull;
+    st.pos[1] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!encode_sewo_upsert(st, nullptr, 0u, wire));
+    st.pos[1] = 1.0f;
+    st.scale = -1.0f;
+    CHECK(!encode_sewo_upsert(st, nullptr, 0u, wire));
+    st.scale = 1.0f;
+    std::vector<uint8_t> huge(SC_WOBJ_MAX_CUSTOM_BYTES + 1u, 0xAAu);
+    CHECK(!encode_sewo_upsert(st, huge.data(), static_cast<uint32_t>(huge.size()), wire));
+}
+
+// P1-21: Per-sheet local_authored provenance survives reconnect and republishes once per new session.
+void test_sporeeat_dds_local_provenance_reconnect()
+{
+    using namespace compathub::sporeeat_logic;
+
+    uint32_t session_gen = 0u;
+
+    // Solo publication of locally authored sheet A (in_session=false -> published_session_gen=0).
+    DdsSheetRecord sheet_local{};
+    sheet_local.blob_hash64 = 0xAAAAAAAAAAAAAAAAull;
+    sheet_local.last_write64 = 1000ull;
+    sheet_local.size_bytes = 4096u;
+    sheet_local.owner_peer = 0u;
+    sheet_local.published = true;
+    sheet_local.local_authored = true;
+    sheet_local.published_session_gen = 0u;
+
+    // Join Session 1: unchanged local sheet published in solo MUST publish for Session 1.
+    session_gen = dds_advance_session_gen(session_gen);
+    CHECK_EQ(session_gen, 1u);
+    CHECK(dds_sheet_needs_publish(sheet_local, 1000ull, 4096u, true, session_gen));
+
+    // Mark published in Session 1: subsequent polls in Session 1 MUST NOT republish unchanged file.
+    sheet_local.published_session_gen = session_gen;
+    CHECK(!dds_sheet_needs_publish(sheet_local, 1000ull, 4096u, true, session_gen));
+    CHECK(dds_sheet_eligible_for_peer_announce(sheet_local, session_gen));
+
+    // Remote sheet B downloaded from peer 0 in Session 1.
+    DdsSheetRecord sheet_remote{};
+    sheet_remote.blob_hash64 = 0xBBBBBBBBBBBBBBBBull;
+    sheet_remote.last_write64 = 2000ull;
+    sheet_remote.size_bytes = 8192u;
+    sheet_remote.owner_peer = 0u;
+    sheet_remote.published = true;
+    sheet_remote.local_authored = false;
+    sheet_remote.published_session_gen = session_gen;
+    CHECK(!dds_sheet_needs_publish(sheet_remote, 2000ull, 8192u, true, session_gen));
+    CHECK(dds_sheet_eligible_for_peer_announce(sheet_remote, session_gen));
+
+    // Disconnect from Session 1: provenance MUST stay intact while owner_peer clears.
+    dds_reset_session_provenance(sheet_local, false);
+    dds_reset_session_provenance(sheet_remote, false);
+    CHECK(sheet_local.local_authored);
+    CHECK_EQ(sheet_local.owner_peer, static_cast<uint32_t>(SC_PEER_INVALID));
+    CHECK(!sheet_remote.local_authored);
+    CHECK_EQ(sheet_remote.owner_peer, static_cast<uint32_t>(SC_PEER_INVALID));
+
+    // Reconnect to Session 2 WITHOUT modifying either file on disk.
+    session_gen = dds_advance_session_gen(session_gen);
+    CHECK_EQ(session_gen, 2u);
+
+    // Local sheet A MUST republish once for Session 2!
+    CHECK(dds_sheet_needs_publish(sheet_local, 1000ull, 4096u, true, session_gen));
+    sheet_local.published_session_gen = session_gen;
+    CHECK(!dds_sheet_needs_publish(sheet_local, 1000ull, 4096u, true, session_gen));
+    CHECK(dds_sheet_eligible_for_peer_announce(sheet_local, session_gen));
+
+    // Unchanged remote sheet B from Session 1 MUST NOT be falsely republished or announced in Session 2!
+    CHECK(!dds_sheet_needs_publish(sheet_remote, 2000ull, 8192u, true, session_gen));
+    CHECK(!dds_sheet_eligible_for_peer_announce(sheet_remote, session_gen));
+
+    // If the user edits sheet B on disk (mtime changes), it DOES publish.
+    CHECK(dds_sheet_needs_publish(sheet_remote, 2001ull, 8192u, true, session_gen));
+
+    // Toggling DDS off/on within Session 2 clears published_session_gen while preserving local_authored.
+    dds_reset_session_provenance(sheet_local, true);
+    CHECK(sheet_local.local_authored);
+    CHECK_EQ(sheet_local.published_session_gen, 0u);
+    CHECK(dds_sheet_needs_publish(sheet_local, 1000ull, 4096u, true, session_gen));
+}
+
+bool has_cyrillic_utf8(std::string_view sv)
+{
+    for (size_t i = 0u; i + 1u < sv.size(); ++i) {
+        const unsigned char b0 = static_cast<unsigned char>(sv[i]);
+        const unsigned char b1 = static_cast<unsigned char>(sv[i + 1u]);
+        // UTF-8 Cyrillic block U+0400..U+04FF encodes as D0 80..D3 BF.
+        if (b0 >= 0xD0u && b0 <= 0xD3u && (b1 & 0xC0u) == 0x80u)
+            return true;
+    }
+    return false;
+}
+
+// P1-25: All 11 CompatHub options, tooltips, choices, and mod description have complete RU
+// translations and match mods/compathub/mod.json byte-for-byte.
+void test_options_and_russian_translations_parity()
+{
+    CHECK_EQ(kCompatHubOptionCount, 11u);
+    CHECK(kCompatHubModDescEn != nullptr && kCompatHubModDescEn[0] != '\0');
+    CHECK(kCompatHubModDescRu != nullptr && kCompatHubModDescRu[0] != '\0');
+    CHECK(!contains_em_dash(kCompatHubModDescEn));
+    CHECK(!contains_em_dash(kCompatHubModDescRu));
+    CHECK(has_cyrillic_utf8(kCompatHubModDescRu));
+
+    std::set<std::string> seen_keys;
+    for (size_t i = 0u; i < kCompatHubOptionCount; ++i) {
+        const CompatHubOptionSpec& opt = kCompatHubOptionSpecs[i];
+        CHECK(opt.key != nullptr && opt.key[0] != '\0');
+        CHECK(seen_keys.insert(opt.key).second, "duplicate option key: %s", opt.key);
+        CHECK(opt.label_en != nullptr && opt.label_en[0] != '\0');
+        CHECK(opt.label_ru != nullptr && opt.label_ru[0] != '\0');
+        CHECK(opt.tooltip_en != nullptr && opt.tooltip_en[0] != '\0');
+        CHECK(opt.tooltip_ru != nullptr && opt.tooltip_ru[0] != '\0');
+
+        CHECK(!contains_em_dash(opt.label_en));
+        CHECK(!contains_em_dash(opt.label_ru));
+        CHECK(!contains_em_dash(opt.tooltip_en));
+        CHECK(!contains_em_dash(opt.tooltip_ru));
+
+        CHECK(has_cyrillic_utf8(opt.label_ru), "missing Cyrillic in RU label for %s", opt.key);
+        CHECK(has_cyrillic_utf8(opt.tooltip_ru), "missing Cyrillic in RU tooltip for %s", opt.key);
+        CHECK(std::string_view(opt.label_en) != std::string_view(opt.label_ru));
+        CHECK(std::string_view(opt.tooltip_en) != std::string_view(opt.tooltip_ru));
+
+        for (uint32_t ci = 0u; ci < opt.choice_count; ++ci) {
+            CHECK(opt.choices_en != nullptr && opt.choices_en[ci] != nullptr && opt.choices_en[ci][0] != '\0');
+            CHECK(opt.choices_ru != nullptr && opt.choices_ru[ci] != nullptr && opt.choices_ru[ci][0] != '\0');
+            CHECK(!contains_em_dash(opt.choices_en[ci]));
+            CHECK(!contains_em_dash(opt.choices_ru[ci]));
+            CHECK(has_cyrillic_utf8(opt.choices_ru[ci]), "missing Cyrillic in RU choice for %s[%u]", opt.key, ci);
+        }
+    }
+
+    // Verify byte-for-byte parity with mods/compathub/mod.json on disk.
+    std::ifstream mf("mods/compathub/mod.json");
+    CHECK(mf.is_open(), "unable to open mods/compathub/mod.json from working directory");
+    if (mf.is_open()) {
+        std::ostringstream ss;
+        ss << mf.rdbuf();
+        const std::string json = ss.str();
+
+        CHECK(!contains_em_dash(json.c_str()));
+        CHECK(json.find(std::string("\"description\": \"") + kCompatHubModDescEn + "\"") != std::string::npos,
+              "mod.json description drifted from kCompatHubModDescEn");
+
+        for (size_t i = 0u; i < kCompatHubOptionCount; ++i) {
+            const CompatHubOptionSpec& opt = kCompatHubOptionSpecs[i];
+            CHECK(json.find(std::string("\"key\": \"") + opt.key + "\"") != std::string::npos,
+                  "mod.json missing key %s", opt.key);
+            CHECK(json.find(std::string("\"label\": \"") + opt.label_en + "\"") != std::string::npos,
+                  "mod.json label drifted for %s", opt.key);
+            CHECK(json.find(std::string("\"tooltip\": \"") + opt.tooltip_en + "\"") != std::string::npos,
+                  "mod.json tooltip drifted for %s", opt.key);
+            for (uint32_t ci = 0u; ci < opt.choice_count; ++ci) {
+                CHECK(json.find(std::string("\"") + opt.choices_en[ci] + "\"") != std::string::npos,
+                      "mod.json choice drifted for %s[%u]", opt.key, ci);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1067,6 +1720,12 @@ int main()
         {"real_multimod_stack_aggregation_and_determinism", test_real_multimod_stack_aggregation_and_determinism},
         {"pattern_matcher_and_fuzz_edge_inputs", test_pattern_matcher_and_fuzz_edge_inputs},
         {"native_first_auto_yield_priority", test_native_first_auto_yield_priority},
+        {"no_joker_gating_and_stage_shim", test_no_joker_gating_and_stage_shim},
+        {"editor_shim_removable_part_fallback", test_editor_shim_removable_part_fallback},
+        {"sporeeat_world_files_manifest_transport", test_sporeeat_world_files_manifest_transport},
+        {"sporeeat_sewo_codec", test_sporeeat_sewo_codec},
+        {"sporeeat_dds_local_provenance_reconnect", test_sporeeat_dds_local_provenance_reconnect},
+        {"options_and_russian_translations_parity", test_options_and_russian_translations_parity},
     };
     tkit::run_all(kTests);
     return tkit::summary("compathub_tests");

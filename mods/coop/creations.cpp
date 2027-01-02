@@ -3422,6 +3422,8 @@ static void queue_paced_bundle(uint8_t peer, uint8_t owner, Kind kind, uint32_t 
     drain_bundle_out_peer(peer);
 }
 
+static void host_species_out_ex(uint8_t peer, const Key& k, bool* out_blocked);
+
 // host: a guest asks for a species of our world
 static void serve_species(uint8_t guest, uint32_t instance)
 {
@@ -3435,7 +3437,10 @@ static void serve_species(uint8_t guest, uint32_t instance)
     if (neg_lookup_cached(k))
         return;
     if (in_my_creations(k) && !g_own_sent[guest].count(instance)) {
-        host_species_out(guest, k);
+        bool blocked = false;
+        host_species_out_ex(guest, k, &blocked);
+        if (blocked)
+            return;
         if (g_own_sent[guest].count(instance)) {
             sent_map[instance] = now;
             return;
@@ -3448,8 +3453,10 @@ static void serve_species(uint8_t guest, uint32_t instance)
         H->log(M, SK_WARN, "creations: player %u asks for species %08X: not found here", guest, instance);
         return;
     }
-    sent_map[instance] = now;
     std::vector<uint8_t> data = pack(b);
+    if (data.empty())
+        return;
+    sent_map[instance] = now;
     queue_paced_bundle(guest, 0, (Kind)kWorldSpecies, instance, data);
     notify_sdk_creation_transfer(0u, static_cast<uint32_t>(guest), b.key);
     g_species_sent++;
@@ -3495,6 +3502,8 @@ static bool serve_peer_species(int to, const Key& k)
     if (!collect_species_bundle(k, b))
         return false;
     std::vector<uint8_t> data = pack(b);
+    if (data.empty())
+        return false;
     send_bundle(to, C.sess->my_id(), (Kind)kKindPeerSpecies, k.instance, data);
     notify_sdk_creation_transfer(0u, to < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(to), k);
     g_peer_species_tx++;
@@ -3632,8 +3641,10 @@ void want_species(const Key& kin)
 static bool in_my_creations(const Key& k);
 bool is_crt(const Key& k) { return k.type == kInfo[kCreature].type && k.group == kInfo[kCreature].group; }
 
-void host_species_out(uint8_t peer, const Key& k)
+static void host_species_out_ex(uint8_t peer, const Key& k, bool* out_blocked)
 {
+    if (out_blocked)
+        *out_blocked = false;
     if (!is_host() || peer == 0 || !k.instance || !is_crt(k))
         return;
     auto& sent = g_own_sent[peer];
@@ -3652,8 +3663,15 @@ void host_species_out(uint8_t peer, const Key& k)
                 g_species_missing++;
                 return;
             }
-            sent.insert(k.instance);
+            // P1-13: Pack first; if serialization is vetoed (empty), return without poisoning g_own_sent
+            // or firing transfer notifications so subsequent retries work cleanly.
             std::vector<uint8_t> data = pack(b);
+            if (data.empty()) {
+                if (out_blocked)
+                    *out_blocked = true;
+                return;
+            }
+            sent.insert(k.instance);
             send_bundle(peer, 0, (Kind)kWorldSpecies, k.instance, data);
             notify_sdk_creation_transfer(0u, static_cast<uint32_t>(peer), k);
             g_species_sent++;
@@ -3670,8 +3688,15 @@ void host_species_out(uint8_t peer, const Key& k)
         g_species_missing++;
         return; // disk flush race: retry on next call instead of poisoning g_own_sent
     }
-    sent.insert(k.instance);
+    // P1-13: Pack first; if serialization is vetoed (empty), return without poisoning g_own_sent
+    // or firing transfer notifications so subsequent retries work cleanly.
     std::vector<uint8_t> data = pack(b);
+    if (data.empty()) {
+        if (out_blocked)
+            *out_blocked = true;
+        return;
+    }
+    sent.insert(k.instance);
     send_bundle(peer, 0, (Kind)kOwnSpecies, k.instance, data);
     notify_sdk_creation_transfer(0u, static_cast<uint32_t>(peer), k);
     g_own_out++;
@@ -3681,6 +3706,11 @@ void host_species_out(uint8_t peer, const Key& k)
             has_cd = true;
     H->log(M, SK_INFO, "creations: own creation %08X of this world (%u records%s) to player %u", k.instance,
            (unsigned)b.recs.size(), has_cd ? "" : ", no creaturedata", peer);
+}
+
+void host_species_out(uint8_t peer, const Key& k)
+{
+    host_species_out_ex(peer, k, nullptr);
 }
 
 static bool g_pace_world_species_fix = true;
@@ -4128,8 +4158,10 @@ static void serve_design(uint8_t guest, uint32_t inst, uint32_t kind)
                kModelInfo[kind].name, inst);
         return;
     }
-    g_design_sent[guest][dk] = now;
     std::vector<uint8_t> data = pack(b);
+    if (data.empty())
+        return;
+    g_design_sent[guest][dk] = now;
     queue_paced_bundle(guest, (uint8_t)kind, (Kind)kOwnDesign, inst, data);
     notify_sdk_creation_transfer(0u, static_cast<uint32_t>(guest), k);
     g_design_out++;
@@ -4412,6 +4444,8 @@ static void share_own(double now)
             }
         }
         std::vector<uint8_t> data = pack(b);
+        if (data.empty())
+            continue;
         uint32_t id = fnv(data.data(), data.size());
         if (g_sent_id[k] == id)
             continue;
@@ -6861,6 +6895,8 @@ bool line_pack(const Key& own, std::vector<uint8_t>& out, uint32_t& content)
         }
     }
     out = pack(b);
+    if (out.empty())
+        return false;
     content = line_hash(b);
     g_line_packed++;
     return content != 0;

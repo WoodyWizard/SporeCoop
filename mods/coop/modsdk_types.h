@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -104,6 +105,10 @@ bool is_valid_store_feature(std::string_view feature);
 // Returns "mod." + sanitized_id, guaranteed to pass ^[a-z0-9._-]{1,40}$ (or "" if unsanitizable).
 std::string store_feature_name(std::string_view id);
 
+// Maximum byte length of a mod version string (fits NUL-terminated ScModQueryInfo::version[32]
+// and wire::mods::kMaxVersionLen == 32 with zero truncation).
+constexpr size_t kMaxModVersionLen = 31;
+
 struct SemVer {
     int major = 0;
     int minor = 0;
@@ -120,6 +125,7 @@ struct SemVer {
 };
 
 SemVer parse_semver(std::string_view s);
+bool is_valid_mod_version(std::string_view s);
 int compare_semver(const SemVer& a, const SemVer& b); // -1, 0, +1
 bool version_satisfies(std::string_view actual, std::string_view min_required);
 
@@ -361,6 +367,110 @@ uint64_t compute_required_set_hash(const std::vector<wire::mods::ModManifestEntr
 net::ModHandshakeDigest build_handshake_digest(const std::vector<wire::mods::ModManifestEntry>& entries,
                                                MismatchPolicy policy,
                                                const std::vector<PropAuditEntry>& upe_audits = {});
+
+// Evaluates Strict-policy incoming handshake compatibility against both required_count AND required_set_hash
+// (catching gameplay-critical property audit diffs even when required_count == 0).
+// Permits legacy non-CAP_MODS vanilla peers only when local required_count == 0 && required_set_hash == 0.
+bool evaluate_strict_handshake(const net::ModHandshakeDigest& local, bool peer_has_mods,
+                               const net::ModHandshakeDigest& peer, std::string& reject_reason);
+
+// ---------------------------------------------------------------- Runtime Policy, Lifecycle, Store & UTF-8 Helpers
+
+// Effective runtime activation check for compatibility manifests: still-loaded mods/packages stay in the
+// manifest until unload/restart even if toggled enabled=false for next-start config.
+constexpr bool is_runtime_active_for_manifest(bool is_external_info, bool loaded)
+{
+    return !is_external_info && loaded;
+}
+
+// Exposes metadata-only ModInfo.xml / external loader records as ExternalLoader so they never trigger
+// native-first auto-yield in CompatHub or bridge discovery.
+constexpr ModKind effective_query_mod_kind(ModKind declared_kind, bool is_external_info)
+{
+    return is_external_info ? ModKind::ExternalLoader : declared_kind;
+}
+
+// Selects the effective mismatch policy (host's policy when connected as a Client, local policy on Host/Solo).
+constexpr MismatchPolicy effective_mismatch_policy(bool connected, bool is_host, MismatchPolicy local_policy,
+                                                   MismatchPolicy host_policy)
+{
+    return (connected && !is_host) ? host_policy : local_policy;
+}
+
+// Public ScEvSessionEnd::reason ABI constants (sdk/include/sporecoop_mod_sdk.h).
+constexpr uint32_t kSdkSessionEndLeave = 0u;
+constexpr uint32_t kSdkSessionEndDisconnect = 1u;
+constexpr uint32_t kSdkSessionEndKicked = 2u;
+constexpr uint32_t kSdkSessionEndUnload = 3u;
+constexpr uint32_t kSdkSessionEndShutdown = 4u;
+
+// Maps internal coop_core::EndPath ordinals (0=Leave, 1=Unload, 2=Restart, 3=Disconnect) to ScEvSessionEnd::reason.
+uint32_t end_path_to_sdk_reason(uint8_t end_path, bool was_kicked = false);
+
+// UTF-8 code-point boundary-aware truncation for fixed-capacity SDK C buffers.
+size_t utf8_cut_bytes_sv(std::string_view src, size_t max_bytes);
+size_t copy_utf8_trunc(char* dst, size_t cap, std::string_view src);
+
+// Numbered INI chunk codec for disabled mod IDs (each chunk stays strictly below SporeKit's 1024-char INI buffer).
+constexpr size_t kDisabledChunkMaxChars = 768;
+constexpr int kMaxDisabledChunks = 64;
+std::vector<std::string> encode_disabled_id_chunks(const std::set<std::string>& ids,
+                                                   size_t max_chunk_chars = kDisabledChunkMaxChars);
+void decode_disabled_id_csv(std::string_view csv, std::set<std::string>& out);
+
+// Store cache identity binding guard (prevents stale world A caches from merging into or overwriting world B).
+struct StoreCacheBinding {
+    enum class HydrateAction : uint8_t {
+        None = 0,
+        ClearClosed = 1,
+        ClearAndLoad = 2,
+        MergeUnbound = 3,
+    };
+
+    uint32_t serial = 0;
+    std::string world;
+    bool awaiting_tick = false;
+
+    void on_world_change()
+    {
+        serial = 0;
+        world.clear();
+        awaiting_tick = true;
+    }
+    void on_tick_ready() { awaiting_tick = false; }
+    void reset()
+    {
+        serial = 0;
+        world.clear();
+        awaiting_tick = false;
+    }
+    HydrateAction decide_hydrate(bool store_open, uint32_t cur_serial, std::string_view cur_world,
+                                 bool from_opened_cb);
+    void commit_hydrated(uint32_t cur_serial, std::string_view cur_world);
+    void commit_closed();
+    bool can_save_to(std::string_view store_world) const
+    {
+        return !awaiting_tick && !store_world.empty() && !world.empty() && world == store_world;
+    }
+};
+
+// Runtime required-dependency activation verifier (for transitive DLL failure propagation & deferred package deps).
+enum class DepActivationState : uint8_t {
+    Missing = 0,
+    Active = 1,
+    Failed = 2,
+    PendingPackage = 3,
+};
+
+struct DepCheckResult {
+    bool ready = true;
+    bool deferred_for_package = false;
+    std::string failed_dep_id;
+    std::string reason;
+};
+
+DepCheckResult check_runtime_dep_activation(const ModManifest& mod,
+                                            const std::map<std::string, DepActivationState>& dep_states);
 
 // ---------------------------------------------------------------- Peer Compatibility Diff Engine
 

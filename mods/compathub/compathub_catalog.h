@@ -93,7 +93,7 @@ inline uint32_t stage_mask_from_sc_stage(uint32_t sc_stage) noexcept
     }
 }
 
-// All 18 runtime shim bitflags activated on demand when matching mods are detected.
+// All 19 runtime shim bitflags activated on demand when matching mods are detected.
 enum ShimFlags : uint32_t {
     SHIM_NONE              = 0u,
     SHIM_EDITOR_VALIDATION = 1u << 0,
@@ -114,7 +114,8 @@ enum ShimFlags : uint32_t {
     SHIM_RIBOSOME          = 1u << 15,
     SHIM_MOLECULAR         = 1u << 16,
     SHIM_SAVE_STRIP        = 1u << 17,
-    SHIM_ALL               = (1u << 18) - 1u
+    SHIM_NO_JOKER          = 1u << 18,
+    SHIM_ALL               = (1u << 19) - 1u
 };
 
 // Canonical catalog tier aliases mapped 1:1 onto SDK ScModTier values.

@@ -4,7 +4,7 @@
 // Activates ONLY the specific hooks whose bitflags are matched in summary.active_shims:
 //   - SHIM_EDITOR_VALIDATION -> SC_HOOK_VALIDATION_POLICY
 //   - SHIM_EDITOR_SERIALIZE  -> SC_HOOK_CREATION_SERIALIZE
-//   - SHIM_PART_FALLBACK     -> SC_HOOK_PART_SUBSTITUTE + part_register_fallback_hint
+//   - SHIM_PART_FALLBACK     -> removable SC_HOOK_PART_SUBSTITUTE (zero persistent hints)
 
 #include <cstdint>
 #include <cstdio>
@@ -22,7 +22,8 @@ constexpr uint32_t kMaxScaleMetric      = 10000u;
 constexpr uint32_t kMaxBoneGraphMetric  = 512u;
 constexpr uint32_t kLargePayloadWarn    = 512u * 1024u;
 
-// Known cosmetic/invisible/effect/shader part fallback hints registered on demand.
+// Known cosmetic/invisible/effect/shader part fallback hints evaluated directly inside
+// the removable SC_HOOK_PART_SUBSTITUTE callback (zero persistent part_register_fallback_hint leaks).
 struct KnownPartHint {
     uint32_t instance;
     uint32_t group;
@@ -41,13 +42,23 @@ constexpr KnownPartHint kKnownPartHints[] = {
     {0x0741C302u, 0x40626000u, SC_PART_HINT_CUSTOM_SHADER | SC_PART_HINT_OMIT_ON_FALLBACK},
 };
 
+uint32_t lookup_known_part_hint_flags(const ScResourceKey& part) noexcept
+{
+    for (const auto& entry : kKnownPartHints) {
+        if (entry.instance == part.instance &&
+            (entry.group == 0u || part.group == 0u || entry.group == part.group)) {
+            return entry.flags;
+        }
+    }
+    return SC_PART_HINT_NONE;
+}
+
 struct EditorState {
     CompatHubRuntime* rt                  = nullptr;
     bool              alive               = false;
     bool              active_val          = false;
     bool              active_ser          = false;
     bool              active_part         = false;
-    bool              hints_registered    = false;
     bool              warned_large_blob   = false;
 
     ScHookHandle h_validation = SC_HOOK_HANDLE_INVALID;
@@ -177,11 +188,12 @@ ScHookResult SC_CDECL on_part_substitute(void* /*user*/, ScHookId /*hook_id*/, v
         return SC_HOOK_CONTINUE;
 
     g.parts_observed++;
+    const uint32_t effective_flags = ev->hint_flags | lookup_known_part_hint_flags(ev->missing_part);
     constexpr uint32_t kOmitMask = SC_PART_HINT_INVISIBLE |
                                    SC_PART_HINT_EFFECT |
                                    SC_PART_HINT_CUSTOM_SHADER |
                                    SC_PART_HINT_OMIT_ON_FALLBACK;
-    if ((ev->hint_flags & kOmitMask) != 0u) {
+    if ((effective_flags & kOmitMask) != 0u) {
         ev->omit_part = 1u;
         g.parts_omitted++;
         update_diag(*g.rt);
@@ -190,21 +202,6 @@ ScHookResult SC_CDECL on_part_substitute(void* /*user*/, ScHookId /*hook_id*/, v
 
     update_diag(*g.rt);
     return SC_HOOK_CONTINUE;
-}
-
-void register_fallback_hints_once(CompatHubRuntime& rt)
-{
-    if (g.hints_registered || !rt.ready() || !SC_SDK_HAS(rt.api, part_register_fallback_hint))
-        return;
-    for (const auto& entry : kKnownPartHints) {
-        ScPartFallbackHint hint{};
-        hint.struct_size = static_cast<uint32_t>(sizeof(hint));
-        hint.flags = entry.flags;
-        hint.part_key = {entry.instance, 0u, entry.group};
-        hint.fallback_key = {0u, 0u, 0u};
-        rt.api->part_register_fallback_hint(rt.self, &hint);
-    }
-    g.hints_registered = true;
 }
 
 } // namespace
@@ -241,7 +238,6 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     g.active_ser = want_ser;
 
     if (want_part) {
-        register_fallback_hints_once(rt);
         if (g.h_part_sub == SC_HOOK_HANDLE_INVALID)
             g.h_part_sub = rt.add_hook(SC_HOOK_PART_SUBSTITUTE, kCompatHubFallbackPriority, &on_part_substitute);
     } else {
@@ -286,7 +282,6 @@ void shutdown(CompatHubRuntime& rt)
     g.active_val = false;
     g.active_ser = false;
     g.active_part = false;
-    g.hints_registered = false;
     g.rt = nullptr;
     rt.diag_editor.clear();
 }
