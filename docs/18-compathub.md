@@ -203,7 +203,14 @@ Activated by `SHIM_D3D9_GUARD`, `SHIM_AUTOSAVE_GUARD`, `SHIM_RIBOSOME`, `SHIM_MO
   `api->get_memory_status` when heavy texture, part, or overhaul stacks (`#1`, `#8`, `#9`, `#17`,
   `#23`, `#24`, `#51`, `#52`, `#53`, `#78`, `#80`, `#101`) are active and surfaces actionable
   warnings if `SporeApp.exe` lacks the 4GB LAA flag or virtual address space enters `SC_MEM_WARN` /
-  `SC_MEM_CRITICAL`.
+  `SC_MEM_CRITICAL`. When `ribosome.dll` (`#102`) is loaded, both CompatHub and the F9 Mods memory
+  tooltip avoid recommending the 4GB/LAA patch because Ribosome builds may verify the unpatched
+  `SporeApp.exe` hash.
+* **Loader and DLC path discovery (`SporeModLoader` + `bp1content`):** CompatHub scans active
+  `<game_root>/SporeModLoader/{CoreLibs,ModLibs}` directories only while SporeModLoader /
+  SporeModAPI is actually loaded in the process (preventing stale uninstalled payloads from
+  triggering profiles or Strict mismatches), and scans `<game_root>/bp1content/` so GOG 2024's
+  bundled Creepy & Cute DLC (`BoosterPack_01.package`, `#55`) is recognized out of the box.
 
 ---
 

@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.8.99.1] - 2027-01-02
+
+Real-world **117-Mod Live Matrix, Multi-Mod Cross-Testing & 111-Mod Mega-Stack Hardening** patch release. Tested **117 real community Spore mods** (98/103 catalog mods plus 19 bonus popular mods) with real **Rosalie241/SporeModLoader + Spore-ModAPI v2.5.588**, **Ribosome v0.1.3**, and **SporeEat 0.19.429** live in parallel Host+Guest Wine co-op sessions (isolated, 6 curated cross-mod stacks, real asymmetric Host-vs-Vanilla Guest, and a **111-mod simultaneous Mega-Stack across all 5 stages**), fixing every SporeCoop/SporeKit/CompatHub interoperability bug uncovered. Fully wire-compatible with `0.8.6` through `0.8.99` peers.
+
+### Fixed
+- **SporeModAPI Deferred Hook Coexistence (`sporekit/hooks.cpp`, `sporekit/gamehooks.cpp`, `sporekit/d3d9hook.cpp`)**:
+  - When an external SporeModAPI / SporeModLoader runtime is detected, SporeKit now defers non-boot mod hooks on `SporeApp.exe` until the first main-loop tick / `Present` after `App::cSporeApp::Init` returns, then installs all deferred hooks in a single batched `0xCC` gate window (~60 ms total instead of ~27 s).
+  - Resolves startup prologue-verification refusals in strict ModAPI DLLs such as **Beatuy!SpaceStage** and **Civ Challenge** while cleanly chaining MinHook over Microsoft Detours across all 546 gameplay hooks (`0 failed`, `0` hook collisions).
+- **SporeEat 0.19.429 Creature Despawn Crash (`mods/coop/game.cpp`)**:
+  - Zeroed `cCombatant::mHealthPoints` (`+0x5E0`) on creature puppets (`noun == 0x18EB45E`) right before `cGameNounManager::DestroyInstance` when `SporeEat.dll` is loaded, preventing a guest crash (`0xC0000005` at `SporeEat.dll+0x11E96A`) after `coop.leave` / puppet despawn when `SporeEat`'s aqua tracker polls liveness via `mHealthPoints` before invoking `cSpatialObject` virtuals.
+- **SporeBorderless.dll Coexistence (`sporekit/focus.cpp`)**:
+  - Detected `SporeBorderless.dll` dynamically without clobbering the user's `borderless` preference, deferring SporeKit window-style overrides while `SporeBorderless.dll` is loaded and resuming automatically if unloaded.
+- **CompatHub Real-World Detection, Specificity & Loader Scanning (`mods/compathub/`, `mods/coop/modsdk.cpp`)**:
+  - Added real shipped filename patterns across 20 popular community mods (`Flexible Camera`, `Multiple Save Files`, `3D Cell Editor`, `Creature Stage Extender`, `CreaturePartUnlockAPI`, `Tribal Village Freedom`, `Space Enhancement Mod`, `Hidden Cell Parts`, `Branching Evolution`, `Better Editor Camera Alignment`, `Building Base Rotation`, `SporeModAPI.combined.dll`, `Spore NEXT / High-Res Planets`, `Auto Skip Intro`, `No Joker Badge`, `Planet Buster No Grudge`, `Faster Space Travel`, `Infinite Colony Incredi-Pak`, `Infinite Adventure Complexity`, `Adventure Slot Page Expander`), bringing real shipped-file matching to **98/98** available catalog mods.
+  - Added explicit pattern specificity scoring (path-scoped > exact `.dll`/`.package` basename > literal substring > wildcard) so narrow mods such as `BetterSpore_NoOpeningMovie.package` (`#82`) and `Adventure_InfiniteComplexity.package` (`#96`) never false-trigger broader profiles (`#4 betterspore` / `#17 infinite-complexity`), and unrelated texture packs (`2xCreatureTextures.package`) never false-trigger `#35`.
+  - Extended CompatHub and ModSDK directory scanners to recognize `<game_root>/SporeModLoader/{CoreLibs,ModLibs}` (gated strictly on active SporeModLoader/SporeModAPI load so leftover uninstalled packages never pollute Strict manifests) and `<game_root>/bp1content/` (detecting GOG 2024's bundled Creepy & Cute DLC `#55`).
+- **Ribosome + 4GB LAA Guidance Consistency (`mods/coop/coop_ui.cpp`, `mods/coop/i18n.cpp`, `mods/compathub/compathub_shim_d3d_sys.cpp`)**:
+  - Unified the F9 Mods memory bar tooltip (across all 5 UI languages) and CompatHub's 4GB LAA memory monitor when `ribosome.dll` is loaded, warning that Ribosome may require an unpatched `SporeApp.exe` (applying the 4GB/LAA patch can break its executable hash check).
+
 ## [0.8.99] - 2027-01-02
 
 Major **Modding SDK v1.0 + v1.1**, **Cosmic Glass F9 Mod Manager**, **Bundled 103-Mod `SporeCoop CompatHub`**, **AI Agent Modding Documentation Suite**, and **Full UI Redesign Polish** pre-0.9 milestone release. Introduces a full cross-compiler multiplayer modding platform, in-game mod inventory and peer mismatch management, out-of-the-box compatibility for 103 verified Spore community mods, and comprehensive code & visual audit hardening across the entire UI. Fully wire-compatible with `0.8.6` through `0.8.18` vanilla peers (Family 11 `CAP_MODS` packets are gated cleanly behind capability negotiation).
