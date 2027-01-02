@@ -355,6 +355,13 @@ uint64_t fp_mix_u32(uint64_t h, uint32_t v) noexcept
     return h;
 }
 
+uint64_t fp_mix_u64(uint64_t h, uint64_t v) noexcept
+{
+    h = fp_mix_u32(h, static_cast<uint32_t>(v & 0xFFFFFFFFull));
+    h = fp_mix_u32(h, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFull));
+    return h;
+}
+
 uint64_t fp_mix_str(uint64_t h, const char* s) noexcept
 {
     if (s) {
@@ -387,21 +394,43 @@ uint64_t compute_native_mod_fingerprint(CompatHubRuntime& rt)
         h = fp_mix_u32(h, q.kind);
         h = fp_mix_byte(h, q.enabled);
         h = fp_mix_byte(h, q.loaded);
+        h = fp_mix_u64(h, q.content_hash64);
     }
 
     if (SC_SDK_HAS(rt.api, find_mod)) {
-        static constexpr const char* kGlobalYieldQueries[2] = {
-            "@claim:compathub.yield.all",
-            "@claim:compathub.yield.*",
-        };
-        for (const char* qstr : kGlobalYieldQueries) {
+        auto mix_claim_probe = [&](const std::string& claim_name) {
+            const std::string query = "@claim:" + claim_name;
             ScModQueryInfo q{};
             q.struct_size = static_cast<uint32_t>(sizeof(q));
-            const bool found = (rt.api->find_mod(qstr, &q) == SC_OK);
+            const bool found = (rt.api->find_mod(query.c_str(), &q) == SC_OK);
+            h = fp_mix_str(h, claim_name.c_str());
             h = fp_mix_byte(h, found ? 1u : 0u);
             if (found)
                 h = fp_mix_str(h, q.id);
+        };
+
+        mix_claim_probe("compathub.yield.all");
+        mix_claim_probe("compathub.yield.*");
+
+        for (const auto& mm : rt.summary.matched) {
+            if (!mm.profile || !mm.profile->slug || mm.profile->slug[0] == '\0')
+                continue;
+            const std::string slug = mm.profile->slug;
+            mix_claim_probe("compathub.yield." + slug);
+            mix_claim_probe("compathub.native." + slug);
         }
+        for (const auto& ym : rt.summary.yielded) {
+            if (!ym.profile || !ym.profile->slug || ym.profile->slug[0] == '\0')
+                continue;
+            const std::string slug = ym.profile->slug;
+            mix_claim_probe("compathub.yield." + slug);
+            mix_claim_probe("compathub.native." + slug);
+        }
+
+        size_t spec_count = 0u;
+        const SubsystemClaimSpec* specs = subsystem_claim_specs(&spec_count);
+        for (size_t i = 0u; i < spec_count; ++i)
+            mix_claim_probe(specs[i].claim);
     }
 
     return (h == 0ull) ? 1ull : h;

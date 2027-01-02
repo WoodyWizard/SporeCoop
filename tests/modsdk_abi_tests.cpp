@@ -772,6 +772,57 @@ static void test_limit_guards_and_part_hints()
 
     modsdk_hooks::clear_mod(1u);
     CHECK(!modsdk_hooks::part_hint_has_any());
+
+    // Native-first hint priority: a late-registering native SDK mod's hint MUST beat
+    // sporecoop.compathub's hint even when sporecoop.compathub registered first (exact OR wildcard).
+    modsdk_hooks::set_mod_id(10u, "sporecoop.compathub");
+    modsdk_hooks::set_mod_id(20u, "davo.dark-injection");
+
+    ScPartFallbackHint hub_exact{};
+    hub_exact.struct_size = sizeof(hub_exact);
+    hub_exact.flags = SC_PART_HINT_INVISIBLE | SC_PART_HINT_OMIT_ON_FALLBACK;
+    hub_exact.part_key = ScResourceKey{0x04A3F110u, 0x00B1B104u, 0x40626000u};
+    CHECK(modsdk_hooks::part_hint_add(10u, hub_exact));
+
+    ScPartFallbackHint hub_wild{};
+    hub_wild.struct_size = sizeof(hub_wild);
+    hub_wild.flags = SC_PART_HINT_EFFECT | SC_PART_HINT_OMIT_ON_FALLBACK;
+    hub_wild.part_key = ScResourceKey{0x04A3F110u, 0u, 0x40626000u};
+    CHECK(modsdk_hooks::part_hint_add(10u, hub_wild));
+
+    // Before native mod registers, CompatHub exact hint resolves.
+    CHECK(modsdk_hooks::part_hint_lookup(ScResourceKey{0x04A3F110u, 0x00B1B104u, 0x40626000u}, &out));
+    CHECK(out.flags == (SC_PART_HINT_INVISIBLE | SC_PART_HINT_OMIT_ON_FALLBACK));
+
+    // Native mod registers wildcard hint AFTER CompatHub -> native wildcard beats CompatHub exact!
+    ScPartFallbackHint native_wild{};
+    native_wild.struct_size = sizeof(native_wild);
+    native_wild.flags = SC_PART_HINT_ABILITY_BEARING;
+    native_wild.part_key = ScResourceKey{0x04A3F110u, 0u, 0x40626000u};
+    native_wild.fallback_key = ScResourceKey{0x55551111u, 0x00B1B104u, 0x40626000u};
+    CHECK(modsdk_hooks::part_hint_add(20u, native_wild));
+
+    CHECK(modsdk_hooks::part_hint_lookup(ScResourceKey{0x04A3F110u, 0x00B1B104u, 0x40626000u}, &out));
+    CHECK(out.flags == SC_PART_HINT_ABILITY_BEARING);
+    CHECK(out.fallback_key.instance == 0x55551111u);
+
+    // Native exact beats native wildcard and CompatHub exact.
+    ScPartFallbackHint native_exact{};
+    native_exact.struct_size = sizeof(native_exact);
+    native_exact.flags = SC_PART_HINT_CUSTOM_SHADER;
+    native_exact.part_key = ScResourceKey{0x04A3F110u, 0x00B1B104u, 0x40626000u};
+    native_exact.fallback_key = ScResourceKey{0x66662222u, 0x00B1B104u, 0x40626000u};
+    CHECK(modsdk_hooks::part_hint_add(20u, native_exact));
+
+    CHECK(modsdk_hooks::part_hint_lookup(ScResourceKey{0x04A3F110u, 0x00B1B104u, 0x40626000u}, &out));
+    CHECK(out.flags == SC_PART_HINT_CUSTOM_SHADER);
+    CHECK(out.fallback_key.instance == 0x66662222u);
+
+    // Unloading native mod falls back cleanly to CompatHub's hint.
+    modsdk_hooks::clear_mod(20u);
+    CHECK(modsdk_hooks::part_hint_lookup(ScResourceKey{0x04A3F110u, 0x00B1B104u, 0x40626000u}, &out));
+    CHECK(out.flags == (SC_PART_HINT_INVISIBLE | SC_PART_HINT_OMIT_ON_FALLBACK));
+
     modsdk_hooks::clear_all();
 }
 

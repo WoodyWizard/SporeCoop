@@ -118,13 +118,10 @@ ScHookResult SC_CDECL on_validation_policy(void* /*user*/, ScHookId /*hook_id*/,
     }
 
     if (permit) {
-        if (ev->allow == 0u) {
-            ev->allow = 1u;
-            g.val_allowed++;
-            update_diag(*g.rt);
-            return SC_HOOK_MODIFIED;
-        }
-        return SC_HOOK_CONTINUE;
+        ev->allow = 1u;
+        g.val_allowed++;
+        update_diag(*g.rt);
+        return SC_HOOK_MODIFIED;
     }
 
     g.val_capped++;
@@ -184,7 +181,7 @@ ScHookResult SC_CDECL on_part_substitute(void* /*user*/, ScHookId /*hook_id*/, v
                                    SC_PART_HINT_EFFECT |
                                    SC_PART_HINT_CUSTOM_SHADER |
                                    SC_PART_HINT_OMIT_ON_FALLBACK;
-    if ((ev->hint_flags & kOmitMask) != 0u && ev->omit_part == 0u) {
+    if ((ev->hint_flags & kOmitMask) != 0u) {
         ev->omit_part = 1u;
         g.parts_omitted++;
         update_diag(*g.rt);

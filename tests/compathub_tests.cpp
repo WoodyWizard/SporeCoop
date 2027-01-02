@@ -1004,6 +1004,12 @@ void test_native_first_auto_yield_priority()
             {"bob.d3d9_hud", "D3D9 HUD", "Bob", SC_MOD_KIND_SDK_DLL, true, true, {}},
             {"bob.autosave_ui", "Autosave Indicator", "Bob", SC_MOD_KIND_SDK_DLL, true, true, {}},
             {"bob.flora_pack", "My Flora Editor", "Bob", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"alice.creature_overhaul", "Alice Creature Overhaul", "Alice", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"rattler.hud", "Rattler Custom HUD", "Rattler", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"bob.crashfix", "Bob Crashfix Helper", "Bob", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"dave.colorpicker", "Dave Colorpicker UI", "Dave", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"eve.multisave", "Eve Multisave Helper", "Eve", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"frank.no_intro", "Skip Intro Helper", "Frank", SC_MOD_KIND_SDK_DLL, true, true, {}},
         };
         const MatchSummary s = evaluate_inventory_with_native(mixed_stack, non_yielding);
         CHECK(s.yielded.empty());

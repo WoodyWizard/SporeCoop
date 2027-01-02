@@ -2842,7 +2842,11 @@ int32_t SC_CDECL api_find_mod(const char* mod_id, ScModQueryInfo* out_info)
         for (const auto& rec : g_mods) {
             if (!rec || !rec->enabled || !rec->loaded)
                 continue;
-            if (rec->manifest.kind == ModKind::Package)
+            if (rec->manifest.kind != ModKind::SdkDll &&
+                rec->manifest.kind != ModKind::ModApiBridge &&
+                rec->manifest.kind != ModKind::Hybrid)
+                continue;
+            if (rec->is_external_info || rec->is_package_entry)
                 continue;
             if (rec->manifest.id == "sporecoop.compathub")
                 continue;

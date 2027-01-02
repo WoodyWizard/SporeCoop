@@ -155,6 +155,16 @@ bool is_overly_generic_auto_stem(std::string_view stem) noexcept
         "clean ui theme",
         "autosave",
         "zerbie",
+        "creature overhaul",
+        "creatureoverhaul",
+        "crashfix",
+        "colorpicker",
+        "multisave",
+        "no intro",
+        "nointro",
+        "skip intro",
+        "skipintro",
+        "rattler",
     };
     for (std::string_view g : kGenericStems) {
         if (stem == g)

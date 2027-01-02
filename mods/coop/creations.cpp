@@ -1253,6 +1253,8 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
             int fe = fe_count(bid);
             uint32_t sub = 0;
             uint32_t sub_grp = bg;
+            uint32_t hint_sub = 0;
+            uint32_t hint_sub_grp = 0;
             uint32_t hint_flags = SC_PART_HINT_NONE;
             if (modsdk_hooks::part_hint_has_any()) {
                 ScPartFallbackHint hint{};
@@ -1262,6 +1264,8 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
                     if (hint.fallback_key.instance != 0u && part_known(hint.fallback_key.instance, fg)) {
                         sub = hint.fallback_key.instance;
                         sub_grp = fg;
+                        hint_sub = sub;
+                        hint_sub_grp = sub_grp;
                     }
                 }
             }
@@ -1297,21 +1301,24 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
                 pev.struct_size = static_cast<uint32_t>(sizeof(pev));
                 pev.peer_id = 0u;
                 pev.missing_part = {bid, 0x00B1B104u, bg};
-                pev.replacement_part = {sub, 0x00B1B104u, sub_grp};
+                // Leave replacement_part and omit_part zero on entry unless a mod's explicit
+                // fallback_key hint already chose a concrete replacement, so fallback hooks (+500)
+                // always distinguish native mod decisions from core defaults.
+                pev.replacement_part = hint_sub ? ScResourceKey{hint_sub, 0x00B1B104u, hint_sub_grp}
+                                                : ScResourceKey{0u, 0u, 0u};
                 pev.hint_flags = hint_flags;
-                pev.omit_part = want_omit ? 1u : 0u;
+                pev.omit_part = 0u;
                 const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_PART_SUBSTITUTE, &pev);
                 if (rc == SC_HOOK_BLOCK)
                     continue;
-                if (rc == SC_HOOK_MODIFIED) {
-                    if (pev.omit_part) {
+                if (rc == SC_HOOK_MODIFIED || pev.omit_part != 0u || pev.replacement_part.instance != 0u) {
+                    if (pev.omit_part != 0u) {
                         want_omit = true;
                         sub = 0;
-                    } else {
-                        want_omit = false;
+                    } else if (pev.replacement_part.instance != 0u) {
                         const uint32_t rep_grp = pev.replacement_part.group ? pev.replacement_part.group : bg;
-                        if (pev.replacement_part.instance != 0u &&
-                            part_known(pev.replacement_part.instance, rep_grp)) {
+                        if (part_known(pev.replacement_part.instance, rep_grp)) {
+                            want_omit = false;
                             sub = pev.replacement_part.instance;
                             sub_grp = rep_grp;
                         }
@@ -1803,14 +1810,17 @@ uint32_t runtime_part_substitute(uint32_t id, uint32_t group)
     if (!id)
         return 0;
     uint32_t sub = 0;
+    uint32_t hint_sub = 0;
     uint32_t hint_flags = SC_PART_HINT_NONE;
     if (modsdk_hooks::part_hint_has_any()) {
         ScPartFallbackHint hint{};
         if (modsdk_hooks::part_hint_lookup({id, 0x00B1B104u, group}, &hint)) {
             hint_flags = hint.flags;
             const uint32_t fg = hint.fallback_key.group ? hint.fallback_key.group : group;
-            if (hint.fallback_key.instance != 0u && part_known(hint.fallback_key.instance, fg))
+            if (hint.fallback_key.instance != 0u && part_known(hint.fallback_key.instance, fg)) {
                 sub = hint.fallback_key.instance;
+                hint_sub = sub;
+            }
         }
     }
     if (!sub) {
@@ -1849,14 +1859,18 @@ uint32_t runtime_part_substitute(uint32_t id, uint32_t group)
         pev.struct_size = static_cast<uint32_t>(sizeof(pev));
         pev.peer_id = 0u;
         pev.missing_part = {id, 0x00B1B104u, group};
-        pev.replacement_part = {sub, 0x00B1B104u, group};
+        // Leave replacement_part and omit_part zero on entry unless a mod's explicit
+        // fallback_key hint already chose a concrete replacement, so fallback hooks (+500)
+        // always distinguish native mod decisions from core defaults.
+        pev.replacement_part = hint_sub ? ScResourceKey{hint_sub, 0x00B1B104u, group}
+                                        : ScResourceKey{0u, 0u, 0u};
         pev.hint_flags = hint_flags;
-        pev.omit_part = (hint_flags & SC_PART_HINT_OMIT_ON_FALLBACK) ? 1u : 0u;
+        pev.omit_part = 0u;
         const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_PART_SUBSTITUTE, &pev);
         if (rc == SC_HOOK_BLOCK)
             return 0u;
-        if (rc == SC_HOOK_MODIFIED) {
-            if (pev.omit_part)
+        if (rc == SC_HOOK_MODIFIED || pev.omit_part != 0u || pev.replacement_part.instance != 0u) {
+            if (pev.omit_part != 0u)
                 return 0u;
             if (pev.replacement_part.instance != 0u)
                 sub = pev.replacement_part.instance;

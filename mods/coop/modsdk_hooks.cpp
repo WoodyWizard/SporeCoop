@@ -468,19 +468,42 @@ bool part_hint_lookup(const ScResourceKey& part_key, ScPartFallbackHint* out_hin
     auto& r = reg();
     std::lock_guard<std::mutex> lk(r.mu);
 
-    // Prefer exact (instance, type, group) match first, then wildcard (type==0 or group==0).
-    const ScPartFallbackHint* wildcard = nullptr;
+    auto is_compathub = [&](ScModHandle owner) -> bool {
+        auto it = r.mod_ids.find(owner);
+        return it != r.mod_ids.end() && it->second && *it->second == "sporecoop.compathub";
+    };
+
+    // Native-first priority: any hint from a native SDK / ModAPI mod beats bundled
+    // "sporecoop.compathub" regardless of registration order; exact beats wildcard within each tier.
+    const ScPartFallbackHint* native_exact = nullptr;
+    const ScPartFallbackHint* native_wild = nullptr;
+    const ScPartFallbackHint* hub_exact = nullptr;
+    const ScPartFallbackHint* hub_wild = nullptr;
+
     for (const auto& entry : r.part_hints) {
+        const bool from_hub = is_compathub(entry.owner);
         if (keys_equal(entry.hint.part_key, part_key)) {
-            *out_hint = entry.hint;
-            out_hint->struct_size = static_cast<uint32_t>(sizeof(ScPartFallbackHint));
-            return true;
+            if (!from_hub) {
+                native_exact = &entry.hint;
+                break;
+            }
+            if (!hub_exact)
+                hub_exact = &entry.hint;
+        } else if (key_matches_hint(part_key, entry.hint.part_key)) {
+            if (!from_hub) {
+                if (!native_wild)
+                    native_wild = &entry.hint;
+            } else {
+                if (!hub_wild)
+                    hub_wild = &entry.hint;
+            }
         }
-        if (!wildcard && key_matches_hint(part_key, entry.hint.part_key))
-            wildcard = &entry.hint;
     }
-    if (wildcard) {
-        *out_hint = *wildcard;
+
+    const ScPartFallbackHint* winner =
+        native_exact ? native_exact : (native_wild ? native_wild : (hub_exact ? hub_exact : hub_wild));
+    if (winner) {
+        *out_hint = *winner;
         out_hint->struct_size = static_cast<uint32_t>(sizeof(ScPartFallbackHint));
         return true;
     }
