@@ -60,18 +60,36 @@ constexpr uint32_t kSpainterCreationType  = 0x2F4E681Bu;
 constexpr uint32_t kSpainterCreationGroup = 0x40626200u;
 
 // Security & bounded-scan limits.
-constexpr size_t   kMaxDdsScanFiles     = 64u;
-constexpr size_t   kMaxWorldFiles       = 16u;
-constexpr double   kDdsPollIntervalSec  = 2.0;
-constexpr float    kMinAltOffset        = -200.0f;
-constexpr float    kMaxAltOffset        = 500.0f;
-constexpr uint32_t kMinDdsBytes         = 4u;
+constexpr size_t   kMaxDdsScanFiles           = 64u;
+constexpr size_t   kMaxKnownSheets            = 128u;
+constexpr size_t   kMaxInflightBlobs          = 8u;
+constexpr size_t   kMaxDdsPublishPerTick      = 2u;
+constexpr uint32_t kMaxRemoteDdsPerPeer       = 16u;
+constexpr uint64_t kMaxRemoteDdsBytesPerPeer  = 32ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxRemoteDdsBytesSession  = 64ull * 1024ull * 1024ull;
+constexpr uint32_t kMaxRemoteDdsWritesPerBurst = 2u;
+constexpr size_t   kMaxWorldFiles             = 16u;
+constexpr double   kDdsPollIntervalSec        = 2.0;
+constexpr float    kMinAltOffset              = -200.0f;
+constexpr float    kMaxAltOffset              = 500.0f;
+constexpr uint32_t kMinDdsBytes               = 129u; // 4-byte magic + 124-byte DDS_HEADER + >= 1 pixel byte
+constexpr uint32_t kDdsHeaderSize             = 124u;
+constexpr uint32_t kDdsPixelFormatSize        = 32u;
+constexpr uint32_t kMaxDdsDimension           = 8192u;
 
 struct KnownSheet {
-    uint64_t blob_hash64  = 0ull;
-    uint64_t last_write64 = 0ull;
-    uint32_t size_bytes   = 0u;
-    bool     published    = false;
+    uint64_t blob_hash64    = 0ull;
+    uint64_t last_write64   = 0ull;
+    uint32_t size_bytes     = 0u;
+    uint32_t owner_peer     = SC_PEER_INVALID;
+    bool     published      = false;
+    bool     rejected       = false;
+    bool     local_authored = false;
+};
+
+struct PeerDdsQuota {
+    uint32_t sheets_written = 0u;
+    uint64_t bytes_written  = 0ull;
 };
 
 struct TrackedWorldObj {
@@ -105,13 +123,18 @@ struct ShimState {
     // Base directory override (for isolated Wine testing without touching host %LOCALAPPDATA%).
     std::wstring dir_override_w;
 
-    // Spainter DDS tracking.
-    double                                 last_dds_poll_sec = -10.0;
+    // Spainter DDS tracking & DoS quotas.
+    double                                   last_dds_poll_sec        = -10.0;
     std::unordered_map<uint32_t, KnownSheet> known_sheets;
-    std::unordered_set<uint64_t>           inflight_blobs;
-    uint32_t                               dds_published     = 0u;
-    uint32_t                               dds_received      = 0u;
-    uint32_t                               dds_rejected      = 0u;
+    std::unordered_set<uint64_t>             inflight_blobs;
+    std::unordered_map<uint32_t, PeerDdsQuota> peer_dds_quotas;
+    std::unordered_map<uint64_t, uint32_t>   remote_hash_to_sheet;
+    uint64_t                                 session_remote_dds_bytes = 0ull;
+    uint64_t                                 write_burst_frame        = UINT64_MAX;
+    uint32_t                                 writes_in_burst          = 0u;
+    uint32_t                                 dds_published            = 0u;
+    uint32_t                                 dds_received             = 0u;
+    uint32_t                                 dds_rejected             = 0u;
 
     // World files tracking.
     uint32_t wfiles_uploaded   = 0u;
@@ -296,7 +319,21 @@ bool is_valid_dds_payload(const uint8_t* data, size_t len) noexcept
 {
     if (!data || len < kMinDdsBytes || len > SC_BLOB_MAX_BYTES)
         return false;
-    return data[0] == 'D' && data[1] == 'D' && data[2] == 'S' && data[3] == ' ';
+    if (data[0] != 'D' || data[1] != 'D' || data[2] != 'S' || data[3] != ' ')
+        return false;
+    const uint32_t hdr_size = read_u32_le(data + 4u);
+    const uint32_t height   = read_u32_le(data + 12u);
+    const uint32_t width    = read_u32_le(data + 16u);
+    const uint32_t pf_size  = read_u32_le(data + 76u);
+    if (hdr_size != kDdsHeaderSize)
+        return false;
+    if (height == 0u || height > kMaxDdsDimension)
+        return false;
+    if (width == 0u || width > kMaxDdsDimension)
+        return false;
+    if (pf_size != kDdsPixelFormatSize)
+        return false;
+    return true;
 }
 
 bool is_windows_reserved_stem(std::string_view name_lower)
@@ -508,19 +545,20 @@ bool write_file_atomic_w(const std::wstring& dst, const uint8_t* data, size_t le
     }
 
     FlushFileBuffers(fh);
-    if (out_mtime64) {
-        FILETIME ft_write{};
-        if (GetFileTime(fh, nullptr, nullptr, &ft_write)) {
-            *out_mtime64 = (static_cast<uint64_t>(ft_write.dwHighDateTime) << 32) |
-                           static_cast<uint64_t>(ft_write.dwLowDateTime);
-        }
-    }
     CloseHandle(fh);
 
     if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             DeleteFileW(tmp.c_str());
             return false;
+        }
+    }
+    if (out_mtime64) {
+        *out_mtime64 = 0ull;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(dst.c_str(), GetFileExInfoStandard, &fad)) {
+            *out_mtime64 = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                           static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
         }
     }
     return true;
@@ -546,6 +584,7 @@ void update_diag(CompatHubRuntime& rt)
         g.last_probe.empty() ? "" : " probe=",
         g.last_probe.empty() ? "" : g.last_probe.c_str());
     rt.diag_sporeeat = buf;
+    rt.notify_diag_changed();
 }
 
 // -------------------------------------------------------------------------
@@ -556,7 +595,57 @@ struct BlobFetchCtx {
     uint32_t generation     = 0u;
     uint32_t sheet_instance = 0u;
     uint64_t blob_hash64    = 0ull;
+    uint32_t source_peer    = SC_PEER_INVALID;
 };
+
+void refresh_write_burst_window(CompatHubRuntime& rt)
+{
+    if (rt.ready() && SC_SDK_HAS(rt.api, frame_index)) {
+        const uint64_t f = rt.api->frame_index();
+        if (f != g.write_burst_frame) {
+            g.write_burst_frame = f;
+            g.writes_in_burst = 0u;
+        }
+    }
+}
+
+bool is_hash_bound_to_other_sheet(uint64_t blob_hash64, uint32_t sheet_instance)
+{
+    auto hit = g.remote_hash_to_sheet.find(blob_hash64);
+    if (hit != g.remote_hash_to_sheet.end() && hit->second != sheet_instance)
+        return true;
+    for (const auto& [inst, ks] : g.known_sheets) {
+        if (ks.blob_hash64 == blob_hash64 && inst != sheet_instance)
+            return true;
+    }
+    return false;
+}
+
+void release_uncommitted_remote_hash(uint64_t blob_hash64, uint32_t sheet_instance)
+{
+    auto hit = g.remote_hash_to_sheet.find(blob_hash64);
+    if (hit == g.remote_hash_to_sheet.end() || hit->second != sheet_instance)
+        return;
+    for (const auto& [inst, ks] : g.known_sheets) {
+        if (inst == sheet_instance && ks.blob_hash64 == blob_hash64)
+            return;
+    }
+    g.remote_hash_to_sheet.erase(hit);
+}
+
+void reset_remote_dds_session_state()
+{
+    g.peer_dds_quotas.clear();
+    g.remote_hash_to_sheet.clear();
+    g.session_remote_dds_bytes = 0ull;
+    g.writes_in_burst = 0u;
+    g.write_burst_frame = UINT64_MAX;
+    for (auto& [inst, ks] : g.known_sheets) {
+        (void)inst;
+        ks.local_authored = false;
+        ks.owner_peer = SC_PEER_INVALID;
+    }
+}
 
 void SC_CDECL destroy_blob_fetch_ctx(void* user)
 {
@@ -573,13 +662,16 @@ void SC_CDECL on_dds_blob_received(void* user, uint64_t blob_hash64, int32_t sta
     if (status == SC_BLOB_PROGRESS)
         return;
 
-    if (!g.alive || ctx->generation != g.generation || !g.rt || !g.rt->ready())
+    if (!g.alive || ctx->generation != g.generation || !g.active_dds ||
+        !g.rt || !g.rt->active() || !g.rt->in_session) {
         return;
+    }
 
     g.inflight_blobs.erase(blob_hash64);
 
     CompatHubRuntime& rt = *g.rt;
     if (status != SC_BLOB_OK) {
+        release_uncommitted_remote_hash(blob_hash64, ctx->sheet_instance);
         if (SC_SDK_HAS(rt.api, log)) {
             rt.api->log(rt.self, SC_LOG_WARN,
                         "compathub.sporeeat: blob_request failed for sheet_%08X.dds hash=%016llX status=%d",
@@ -592,6 +684,7 @@ void SC_CDECL on_dds_blob_received(void* user, uint64_t blob_hash64, int32_t sta
     }
 
     if (!is_valid_dds_payload(data, total_bytes)) {
+        release_uncommitted_remote_hash(blob_hash64, ctx->sheet_instance);
         g.dds_rejected++;
         if (SC_SDK_HAS(rt.api, log)) {
             rt.api->log(rt.self, SC_LOG_WARN,
@@ -603,26 +696,108 @@ void SC_CDECL on_dds_blob_received(void* user, uint64_t blob_hash64, int32_t sta
         return;
     }
 
-    const std::wstring base = resolve_sporeeat_dir_w();
-    if (base.empty())
+    const uint32_t quota_peer = ctx->source_peer;
+    auto existing = g.known_sheets.find(ctx->sheet_instance);
+    if (existing != g.known_sheets.end()) {
+        if (existing->second.local_authored && existing->second.blob_hash64 != blob_hash64) {
+            release_uncommitted_remote_hash(blob_hash64, ctx->sheet_instance);
+            g.dds_rejected++;
+            if (SC_SDK_HAS(rt.api, log)) {
+                rt.api->log(rt.self, SC_LOG_WARN,
+                            "compathub.sporeeat: blocked remote overwrite of local sheet_%08X.dds (peer=%u)",
+                            static_cast<unsigned>(ctx->sheet_instance),
+                            static_cast<unsigned>(quota_peer));
+            }
+            update_diag(rt);
+            return;
+        }
+        if (existing->second.owner_peer != SC_PEER_INVALID &&
+            existing->second.owner_peer != quota_peer &&
+            quota_peer != SC_PEER_HOST) {
+            release_uncommitted_remote_hash(blob_hash64, ctx->sheet_instance);
+            g.dds_rejected++;
+            update_diag(rt);
+            return;
+        }
+    } else if (g.known_sheets.size() >= kMaxKnownSheets) {
+        release_uncommitted_remote_hash(blob_hash64, ctx->sheet_instance);
+        g.dds_rejected++;
+        update_diag(rt);
         return;
+    }
+
+    if (is_hash_bound_to_other_sheet(blob_hash64, ctx->sheet_instance)) {
+        g.dds_rejected++;
+        if (SC_SDK_HAS(rt.api, log)) {
+            rt.api->log(rt.self, SC_LOG_WARN,
+                        "compathub.sporeeat: rejected remapped DDS hash=%016llX onto sheet_%08X.dds (peer=%u)",
+                        static_cast<unsigned long long>(blob_hash64),
+                        static_cast<unsigned>(ctx->sheet_instance),
+                        static_cast<unsigned>(quota_peer));
+        }
+        update_diag(rt);
+        return;
+    }
+
+    PeerDdsQuota& pq = g.peer_dds_quotas[quota_peer];
+    if (pq.sheets_written + 1u > kMaxRemoteDdsPerPeer ||
+        pq.bytes_written + static_cast<uint64_t>(total_bytes) > kMaxRemoteDdsBytesPerPeer ||
+        g.session_remote_dds_bytes + static_cast<uint64_t>(total_bytes) > kMaxRemoteDdsBytesSession) {
+        release_uncommitted_remote_hash(blob_hash64, ctx->sheet_instance);
+        g.dds_rejected++;
+        if (SC_SDK_HAS(rt.api, log)) {
+            rt.api->log(rt.self, SC_LOG_WARN,
+                        "compathub.sporeeat: DDS receive quota exceeded for peer=%u (sheets=%u, peer_B=%llu, sess_B=%llu)",
+                        static_cast<unsigned>(quota_peer),
+                        static_cast<unsigned>(pq.sheets_written),
+                        static_cast<unsigned long long>(pq.bytes_written),
+                        static_cast<unsigned long long>(g.session_remote_dds_bytes));
+        }
+        update_diag(rt);
+        return;
+    }
+
+    refresh_write_burst_window(rt);
+    if (g.writes_in_burst >= kMaxRemoteDdsWritesPerBurst) {
+        release_uncommitted_remote_hash(blob_hash64, ctx->sheet_instance);
+        g.dds_rejected++;
+        update_diag(rt);
+        return;
+    }
+
+    const std::wstring base = resolve_sporeeat_dir_w();
+    if (base.empty()) {
+        release_uncommitted_remote_hash(blob_hash64, ctx->sheet_instance);
+        return;
+    }
     const std::wstring dst = base + L"\\dibujos\\" + format_sheet_filename_w(ctx->sheet_instance);
     uint64_t mtime64 = 0ull;
     if (write_file_atomic_w(dst, data, total_bytes, &mtime64)) {
+        g.writes_in_burst++;
+        pq.sheets_written++;
+        pq.bytes_written += static_cast<uint64_t>(total_bytes);
+        g.session_remote_dds_bytes += static_cast<uint64_t>(total_bytes);
+        g.remote_hash_to_sheet[blob_hash64] = ctx->sheet_instance;
+
         KnownSheet& ks = g.known_sheets[ctx->sheet_instance];
         ks.blob_hash64 = blob_hash64;
         ks.last_write64 = mtime64;
         ks.size_bytes = total_bytes;
+        ks.owner_peer = quota_peer;
         ks.published = true;
+        ks.rejected = false;
+        ks.local_authored = false;
         g.dds_received++;
         if (SC_SDK_HAS(rt.api, log)) {
             rt.api->log(rt.self, SC_LOG_INFO,
-                        "compathub.sporeeat: wrote Spainter sheet_%08X.dds (%u B, hash=%016llX)",
+                        "compathub.sporeeat: wrote Spainter sheet_%08X.dds (%u B, hash=%016llX, peer=%u)",
                         static_cast<unsigned>(ctx->sheet_instance),
                         static_cast<unsigned>(total_bytes),
-                        static_cast<unsigned long long>(blob_hash64));
+                        static_cast<unsigned long long>(blob_hash64),
+                        static_cast<unsigned>(quota_peer));
         }
     } else {
+        release_uncommitted_remote_hash(blob_hash64, ctx->sheet_instance);
         g.dds_rejected++;
     }
     update_diag(rt);
@@ -633,6 +808,8 @@ bool publish_sheet_file(CompatHubRuntime& rt, uint32_t sheet_instance,
                         uint64_t* out_hash = nullptr)
 {
     if (!rt.ready() || sheet_instance == 0u || !SC_SDK_HAS(rt.api, blob_publish))
+        return false;
+    if (g.known_sheets.count(sheet_instance) == 0u && g.known_sheets.size() >= kMaxKnownSheets)
         return false;
 
     const std::wstring base = resolve_sporeeat_dir_w();
@@ -646,6 +823,12 @@ bool publish_sheet_file(CompatHubRuntime& rt, uint32_t sheet_instance,
         return false;
 
     if (!is_valid_dds_payload(bytes.data(), bytes.size())) {
+        KnownSheet& ks = g.known_sheets[sheet_instance];
+        ks.blob_hash64 = 0ull;
+        ks.last_write64 = mtime64;
+        ks.size_bytes = static_cast<uint32_t>(bytes.size());
+        ks.published = false;
+        ks.rejected = true;
         g.dds_rejected++;
         update_diag(rt);
         return false;
@@ -664,7 +847,10 @@ bool publish_sheet_file(CompatHubRuntime& rt, uint32_t sheet_instance,
     ks.blob_hash64 = blob_hash64;
     ks.last_write64 = mtime64;
     ks.size_bytes = static_cast<uint32_t>(bytes.size());
+    ks.owner_peer = rt.local_peer_id;
     ks.published = true;
+    ks.rejected = false;
+    ks.local_authored = true;
     g.dds_published++;
 
     if (SC_SDK_HAS(rt.api, creation_sidecar_set)) {
@@ -699,7 +885,7 @@ bool publish_sheet_file(CompatHubRuntime& rt, uint32_t sheet_instance,
 void request_sheet_if_needed(CompatHubRuntime& rt, uint32_t sheet_instance,
                              uint64_t blob_hash64, uint32_t owner_peer)
 {
-    if (!g.active_dds || !rt.ready() || sheet_instance == 0u || blob_hash64 == 0ull)
+    if (!g.active_dds || !rt.active() || !rt.in_session || sheet_instance == 0u || blob_hash64 == 0ull)
         return;
     if (!SC_SDK_HAS(rt.api, blob_request))
         return;
@@ -710,31 +896,105 @@ void request_sheet_if_needed(CompatHubRuntime& rt, uint32_t sheet_instance,
     const std::wstring dst = base + L"\\dibujos\\" + format_sheet_filename_w(sheet_instance);
     const bool file_exists = (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES);
 
-    auto it = g.known_sheets.find(sheet_instance);
-    if (file_exists && it != g.known_sheets.end() && it->second.blob_hash64 == blob_hash64)
-        return;
-    if (g.inflight_blobs.find(blob_hash64) != g.inflight_blobs.end())
-        return;
-
     uint32_t target_peer = SC_PEER_HOST;
     if (owner_peer != SC_PEER_INVALID && owner_peer != rt.local_peer_id)
         target_peer = owner_peer;
     else if (rt.is_host && owner_peer == rt.local_peer_id)
         target_peer = SC_PEER_HOST; // local cache hit path when already published locally
+    const uint32_t quota_peer = target_peer;
 
+    auto it = g.known_sheets.find(sheet_instance);
+    if (it != g.known_sheets.end()) {
+        if (file_exists && it->second.blob_hash64 == blob_hash64)
+            return;
+        if (it->second.local_authored) {
+            g.dds_rejected++;
+            if (SC_SDK_HAS(rt.api, log)) {
+                rt.api->log(rt.self, SC_LOG_WARN,
+                            "compathub.sporeeat: rejected remote overwrite of local sheet_%08X.dds (peer=%u)",
+                            static_cast<unsigned>(sheet_instance),
+                            static_cast<unsigned>(quota_peer));
+            }
+            update_diag(rt);
+            return;
+        }
+        if (it->second.owner_peer != SC_PEER_INVALID &&
+            it->second.owner_peer != quota_peer &&
+            quota_peer != SC_PEER_HOST) {
+            g.dds_rejected++;
+            update_diag(rt);
+            return;
+        }
+    } else if (g.known_sheets.size() >= kMaxKnownSheets) {
+        g.dds_rejected++;
+        update_diag(rt);
+        return;
+    }
+
+    if (is_hash_bound_to_other_sheet(blob_hash64, sheet_instance)) {
+        g.dds_rejected++;
+        if (SC_SDK_HAS(rt.api, log)) {
+            rt.api->log(rt.self, SC_LOG_WARN,
+                        "compathub.sporeeat: rejected remapped DDS hash=%016llX onto sheet_%08X.dds (peer=%u)",
+                        static_cast<unsigned long long>(blob_hash64),
+                        static_cast<unsigned>(sheet_instance),
+                        static_cast<unsigned>(quota_peer));
+        }
+        update_diag(rt);
+        return;
+    }
+
+    if (g.inflight_blobs.find(blob_hash64) != g.inflight_blobs.end())
+        return;
+    if (g.inflight_blobs.size() >= kMaxInflightBlobs) {
+        g.dds_rejected++;
+        update_diag(rt);
+        return;
+    }
+
+    auto pq_it = g.peer_dds_quotas.find(quota_peer);
+    if (pq_it != g.peer_dds_quotas.end() &&
+        (pq_it->second.sheets_written >= kMaxRemoteDdsPerPeer ||
+         pq_it->second.bytes_written >= kMaxRemoteDdsBytesPerPeer)) {
+        g.dds_rejected++;
+        update_diag(rt);
+        return;
+    }
+    if (g.session_remote_dds_bytes >= kMaxRemoteDdsBytesSession) {
+        g.dds_rejected++;
+        update_diag(rt);
+        return;
+    }
+
+    refresh_write_burst_window(rt);
+    if (g.writes_in_burst >= kMaxRemoteDdsWritesPerBurst) {
+        g.dds_rejected++;
+        update_diag(rt);
+        return;
+    }
+
+    if (g.remote_hash_to_sheet.count(blob_hash64) == 0u &&
+        g.remote_hash_to_sheet.size() >= kMaxKnownSheets) {
+        g.dds_rejected++;
+        update_diag(rt);
+        return;
+    }
+
+    g.remote_hash_to_sheet.emplace(blob_hash64, sheet_instance);
     g.inflight_blobs.insert(blob_hash64);
-    auto* ctx = new BlobFetchCtx{g.generation, sheet_instance, blob_hash64};
+    auto* ctx = new BlobFetchCtx{g.generation, sheet_instance, blob_hash64, quota_peer};
     const int32_t rc = rt.api->blob_request(
         rt.self, target_peer, blob_hash64, &on_dds_blob_received, ctx, &destroy_blob_fetch_ctx);
     if (rc != SC_OK) {
         g.inflight_blobs.erase(blob_hash64);
+        release_uncommitted_remote_hash(blob_hash64, sheet_instance);
         delete ctx;
     }
 }
 
 void poll_dibujos_dir(CompatHubRuntime& rt, bool announce_net)
 {
-    if (!g.active_dds || !rt.ready())
+    if (!g.active_dds || !rt.active())
         return;
     const std::wstring base = resolve_sporeeat_dir_w();
     if (base.empty())
@@ -747,8 +1007,9 @@ void poll_dibujos_dir(CompatHubRuntime& rt, bool announce_net)
         return;
 
     size_t scanned = 0u;
+    size_t processed_this_tick = 0u;
     do {
-        if (scanned >= kMaxDdsScanFiles)
+        if (scanned >= kMaxDdsScanFiles || processed_this_tick >= kMaxDdsPublishPerTick)
             break;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             continue;
@@ -765,11 +1026,14 @@ void poll_dibujos_dir(CompatHubRuntime& rt, bool announce_net)
         const uint64_t mtime64 = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
                                  static_cast<uint64_t>(fd.ftLastWriteTime.dwLowDateTime);
         auto it = g.known_sheets.find(inst);
-        if (it != g.known_sheets.end() && it->second.published &&
+        if (it != g.known_sheets.end() && (it->second.published || it->second.rejected) &&
             it->second.last_write64 == mtime64 && it->second.size_bytes == static_cast<uint32_t>(fsize)) {
             continue;
         }
+        if (it == g.known_sheets.end() && g.known_sheets.size() >= kMaxKnownSheets)
+            break;
 
+        ++processed_this_tick;
         ScResourceKey ck{inst, kSpainterCreationType, kSpainterCreationGroup};
         publish_sheet_file(rt, inst, ck, announce_net);
     } while (FindNextFileW(fh, &fd));
@@ -865,6 +1129,8 @@ void mirror_world_files_upload(CompatHubRuntime& rt)
         rt.api->world_file_put(rt.self, "se_manifest",
                                reinterpret_cast<const uint8_t*>(manifest.data()),
                                static_cast<uint32_t>(manifest.size()));
+    } else if (SC_SDK_HAS(rt.api, world_file_delete)) {
+        rt.api->world_file_delete(rt.self, "se_manifest");
     }
     update_diag(rt);
 }
@@ -1041,12 +1307,13 @@ ScHookResult SC_CDECL on_creature_action(void* /*user*/, ScHookId /*hook_id*/, v
         return SC_HOOK_CONTINUE;
 
     // Detect SporeEat posture action messages (dive, flight, sleep, emote, grab, normal walk).
+    // Default radial offset to 0.0f so skip_ground_clamp preserves exact 3D game::position().
     switch (ev->action_id) {
     case 0x0644E100u:
-        push_local_posture(*g.rt, kSeFlagDive, -2.0f, 0.0f, 1.0f);
+        push_local_posture(*g.rt, kSeFlagDive, 0.0f, 0.0f, 1.0f);
         break;
     case 0x0644E200u:
-        push_local_posture(*g.rt, kSeFlagFlight, 4.0f, 0.0f, 1.5f);
+        push_local_posture(*g.rt, kSeFlagFlight, 0.0f, 0.0f, 1.5f);
         break;
     case 0x0644E300u:
         push_local_posture(*g.rt, kSeFlagSleep, 0.0f, 0.0f, 0.0f);
@@ -1079,8 +1346,7 @@ ScHookResult SC_CDECL on_play_animation(void* /*user*/, ScHookId /*hook_id*/, vo
     bool normal_loco = false;
     const uint32_t posture = classify_anim_posture(ev->anim_id, normal_loco);
     if (posture != 0u) {
-        const float default_alt = (posture & kSeFlagDive) ? -1.5f : ((posture & kSeFlagFlight) ? 3.0f : 0.0f);
-        push_local_posture(*g.rt, posture, default_alt, 0.0f, 1.0f);
+        push_local_posture(*g.rt, posture, 0.0f, 0.0f, 1.0f);
     } else if (normal_loco) {
         reset_local_posture(*g.rt);
     }
@@ -1097,11 +1363,24 @@ ScHookResult SC_CDECL on_puppet_pose(void* /*user*/, ScHookId /*hook_id*/, void*
 
     if ((ev->custom_flags & (kSeFlagDive | kSeFlagFlight)) != 0u) {
         ev->skip_ground_clamp = 1u;
-        if (std::isfinite(ev->ext_f[0]) && std::isfinite(ev->pos[2])) {
-            const float dz = std::clamp(ev->ext_f[0], kMinAltOffset, kMaxAltOffset);
-            if (std::fabs(dz) > 1e-4f) {
-                ev->pos[2] += dz;
-                ev->override_pos = 1u;
+        // Apply any explicit non-zero radial offset along normalize(ev->pos) on Spore's spherical planet.
+        if (std::isfinite(ev->ext_f[0]) &&
+            std::isfinite(ev->pos[0]) && std::isfinite(ev->pos[1]) && std::isfinite(ev->pos[2])) {
+            const float dr = std::clamp(ev->ext_f[0], kMinAltOffset, kMaxAltOffset);
+            if (std::fabs(dr) > 1e-4f) {
+                const float len2 = ev->pos[0] * ev->pos[0] +
+                                   ev->pos[1] * ev->pos[1] +
+                                   ev->pos[2] * ev->pos[2];
+                if (std::isfinite(len2) && len2 > 1e-6f) {
+                    const float len = std::sqrt(len2);
+                    if (len > 1e-3f) {
+                        const float scale = dr / len;
+                        ev->pos[0] += ev->pos[0] * scale;
+                        ev->pos[1] += ev->pos[1] * scale;
+                        ev->pos[2] += ev->pos[2] * scale;
+                        ev->override_pos = 1u;
+                    }
+                }
             }
         }
         g.pose_overrides++;
@@ -1208,7 +1487,9 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
                 rt.api->creation_sidecar_unsubscribe(rt.self, g.sub_sidecar);
             g.sub_sidecar = SC_SIDECAR_SUB_INVALID;
         }
+        g.generation++;
         g.inflight_blobs.clear();
+        reset_remote_dds_session_state();
     }
     g.active_dds = want_dds;
 
@@ -1260,16 +1541,20 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     }
     g.active_d3d = want_d3d;
 
-    if (want_base)
+    if (want_base) {
         update_diag(rt);
-    else
+    } else {
         rt.diag_sporeeat.clear();
+        rt.notify_diag_changed();
+    }
 }
 
 void on_tick(CompatHubRuntime& rt, double now_seconds, float /*dt_seconds*/)
 {
-    if (!g.alive || !g.active_dds || !rt.in_session)
+    if (!g.alive || !g.active_dds || !rt.active() || !rt.in_session)
         return;
+    g.writes_in_burst = 0u;
+    refresh_write_burst_window(rt);
     if (now_seconds - g.last_dds_poll_sec < kDdsPollIntervalSec)
         return;
     g.last_dds_poll_sec = now_seconds;
@@ -1283,7 +1568,9 @@ bool on_net_message(CompatHubRuntime& rt, uint32_t from_peer_id, uint16_t opcode
         return false;
 
     if (opcode == OP_SPOREEAT_DDS_ANNOUNCE) {
-        if (!g.active_dds || !data || len < kSpntNetSize)
+        if (!g.active_dds || !rt.active() || !rt.in_session || from_peer_id == rt.local_peer_id)
+            return true;
+        if (!data || len < kSpntNetSize)
             return true;
         if (std::memcmp(data, kSpntMagic, 4u) != 0)
             return true;
@@ -1296,7 +1583,7 @@ bool on_net_message(CompatHubRuntime& rt, uint32_t from_peer_id, uint16_t opcode
 
     if (opcode == OP_SPOREEAT_STATE) {
         // Optional compact SporeEat world/env state sync notification (Host -> Guest).
-        if (g.active_wfiles && from_peer_id == SC_PEER_HOST && !rt.is_host)
+        if (g.active_wfiles && rt.active() && rt.in_session && from_peer_id == SC_PEER_HOST && !rt.is_host)
             mirror_world_files_download(rt);
         return true;
     }
@@ -1311,8 +1598,10 @@ void on_session_change(CompatHubRuntime& rt, bool in_session, bool is_host,
         return;
 
     if (!in_session) {
+        g.generation++;
         g.world_objs.clear();
         g.inflight_blobs.clear();
+        reset_remote_dds_session_state();
         reset_local_posture(rt);
         if (g.active_dds || g.active_pose || g.active_wobj || g.active_wfiles || g.active_d3d)
             update_diag(rt);
@@ -1356,6 +1645,7 @@ void shutdown(CompatHubRuntime& rt)
     }
 
     reset_local_posture(rt);
+    reset_remote_dds_session_state();
     g.known_sheets.clear();
     g.inflight_blobs.clear();
     g.world_objs.clear();
@@ -1377,8 +1667,14 @@ void shutdown(CompatHubRuntime& rt)
 bool set_dir_override_utf8(CompatHubRuntime& rt, const char* path_utf8)
 {
     if (!path_utf8 || !*path_utf8) {
+        g.generation++;
         g.dir_override_w.clear();
         g.known_sheets.clear();
+        g.inflight_blobs.clear();
+        reset_remote_dds_session_state();
+        g.last_dds_poll_sec = -10.0;
+        if (g.active_dds || g.active_pose || g.active_wobj || g.active_wfiles || g.active_d3d)
+            update_diag(rt);
         return true;
     }
     std::wstring w = utf8_to_wide(path_utf8);
@@ -1390,9 +1686,11 @@ bool set_dir_override_utf8(CompatHubRuntime& rt, const char* path_utf8)
         w.pop_back();
     if (!is_safe_base_dir_w(w))
         return false;
+    g.generation++;
     g.dir_override_w = std::move(w);
     g.known_sheets.clear();
     g.inflight_blobs.clear();
+    reset_remote_dds_session_state();
     g.last_dds_poll_sec = -10.0;
     if (SC_SDK_HAS(rt.api, log))
         rt.api->log(rt.self, SC_LOG_INFO, "compathub.sporeeat: dir override set to '%s'", path_utf8);
@@ -1400,9 +1698,19 @@ bool set_dir_override_utf8(CompatHubRuntime& rt, const char* path_utf8)
     return true;
 }
 
+void on_peer_leave(CompatHubRuntime& rt, uint32_t peer_id)
+{
+    if (!g.alive)
+        return;
+    if (g.peer_dds_quotas.erase(peer_id) > 0u) {
+        if (g.active_dds || g.active_pose || g.active_wobj || g.active_wfiles || g.active_d3d)
+            update_diag(rt);
+    }
+}
+
 void announce_known_sheets_to_peer(CompatHubRuntime& rt, uint32_t peer_id)
 {
-    if (!g.alive || !g.active_dds || !rt.in_session || !rt.is_host)
+    if (!g.alive || !g.active_dds || !rt.active() || !rt.in_session || !rt.is_host)
         return;
     if (peer_id == SC_PEER_INVALID || peer_id == rt.local_peer_id)
         return;
@@ -1422,7 +1730,7 @@ void announce_known_sheets_to_peer(CompatHubRuntime& rt, uint32_t peer_id)
 
 bool sync_now(CompatHubRuntime& rt, uint32_t probe_instance, std::string& out_report)
 {
-    if (!g.alive) {
+    if (!g.alive || !g.rt || !rt.active()) {
         out_report = "inactive";
         return false;
     }
@@ -1491,12 +1799,41 @@ bool run_selftest(CompatHubRuntime& /*rt*/, std::string& out_report)
         return false;
     }
 
-    const uint8_t good_dds[8] = {'D', 'D', 'S', ' ', 124u, 0u, 0u, 0u};
-    const uint8_t bad_dds[8]  = {'P', 'N', 'G', ' ', 0u, 0u, 0u, 0u};
-    if (!is_valid_dds_payload(good_dds, sizeof(good_dds)) ||
-        is_valid_dds_payload(bad_dds, sizeof(bad_dds)) ||
-        is_valid_dds_payload(good_dds, 3u)) {
-        out_report = "dds_magic_failed";
+    // Valid 128-byte DDS_HEADER + 4096-byte pixel payload (4224 B total).
+    std::vector<uint8_t> good_dds(128u + 4096u, 0x5Au);
+    std::fill(good_dds.begin(), good_dds.begin() + 128u, 0u);
+    good_dds[0] = 'D';
+    good_dds[1] = 'D';
+    good_dds[2] = 'S';
+    good_dds[3] = ' ';
+    write_u32_le(good_dds.data() + 4u,  kDdsHeaderSize);      // dwSize = 124
+    write_u32_le(good_dds.data() + 8u,  0x00001007u);         // dwFlags
+    write_u32_le(good_dds.data() + 12u, 64u);                 // dwHeight = 64
+    write_u32_le(good_dds.data() + 16u, 64u);                 // dwWidth = 64
+    write_u32_le(good_dds.data() + 76u, kDdsPixelFormatSize); // ddspf.dwSize = 32
+    write_u32_le(good_dds.data() + 80u, 0x00000041u);         // ddspf.dwFlags
+    write_u32_le(good_dds.data() + 108u, 0x00001000u);        // dwCaps
+
+    std::vector<uint8_t> bad_magic = good_dds;
+    bad_magic[0] = 'P';
+    std::vector<uint8_t> bad_hdr_sz = good_dds;
+    write_u32_le(bad_hdr_sz.data() + 4u, 120u);
+    std::vector<uint8_t> bad_dim_zero = good_dds;
+    write_u32_le(bad_dim_zero.data() + 16u, 0u);
+    std::vector<uint8_t> bad_dim_huge = good_dds;
+    write_u32_le(bad_dim_huge.data() + 12u, kMaxDdsDimension + 1u);
+    std::vector<uint8_t> bad_pf_sz = good_dds;
+    write_u32_le(bad_pf_sz.data() + 76u, 16u);
+
+    if (!is_valid_dds_payload(good_dds.data(), good_dds.size()) ||
+        is_valid_dds_payload(good_dds.data(), 128u) ||
+        is_valid_dds_payload(good_dds.data(), 8u) ||
+        is_valid_dds_payload(bad_magic.data(), bad_magic.size()) ||
+        is_valid_dds_payload(bad_hdr_sz.data(), bad_hdr_sz.size()) ||
+        is_valid_dds_payload(bad_dim_zero.data(), bad_dim_zero.size()) ||
+        is_valid_dds_payload(bad_dim_huge.data(), bad_dim_huge.size()) ||
+        is_valid_dds_payload(bad_pf_sz.data(), bad_pf_sz.size())) {
+        out_report = "dds_header_failed";
         return false;
     }
 

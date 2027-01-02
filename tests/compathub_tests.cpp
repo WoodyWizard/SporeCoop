@@ -676,20 +676,69 @@ void test_pattern_matcher_and_fuzz_edge_inputs()
     CHECK(pattern_matches_filename("darkinjection", "C:\\Program Files (x86)\\SPORE\\DataEP1\\DARKINJECTION_9R.PACKAGE"));
     CHECK(pattern_matches_filename("sporeeat_", "C:\\Spore\\DataEP1\\!!!!!!!!!!!!!!!SPOREEAT_TUNING.PACKAGE"));
     CHECK(pattern_matches_filename("ips.dll", "C:\\Spore\\mLibs\\z_z_!!!_IPS.DLL"));
-    CHECK(pattern_matches_filename("!fe_", "DataEP1/!!!FE_FloraCore.package"));
+    CHECK(pattern_matches_filename("!fe_flora", "DataEP1/!!!FE_FloraCore.package"));
     CHECK(!pattern_matches_filename("sporeeat_", "!!!!!!!!!!!!!!!"));
 
-    // Negative calibration for short .dll patterns (must NOT false-positive on substring suffixes!).
+    // Negative calibration for short .dll and path-scoped patterns (must NOT false-positive!).
     CHECK(!pattern_matches_filename("ips.dll", "mLibs/ships.dll"));
     CHECK(!pattern_matches_filename("ips.dll", "mLibs/my_tips.dll"));
     CHECK(!pattern_matches_filename("version.dll", "conversion.dll"));
-    CHECK(!pattern_matches_filename("graphics.dll", "sneky_graphics.dll"));
+    CHECK(!pattern_matches_filename("ribosome_graphics.dll", "sneky_graphics.dll"));
+    CHECK(!pattern_matches_filename("ribosome/plugins/graphics.dll", "graphics.dll"));
+    CHECK(!pattern_matches_filename("ribosome/plugins/graphics.dll", "mLibs/graphics.dll"));
+    CHECK(!pattern_matches_filename("ribosome/plugins/graphics.dll", "other_ribosome/plugins/graphics.dll"));
     CHECK(!pattern_matches_filename("upe.dll", "dupe.dll"));
     CHECK(!pattern_matches_filename("acp.dll", "superacp.dll"));
     CHECK(!pattern_matches_filename("sporeeat.dll", "SporeEat.dll.bak"));
     CHECK(pattern_matches_filename("ips.dll", "mLibs/IPS.dll"));
     CHECK(pattern_matches_filename("version.dll", "SporebinEP1/VERSION.DLL"));
-    CHECK(pattern_matches_filename("graphics.dll", "ribosome/plugins/graphics.dll"));
+    CHECK(pattern_matches_filename("ribosome/plugins/graphics.dll", "ribosome/plugins/graphics.dll"));
+    CHECK(pattern_matches_filename("ribosome/plugins/graphics.dll", "C:\\Spore\\SporebinEP1\\ribosome\\plugins\\graphics.dll"));
+    CHECK(pattern_matches_filename("ribosome_graphics.dll", "ribosome_graphics.dll"));
+
+    // Explicit P1-9 negative cross-mod collision tests (must NEVER match unrelated profiles).
+    {
+        const MatchSummary davo_flora = evaluate_inventory({DetectedItem{"DataEP1/Davo_Flora_Editor.package", false, SC_PKG_SRC_DATA_EP1}});
+        CHECK_EQ(davo_flora.matched.size(), 1u);
+        if (davo_flora.matched.size() == 1u)
+            CHECK_EQ(davo_flora.matched[0].profile->index, 65u);
+        CHECK(!has_matched_slug(davo_flora, "ribosome"));
+
+        const MatchSummary generic_flora = evaluate_inventory({DetectedItem{"DataEP1/Spore_Flora_Editor.package", false, SC_PKG_SRC_DATA_EP1}});
+        CHECK(generic_flora.matched.empty());
+
+        const MatchSummary camben_dg = evaluate_inventory({DetectedItem{"DataEP1/CamBen_Dark_Genetics.package", false, SC_PKG_SRC_DATA_EP1}});
+        CHECK_EQ(camben_dg.matched.size(), 1u);
+        if (camben_dg.matched.size() == 1u)
+            CHECK_EQ(camben_dg.matched[0].profile->index, 60u);
+        CHECK(!has_matched_slug(camben_dg, "camben-color-pack"));
+
+        const MatchSummary other_cp = evaluate_inventory({DetectedItem{"DataEP1/Custom_ColorPack.package", false, SC_PKG_SRC_DATA_EP1}});
+        CHECK(other_cp.matched.empty());
+
+        const MatchSummary fe_unrelated = evaluate_inventory({
+            DetectedItem{"DataEP1/!FE_Fefluffle.package", false, SC_PKG_SRC_DATA_EP1},
+            DetectedItem{"DataEP1/!fe_fix.package", false, SC_PKG_SRC_DATA_EP1},
+        });
+        CHECK(fe_unrelated.matched.empty());
+
+        const MatchSummary bare_gfx = evaluate_inventory({
+            DetectedItem{"graphics.dll", true, 0u},
+            DetectedItem{"mLibs/graphics.dll", true, 0u},
+        });
+        CHECK(bare_gfx.matched.empty());
+
+        const MatchSummary davo_other = evaluate_inventory({DetectedItem{"DataEP1/Davo_Creature_Parts.package", false, SC_PKG_SRC_DATA_EP1}});
+        CHECK(davo_other.matched.empty());
+
+        const MatchSummary valla_other = evaluate_inventory({DetectedItem{"DataEP1/Valla_Parts_Misc.package", false, SC_PKG_SRC_DATA_EP1}});
+        CHECK(valla_other.matched.empty());
+
+        const MatchSummary eatdepth = evaluate_inventory({DetectedItem{"mLibs/EatDepth.dll", true, 0u}});
+        CHECK_EQ(eatdepth.matched.size(), 1u);
+        if (eatdepth.matched.size() == 1u)
+            CHECK_EQ(eatdepth.matched[0].profile->index, 101u);
+    }
 
     // Wildcard pattern support.
     CHECK(pattern_matches_filename("spore_locale_*.package", "Data/Spore_Locale_01.package"));

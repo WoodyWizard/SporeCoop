@@ -17,11 +17,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -34,6 +36,7 @@
 // Internal cross-TU helpers exposed by compathub_shim_sporeeat.cpp.
 namespace compathub::shim_sporeeat {
 bool set_dir_override_utf8(CompatHubRuntime& rt, const char* path_utf8);
+void on_peer_leave(CompatHubRuntime& rt, uint32_t peer_id);
 void announce_known_sheets_to_peer(CompatHubRuntime& rt, uint32_t peer_id);
 bool sync_now(CompatHubRuntime& rt, uint32_t probe_instance, std::string& out_report);
 bool run_selftest(CompatHubRuntime& rt, std::string& out_report);
@@ -45,7 +48,6 @@ using namespace compathub;
 
 struct HubContext {
     CompatHubRuntime rt{};
-    bool             alive = false;
 
     // Lightweight lifecycle/cheat hooks (always cheap; SC_HOOK_TICK registered ONLY when needed).
     ScHookHandle h_session_start = SC_HOOK_HANDLE_INVALID;
@@ -54,6 +56,7 @@ struct HubContext {
     ScHookHandle h_world_change  = SC_HOOK_HANDLE_INVALID;
     ScHookHandle h_stage_change  = SC_HOOK_HANDLE_INVALID;
     ScHookHandle h_player_join   = SC_HOOK_HANDLE_INVALID;
+    ScHookHandle h_player_leave  = SC_HOOK_HANDLE_INVALID;
     ScHookHandle h_tick          = SC_HOOK_HANDLE_INVALID;
     ScHookHandle h_cheat_cmd     = SC_HOOK_HANDLE_INVALID;
     ScSubHandle  sub_active_slugs = SC_SUB_HANDLE_INVALID;
@@ -62,13 +65,15 @@ struct HubContext {
     uint32_t effective_limits[SC_LIMIT_COUNT] = {};
     std::string active_slugs_csv;
     std::string last_selftest = "NONE";
-    std::string diag_buf;
     std::unordered_map<uint32_t, std::string> peer_slug_csv;
     std::unordered_map<uint32_t, std::string> peer_last_alert;
 };
 
-HubContext g_hub;
-ScModInfo  g_mod_info{};
+HubContext        g_hub;
+ScModInfo         g_mod_info{};
+std::atomic<bool> g_hub_alive{false};
+std::mutex        g_diag_mu;
+std::string       g_diag_buf;
 
 // -------------------------------------------------------------------------
 // String & Win32 Path Helpers
@@ -228,52 +233,66 @@ void rebuild_diag_string()
         static_cast<unsigned>(g_hub.effective_limits[SC_LIMIT_CUSTOM_SPICES]),
         g_hub.last_selftest.c_str());
 
-    g_hub.diag_buf = head;
+    std::string tmp = head;
     if (!g_hub.active_slugs_csv.empty()) {
-        g_hub.diag_buf += " slugs=";
-        g_hub.diag_buf += g_hub.active_slugs_csv;
+        tmp += " slugs=";
+        tmp += g_hub.active_slugs_csv;
     }
     if (!rt.summary.matched.empty()) {
-        g_hub.diag_buf += " mods=";
+        tmp += " mods=";
         size_t shown = 0u;
         for (const auto& m : rt.summary.matched) {
             if (!m.profile || !m.profile->slug)
                 continue;
             if (shown > 0u)
-                g_hub.diag_buf.push_back(',');
-            g_hub.diag_buf += m.profile->slug;
+                tmp.push_back(',');
+            tmp += m.profile->slug;
             if (++shown >= 12u)
                 break;
         }
     }
     if (!rt.diag_sporeeat.empty()) {
-        g_hub.diag_buf += " se(";
-        g_hub.diag_buf += rt.diag_sporeeat;
-        g_hub.diag_buf.push_back(')');
+        tmp += " se(";
+        tmp += rt.diag_sporeeat;
+        tmp.push_back(')');
     }
     if (!rt.diag_editor.empty()) {
-        g_hub.diag_buf += " ed(";
-        g_hub.diag_buf += rt.diag_editor;
-        g_hub.diag_buf.push_back(')');
+        tmp += " ed(";
+        tmp += rt.diag_editor;
+        tmp.push_back(')');
     }
     if (!rt.diag_stages.empty()) {
-        g_hub.diag_buf += " st(";
-        g_hub.diag_buf += rt.diag_stages;
-        g_hub.diag_buf.push_back(')');
+        tmp += " st(";
+        tmp += rt.diag_stages;
+        tmp.push_back(')');
     }
     if (!rt.diag_d3d_sys.empty()) {
-        g_hub.diag_buf += " sys(";
-        g_hub.diag_buf += rt.diag_d3d_sys;
-        g_hub.diag_buf.push_back(')');
+        tmp += " sys(";
+        tmp += rt.diag_d3d_sys;
+        tmp.push_back(')');
     }
+    {
+        std::lock_guard<std::mutex> lk(g_diag_mu);
+        g_diag_buf.swap(tmp);
+    }
+}
+
+std::string snapshot_diag_string()
+{
+    std::lock_guard<std::mutex> lk(g_diag_mu);
+    return g_diag_buf;
 }
 
 const char* SC_CDECL on_diag_context(void* /*user*/)
 {
-    if (!g_hub.alive)
+    if (!g_hub_alive.load(std::memory_order_acquire))
         return nullptr;
-    rebuild_diag_string();
-    return g_hub.diag_buf.c_str();
+    thread_local std::string tls_snap;
+    {
+        std::lock_guard<std::mutex> lk(g_diag_mu);
+        tls_snap = g_diag_buf;
+    }
+    return tls_snap.empty() ? nullptr : tls_snap.c_str();
 }
 
 void apply_limits(CompatHubRuntime& rt)
@@ -290,7 +309,7 @@ void apply_limits(CompatHubRuntime& rt)
 
 ScHookResult SC_CDECL on_tick(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev)
 {
-    if (!g_hub.alive || !g_hub.rt.opts.enabled || !raw_ev)
+    if (!g_hub_alive.load(std::memory_order_acquire) || !g_hub.rt.opts.enabled || !raw_ev)
         return SC_HOOK_CONTINUE;
     const auto* ev = static_cast<const ScEvTick*>(raw_ev);
     if (ev->struct_size < sizeof(ScEvTick))
@@ -392,8 +411,17 @@ void collect_inventory(CompatHubRuntime& rt, std::vector<DetectedItem>& out_item
                     continue;
                 const std::string name = wide_to_utf8(me.szModule);
                 const std::string lo = ascii_lower(name);
-                if (lo.size() > 4u && lo.compare(lo.size() - 4u, 4u, ".dll") == 0)
-                    add_item(name, true, 0u);
+                if (lo.size() > 4u && lo.compare(lo.size() - 4u, 4u, ".dll") == 0) {
+                    std::string full_lo = ascii_lower(wide_to_utf8(me.szExePath));
+                    for (char& ch : full_lo) {
+                        if (ch == '\\')
+                            ch = '/';
+                    }
+                    if (full_lo.find("/ribosome/plugins/") != std::string::npos)
+                        add_item("ribosome/plugins/" + name, true, 0u);
+                    else
+                        add_item(name, true, 0u);
+                }
             } while (Module32NextW(snap, &me));
         }
         CloseHandle(snap);
@@ -411,8 +439,9 @@ void collect_inventory(CompatHubRuntime& rt, std::vector<DetectedItem>& out_item
             add_item(dll_name, true, 0u);
     }
 
-    // 3. Scan mod DLL directories (SporebinEP1\mLibs, ModLibs, ribosome, ProgramData ModAPI mLibs, EXTRA_DIR).
-    auto scan_dir = [&](const std::wstring& dir, const wchar_t* mask, bool is_dll, uint32_t pkg_src) {
+    // 3. Scan mod DLL directories (SporebinEP1\mLibs, ModLibs, CoreLibs, ribosome, ribosome\plugins, ProgramData ModAPI mLibs, EXTRA_DIR).
+    auto scan_dir = [&](const std::wstring& dir, const wchar_t* mask, bool is_dll, uint32_t pkg_src,
+                        const std::string& item_prefix = {}) {
         if (dir.empty())
             return;
         WIN32_FIND_DATAW fd{};
@@ -425,16 +454,20 @@ void collect_inventory(CompatHubRuntime& rt, std::vector<DetectedItem>& out_item
                 break;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
                 continue;
-            add_item(wide_to_utf8(fd.cFileName), is_dll, pkg_src);
+            const std::string fname = wide_to_utf8(fd.cFileName);
+            if (!fname.empty())
+                add_item(item_prefix.empty() ? fname : (item_prefix + fname), is_dll, pkg_src);
         } while (FindNextFileW(fh, &fd));
         FindClose(fh);
     };
 
     const std::wstring exe_dir = get_exe_dir_w();
     if (!exe_dir.empty()) {
-        scan_dir(exe_dir + L"\\mLibs",    L"*.dll", true, 0u);
-        scan_dir(exe_dir + L"\\ModLibs",  L"*.dll", true, 0u);
-        scan_dir(exe_dir + L"\\ribosome", L"*.dll", true, 0u);
+        scan_dir(exe_dir + L"\\mLibs",            L"*.dll", true, 0u);
+        scan_dir(exe_dir + L"\\ModLibs",          L"*.dll", true, 0u);
+        scan_dir(exe_dir + L"\\CoreLibs",         L"*.dll", true, 0u);
+        scan_dir(exe_dir + L"\\ribosome",         L"*.dll", true, 0u);
+        scan_dir(exe_dir + L"\\ribosome\\plugins", L"*.dll", true, 0u, "ribosome/plugins/");
     }
 
     wchar_t prog_data[MAX_PATH] = {};
@@ -524,7 +557,7 @@ void compare_peer_slugs(CompatHubRuntime& rt, uint32_t peer_id, const std::strin
 void SC_CDECL on_net_recv(void* /*user*/, uint32_t from_peer_id, ScChannelId /*channel*/,
                           uint16_t opcode, const uint8_t* data, uint32_t len, uint32_t flags)
 {
-    if (!g_hub.alive)
+    if (!g_hub_alive.load(std::memory_order_acquire))
         return;
     CompatHubRuntime& rt = g_hub.rt;
 
@@ -548,7 +581,7 @@ void SC_CDECL on_net_recv(void* /*user*/, uint32_t from_peer_id, ScChannelId /*c
 void SC_CDECL on_sync_kv_slugs(void* /*user*/, const char* key, const uint8_t* data,
                                uint32_t len, uint32_t /*seq*/)
 {
-    if (!g_hub.alive || !key || std::strcmp(key, "active_slugs") != 0)
+    if (!g_hub_alive.load(std::memory_order_acquire) || !key || std::strcmp(key, "active_slugs") != 0)
         return;
     if (g_hub.rt.is_host)
         return;
@@ -579,7 +612,7 @@ void apply_option_value(CompatHubOptions& o, std::string_view key, int32_t val)
 
 void SC_CDECL on_option_changed(void* /*user*/, const char* key, int32_t new_val)
 {
-    if (!g_hub.alive || !key)
+    if (!g_hub_alive.load(std::memory_order_acquire) || !key)
         return;
     apply_option_value(g_hub.rt.opts, key, new_val);
     apply_all_shims(g_hub.rt);
@@ -697,7 +730,8 @@ void dispatch_session_change(CompatHubRuntime& rt)
     shim_d3d_sys::on_session_change(rt, rt.in_session, rt.is_host, rt.current_stage, rt.current_world_id);
 
     if (rt.in_session) {
-        publish_active_slugs(rt);
+        if (rt.opts.enabled)
+            publish_active_slugs(rt);
     } else {
         g_hub.peer_slug_csv.clear();
         g_hub.peer_last_alert.clear();
@@ -707,16 +741,28 @@ void dispatch_session_change(CompatHubRuntime& rt)
 
 ScHookResult SC_CDECL on_lifecycle_event(void* /*user*/, ScHookId hook_id, void* raw_ev)
 {
-    if (!g_hub.alive)
+    if (!g_hub_alive.load(std::memory_order_acquire))
         return SC_HOOK_CONTINUE;
     if (hook_id == SC_HOOK_PLAYER_JOIN) {
         refresh_session_snapshot(g_hub.rt);
-        if (g_hub.rt.in_session) {
+        if (g_hub.rt.in_session && g_hub.rt.opts.enabled) {
             publish_active_slugs(g_hub.rt);
             if (raw_ev) {
                 const auto* ev = static_cast<const ScEvPlayerJoin*>(raw_ev);
                 if (ev->struct_size >= sizeof(ScEvPlayerJoin))
                     shim_sporeeat::announce_known_sheets_to_peer(g_hub.rt, ev->peer_id);
+            }
+        }
+        return SC_HOOK_CONTINUE;
+    }
+    if (hook_id == SC_HOOK_PLAYER_LEAVE) {
+        refresh_session_snapshot(g_hub.rt);
+        if (raw_ev) {
+            const auto* ev = static_cast<const ScEvPlayerLeave*>(raw_ev);
+            if (ev->struct_size >= sizeof(ScEvPlayerLeave)) {
+                g_hub.peer_slug_csv.erase(ev->peer_id);
+                g_hub.peer_last_alert.erase(ev->peer_id);
+                shim_sporeeat::on_peer_leave(g_hub.rt, ev->peer_id);
             }
         }
         return SC_HOOK_CONTINUE;
@@ -779,7 +825,7 @@ bool run_compathub_selftest(CompatHubRuntime& rt, std::string& out_detail)
 
 ScHookResult SC_CDECL on_cheat_command(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev)
 {
-    if (!g_hub.alive || !raw_ev)
+    if (!g_hub_alive.load(std::memory_order_acquire) || !raw_ev)
         return SC_HOOK_CONTINUE;
     const auto* ev = static_cast<const ScEvCheatCommand*>(raw_ev);
     if (ev->struct_size < sizeof(ScEvCheatCommand) || !ev->command || !*ev->command)
@@ -806,18 +852,29 @@ ScHookResult SC_CDECL on_cheat_command(void* /*user*/, ScHookId /*hook_id*/, voi
     }
 
     CompatHubRuntime& rt = g_hub.rt;
+    if (ev->is_remote != 0u) {
+        if (SC_SDK_HAS(rt.api, log)) {
+            rt.api->log(rt.self, SC_LOG_WARN,
+                        "compathub: rejected remote admin command '%s' from peer %u",
+                        sub.c_str(), static_cast<unsigned>(ev->peer_id));
+        }
+        return SC_HOOK_BLOCK;
+    }
+
     if (sub.empty() || sub == "status") {
         rebuild_diag_string();
+        const std::string snap = snapshot_diag_string();
         if (SC_SDK_HAS(rt.api, log))
-            rt.api->log(rt.self, SC_LOG_INFO, "compathub status: %s", g_hub.diag_buf.c_str());
+            rt.api->log(rt.self, SC_LOG_INFO, "compathub status: %s", snap.c_str());
         return SC_HOOK_BLOCK;
     }
 
     if (sub == "rescan") {
         scan_and_apply(rt);
         rebuild_diag_string();
+        const std::string snap = snapshot_diag_string();
         if (SC_SDK_HAS(rt.api, log))
-            rt.api->log(rt.self, SC_LOG_INFO, "compathub rescan: %s", g_hub.diag_buf.c_str());
+            rt.api->log(rt.self, SC_LOG_INFO, "compathub rescan: %s", snap.c_str());
         return SC_HOOK_BLOCK;
     }
 
@@ -882,8 +939,9 @@ ScHookResult SC_CDECL on_cheat_command(void* /*user*/, ScHookId /*hook_id*/, voi
 
 void SC_CDECL compathub_on_unload(void)
 {
-    g_hub.alive = false;
+    g_hub_alive.store(false, std::memory_order_release);
     CompatHubRuntime& rt = g_hub.rt;
+    rt.on_diag_dirty = nullptr;
 
     shim_sporeeat::shutdown(rt);
     shim_editor::shutdown(rt);
@@ -921,12 +979,16 @@ void SC_CDECL compathub_on_unload(void)
     rt.remove_hook(g_hub.h_world_change);
     rt.remove_hook(g_hub.h_stage_change);
     rt.remove_hook(g_hub.h_player_join);
+    rt.remove_hook(g_hub.h_player_leave);
     rt.remove_hook(g_hub.h_tick);
     rt.remove_hook(g_hub.h_cheat_cmd);
 
     g_hub.peer_slug_csv.clear();
     g_hub.peer_last_alert.clear();
-    g_hub.diag_buf.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_diag_mu);
+        g_diag_buf.clear();
+    }
     g_hub.rt = CompatHubRuntime{};
 }
 
@@ -939,9 +1001,14 @@ extern "C" SC_MOD_EXPORT const ScModInfo* SC_CDECL sporecoop_mod_main(
         return nullptr;
 
     g_hub = HubContext{};
-    g_hub.alive = true;
+    {
+        std::lock_guard<std::mutex> lk(g_diag_mu);
+        g_diag_buf.clear();
+    }
     g_hub.rt.api = api;
     g_hub.rt.self = self;
+    g_hub.rt.on_diag_dirty = &rebuild_diag_string;
+    g_hub_alive.store(true, std::memory_order_release);
 
     CompatHubRuntime& rt = g_hub.rt;
     refresh_session_snapshot(rt);
@@ -978,6 +1045,7 @@ extern "C" SC_MOD_EXPORT const ScModInfo* SC_CDECL sporecoop_mod_main(
     g_hub.h_world_change  = rt.add_hook(SC_HOOK_WORLD_CHANGE,  0, &on_lifecycle_event);
     g_hub.h_stage_change  = rt.add_hook(SC_HOOK_STAGE_CHANGE,  0, &on_lifecycle_event);
     g_hub.h_player_join   = rt.add_hook(SC_HOOK_PLAYER_JOIN,   0, &on_lifecycle_event);
+    g_hub.h_player_leave  = rt.add_hook(SC_HOOK_PLAYER_LEAVE,  0, &on_lifecycle_event);
     // Higher priority (+100) so `compathub ...` executes before shim_stages' cheat guard (priority 0).
     g_hub.h_cheat_cmd     = rt.add_hook(SC_HOOK_CHEAT_COMMAND, 100, &on_cheat_command);
 

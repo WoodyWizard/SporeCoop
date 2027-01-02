@@ -103,6 +103,13 @@ struct CompatHubRuntime {
     std::string diag_editor;
     std::string diag_stages;
     std::string diag_d3d_sys;
+    void (*on_diag_dirty)() = nullptr;
+
+    void notify_diag_changed() const
+    {
+        if (on_diag_dirty)
+            on_diag_dirty();
+    }
 
     bool ready() const noexcept
     {

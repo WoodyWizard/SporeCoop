@@ -23,8 +23,16 @@ declare -A shipped=([coop.dll]=SporeCoop/mods/coop.dll [sporekit.dll]=SporeCoop/
 cp "$build/coop.dll" "$tmp/$name/coop.dll"
 cp "$build/sporekit.dll" "$tmp/$name/sporekit.dll"
 cp "$build/steam_api.dll" "$tmp/$name/steam_api.sporekit.dll"
-python3 "$ROOT/tools/pe_version.py" --expect "$ver" "$tmp/$name"/*.dll >/dev/null \
-    || { python3 "$ROOT/tools/pe_version.py" --expect "$ver" "$tmp/$name"/*.dll >&2; echo "symbols: the DLLs in $build are not $ver" >&2; exit 1; }
+python3 "$ROOT/tools/pe_version.py" --expect "$ver" \
+    "$tmp/$name/coop.dll" "$tmp/$name/sporekit.dll" "$tmp/$name/steam_api.sporekit.dll" >/dev/null \
+    || { python3 "$ROOT/tools/pe_version.py" --expect "$ver" \
+         "$tmp/$name/coop.dll" "$tmp/$name/sporekit.dll" "$tmp/$name/steam_api.sporekit.dll" >&2;
+         echo "symbols: the DLLs in $build are not $ver" >&2; exit 1; }
+has_compathub=0
+if [[ -f "$build/coop_mods/sporecoop.compathub/compathub.dll" ]]; then
+    cp "$build/coop_mods/sporecoop.compathub/compathub.dll" "$tmp/$name/compathub.dll"
+    has_compathub=1
+fi
 commit="${SPORECOOP_COMMIT:-${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}}"
 {
     echo "SporeCoop $ver debug symbols (unstripped DLLs with DWARF; image base and code are the shipped ones)"
@@ -38,6 +46,14 @@ commit="${SPORECOOP_COMMIT:-${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev
                  "repro-sha256 $(python3 "$ROOT/tools/pe_version.py" --repro-sha256 "$stage/${shipped[$f]}" | cut -d' ' -f1)"
         fi
     done
+    if [[ "$has_compathub" -eq 1 ]]; then
+        echo "file compathub.dll sha256 $(sha256sum "$tmp/$name/compathub.dll" | cut -d' ' -f1)"
+        ch_shipped="$stage/SporeCoop/mods/coop_mods/sporecoop.compathub/compathub.dll"
+        if [[ -n "$stage" && -f "$ch_shipped" ]]; then
+            echo "shipped compathub.dll sha256 $(sha256sum "$ch_shipped" | cut -d' ' -f1)" \
+                 "repro-sha256 $(python3 "$ROOT/tools/pe_version.py" --repro-sha256 "$ch_shipped" | cut -d' ' -f1)"
+        fi
+    fi
 } > "$tmp/$name/SYMBOLS.txt"
 mtime="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 0)}"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$mtime" -C "$tmp" -cf - "$name" \

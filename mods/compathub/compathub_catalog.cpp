@@ -63,6 +63,20 @@ std::string to_lower_ascii(std::string_view sv)
     return out;
 }
 
+std::string normalize_path_lower(std::string_view input)
+{
+    const std::string_view sv = trim_ascii(input);
+    std::string out;
+    out.reserve(sv.size());
+    for (char c : sv) {
+        if (c == '\\')
+            out.push_back('/');
+        else
+            out.push_back(ascii_tolower(c));
+    }
+    return out;
+}
+
 std::string extract_basename_lower(std::string_view input)
 {
     std::string_view sv = trim_ascii(input);
@@ -251,7 +265,20 @@ bool pattern_matches_filename(const char* pattern, const std::string& filename_l
     if (pat.empty())
         return false;
 
-    const std::string base = extract_basename_lower(filename_lower);
+    const std::string norm = normalize_path_lower(filename_lower);
+    if (norm.empty())
+        return false;
+
+    // Path-scoped pattern (e.g. "ribosome/plugins/graphics.dll"): match normalized suffix on '/' boundary.
+    if (pat.find('/') != std::string::npos) {
+        if (norm == pat)
+            return true;
+        return norm.size() > pat.size() &&
+               ends_with(norm, pat) &&
+               norm[norm.size() - pat.size() - 1u] == '/';
+    }
+
+    const std::string base = extract_basename_lower(norm);
     if (base.empty())
         return false;
 
@@ -284,7 +311,8 @@ MatchSummary evaluate_inventory(const std::vector<DetectedItem>& items)
 
     for (const DetectedItem& item : items) {
         const std::string_view trimmed = trim_ascii(item.filename);
-        const std::string base = extract_basename_lower(trimmed);
+        const std::string norm = normalize_path_lower(trimmed);
+        const std::string base = extract_basename_lower(norm);
         if (base.empty() || is_vanilla_stock_file(base))
             continue;
 
@@ -295,7 +323,7 @@ MatchSummary evaluate_inventory(const std::vector<DetectedItem>& items)
 
             bool matched = false;
             for (uint8_t pi = 0u; pi < p->pattern_count; ++pi) {
-                if (pattern_matches_filename(p->patterns[pi], base)) {
+                if (pattern_matches_filename(p->patterns[pi], norm)) {
                     matched = true;
                     break;
                 }

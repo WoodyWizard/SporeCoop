@@ -109,7 +109,7 @@ Activated by `SHIM_EDITOR_VALIDATION`, `SHIM_EDITOR_SERIALIZE`, and `SHIM_PART_F
   Infinite Part Scaling (`#15`), SporeStacker (`#14`), Building Base Rotation (`#69`), Building
   Symmetry/Asymmetry (`#70`), and Flora Editors (`#64`, `#65`, `#102`) while keeping defensive
   bone/anatomy guards active so mouthless or zero-bone puppets never crash receiving peers.
-* **Creation wire preservation (`SC_HOOK_CREATION_SERIALIZE`, `SC_HOOK_CREATION_BAKE`):** preserves
+* **Creation wire preservation (`SC_HOOK_CREATION_SERIALIZE`):** preserves
   Advanced Creature Paint (`#12`) per-part paint metadata, Enhanced Color Picker (`#13`) 32-bit RGB
   values, Advanced CE (`#11`) un-snapped transforms, and Spore-CreatureOutfitter (`#18`) cross-stage
   outfit attachments during outbound packing and inbound unpacking.
@@ -156,13 +156,16 @@ Activated specifically when `SHIM_SPOREEAT` matches any of the 11 shipped `Spore
 * **20 Hz diving, swimming & flight poses (`sporeeat_puppet_pose`):** exchanges custom locomotion
   state over `puppet_set_local_ext` / `puppet_get_peer_ext` and applies remote pose overrides inside
   `SC_HOOK_PUPPET_POSE` (`skip_ground_clamp = 1` during underwater diving and aerial flight).
-* **Build-mode props, dropped food & fauna (`sporeeat_world_objs`):** replicates custom placed world
-  objects across peers and late-joiners via `world_obj_upsert`, `world_obj_remove`, and
-  `world_obj_subscribe` (`SC_WOBJ_MAX_PER_MOD = 4096`).
-* **Per-world save & trait mirroring (`sporeeat_world_files`):** mirrors `%LOCALAPPDATA%\SporeEat\saves\game_*.txt`,
-  `foods_*.txt`, and `creatures_*.txt` via `world_file_put` / `world_file_get`, synchronizes live
-  environment/species snapshots over `OP_SPOREEAT_STATE = 3`, and attaches creation trait sidecars
-  via `creation_sidecar_set`.
+* **Build-mode props, dropped food & fauna (`sporeeat_world_objs`):** subscribes to replicated
+  custom placed world objects via `world_obj_subscribe` (`SC_WOBJ_MAX_PER_MOD = 4096`), tracking
+  spawned, updated, and removed objects across peers and late-joiners while bridge mods publish
+  mutations via `world_obj_upsert` / `world_obj_remove`.
+* **Per-world save & trait mirroring (`sporeeat_world_files`):** mirrors allowlisted
+  `%LOCALAPPDATA%\SporeEat\` and `%LOCALAPPDATA%\SporeEat\saves\` files (`game_*.txt`, `foods_*.txt`,
+  `creatures_*.txt`, etc.) into local per-world SDK storage (`Games-sporecoop-store\world_files\`)
+  via `world_file_put` / `world_file_get` / `world_file_delete`, attaches Spainter sheet sidecars
+  via `creation_sidecar_set` alongside `OP_SPOREEAT_DDS_ANNOUNCE = 4`, and listens on
+  `OP_SPOREEAT_STATE = 3` for host world-file refresh notifications.
 * **Scale & depth guards:** elevates `SC_LIMIT_PLANET_RADIUS_SCALE = 800` (8.0x planets),
   `SC_LIMIT_NESTS = 32`, and `SC_LIMIT_GA_PROPS = 4096`, and brackets EatDepth shader calls with
   `d3d_inside_overlay()` + `SC_HOOK_D3D_RESET`.

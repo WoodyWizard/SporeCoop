@@ -850,6 +850,11 @@ def run(mods_root):
         for con in (hc, gc):
             con.call('coop.mods rescan')
             con.call('wait.frames 30 10000')
+            ch_lines = [ln for ln in harness.out(con, 'coop.mods list').splitlines() if COMPATHUB_ID in ln]
+            if any('[Disabled]' in ln for ln in ch_lines):
+                con.call(f'coop.mods enable {COMPATHUB_ID}')
+                con.call('coop.mods rescan')
+                con.call('wait.frames 30 10000')
 
         ch_list_h = harness.out(hc, 'coop.mods list')
         ch_list_g = harness.out(gc, 'coop.mods list')
@@ -886,6 +891,91 @@ def run(mods_root):
         ck('selftest=PASS' in ch_diag_h,
            f'host: `compathub selftest` passed ({ch_diag_h.strip()[-200:]!r})')
 
+        # P2-6: Verify toggling CompatHub F9 option `enabled=0` releases raised SC_LIMIT_* back to vanilla defaults,
+        # and re-enabling `enabled=1` restores the elevated caps.
+        hc.call('coop.uistate 1')
+        st_ch = host.wait(lambda s: s.get('open') == '1' and s.get('mods', {}).get('vis'), 10, 'host F9 for CompatHub toggle')
+        if st_ch is not None:
+            if st_ch.get('page') != 'mods':
+                click_and_wait(host, 'mods', lambda: host.state().get('page') == 'mods', 'host Mods page for CompatHub', timeout=10.0)
+            # Filter to Co-op SDK mods (modsfilter1) so sporecoop.compathub is always on page 1 even with 7+ fixture packages.
+            click_and_wait(
+                host,
+                'modsfilter1',
+                lambda: (parse_mods_uistate(hc)['filter'] or {}).get('cat') == 1,
+                'filter Co-op SDK mods for CompatHub',
+            )
+            ms_ch = parse_mods_uistate(hc)
+            ch_row = next((r for r in ms_ch['rows'] if r['id'] == COMPATHUB_ID), None)
+            if ch_row is not None and (ms_ch['filter'] or {}).get('sel') != COMPATHUB_ID:
+                click_and_wait(
+                    host,
+                    f'modsel{ch_row["idx"]}',
+                    lambda: (parse_mods_uistate(hc)['filter'] or {}).get('sel') == COMPATHUB_ID,
+                    'select CompatHub row',
+                )
+            ms_ch_sel = parse_mods_uistate(hc)
+            en_opt = next((o for o in ms_ch_sel['opts'] if o['key'] == 'enabled'), None)
+            if en_opt is not None:
+                en_btn = f'modopt{en_opt["idx"]}'
+                old_en_val = en_opt['value']
+                toggled_off = click_and_wait(
+                    host,
+                    en_btn,
+                    lambda: 'enabled=0 ' in harness.out(hc, 'coop.mods diag'),
+                    'CompatHub enabled=0 toggle',
+                )
+                diag_off = harness.out(hc, 'coop.mods diag')
+                m_lim_off = re.search(
+                    r'limits=cities:(\d+),colonies:(\d+),nests:(\d+),pack:(\d+),tribe:(\d+),gaprops:(\d+),gatext:(\d+),pradius:(\d+),spices:(\d+)',
+                    diag_off,
+                )
+                ck(
+                    bool(toggled_off)
+                    and m_lim_off is not None
+                    and int(m_lim_off.group(1)) == 10
+                    and int(m_lim_off.group(2)) == 3
+                    and int(m_lim_off.group(8)) == 100,
+                    f'host: F9 CompatHub enabled=0 released SC_LIMIT_* to vanilla defaults '
+                    f'(cities={m_lim_off.group(1) if m_lim_off else "?"}, '
+                    f'colonies={m_lim_off.group(2) if m_lim_off else "?"}, '
+                    f'pradius={m_lim_off.group(8) if m_lim_off else "?"})',
+                )
+                toggled_on = click_and_wait(
+                    host,
+                    en_btn,
+                    lambda: 'enabled=1 ' in harness.out(hc, 'coop.mods diag'),
+                    'CompatHub enabled=1 restore',
+                )
+                diag_on = harness.out(hc, 'coop.mods diag')
+                m_lim_on = re.search(
+                    r'limits=cities:(\d+),colonies:(\d+),nests:(\d+),pack:(\d+),tribe:(\d+),gaprops:(\d+),gatext:(\d+),pradius:(\d+),spices:(\d+)',
+                    diag_on,
+                )
+                ck(
+                    bool(toggled_on)
+                    and m_lim_on is not None
+                    and int(m_lim_on.group(1)) > 10
+                    and int(m_lim_on.group(2)) > 3
+                    and int(m_lim_on.group(8)) >= 800,
+                    f'host: F9 CompatHub enabled=1 restored elevated SC_LIMIT_* caps '
+                    f'(old={old_en_val!r}, cities={m_lim_on.group(1) if m_lim_on else "?"}, '
+                    f'colonies={m_lim_on.group(2) if m_lim_on else "?"}, '
+                    f'pradius={m_lim_on.group(8) if m_lim_on else "?"})',
+                )
+            else:
+                ck(False, f'host: CompatHub enabled option not found in Mods inspector ({ms_ch_sel["opts"]})')
+            click_and_wait(
+                host,
+                'modsfilter0',
+                lambda: (parse_mods_uistate(hc)['filter'] or {}).get('cat') == 0,
+                'restore All mods filter',
+            )
+        else:
+            ck(False, 'host: failed to open F9 Mods tab to verify CompatHub enabled toggle')
+        hc.call('coop.uistate 0')
+        hc.call('wait.frames 10 5000')
+
         # Host & Guest connect in session -> replicate Spainter DDS sheet byte-for-byte via SDK v1.1 blobs + sidecars.
         ck(twoinst.host_up(hc), 'host: started session for CompatHub Spainter DDS replication')
         gc.call(f'coop.join 127.0.0.1:{lane.PORT}')
@@ -908,8 +998,26 @@ def run(mods_root):
         ck(bool(dds_arrived) and dds_actual == dds_expected and dds_actual[:4] == b'DDS ',
            f'guest: Spainter sheet_0A1B2C3D.dds replicated byte-for-byte (got {len(dds_actual)}/{len(dds_expected)} B)')
     finally:
+        # P2-6: Clear sporeeat_dir override and leave session BEFORE deleting temp dirs,
+        # and cleanly disable CompatHub before removing ch_dir and running final rescan.
+        for con in (hc, gc):
+            con.call('coop.uistate 0')
+            con.call('cheat compathub sporeeat_dir')
         gc.call('coop.leave')
         hc.call('coop.leave')
+        harness.wait_until(
+            lambda: any(
+                tok in harness.out(hc, 'coop.status').lower()
+                for tok in ('idle', 'disconnected', 'not connected', 'players=0', 'role=none')
+            ),
+            10,
+            step=0.3,
+            what='host left CompatHub session',
+        )
+        for con in (hc, gc):
+            con.call('wait.frames 15 5000')
+        shutil.rmtree(se_host_dir, ignore_errors=True)
+        shutil.rmtree(se_guest_dir, ignore_errors=True)
         for p in ch_created_pkgs:
             if os.path.exists(p):
                 os.remove(p)
@@ -918,14 +1026,14 @@ def run(mods_root):
                 os.rmdir(mlibs_dir)
             except OSError:
                 pass
-        shutil.rmtree(se_host_dir, ignore_errors=True)
-        shutil.rmtree(se_guest_dir, ignore_errors=True)
         for con in (hc, gc):
-            con.call('coop.mods rescan')
-            con.call('cheat compathub sporeeat_dir')
             con.call('cheat compathub rescan')
+            con.call(f'coop.mods disable {COMPATHUB_ID}')
             con.call('wait.frames 15 5000')
         shutil.rmtree(ch_dir, ignore_errors=True)
+        for con in (hc, gc):
+            con.call('coop.mods rescan')
+            con.call('wait.frames 15 5000')
 
     ck.faults(host=hc, guest=gc)
     return ck.result()

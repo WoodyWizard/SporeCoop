@@ -81,6 +81,7 @@ void update_diag(CompatHubRuntime& rt)
         static_cast<unsigned>(g.parts_omitted),
         static_cast<unsigned>(g.parts_observed));
     rt.diag_editor = buf;
+    rt.notify_diag_changed();
 }
 
 ScHookResult SC_CDECL on_validation_policy(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev)
@@ -91,8 +92,7 @@ ScHookResult SC_CDECL on_validation_policy(void* /*user*/, ScHookId /*hook_id*/,
     if (ev->struct_size < sizeof(ScEvValidationPolicy))
         return SC_HOOK_CONTINUE;
 
-    const bool allow_policy = g.rt->opts.allow_force_save || g.rt->authoritative();
-    if (!allow_policy)
+    if (!g.rt->opts.allow_force_save)
         return SC_HOOK_CONTINUE;
 
     bool permit = false;
@@ -244,10 +244,12 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     }
     g.active_part = want_part;
 
-    if (want_val || want_ser || want_part)
+    if (want_val || want_ser || want_part) {
         update_diag(rt);
-    else
+    } else {
         rt.diag_editor.clear();
+        rt.notify_diag_changed();
+    }
 }
 
 void on_tick(CompatHubRuntime& /*rt*/, double /*now_seconds*/, float /*dt_seconds*/)

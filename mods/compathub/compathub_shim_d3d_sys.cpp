@@ -70,6 +70,7 @@ void update_diag(CompatHubRuntime& rt)
         static_cast<unsigned>(g.molecular_entries),
         static_cast<unsigned>(g.cell_models_seen));
     rt.diag_d3d_sys = buf;
+    rt.notify_diag_changed();
 }
 
 void update_autosave_guard(CompatHubRuntime& rt)
@@ -272,10 +273,12 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     if (g.want_laa_warn)
         check_memory_and_laa(rt);
 
-    if (active_mask != 0u)
+    if (active_mask != 0u) {
         update_diag(rt);
-    else
+    } else {
         rt.diag_d3d_sys.clear();
+        rt.notify_diag_changed();
+    }
 }
 
 void on_tick(CompatHubRuntime& rt, double now_seconds, float /*dt_seconds*/)

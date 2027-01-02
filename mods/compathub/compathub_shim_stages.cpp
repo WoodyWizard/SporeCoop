@@ -97,13 +97,13 @@ bool keys_equal(const ScResourceKey& a, const ScResourceKey& b) noexcept
     return a.instance == b.instance && a.type == b.type && a.group == b.group;
 }
 
-bool iequals_prefix(const char* str, const char* prefix) noexcept
+bool iequals_cmd_or_ns(const char* str, const char* stem) noexcept
 {
-    if (!str || !prefix)
+    if (!str || !stem)
         return false;
-    while (*prefix) {
+    while (*stem) {
         char a = *str++;
-        char b = *prefix++;
+        char b = *stem++;
         if (a >= 'A' && a <= 'Z')
             a = static_cast<char>(a - 'A' + 'a');
         if (b >= 'A' && b <= 'Z')
@@ -111,7 +111,7 @@ bool iequals_prefix(const char* str, const char* prefix) noexcept
         if (a != b)
             return false;
     }
-    return true;
+    return *str == '\0' || *str == '.';
 }
 
 void update_diag(CompatHubRuntime& rt)
@@ -133,6 +133,7 @@ void update_diag(CompatHubRuntime& rt)
         static_cast<unsigned>(g.cheats_observed),
         static_cast<unsigned>(g.save_strips_seen));
     rt.diag_stages = buf;
+    rt.notify_diag_changed();
 }
 
 // ---- Space Badge (No Joker) ----
@@ -145,7 +146,7 @@ ScHookResult SC_CDECL on_space_badge(void* /*user*/, ScHookId /*hook_id*/, void*
     if (ev->struct_size < sizeof(ScEvSpaceBadge))
         return SC_HOOK_CONTINUE;
 
-    if (g.rt->opts.allow_no_joker && (g.rt->authoritative() || ev->is_host != 0u) && ev->is_joker_lock != 0u) {
+    if (g.rt->opts.allow_no_joker && ev->is_joker_lock != 0u) {
         ev->is_joker_lock = 0u;
         g.joker_suppressed++;
         update_diag(*g.rt);
@@ -374,8 +375,13 @@ ScHookResult SC_CDECL on_civ_vehicle_spawn(void* /*user*/, ScHookId /*hook_id*/,
     if (ev->struct_size < sizeof(ScEvCivVehicleSpawn))
         return SC_HOOK_CONTINUE;
 
-    // Allow Civ-Insanity / expanded-city vehicle spawns past vanilla city index bounds.
-    if (g.rt->summary.effective_limits[SC_LIMIT_CITIES] > 10u && ev->allow_out_of_bounds == 0u) {
+    // Allow Host-side Civ-Insanity / expanded-city vehicle spawns strictly past vanilla 0..9 bounds
+    // while preserving Guest AI suppression (BUG-1478) and Rivals guest-city protection (BUG-1581).
+    if (g.rt->summary.effective_limits[SC_LIMIT_CITIES] > 10u &&
+        ev->is_host != 0u &&
+        ev->city_index >= 10u &&
+        ev->city_index != 0xFFFFFFFFu &&
+        ev->allow_out_of_bounds == 0u) {
         ev->allow_out_of_bounds = 1u;
         g.civ_oob_allowed++;
         update_diag(*g.rt);
@@ -414,8 +420,8 @@ ScHookResult SC_CDECL on_cheat_guard(void* /*user*/, ScHookId /*hook_id*/, void*
         return SC_HOOK_CONTINUE;
 
     // Never interfere with SporeCoop's own console commands or CompatHub diagnostics.
-    if (iequals_prefix(ev->command, "coop") || iequals_prefix(ev->command, "compathub") ||
-        iequals_prefix(ev->command, "sk")) {
+    if (iequals_cmd_or_ns(ev->command, "coop") || iequals_cmd_or_ns(ev->command, "compathub") ||
+        iequals_cmd_or_ns(ev->command, "sk")) {
         return SC_HOOK_CONTINUE;
     }
 
@@ -539,10 +545,12 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     sync_hook(rt, g.h_save_strip_obj,  want_strip,                 SC_HOOK_SAVE_STRIP_OBJ,         0, &on_save_strip_obj);
     sync_hook(rt, g.h_save_strip_key,  want_strip,                 SC_HOOK_SAVE_STRIP_KEY,         0, &on_save_strip_key);
 
-    if (active_mask != 0u)
+    if (active_mask != 0u) {
         update_diag(rt);
-    else
+    } else {
         rt.diag_stages.clear();
+        rt.notify_diag_changed();
+    }
 }
 
 void on_tick(CompatHubRuntime& /*rt*/, double /*now_seconds*/, float /*dt_seconds*/)
@@ -554,6 +562,8 @@ bool on_net_message(CompatHubRuntime& rt, uint32_t from_peer_id, uint16_t opcode
 {
     if (!g.alive || opcode != OP_GA_CHECKPOINT)
         return false;
+    if (!rt.active() || (g.mask & SHIM_GA_STAGE) == 0u)
+        return true;
 
     if (from_peer_id == SC_PEER_HOST && data && len >= kGaCheckpointWireSz) {
         g.ga_ckpt.valid = true;

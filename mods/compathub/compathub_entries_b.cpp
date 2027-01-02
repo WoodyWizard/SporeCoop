@@ -9,7 +9,7 @@
 namespace compathub {
 namespace {
 
-static constexpr const char* const kPat_36[] = {"creaturepartunlockapi", "valla_spore_creaturepartunlock", "partunlockapi", "valla_parts"};
+static constexpr const char* const kPat_36[] = {"creaturepartunlockapi", "valla_spore_creaturepartunlock", "partunlockapi", "valla_partunlock"};
 static constexpr const char* const kPat_37[] = {"playasepic", "play_as_epic", "epic_play", "epicplay", "epiccreaturestage"};
 static constexpr LimitSpec kLim_37[] = {{SC_LIMIT_PACK_SIZE, 16u}};
 static constexpr const char* const kPat_38[] = {"tribalvillagefreedom", "tribal_village_freedom", "tribe_freedom", "tribalfreedom"};
@@ -49,7 +49,7 @@ static constexpr const char* const kPat_60[] = {"dark_genetics", "darkgenetics",
 static constexpr const char* const kPat_61[] = {"delta_paints", "deltaspaints", "deltapaints"};
 static constexpr const char* const kPat_62[] = {"2016_smoother", "the_smoother", "smoother_v2", "smooth_parts", "smoothparts"};
 static constexpr const char* const kPat_63[] = {"revamped_cell_editor", "revampedcelleditor", "hidden_cell_parts", "hiddencellparts", "beta_cell_parts"};
-static constexpr const char* const kPat_64[] = {"branching_evolution", "branchingevolution", "fe_reconstruction", "!fe_"};
+static constexpr const char* const kPat_64[] = {"branching_evolution", "branchingevolution", "fe_reconstruction", "!fe_flora", "fe_floraeditor"};
 static constexpr const char* const kPat_65[] = {"davofloraeditor", "davo_flora", "davosflora", "38326-davoflora"};
 static constexpr const char* const kPat_66[] = {"togglestacker", "toggle_stacker", "togglestacker.dll"};
 static constexpr const char* const kPat_67[] = {"morebackgroundbuttons", "more_background_buttons", "morebgbuttons"};

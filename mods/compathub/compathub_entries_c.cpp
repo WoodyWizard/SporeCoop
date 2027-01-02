@@ -44,9 +44,9 @@ static constexpr const char* const kPat_97[] = {"adventureslotpageexpander", "ad
 static constexpr const char* const kPat_98[] = {"captainvoicediversity", "captain_voice_diversity", "spore-captainvoice"};
 static constexpr const char* const kPat_99[] = {"animationoverrider", "animation_overrider", "spore-animationoverrider"};
 static constexpr const char* const kPat_100[] = {"newcaptainidleanimations", "captain_idle_anim", "spore-newcaptainidle"};
-static constexpr const char* const kPat_101[] = {"sporeeat.dll", "sporeeat_", "spainter", "nomansspore"};
+static constexpr const char* const kPat_101[] = {"sporeeat.dll", "eatdepth.dll", "sporeeat_", "spainter", "nomansspore"};
 static constexpr LimitSpec kLim_101[] = {{SC_LIMIT_NESTS, 32u}, {SC_LIMIT_PLANET_RADIUS_SCALE, 800u}, {SC_LIMIT_GA_PROPS, 4096u}};
-static constexpr const char* const kPat_102[] = {"version.dll", "ribosome.dll", "graphics.dll", "flora_editor", "gltf_exporter", "ribosome_core.dll"};
+static constexpr const char* const kPat_102[] = {"version.dll", "ribosome.dll", "ribosome_graphics.dll", "ribosome/plugins/graphics.dll", "flora_editor.lua", "ribosome_flora", "gltf_exporter", "ribosome_core.dll"};
 static constexpr const char* const kPat_103[] = {"molecular_stage", "molecularstage", "early_cell_stage", "earlycellstage", "supercid_molecular"};
 
 static constexpr ModProfile kEntries[kCatalogCountC] = {
