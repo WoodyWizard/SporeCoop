@@ -2601,8 +2601,50 @@ static void test_bug2149_undo_delete_act_maps_new_markers()
     verify_case(214906u, 3, 0, 1, many_existing, {{0, 1}, {0, 1}, {1, 2}}, false, false);
 }
 
+// P0-7: Elevated GA marker caps (>= 4096) must clamp chunk_total in size_t before narrowing to uint8_t
+// so 4096 (256 chunks) and 8192 (512 chunks) never wrap to 0 chunks.
+static void test_p0_7_elevated_marker_snapshot_chunks()
+{
+    const size_t counts[] = {0u, 1u, 1024u, 1025u, 4095u, 4096u, 4097u, 8192u};
+    for (size_t count : counts) {
+        HostEditor host;
+        host.max_markers = 8192u;
+        std::vector<MarkerRec> init;
+        init.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+            init.push_back(mk_marker((uint32_t)(i + 1u), 0, (float)i, 0.f, 0.f));
+
+        wire::Key3 dk = mk_key(0x70070000u + (uint32_t)count, 0x030BDEE3u, 0x408A0000u);
+        host.start_session(dk, 0x7007u, 1, 0, mk_key(0x100u), init);
+        CHECK(host.state.markers.size() == count);
+
+        auto chunks = host.build_snapshot_chunks();
+        const size_t expected_chunks =
+            count == 0u ? 1u
+                        : std::min<size_t>((count + kMaxMarkersPerChunk - 1u) / kMaxMarkersPerChunk, kMaxChunks);
+        const size_t expected_markers = std::min<size_t>(count, (size_t)kMaxChunks * kMaxMarkersPerChunk);
+
+        CHECK(chunks.size() == expected_chunks);
+        size_t total_markers = 0u;
+        GuestEditor guest;
+        guest.my_id = 1;
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            CHECK(chunks[ci].chunk_idx == (uint8_t)ci);
+            CHECK(chunks[ci].chunk_total == (uint8_t)expected_chunks);
+            CHECK(chunks[ci].markers.size() <= kMaxMarkersPerChunk);
+            total_markers += chunks[ci].markers.size();
+            const bool done = guest.on_snapshot_chunk(chunks[ci]);
+            CHECK(done == (ci + 1u == chunks.size()));
+        }
+        CHECK(total_markers == expected_markers);
+        CHECK(guest.synced);
+        CHECK(guest.state.markers.size() == expected_markers);
+    }
+}
+
 int main()
 {
+    test_p0_7_elevated_marker_snapshot_chunks();
     test_bug2149_undo_delete_act_maps_new_markers();
     test_marker_history_layout_and_reload();
     test_act_resource_undo();

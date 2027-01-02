@@ -1377,11 +1377,9 @@ struct HostEditor {
         all.reserve(state.markers.size());
         for (const auto& [uid, m] : state.markers)
             all.push_back(m);
-        uint8_t total = all.empty()
-                            ? 1
-                            : (uint8_t)((all.size() + kMaxMarkersPerChunk - 1) / kMaxMarkersPerChunk);
-        if (total > kMaxChunks)
-            total = kMaxChunks;
+        const size_t raw_chunks =
+            all.empty() ? 1u : (1u + (all.size() - 1u) / kMaxMarkersPerChunk);
+        const uint8_t total = static_cast<uint8_t>(std::clamp<size_t>(raw_chunks, 1u, kMaxChunks));
         for (uint8_t ci = 0; ci < total; ci++) {
             SnapshotChunk c;
             c.hdr = {state.draft_key, state.session_id};

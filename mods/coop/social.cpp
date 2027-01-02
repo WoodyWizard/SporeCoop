@@ -679,7 +679,7 @@ void send_pre_engage(uint16_t proxy_id)
     w.u8(K_PRE_ENGAGE);
     w.u16(proxy_id);
     if (g_guest_recruit_fix)
-        w.u8((uint8_t)std::clamp(npc::local_posse_max(), 0, social_logic::kMaxPackSize));
+        w.u8((uint8_t)std::clamp(npc::local_posse_max(), 0, effective_pack_cap()));
     C.sess->send_reliable_to(0, net::MSG_SOCIAL, w);
 }
 
@@ -2551,8 +2551,8 @@ static bool is_recruit_candidate(void* c, uint8_t from)
             same_species_key(c, pup), rel, target_is_adult, target_is_player);
     }
     return social_logic::can_recruit(g_guest_recruit_fix, allied_or_kin, game::pack_member(c),
-                                     npc::pack_count_of(from), guest_pack_cap_of(from)) ==
-           social_logic::RecruitFail::Ok;
+                                     npc::pack_count_of(from), guest_pack_cap_of(from),
+                                     effective_pack_cap()) == social_logic::RecruitFail::Ok;
 }
 
 // the native result of a won social game (0xD9BC40) without its meter UI: the species' impress
@@ -2658,21 +2658,10 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
     }
     // BUG-1843: clear residual combat/aggro stimuli and target after ApplyEvent(3) succeeds
     clear_combat_aggro(c);
-    float dna = 0;
+    float proposed_dna = 0.f;
     if (mode != 4 && a_DnaWorth) {
         const float raw_dna = thiscall<float>(a_DnaWorth, c, 1);
-        dna = raw_dna;
-        // BUG-1471: the game's social win adds the creature's DNA worth to the winner's social progress (0xD9BD36);
-        // this replica of it paid nobody's: now the guest's own (own history) or the party's (core.trait_credit)
-        if (raw_dna > 0 && raw_dna < 10000)
-            history::social_win(player, raw_dna);
-        if (raw_dna > 0 && raw_dna < 10000 && !own_progress::active()) {
-            // CC-16: in Together Own Wallet (all.shared_dna == 0), grant 100% raw spendable wallet DNA while
-            // pacing the evolution bar step (matching Host social wins & Guest kills); in Shared Pool, pace pool + bar.
-            dna = pay_host_together_dna(raw_dna);
-        }
-        // BUG-1469 (own progress, PR #209's social-win credit): the friend is that guest's: its raw DNA goes with the
-        // result below, into its own game (the host's game pays nothing)
+        proposed_dna = social_logic::sanitize_social_dna_reward(raw_dna);
     }
     if (crivals)
         g_rivals_impressed.mark(player, id, game::object_serial(c));
@@ -2686,6 +2675,9 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
     if (!crivals && H)
         flush_species_table_now(H->time_seconds());
     const uint8_t post_rel = social_logic::sanitize_result_relation(host_npc_relation(c, player));
+    // P1-12: Dispatch mutable SC_HOOK_CREATURE_SOCIAL_RESULT BEFORE paying Together-mode DNA so
+    // authoritative settlement, result packet, and notice stay 100% consistent.
+    float approved_dna = proposed_dna;
     if (modsdk_hooks::has_hooks(SC_HOOK_CREATURE_SOCIAL_RESULT)) {
         ScEvCreatureSocialResult ev{};
         ev.struct_size = static_cast<uint32_t>(sizeof(ev));
@@ -2693,13 +2685,28 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
         ev.npc_net_id = static_cast<uint32_t>(id);
         ev.outcome = (post_rel == 6u) ? 2u : 1u;
         ev.reaction_anim = anim;
-        ev.dna_reward = dna;
+        ev.dna_reward = approved_dna;
         const game::Key sk = game::species_key(c);
         ev.species_key = {sk.instance, sk.type, sk.group};
         ev.is_host = 1u;
         const ScHookResult rc = modsdk_hooks::dispatch(SC_HOOK_CREATURE_SOCIAL_RESULT, &ev);
         if (rc == SC_HOOK_MODIFIED && std::isfinite(ev.dna_reward))
-            dna = ev.dna_reward;
+            approved_dna = social_logic::sanitize_social_dna_reward(ev.dna_reward);
+    }
+    float dna = 0.f;
+    if (approved_dna > 0.f && approved_dna < 10000.f) {
+        // BUG-1471: the game's social win adds the creature's DNA worth to the winner's social progress (0xD9BD36);
+        // this replica of it paid nobody's: now the guest's own (own history) or the party's (core.trait_credit)
+        history::social_win(player, approved_dna);
+        if (!own_progress::active()) {
+            // CC-16: in Together Own Wallet (all.shared_dna == 0), grant 100% raw spendable wallet DNA while
+            // pacing the evolution bar step (matching Host social wins & Guest kills); in Shared Pool, pace pool + bar.
+            dna = pay_host_together_dna(approved_dna);
+        } else {
+            // BUG-1469 (own progress, PR #209's social-win credit): the friend is that guest's: its raw DNA goes with
+            // the result below, into its own game (the host's game pays nothing)
+            dna = approved_dna;
+        }
     }
     send_result(id, player, true, anim, dna, seq, post_rel); // BUG-2036: authoritative post-impress relation face
     release_finishing_game(player, id, true);
