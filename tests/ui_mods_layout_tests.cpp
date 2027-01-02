@@ -853,7 +853,8 @@ static void test_memory_badges_peers_options_and_tooltips()
         }
     }
 
-    // P1-24: Integer option steps cleanly by +1 / -1 wrapping lo..hi so EVERY integer value is reachable!
+    // P1-24 + REA-B-02: Integer option steps cleanly by +1 / -1 wrapping lo..hi, and independent
+    // '<' / '0 / 50' / '>' stepper rects never overlap or exceed detail_opt_btn bounds!
     {
         int v = 0;
         for (int expected = 1; expected <= 50; ++expected) {
@@ -864,6 +865,49 @@ static void test_memory_badges_peers_options_and_tooltips()
         CHECK(step_int_option(0, 0, 50, -1) == 50);   // wrap low -> high
         CHECK(step_int_option(25, 0, 50, -1) == 24);
         CHECK(step_int_option(7, 7, 7, +1) == 7);
+
+        const Rect obr{1020.f, 456.f, 1162.f, 482.f};
+        Rect dec_r, val_r, inc_r;
+        split_int_stepper_rects(obr, dec_r, val_r, inc_r);
+        CHECK(rect_inside(dec_r, obr) && rect_inside(val_r, obr) && rect_inside(inc_r, obr));
+        CHECK(!rects_overlap(dec_r, val_r) && !rects_overlap(val_r, inc_r) && !rects_overlap(dec_r, inc_r));
+        CHECK(dec_r.w() >= 28.f && dec_r.w() <= 60.f && inc_r.w() >= 28.f && inc_r.w() <= 60.f);
+        CHECK(val_r.w() >= caption_width("50 / 50") + 8.f);
+    }
+
+    // REA-B-07: Structured PeerMismatchKind renders exact direction and cause (no inverted Alice: Missing!)
+    {
+        PeerLabels pl;
+        ModPeerEntry lm{"Alice", kPeerMissing, "Alice: Required v1.0.0", "v1.0.0", PeerMismatchKind::LocalMissing, true};
+        CHECK(format_peer_entry(lm, pl) == "Alice: Required v1.0.0");
+        ModPeerEntry pm{"Bob", kPeerMissing, "Bob: Missing", "", PeerMismatchKind::PeerMissing, false};
+        CHECK(format_peer_entry(pm, pl) == "Bob: Missing");
+        ModPeerEntry pe{"Bob", kPeerMismatch, "Bob: Extra", "", PeerMismatchKind::PeerExtra, false};
+        CHECK(format_peer_entry(pe, pl) == "Bob: Extra");
+        ModPeerEntry hd{"Bob", kPeerMismatch, "Bob: Hash mismatch", "hash", PeerMismatchKind::HashDiff, true};
+        CHECK(format_peer_entry(hd, pl) == "Bob: Hash mismatch");
+        ModPeerEntry vd{"Bob", kPeerMismatch, "Bob: v1.2", "v1.2", PeerMismatchKind::VersionDiff, true};
+        CHECK(format_peer_entry(vd, pl) == "Bob: Mismatch (v1.2)");
+    }
+
+    // Gemini P1-4: EN row action width sized from Loaded/Info must be strictly narrower than unused "Disabled"
+    {
+        const auto sh = ui_layout::compute_shell(1280, 720);
+        const std::array<std::string, kFilterCount> fl = {"All", "Co-op SDK", "Packages", "External", "Issues"};
+        ModsButtonCaptions c_loaded;
+        c_loaded.row_action = "Loaded";
+        ModsButtonCaptions c_dis;
+        c_dis.row_action = "Disabled";
+        const auto lo_l = compute_mods_layout(sh, fl, 50, c_loaded);
+        const auto lo_d = compute_mods_layout(sh, fl, 50, c_dis);
+        ModsButtonCaptions c_info;
+        c_info.row_action = "Info";
+        const auto lo_i = compute_mods_layout(sh, fl, 50, c_info);
+        CHECK_MSG(lo_l.rows[0].action_btn.w() <= lo_d.rows[0].action_btn.w() - 10.f,
+                  "Loaded action width %.1f should be >= 10px narrower than Disabled %.1f",
+                  lo_l.rows[0].action_btn.w(), lo_d.rows[0].action_btn.w());
+        CHECK_MSG(lo_i.rows[0].action_btn.w() <= 88.f,
+                  "Info action width %.1f should stay compact <= 88px", lo_i.rows[0].action_btn.w());
     }
 
     // Hover tooltip wrapping & 5-locale localization via tooltip_wrap::wrap (Visual P1-6)

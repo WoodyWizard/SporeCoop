@@ -376,6 +376,174 @@ inline float compact_chat_down_y1(float body_y1, bool two_rows)
     return body_y1 + (two_rows ? 242.f : 266.f);
 }
 
+// Pure Creations Gallery header layout (REA-A-01 / Gemini P0-1):
+// NEVER scales any of the 5 category pills below caption_width + min_pad (46 px).
+// On wide/720p screens where all 5 pills fit Row 1, places Search cleanly right-aligned on Row 2 opposite
+// the count/lock summary (zero vertical height lost, zero mid-word wrapping in all 5 locales).
+// On narrow screens (800x600) where all 5 pills exceed iw, wraps pills cleanly onto 2 rows (0..2 + Search on Row 1,
+// 3..4 on Row 2) and advances status/grid below Row 2.
+struct GalleryHeaderLayout {
+    static constexpr int kCatCount = 5;
+    bool tabs_two_rows = false;
+    bool search_on_row2 = false;
+    Box tab_rects[kCatCount];
+    Box search_lbl_rect;
+    Box search_box_rect;
+    float status_y = 0.f;
+    float status_max_x2 = 0.f;
+    float grid_top_y = 0.f;
+};
+
+inline GalleryHeaderLayout compute_gallery_header_layout(float gx1, float gx2, float gy1, float tab_h,
+                                                         const float cap_widths[GalleryHeaderLayout::kCatCount],
+                                                         float search_lbl_w, float pref_search_w = 196.f,
+                                                         float pref_pad = 50.f, float min_pad = 46.f,
+                                                         float gap = 6.f)
+{
+    GalleryHeaderLayout out;
+    const float iw = std::max(1.f, gx2 - gx1);
+    const float slw = std::max(54.f, std::ceil(search_lbl_w));
+    float w[GalleryHeaderLayout::kCatCount];
+    float mw[GalleryHeaderLayout::kCatCount];
+    float pref_sum = gap * (float)(GalleryHeaderLayout::kCatCount - 1);
+    float min_sum = pref_sum;
+    for (int i = 0; i < GalleryHeaderLayout::kCatCount; ++i) {
+        mw[i] = std::max(60.f, std::ceil(cap_widths[i] + min_pad));
+        w[i] = std::max(72.f, std::ceil(cap_widths[i] + std::max(min_pad, pref_pad)));
+        pref_sum += w[i];
+        min_sum += mw[i];
+    }
+
+    auto shrink_range = [&](int lo, int hi, float max_w) {
+        const int cnt = hi - lo;
+        float tot = gap * (float)std::max(0, cnt - 1);
+        float msum = tot;
+        for (int i = lo; i < hi; ++i) {
+            tot += w[i];
+            msum += mw[i];
+        }
+        if (tot <= max_w)
+            return;
+        const float excess = tot - msum;
+        if (excess <= 0.f) {
+            for (int i = lo; i < hi; ++i)
+                w[i] = mw[i];
+            return;
+        }
+        const float cut = std::min(excess, tot - max_w);
+        const float keep = std::max(0.f, (excess - cut) / excess);
+        for (int i = lo; i < hi; ++i)
+            w[i] = mw[i] + std::floor((w[i] - mw[i]) * keep);
+    };
+
+    if (min_sum <= iw) {
+        // Row 1: all 5 category tabs cleanly un-wrapped with >= min_pad (46 px) padding.
+        // Row 2: left-aligned sub/status + right-aligned Search: [box].
+        out.tabs_two_rows = false;
+        out.search_on_row2 = true;
+        shrink_range(0, GalleryHeaderLayout::kCatCount, iw);
+        float tx = gx1;
+        for (int i = 0; i < GalleryHeaderLayout::kCatCount; ++i) {
+            out.tab_rects[i] = {tx, gy1, tx + w[i], gy1 + tab_h};
+            tx += w[i] + gap;
+        }
+        const float sy = gy1 + tab_h + 8.f;
+        const float sw = std::clamp(pref_search_w, 148.f, std::max(148.f, iw * 0.24f));
+        const float sbox_x1 = gx2 - sw;
+        const float slbl_x1 = sbox_x1 - 8.f - slw;
+        out.search_box_rect = {sbox_x1, sy, gx2, sy + 28.f};
+        out.search_lbl_rect = {slbl_x1, sy + 2.f, sbox_x1 - 8.f, sy + 26.f};
+        out.status_y = sy;
+        out.status_max_x2 = std::max(gx1 + 120.f, slbl_x1 - 12.f);
+        out.grid_top_y = sy + 36.f;
+    } else {
+        // Narrow viewport (e.g. 800x600): Row 1 holds tabs 0..2 + right-aligned Search; Row 2 holds tabs 3..4;
+        // Row 3 holds full-width sub/status above card grid.
+        out.tabs_two_rows = true;
+        out.search_on_row2 = false;
+        const float row1_tabs_min = mw[0] + mw[1] + mw[2] + 2.f * gap;
+        const float max_sw = std::max(120.f, iw - row1_tabs_min - 12.f - slw - 8.f);
+        const float sw = std::min(pref_search_w, max_sw);
+        const float sbox_x1 = gx2 - sw;
+        const float slbl_x1 = sbox_x1 - 8.f - slw;
+        shrink_range(0, 3, std::max(row1_tabs_min, slbl_x1 - 10.f - gx1));
+        float tx = gx1;
+        for (int i = 0; i < 3; ++i) {
+            out.tab_rects[i] = {tx, gy1, tx + w[i], gy1 + tab_h};
+            tx += w[i] + gap;
+        }
+        out.search_box_rect = {sbox_x1, gy1 + 1.f, gx2, gy1 + tab_h - 1.f};
+        out.search_lbl_rect = {slbl_x1, gy1 + 3.f, sbox_x1 - 8.f, gy1 + tab_h - 2.f};
+
+        const float y2 = gy1 + tab_h + 6.f;
+        shrink_range(3, GalleryHeaderLayout::kCatCount, iw);
+        tx = gx1;
+        for (int i = 3; i < GalleryHeaderLayout::kCatCount; ++i) {
+            out.tab_rects[i] = {tx, y2, tx + w[i], y2 + tab_h};
+            tx += w[i] + gap;
+        }
+        out.status_y = y2 + tab_h + 6.f;
+        out.status_max_x2 = gx2;
+        out.grid_top_y = out.status_y + 32.f;
+    }
+    return out;
+}
+
+// Pure host LAN endpoint formatter (REA-B-04 / Gemini P1-1):
+// Never slices an IPv4/IPv6:port endpoint mid-address! Normalizes ",  " -> ", ", falls back from verbose prefix
+// to compact prefix first, and if multiple endpoints still exceed max_text_w, renders whole endpoints + " (+N)".
+template <class WidthFn>
+inline std::string format_whole_endpoints_line(const std::string& long_pfx, const std::string& short_pfx,
+                                               const std::string& raw_addr, float max_text_w, WidthFn&& width_fn)
+{
+    std::vector<std::string> eps;
+    size_t pos = 0;
+    while (pos < raw_addr.size()) {
+        size_t comma = raw_addr.find(',', pos);
+        std::string tok = (comma == std::string::npos) ? raw_addr.substr(pos) : raw_addr.substr(pos, comma - pos);
+        size_t s = 0;
+        while (s < tok.size() && std::isspace((unsigned char)tok[s]))
+            ++s;
+        size_t e = tok.size();
+        while (e > s && std::isspace((unsigned char)tok[e - 1]))
+            --e;
+        if (e > s)
+            eps.push_back(tok.substr(s, e - s));
+        if (comma == std::string::npos)
+            break;
+        pos = comma + 1;
+    }
+    if (eps.empty())
+        return {};
+
+    auto join_eps = [&](size_t count) {
+        std::string out;
+        for (size_t i = 0; i < count; ++i) {
+            if (i > 0)
+                out += ", ";
+            out += eps[i];
+        }
+        if (count < eps.size())
+            out += " (+" + std::to_string(eps.size() - count) + ")";
+        return out;
+    };
+
+    const std::string all = join_eps(eps.size());
+    if (width_fn(long_pfx + all) <= max_text_w)
+        return long_pfx + all;
+    if (!short_pfx.empty() && width_fn(short_pfx + all) <= max_text_w)
+        return short_pfx + all;
+
+    const std::string& use_pfx = !short_pfx.empty() ? short_pfx : long_pfx;
+    for (size_t k = eps.size() - 1; k >= 1; --k) {
+        std::string cand = use_pfx + join_eps(k);
+        if (width_fn(cand) <= max_text_w)
+            return cand;
+    }
+    // Always preserve at least the full 1st endpoint without mid-IP truncation.
+    return use_pfx + eps[0] + (eps.size() > 1 ? (" (+" + std::to_string(eps.size() - 1) + ")") : std::string());
+}
+
 // Host session rule presets (applied through settings::can_set so locked in-play settings stay respected).
 enum RulePresetId : int {
     kPresetClassic = 0,

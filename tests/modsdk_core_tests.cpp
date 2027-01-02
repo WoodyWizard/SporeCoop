@@ -2661,6 +2661,29 @@ static void test_wave6c_audit_fixes()
         auto ord = resolve_load_order({dep_a, dep_b});
         CHECK(ord.ok() && ord.order.size() == 2);
     }
+
+    // 14. REA-B-01: Raw DBPF package wire manifest MUST preserve version "1.0.0" so Strict required_set_hash
+    //     stays 100% compatible with 0.8.18 builds (synthetic version suppression happens only in ui_snapshot()).
+    {
+        wire::mods::ModManifestEntry v100{};
+        v100.id = "pkg.test";
+        v100.version = "1.0.0";
+        v100.kind = static_cast<uint8_t>(ModKind::Package);
+        v100.tier = static_cast<uint8_t>(ModTier::GameplaySync);
+        v100.content_hash64 = 1ull;
+
+        wire::mods::ModManifestEntry vempty = v100;
+        vempty.version.clear();
+
+        const uint64_t d_v100 = compute_required_set_hash({v100});
+        const uint64_t d_empty = compute_required_set_hash({vempty});
+        CHECK(d_v100 == 0xf0c5340c4cd2770full);
+        CHECK(d_v100 != d_empty);
+        const ModMatchReport strict_same = compute_mod_diff({v100}, {v100}, MismatchPolicy::Strict);
+        CHECK(strict_same.allow_join && strict_same.mismatch_count == 0u);
+        const ModMatchReport strict_diff = compute_mod_diff({v100}, {vempty}, MismatchPolicy::Strict);
+        CHECK(!strict_diff.allow_join);
+    }
 }
 
 int main()

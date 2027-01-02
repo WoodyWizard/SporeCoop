@@ -207,6 +207,11 @@ void chat_log(const std::string& s, uint32_t argb, uint8_t sender, MessageType t
     g_chat.push(s, argb, sender, H ? H->time_seconds() : 0.0, type);
 }
 
+void chat_log_event(SystemEvent ev, const std::string& arg, const std::string& rendered, uint32_t argb)
+{
+    g_chat.push(rendered, argb, 0xFF, H ? H->time_seconds() : 0.0, MessageType::System, ev, arg);
+}
+
 // an event everybody sees (feed + lobby chat): guests send it to the host, the host relays it
 void notice(const std::string& text, int from)
 {

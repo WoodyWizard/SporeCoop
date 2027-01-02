@@ -553,7 +553,8 @@ def run(mods_root):
     hc.call('coop.mods v11 pext_set 0 0 0 0')
     gc.call('coop.mods v11 pext_set 0 0 0 0')
 
-    # Mismatch detection: guest leaves, disables example.hello_coop locally, rejoins -> BOTH Host and Guest flag mismatch
+    # P0-3 security invariant: disabling a loaded DLL without restarting MUST mark Guest 'Restart req.' (status=3)
+    # while continuing to advertise the still-loaded DLL honestly to Host (Bob: OK, no Strict bypass).
     gc.call('coop.leave')
     harness.wait_until(lambda: 'players=1' in harness.out(hc, 'coop.status'), 15, step=0.5, what='guest left')
     gc.call(f'coop.mods disable {MOD_ID}')
@@ -563,19 +564,66 @@ def run(mods_root):
         lambda: 'players=2' in harness.out(hc, 'coop.status'),
         30,
         step=0.5,
-        what='guest rejoined with mismatched mod',
+        what='guest rejoined with disabled-pending-restart mod',
     )
-    ck(bool(rejoined), 'guest: rejoined under Warn policy with missing required mod')
+    ck(bool(rejoined), 'guest: rejoined after disabling loaded mod (pending restart)')
+    gc.call('coop.uistate 1')
+    gst0 = guest.wait(lambda s: s.get('open') == '1' and s.get('mods', {}).get('vis'), 10, 'guest F9 pending restart')
+    if gst0 and gst0.get('page') != 'mods':
+        guest.click('mods')
+        guest.wait(lambda s: s.get('page') == 'mods', 10, 'guest Mods pending restart page')
+    p03_ok = harness.wait_until(
+        lambda: any(r['id'] == MOD_ID and r['status'] == 3 and not r['enabled']
+                    for r in parse_mods_uistate(gc)['rows'])
+        and any('ok' in txt.lower() for _, txt in parse_mods_uistate(hc)['peers']),
+        15,
+        step=0.5,
+        what='P0-3: guest shows Restart req. while Host still sees loaded DLL as OK',
+    )
+    ck(bool(p03_ok),
+       f'P0-3 invariant: guest shows Restart req. (status=3) and Host honestly sees loaded DLL OK '
+       f'(guest_rows={parse_mods_uistate(gc)["rows"]}, host_peers={parse_mods_uistate(hc)["peers"]})')
+    gc.call(f'coop.mods enable {MOD_ID}')
+
+    # True runtime mismatch detection: host registers a host-only GameplaySync mod via sim_native, guest rejoins
+    # under Warn policy -> BOTH Host and Guest flag status=4 mismatch with accurate direction.
+    MISMATCH_ID = 'test.host_mismatch'
+    gc.call('coop.leave')
+    harness.wait_until(lambda: 'players=1' in harness.out(hc, 'coop.status'), 15, step=0.5, what='guest left for mismatch')
+    reg_out = harness.out(hc, f'coop.mods sim_native register {MISMATCH_ID} HostMismatchMod')
+    ck('rc=0' in reg_out, f'host: registered host-only GameplaySync mismatch mod ({reg_out.strip()!r})')
+    gc.call(f'coop.join 127.0.0.1:{lane.PORT}')
+    rejoined2 = harness.wait_until(
+        lambda: 'players=2' in harness.out(hc, 'coop.status'),
+        30,
+        step=0.5,
+        what='guest rejoined with missing required host mod',
+    )
+    ck(bool(rejoined2), 'guest: rejoined under Warn policy with missing required host mod')
     mismatch_seen = harness.wait_until(
-        lambda: any(
-            ('missing' in txt.lower() or 'mismatch' in txt.lower())
-            for _, txt in parse_mods_uistate(hc)['peers']
-        ) or any(r['status'] == 4 for r in parse_mods_uistate(hc)['rows']),
+        lambda: any(r['id'] == MISMATCH_ID and r['status'] == 4 for r in parse_mods_uistate(hc)['rows']),
         15,
         step=0.5,
         what='host detects missing mod on guest',
     )
-    ck(bool(mismatch_seen), f'host: detected peer mod mismatch ({parse_mods_uistate(hc)["peers"]})')
+    if mismatch_seen:
+        ms_h = parse_mods_uistate(hc)
+        m_row = next((r for r in ms_h['rows'] if r['id'] == MISMATCH_ID), None)
+        if m_row is not None and (ms_h['filter'] or {}).get('sel') != MISMATCH_ID:
+            click_and_wait(
+                host,
+                f'modsel{m_row["idx"]}',
+                lambda: (parse_mods_uistate(hc)['filter'] or {}).get('sel') == MISMATCH_ID,
+                'select mismatched host mod',
+            )
+    host_peer_missing = harness.wait_until(
+        lambda: any('missing' in txt.lower() for _, txt in parse_mods_uistate(hc)['peers']),
+        10,
+        step=0.5,
+        what='host Inspector shows Bob: Missing',
+    )
+    ck(bool(mismatch_seen) and bool(host_peer_missing),
+       f'host: detected peer mod mismatch (rows={parse_mods_uistate(hc)["rows"]}, peers={parse_mods_uistate(hc)["peers"]})')
     time.sleep(0.30)
     save_shot(hc, 'mods_mismatch.png')
 
@@ -587,21 +635,31 @@ def run(mods_root):
         guest.wait(lambda s: s.get('page') == 'mods', 10, 'guest Mods mismatch page')
     guest_mismatch = harness.wait_until(
         lambda: any(
-            r['id'] == MOD_ID and (r['status'] == 4 or not r['enabled'])
+            r['id'] == MISMATCH_ID and r['status'] == 4
             for r in parse_mods_uistate(gc)['rows']
-        ) or any(
-            ('missing' in txt.lower() or 'mismatch' in txt.lower() or 'host' in txt.lower())
-            for _, txt in parse_mods_uistate(gc)['peers']
         ),
         15,
         step=0.5,
-        what='guest sees host missing/mismatched mod in F9 UI',
+        what='guest sees synthesized host missing mod in F9 UI',
     )
     g_probs = layout_problems(gc)
     ck(bool(guest_mismatch) and not g_probs,
        f'guest: F9 Mods tab flags Host mod mismatch with 0 layout problems (rows={parse_mods_uistate(gc)["rows"]}, peers={parse_mods_uistate(gc)["peers"]}, probs={g_probs})')
     time.sleep(0.30)
     save_shot(gc, 'mods_mismatch_guest.png')
+
+    # Unregister synthetic mismatch mod so example.hello_coop (with declarative options) is selected for 720p/800x600 checks
+    hc.call(f'coop.mods sim_native unregister {MISMATCH_ID}')
+    hc.call('wait.frames 15 5000')
+    ms_post = parse_mods_uistate(hc)
+    h_row_post = next((r for r in ms_post['rows'] if r['id'] == MOD_ID), None)
+    if h_row_post is not None and (ms_post['filter'] or {}).get('sel') != MOD_ID:
+        click_and_wait(
+            host,
+            f'modsel{h_row_post["idx"]}',
+            lambda: (parse_mods_uistate(hc)['filter'] or {}).get('sel') == MOD_ID,
+            'reselect hello mod before 720p/800x600 checks',
+        )
 
     # 1280x720 two-column Mods tab verification (Visual P0-2 + P1-10: wait past 0.25s fade after resize)
     sw0, sh0 = coop_window_layout.screen(hc)

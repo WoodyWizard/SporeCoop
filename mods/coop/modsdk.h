@@ -81,6 +81,6 @@ bool ui_set_policy(int policy, std::string& err);
 bool ui_set_option(const std::string& id, const std::string& key, int value, std::string& err);
 void ui_rescan();
 bool ui_copy_modlist(std::string* out_text = nullptr);
-void ui_open_folder();
+bool ui_open_folder();
 
 } // namespace modsdk

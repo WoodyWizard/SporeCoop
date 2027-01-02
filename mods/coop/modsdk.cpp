@@ -5995,7 +5995,9 @@ void scan_packages_in_dir(const std::wstring& dir, ScPackageSource src, const st
             rec->manifest.name = fname;
         else
             rec->manifest.name = cls.label;
-        rec->manifest.version.clear();
+        // REA-B-01: keep "1.0.0" in wire manifest so Strict required_set_hash stays 100% compatible with 0.8.18;
+        // synthetic "1.0.0" display is suppressed strictly inside ui_snapshot().
+        rec->manifest.version = "1.0.0";
         rec->manifest.kind = ModKind::Package;
         rec->manifest.tier = eff_tier;
         rec->manifest.description =
@@ -9747,7 +9749,7 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
         ModUiEntry e;
         e.id = m->manifest.id;
         e.name = m->manifest.name;
-        e.version = m->manifest.version;
+        e.version = (m->is_package_entry && m->manifest.version == "1.0.0") ? std::string() : m->manifest.version;
         e.author = m->manifest.author;
         e.description = tr_mod(*m, m->manifest.description);
         if (m->is_external_info || m->manifest.kind == ModKind::ExternalLoader)
@@ -9808,39 +9810,57 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                                 else if (eff == PeerModStatus::Extra)
                                     eff = PeerModStatus::Missing;
                             }
+                            const bool req_tier = (m->manifest.tier == ModTier::GameplaySync);
+                            const bool strict_block = req_tier && (snap.mismatch_policy == kPolicyStrict);
                             switch (eff) {
                             case PeerModStatus::Matched:
                                 pe.status_code = kPeerOk;
+                                pe.mismatch_kind = PeerMismatchKind::None;
                                 pe.detail = p.name + ": OK";
                                 break;
                             case PeerModStatus::ClientOnly:
                                 pe.status_code = kPeerOptional;
+                                pe.mismatch_kind = PeerMismatchKind::None;
                                 pe.detail = p.name + ": Client-Only";
                                 break;
                             case PeerModStatus::Missing:
-                                pe.status_code =
-                                    (m->manifest.tier == ModTier::GameplaySync) ? kPeerMissing : kPeerOptional;
+                                pe.status_code = req_tier ? kPeerMissing : kPeerOptional;
+                                pe.mismatch_kind = PeerMismatchKind::PeerMissing;
+                                pe.blocking = strict_block;
                                 pe.detail = p.name + ": Missing";
-                                if (m->manifest.tier == ModTier::GameplaySync)
+                                if (req_tier)
                                     any_peer_mismatch = true;
                                 break;
                             case PeerModStatus::Extra:
-                                pe.status_code =
-                                    (m->manifest.tier == ModTier::GameplaySync) ? kPeerMismatch : kPeerOptional;
                                 pe.version_note = remote_ver.empty() ? std::string() : ("v" + remote_ver);
-                                pe.detail = p.name + (peer_is_host_from_guest ? ": Required" : ": Extra") +
-                                            (pe.version_note.empty() ? "" : (" " + pe.version_note));
-                                if (m->manifest.tier == ModTier::GameplaySync)
+                                if (peer_is_host_from_guest) {
+                                    // Host has this mod and local Guest does not (e.g. locally unloaded/disabled).
+                                    pe.status_code = req_tier ? kPeerMissing : kPeerOptional;
+                                    pe.mismatch_kind = PeerMismatchKind::LocalMissing;
+                                    pe.detail = p.name + ": Required" +
+                                                (pe.version_note.empty() ? "" : (" " + pe.version_note));
+                                } else {
+                                    pe.status_code = req_tier ? kPeerMismatch : kPeerOptional;
+                                    pe.mismatch_kind = PeerMismatchKind::PeerExtra;
+                                    pe.detail = p.name + ": Extra" +
+                                                (pe.version_note.empty() ? "" : (" " + pe.version_note));
+                                }
+                                pe.blocking = strict_block;
+                                if (req_tier)
                                     any_peer_mismatch = true;
                                 break;
                             case PeerModStatus::VersionMismatch:
                                 pe.status_code = kPeerMismatch;
+                                pe.mismatch_kind = PeerMismatchKind::VersionDiff;
+                                pe.blocking = strict_block;
                                 pe.version_note = remote_ver.empty() ? std::string() : ("v" + remote_ver);
                                 pe.detail = p.name + ": " + (pe.version_note.empty() ? "Version mismatch" : pe.version_note);
                                 any_peer_mismatch = true;
                                 break;
                             case PeerModStatus::HashMismatch:
                                 pe.status_code = kPeerMismatch;
+                                pe.mismatch_kind = PeerMismatchKind::HashDiff;
+                                pe.blocking = strict_block;
                                 pe.version_note = "hash";
                                 pe.detail = p.name + ": Hash mismatch";
                                 any_peer_mismatch = true;
@@ -9919,7 +9939,7 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                 ModUiEntry e;
                 e.id = d.id;
                 e.name = d.id;
-                e.version = d.host_version;
+                e.version = (d.kind == ModKind::Package && d.host_version == "1.0.0") ? std::string() : d.host_version;
                 if (d.kind == ModKind::Package)
                     e.kind = kModKindPackage;
                 else if (d.kind == ModKind::ExternalLoader)
@@ -9939,8 +9959,10 @@ coop_ui::mods_layout::ModsSnapshot ui_snapshot()
                 ModPeerEntry pe;
                 pe.peer_name = host_name;
                 pe.status_code = kPeerMissing;
-                pe.version_note = d.host_version.empty() ? std::string() : ("v" + d.host_version);
-                pe.detail = host_name + ": Missing" + (pe.version_note.empty() ? "" : (" " + pe.version_note));
+                pe.mismatch_kind = PeerMismatchKind::LocalMissing;
+                pe.blocking = (d.tier == ModTier::GameplaySync && snap.mismatch_policy == kPolicyStrict);
+                pe.version_note = e.version.empty() ? std::string() : ("v" + e.version);
+                pe.detail = host_name + ": Required" + (pe.version_note.empty() ? "" : (" " + pe.version_note));
                 e.peers.push_back(std::move(pe));
                 snap.entries.push_back(std::move(e));
             }
@@ -10116,13 +10138,15 @@ bool ui_copy_modlist(std::string* out_text)
     return copied;
 }
 
-void ui_open_folder()
+bool ui_open_folder()
 {
     std::wstring dir = coop_mods_dir_w();
     if (dir.empty())
-        return;
-    CreateDirectoryW(dir.c_str(), nullptr);
-    ShellExecuteW(nullptr, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return false;
+    if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+        return false;
+    HINSTANCE rc = ShellExecuteW(nullptr, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(rc) > 32;
 }
 
 } // namespace modsdk

@@ -14,7 +14,7 @@
   "options": [
     {
       "key": "enabled",
-      "label": "Enable CompatHub",
+      "label": "Enable runtime shims",
       "kind": "toggle",
       "default_val": 1,
       "host_synced": false,

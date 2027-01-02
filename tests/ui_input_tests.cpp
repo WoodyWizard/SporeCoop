@@ -4,6 +4,7 @@
 #define COOP_UI_PURE_HELPERS_ONLY
 #include "coop_ui.h"
 #include "ui_layout.h"
+#include "chat_state.h"
 #undef COOP_UI_PURE_HELPERS_ONLY
 #include "net/utf8.h"
 #define NOTIFY_PORTABLE_ONLY
@@ -1831,6 +1832,134 @@ static void test_mods_tab_i18n_and_locked_click_integration()
         CHECK(sl.filtered.size() == 1);
         CHECK(mods[(size_t)sl.filtered[0]].id == "pkg.gamma");
         CHECK(view.selected_id == "pkg.gamma");
+    }
+
+    // 5. Wave 6D invariants: REA-A-01 gallery header 5-locale fit, REA-B-04 whole-endpoint formatting,
+    //    REA-B-05 live system chat re-localization, and REA-B-02 delayed independent '<'/'>' stepper clicks.
+    {
+        // REA-A-01: All 5 Creations Gallery category tabs >= caption_width + 46 px across 5 locales x 5 resolutions.
+        static const char* const kGalCats[5] = {"Cells", "Creatures", "Spaceships", "Civ Models", "Outfits & Captains"};
+        static const std::pair<int, int> kGalRes[] = {{800, 600}, {1024, 768}, {1280, 720}, {1440, 900}, {1920, 1080}};
+        for (const auto& r : kGalRes) {
+            const auto sh = ui_layout::compute_shell(r.first, r.second);
+            const float gx1 = sh.body.x1 + 16.f;
+            const float gx2 = sh.body.x2 - 16.f;
+            const float gy1 = sh.body.y1 + 12.f;
+            const float tab_h = sh.compact ? 28.f : 32.f;
+            for (int li = 0; li < 5; ++li) {
+                const i18n::Lang l = (i18n::Lang)li;
+                float cw[5] = {};
+                for (int i = 0; i < 5; ++i)
+                    cw[i] = caption_width(i18n::tr_lang(l, kGalCats[i]));
+                const float slw = std::max(54.f, std::round(text_width(i18n::tr_lang(l, "Search:")) + 12.f));
+                const auto gl = ui_layout::compute_gallery_header_layout(
+                    gx1, gx2, gy1, tab_h, cw, slw, sh.compact ? 148.f : 196.f, l == i18n::Lang::En ? 48.f : 52.f);
+                if (r.first >= 1280) {
+                    CHECK(!gl.tabs_two_rows);
+                    CHECK(gl.search_on_row2);
+                }
+                for (int i = 0; i < 5; ++i) {
+                    CHECK(gl.tab_rects[i].w() >= std::ceil(cw[i] + 46.f) - 0.01f);
+                    CHECK(gl.tab_rects[i].x1 >= gx1 - 0.01f && gl.tab_rects[i].x2 <= gx2 + 0.01f);
+                    for (int j = i + 1; j < 5; ++j)
+                        CHECK(!rects_overlap({gl.tab_rects[i].x1, gl.tab_rects[i].y1, gl.tab_rects[i].x2, gl.tab_rects[i].y2},
+                                             {gl.tab_rects[j].x1, gl.tab_rects[j].y1, gl.tab_rects[j].x2, gl.tab_rects[j].y2}));
+                    CHECK(!rects_overlap({gl.tab_rects[i].x1, gl.tab_rects[i].y1, gl.tab_rects[i].x2, gl.tab_rects[i].y2},
+                                         {gl.search_lbl_rect.x1, gl.search_lbl_rect.y1, gl.search_lbl_rect.x2, gl.search_lbl_rect.y2}));
+                    CHECK(!rects_overlap({gl.tab_rects[i].x1, gl.tab_rects[i].y1, gl.tab_rects[i].x2, gl.tab_rects[i].y2},
+                                         {gl.search_box_rect.x1, gl.search_box_rect.y1, gl.search_box_rect.x2, gl.search_box_rect.y2}));
+                }
+                CHECK(!rects_overlap({gl.search_lbl_rect.x1, gl.search_lbl_rect.y1, gl.search_lbl_rect.x2, gl.search_lbl_rect.y2},
+                                     {gl.search_box_rect.x1, gl.search_box_rect.y1, gl.search_box_rect.x2, gl.search_box_rect.y2}));
+                CHECK(gl.search_box_rect.x2 <= gx2 + 0.01f && gl.grid_top_y > gl.status_y);
+            }
+        }
+
+        // REA-B-04: RU 2-col host address keeps BOTH full IP:port endpoints untruncated and overflows whole endpoints.
+        {
+            const std::string ru_long = i18n::tr_lang(i18n::Lang::Ru, "Friends connect to: ");
+            const std::string ru_short = i18n::tr_lang(i18n::Lang::Ru, "Connect: ");
+            const std::string two_eps = "25.0.247.220:47812,  192.168.1.113:47812";
+            const std::string fitted = ui_layout::format_whole_endpoints_line(
+                ru_long, ru_short, two_eps, 540.f, [](const std::string& s) { return text_width(s); });
+            CHECK(fitted.find("25.0.247.220:47812") != std::string::npos);
+            CHECK(fitted.find("192.168.1.113:47812") != std::string::npos);
+            CHECK(fitted.find("...") == std::string::npos);
+            CHECK(text_width(fitted) <= 540.f);
+
+            const std::string many_eps = "25.0.247.220:47812, 192.168.1.113:47812, 10.0.0.42:47812, 172.16.0.9:47812";
+            const std::string overflow = ui_layout::format_whole_endpoints_line(
+                ru_long, ru_short, many_eps, 420.f, [](const std::string& s) { return text_width(s); });
+            CHECK(overflow.find("25.0.247.220:47812") != std::string::npos);
+            CHECK(overflow.find("(+") != std::string::npos);
+            CHECK(overflow.find("...") == std::string::npos);
+        }
+
+        // REA-B-05: System chat events re-translate on live language change while Player messages remain verbatim.
+        {
+            ChatState cs;
+            CHECK(cs.push("* hosting on UDP port 47812", 0, 0xFF, 1.0, MessageType::System,
+                          SystemEvent::HostingPort, "47812"));
+            CHECK(cs.push("* Bob joined", 0, 0xFF, 2.0, MessageType::System, SystemEvent::PlayerJoined, "Bob"));
+            CHECK(cs.push("Bob: hello there", 0xFF88CCFFu, 1, 3.0, MessageType::Player));
+            ChatWrapCache cache;
+            auto render_lang = [&](i18n::Lang l) {
+                return cache.sync_localized(
+                    cs.revision, true, (int)l, cs.messages, 0xFFFFFFFFu,
+                    [l](const ChatMessage& m) -> std::string {
+                        if (m.sys_event == SystemEvent::HostingPort)
+                            return std::string("* ") + i18n::tr_lang(l, "hosting on UDP port ") + m.sys_arg;
+                        if (m.sys_event == SystemEvent::PlayerJoined)
+                            return "* " + m.sys_arg + i18n::tr_lang(l, " joined");
+                        return m.text;
+                    },
+                    [](const std::string& s) { return std::vector<std::string>{s}; });
+            };
+            const auto en_lines = render_lang(i18n::Lang::En);
+            CHECK(en_lines.size() == 3 && en_lines[0].text == "* hosting on UDP port 47812" &&
+                  en_lines[1].text == "* Bob joined" && en_lines[2].text == "Bob: hello there");
+            const auto ru_lines = render_lang(i18n::Lang::Ru);
+            CHECK(ru_lines.size() == 3);
+            CHECK(ru_lines[0].text != en_lines[0].text && ru_lines[0].text.find("47812") != std::string::npos);
+            CHECK(ru_lines[1].text != en_lines[1].text && ru_lines[1].text.find("Bob") != std::string::npos);
+            CHECK(ru_lines[2].text == "Bob: hello there"); // Player-authored text stays verbatim!
+        }
+
+        // REA-B-02: Delayed 0.5 s LockedClickController dispatch on separate '<' and '>' stepper widgets preserves direction.
+        {
+            FakeClickEnv env;
+            coop_ui::LockedClickController ctl;
+            env.ctl = &ctl;
+            FakeWidget dec_btn{{1020.f, 456.f, 1054.f, 482.f}, "<"};
+            FakeWidget inc_btn{{1128.f, 456.f, 1162.f, 482.f}, ">"};
+            int bonus_dna = 0;
+            env.add_button(&dec_btn, [&] { bonus_dna = step_int_option(bonus_dna, 0, 50, -1); });
+            env.add_button(&inc_btn, [&] { bonus_dna = step_int_option(bonus_dna, 0, 50, +1); });
+            ctl.set_binding(&dec_btn, "modoptdec:hello:bonus_dna:0");
+            ctl.set_binding(&inc_btn, "modoptinc:hello:bonus_dna:0");
+
+            // Click '<' -> after 0.5 s delayed fallback, wraps 0 -> 50 (never +1 -> 1!).
+            env.click_x = 1037;
+            env.click_y = 469;
+            ctl.tick(true, 10.00, env);
+            CHECK(ctl.has_pending());
+            // Move click coordinates elsewhere before fallback fires (simulates cursor/resize drift during 0.5 s wait).
+            env.click_x = 1150;
+            env.click_y = 469;
+            ctl.tick(false, 10.55, env);
+            env.flush_outside();
+            CHECK(bonus_dna == 50);
+
+            // Click '>' -> wraps 50 -> 0.
+            ctl.set_binding(&dec_btn, "modoptdec:hello:bonus_dna:50");
+            ctl.set_binding(&inc_btn, "modoptinc:hello:bonus_dna:50");
+            env.click_x = 1145;
+            env.click_y = 469;
+            ctl.tick(true, 11.00, env);
+            ctl.tick(false, 11.55, env);
+            env.flush_outside();
+            CHECK(bonus_dna == 0);
+        }
     }
 }
 

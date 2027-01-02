@@ -13,12 +13,24 @@ enum class MessageType : uint8_t {
     Player = 1,
 };
 
+enum class SystemEvent : uint8_t {
+    None = 0,
+    HostingPort,
+    PlayerJoined,
+    PlayerLeft,
+    JoiningAddr,
+    JoiningMasked,
+    Disconnected,
+};
+
 struct ChatMessage {
     std::string text;
     uint32_t color = 0;
     uint8_t sender = 0xFF;
     double timestamp = 0.0;
     MessageType type = MessageType::System;
+    SystemEvent sys_event = SystemEvent::None;
+    std::string sys_arg;
 };
 
 struct ChatState {
@@ -32,23 +44,28 @@ struct ChatState {
 
     // Push a message into history. Duplicate MessageType::System events within kSystemDedupWindow are suppressed;
     // MessageType::Player messages are never suppressed by system deduplication.
-    bool push(const std::string& text, uint32_t color, uint8_t sender, double now, MessageType type)
+    bool push(const std::string& text, uint32_t color, uint8_t sender, double now, MessageType type,
+              SystemEvent sys_event = SystemEvent::None, const std::string& sys_arg = {})
     {
         if (type == MessageType::System) {
+            const std::string dedup_key =
+                sys_event != SystemEvent::None
+                    ? (std::string("#ev:") + std::to_string((int)sys_event) + ":" + sys_arg)
+                    : text;
             recent_system.erase(
                 std::remove_if(recent_system.begin(), recent_system.end(),
                                [now](const auto& e) { return now - e.second >= kSystemDedupWindow || now < e.second; }),
                 recent_system.end());
             for (const auto& e : recent_system) {
-                if (e.first == text)
+                if (e.first == dedup_key)
                     return false;
             }
             if (recent_system.size() >= kRecentSystemCap)
                 recent_system.erase(recent_system.begin());
-            recent_system.emplace_back(text, now);
+            recent_system.emplace_back(dedup_key, now);
         }
 
-        messages.push_back(ChatMessage{text, color, sender, now, type});
+        messages.push_back(ChatMessage{text, color, sender, now, type, sys_event, sys_arg});
         while (messages.size() > kMaxMessages)
             messages.pop_front();
         revision++;
@@ -67,7 +84,7 @@ struct ChatState {
     size_t size() const { return messages.size(); }
 };
 
-// Revision-keyed cache of wrapped UI chat lines, rebuilt only when ChatState::revision or wrap mode changes.
+// Revision-keyed cache of wrapped UI chat lines, rebuilt only when ChatState::revision, wrap mode, or language changes.
 struct ChatWrapCache {
     struct Line {
         std::string text;
@@ -76,31 +93,44 @@ struct ChatWrapCache {
 
     uint64_t cached_revision = 0;
     bool cached_layout_fix = false;
+    int cached_lang = -1;
     uint32_t rebuilds = 0;
     std::vector<Line> lines;
 
     void reset()
     {
         cached_revision = 0;
+        cached_lang = -1;
         lines.clear();
     }
 
-    template <class WrapFn>
-    const std::vector<Line>& sync(uint64_t revision, bool layout_fix, const std::deque<ChatMessage>& msgs,
-                                  uint32_t default_color, WrapFn&& wrap_fn)
+    template <class TextFn, class WrapFn>
+    const std::vector<Line>& sync_localized(uint64_t revision, bool layout_fix, int lang_id,
+                                            const std::deque<ChatMessage>& msgs, uint32_t default_color,
+                                            TextFn&& text_fn, WrapFn&& wrap_fn)
     {
-        if (cached_revision == revision && cached_layout_fix == layout_fix)
+        if (cached_revision == revision && cached_layout_fix == layout_fix && cached_lang == lang_id)
             return lines;
         lines.clear();
         for (const auto& m : msgs) {
-            auto wrapped = wrap_fn(m.text);
+            auto wrapped = wrap_fn(text_fn(m));
             uint32_t col = m.color ? m.color : default_color;
             for (auto& w : wrapped)
                 lines.push_back(Line{std::move(w), col});
         }
         cached_revision = revision;
         cached_layout_fix = layout_fix;
+        cached_lang = lang_id;
         rebuilds++;
         return lines;
+    }
+
+    template <class WrapFn>
+    const std::vector<Line>& sync(uint64_t revision, bool layout_fix, const std::deque<ChatMessage>& msgs,
+                                  uint32_t default_color, WrapFn&& wrap_fn)
+    {
+        return sync_localized(revision, layout_fix, 0, msgs, default_color,
+                              [](const ChatMessage& m) -> const std::string& { return m.text; },
+                              std::forward<WrapFn>(wrap_fn));
     }
 };

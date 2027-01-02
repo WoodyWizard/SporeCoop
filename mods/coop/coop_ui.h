@@ -814,7 +814,7 @@ struct Api {
     std::function<bool(const std::string& id, const std::string& key, int value, std::string& err)> mod_set_option;
     std::function<void()> mod_rescan;
     std::function<bool()> mod_copy_list;
-    std::function<void()> mod_open_folder;
+    std::function<bool()> mod_open_folder;
     uint16_t default_port = 0;
 };
 

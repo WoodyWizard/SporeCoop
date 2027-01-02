@@ -1473,7 +1473,7 @@ static void handle_disconnected(const std::string& why)
     std::string wtr = localize_disconnect_reason(shown);
     feed_kind(std::string(i18n::tr("Disconnected: ")) + wtr, "leave");
     coop_ui::session_event(false, wtr);
-    chat_log(std::string("* ") + i18n::tr("disconnected: ") + wtr);
+    chat_log_event(SystemEvent::Disconnected, wtr, std::string("* ") + i18n::tr("disconnected: ") + wtr);
     g_lobby.clear_ready_and_rtt();
     modsdk::sync_session_authority();
     end_session(EndPath::Disconnect, true);
@@ -1590,7 +1590,7 @@ static void handle_player_join(const net::PlayerInfo& p)
     }
     if (!g_sess.in_welcome()) { // BUG-1691: suppress bogus join toasts during initial MSG_WELCOME roster hydration
         feed_kind(p.name + i18n::tr(" joined the session"), "join"); // BUG-0129
-        chat_log("* " + p.name + i18n::tr(" joined"));
+        chat_log_event(SystemEvent::PlayerJoined, p.name, "* " + p.name + i18n::tr(" joined"));
     }
     g_lobby.dirty = true;
     if (g_sess.role() == net::Role::Host && p.id != 0)
@@ -2196,7 +2196,7 @@ static void handle_player_leave(uint8_t id, uint8_t reason)
     if (it == g_remotes.end())
         return;
     feed_kind(it->second.name + i18n::tr(" left"), "leave");
-    chat_log("* " + it->second.name + i18n::tr(" left"));
+    chat_log_event(SystemEvent::PlayerLeft, it->second.name, "* " + it->second.name + i18n::tr(" left"));
     g_lobby.dirty = true;
     if (id < net::kMaxPlayers)
         g_remote_pose_gen[id] = g_sess.role() == net::Role::Client ? g_sess.pose_generation(0, id) : 0;
@@ -2341,13 +2341,15 @@ static bool finish_join_with_token(const std::string& addr, uint64_t token, std:
     }
     { // the chat log goes into problem reports: no public address there; streamer mode hides all IP octets (BUG-1692)
         if (coop_ui::mask_ip_now()) {
-            chat_log(std::string("* ") + i18n::tr("joining ***.***.***.***"));
+            chat_log_event(SystemEvent::JoiningMasked, "", std::string("* ") + i18n::tr("joining ***.***.***.***"));
         } else {
             net::Endpoint ep;
             std::string e, name;
             bool numeric = net::Endpoint::parse_numeric(addr, net::kDefaultPort, ep, e, &name);
-            chat_log(std::string("* ") + i18n::tr("joining ") +
-                     (numeric ? ep.masked() : std::string(i18n::tr("a host name"))));
+            std::string shown_addr = numeric ? ep.masked() : std::string();
+            chat_log_event(SystemEvent::JoiningAddr, shown_addr,
+                           std::string("* ") + i18n::tr("joining ") +
+                               (numeric ? shown_addr : std::string(i18n::tr("a host name"))));
         }
     }
     return true;
@@ -2412,7 +2414,8 @@ bool do_host(uint16_t port, std::string& err)
     pfind::on_session_start(); // F2: the host takes its colour
     g_role_tracker.on_join(0, g_sess.player_key(0));
     feed_kind(std::string(i18n::tr("Hosting on port ")) + std::to_string(g_sess.port()), "join");
-    chat_log(std::string("* ") + i18n::tr("hosting on UDP port ") + std::to_string(g_sess.port()));
+    const std::string port_str = std::to_string(g_sess.port());
+    chat_log_event(SystemEvent::HostingPort, port_str, std::string("* ") + i18n::tr("hosting on UDP port ") + port_str);
     g_lobby.dirty = true;
     return true;
 }

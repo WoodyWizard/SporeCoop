@@ -119,11 +119,22 @@ struct ModUiOption {
     bool editable = true;
 };
 
+enum class PeerMismatchKind : uint8_t {
+    None = 0,
+    PeerMissing,  // remote peer lacks this mod that local has
+    LocalMissing, // local player lacks this mod that remote host has
+    PeerExtra,    // remote peer has an extra mod that local lacks
+    VersionDiff,  // both have the mod, versions differ
+    HashDiff,     // both have the mod, content hashes differ
+};
+
 struct ModPeerEntry {
     std::string peer_name;
     int status_code = kPeerOk; // 0=ok, 1=optional, 2=missing, 3=mismatch, 4=pending
     std::string detail;        // e.g. "Host: OK", "Bob: Missing v1.2"
     std::string version_note;  // structured non-localized note (e.g. "v1.2" or "hash") for 5-locale formatting
+    PeerMismatchKind mismatch_kind = PeerMismatchKind::None;
+    bool blocking = false;     // true only when policy strictly blocks joining on this mismatch
 };
 
 struct ModUiEntry {
@@ -215,6 +226,17 @@ inline int step_int_option(int cur, int min_val, int max_val, int delta = 1)
     if (delta < 0)
         return c <= lo ? hi : (c - 1);
     return c >= hi ? lo : (c + 1);
+}
+
+// Pure integer stepper layout (REA-B-02): splits an option button slot into independent '<' decrement button,
+// centered value readout ("0 / 50"), and '>' increment button so click direction never depends on raw HWND coords
+// and stays intact across window resizes and 0.5 s delayed LockedClickController fallback dispatch.
+inline void split_int_stepper_rects(const Rect& obr, Rect& dec_btn, Rect& val_lbl, Rect& inc_btn)
+{
+    const float bw = std::clamp(std::floor(obr.w() * 0.22f), 28.f, 32.f);
+    dec_btn = {obr.x1, obr.y1, obr.x1 + bw, obr.y2};
+    inc_btn = {obr.x2 - bw, obr.y1, obr.x2, obr.y2};
+    val_lbl = {dec_btn.x2 + 2.f, obr.y1 + 2.f, std::max(dec_btn.x2 + 12.f, inc_btn.x1 - 2.f), obr.y2 - 2.f};
 }
 
 // Pure paginated dropdown slice for choice options with > max_slots (10) entries (P1-23, up to 32 entries).
@@ -750,7 +772,7 @@ inline ModsLayout compute_mods_layout(const ui_layout::ShellMetrics& sh,
     const float rpad = 8.f;
 
     const float act_min_w = std::ceil(caption_width(caps.row_action) + kButtonPad);
-    const float act_w = std::max(std::max(106.f, act_min_w), std::ceil(caption_width(caps.row_action) + btn_pad));
+    const float act_w = std::max(std::max(86.f, act_min_w), std::ceil(caption_width(caps.row_action) + btn_pad));
     // Visual P1-1: center toggle pill vertically at native <= 28px height so circular knob never stretches.
     const float act_h = std::min(28.f, std::max(22.f, row_h - 6.f));
     const float badge_w = rw >= 600.f ? 148.f : 132.f;
@@ -1288,6 +1310,7 @@ struct PeerLabels {
     std::string ok = "OK";
     std::string optional = "Client-Only";
     std::string missing = "Missing";
+    std::string required = "Required";
     std::string extra = "Extra";
     std::string mismatch = "Mismatch";
     std::string hash_mismatch = "Hash mismatch";
@@ -1439,46 +1462,86 @@ inline std::string format_peer_entry(const ModPeerEntry& peer, const PeerLabels&
     const std::string suf = detail_suffix();
 
     std::string status_str;
-    switch (peer.status_code) {
-    case kPeerOk:
-        status_str = labels.ok;
+    switch (peer.mismatch_kind) {
+    case PeerMismatchKind::LocalMissing:
+        status_str = labels.required;
+        if (!note.empty() && note != "missing") {
+            status_str += " ";
+            status_str += note;
+        }
         break;
-    case kPeerPending:
-        status_str = labels.pending;
-        break;
-    case kPeerOptional:
-        if (note == "missing" || suf == "Missing" || suf.rfind("Missing ", 0) == 0)
-            status_str = labels.missing;
-        else if (note == "extra" || suf == "Extra")
-            status_str = labels.extra;
-        else
-            status_str = labels.optional;
-        break;
-    case kPeerMissing:
+    case PeerMismatchKind::PeerMissing:
         status_str = labels.missing;
         if (!note.empty() && note != "missing") {
             status_str += " ";
             status_str += note;
-        } else if (suf.rfind("Missing ", 0) == 0 && suf.size() > 8) {
+        }
+        break;
+    case PeerMismatchKind::PeerExtra:
+        status_str = labels.extra;
+        if (!note.empty() && note != "extra") {
             status_str += " ";
-            status_str += suf.substr(8);
+            status_str += note;
         }
         break;
-    case kPeerMismatch:
-        if (note == "hash" || suf.find("Hash mismatch") != std::string::npos) {
-            status_str = labels.hash_mismatch;
-        } else if (note == "extra" || suf == "Extra") {
-            status_str = labels.extra;
-        } else if (!note.empty()) {
-            status_str = labels.mismatch + " (" + note + ")";
-        } else if (suf.size() > 1 && suf[0] == 'v' && std::isdigit((unsigned char)suf[1])) {
-            status_str = labels.mismatch + " (" + suf + ")";
-        } else {
-            status_str = labels.mismatch;
-        }
+    case PeerMismatchKind::HashDiff:
+        status_str = labels.hash_mismatch;
         break;
+    case PeerMismatchKind::VersionDiff:
+        status_str = !note.empty() ? (labels.mismatch + " (" + note + ")") : labels.mismatch;
+        break;
+    case PeerMismatchKind::None:
     default:
-        status_str = labels.unknown;
+        switch (peer.status_code) {
+        case kPeerOk:
+            status_str = labels.ok;
+            break;
+        case kPeerPending:
+            status_str = labels.pending;
+            break;
+        case kPeerOptional:
+            if (note == "missing" || suf == "Missing" || suf.rfind("Missing ", 0) == 0)
+                status_str = labels.missing;
+            else if (note == "extra" || suf == "Extra")
+                status_str = labels.extra;
+            else
+                status_str = labels.optional;
+            break;
+        case kPeerMissing:
+            if (suf.rfind("Required", 0) == 0) {
+                status_str = labels.required;
+                if (!note.empty() && note != "missing") {
+                    status_str += " ";
+                    status_str += note;
+                }
+            } else {
+                status_str = labels.missing;
+                if (!note.empty() && note != "missing") {
+                    status_str += " ";
+                    status_str += note;
+                } else if (suf.rfind("Missing ", 0) == 0 && suf.size() > 8) {
+                    status_str += " ";
+                    status_str += suf.substr(8);
+                }
+            }
+            break;
+        case kPeerMismatch:
+            if (note == "hash" || suf.find("Hash mismatch") != std::string::npos) {
+                status_str = labels.hash_mismatch;
+            } else if (note == "extra" || suf == "Extra") {
+                status_str = labels.extra;
+            } else if (!note.empty()) {
+                status_str = labels.mismatch + " (" + note + ")";
+            } else if (suf.size() > 1 && suf[0] == 'v' && std::isdigit((unsigned char)suf[1])) {
+                status_str = labels.mismatch + " (" + suf + ")";
+            } else {
+                status_str = labels.mismatch;
+            }
+            break;
+        default:
+            status_str = labels.unknown;
+            break;
+        }
         break;
     }
 
