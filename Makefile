@@ -26,8 +26,8 @@ KIT_OBJ := $(patsubst %.cpp,$(B)/obj/%.o,$(KIT_SRC))
 COOP_SRC := $(wildcard mods/coop/*.cpp) $(wildcard mods/coop/net/*.cpp) $(wildcard updater/*.cpp)
 COOP_OBJ := $(patsubst %.cpp,$(B)/obj/%.o,$(COOP_SRC))
 
-.PHONY: test-win test-asan test-tsan all loader sporekit coop res setup examples clean test sanitizer-probe
-all: loader sporekit coop res setup examples $(B)/test/rtsshooks.dll
+.PHONY: test-win test-asan test-tsan all loader sporekit coop res setup examples compathub clean test sanitizer-probe
+all: loader sporekit coop res setup examples compathub $(B)/test/rtsshooks.dll
 
 # game resources (icons, Sporepedia Shared Creations tab, ...) for SporeCoop: Data/SporeCoop.package
 UI_PNG := $(wildcard data/ui/*.png)
@@ -95,6 +95,30 @@ examples: $(B)/examples/hello_coop_mod.dll
 $(B)/examples/hello_coop_mod.dll: sdk/examples/hello_coop_mod/hello_coop_mod.cpp sdk/include/sporecoop_mod_sdk.h sdk/include/sporecoop_mod.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isdk/include $(LDDLL) -o $@ $<
+
+# Bundled SporeCoop CompatHub standalone SDK v1.1 DLL (zero dependency on coop.dll)
+COMPATHUB_SRC := \
+	mods/compathub/compathub_catalog.cpp \
+	mods/compathub/compathub_entries_a.cpp \
+	mods/compathub/compathub_entries_b.cpp \
+	mods/compathub/compathub_entries_c.cpp \
+	mods/compathub/compathub_shim_sporeeat.cpp \
+	mods/compathub/compathub_shim_editor.cpp \
+	mods/compathub/compathub_shim_stages.cpp \
+	mods/compathub/compathub_shim_d3d_sys.cpp \
+	mods/compathub/compathub_main.cpp
+COMPATHUB_OBJ := $(patsubst %.cpp,$(B)/obj/%.o,$(COMPATHUB_SRC))
+COMPATHUB_DIR := $(B)/coop_mods/sporecoop.compathub
+compathub: $(COMPATHUB_DIR)/compathub.dll $(COMPATHUB_DIR)/mod.json
+$(B)/obj/mods/compathub/%.o: mods/compathub/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Wextra -Isdk/include -Imods/compathub -c $< -o $@ -MMD -MP
+$(COMPATHUB_DIR)/compathub.dll: $(COMPATHUB_OBJ)
+	@mkdir -p $(dir $@)
+	$(CXX) $(LDDLL) -o $@ $^ -lshell32
+$(COMPATHUB_DIR)/mod.json: mods/compathub/mod.json
+	@mkdir -p $(dir $@)
+	cp $< $@
 
 # SporeCoopSetup.exe: install / update / uninstall (installer/, updater/)
 SETUP_SRC := installer/setup.cpp installer/install.cpp updater/winupdate.cpp updater/pack.cpp updater/sha256.cpp
@@ -227,7 +251,7 @@ UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests social_
 UNIT_CPP_BINS := $(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)) \
 	$(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/jpeg_tests $(HOST_UNIT_DIR)/fixes_tests $(HOST_UNIT_DIR)/readable_cache_tests \
 	$(HOST_UNIT_DIR)/sim_chaos_tests $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests \
-	$(HOST_UNIT_DIR)/modsdk_abi_tests $(HOST_UNIT_DIR)/modsdk_core_tests
+	$(HOST_UNIT_DIR)/modsdk_abi_tests $(HOST_UNIT_DIR)/modsdk_core_tests $(HOST_UNIT_DIR)/compathub_tests
 UNIT_CPP_SIMPLE_OBJ := $(patsubst %,$(HOST_UNIT_DIR)/obj/tests/%.o,$(UNIT_CPP_SIMPLE))
 UNIT_I18N_OBJ := $(HOST_UNIT_DIR)/obj/mods/coop/i18n.o
 UNIT_CPP_DEPS := $(addsuffix .d,$(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/readable_cache_tests) \
@@ -241,7 +265,7 @@ $(HOST_UNIT_DIR)/path_mask_tests: tests/path_mask_tests.cpp $(HOST_CFG_STAMP) | 
 
 $(HOST_UNIT_DIR)/obj/%.o: %.cpp $(HOST_CFG_STAMP)
 	@mkdir -p $(dir $@)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -Isdk/include -c $< -o $@ -MMD -MP
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -Isdk/include -Imods/compathub -c $< -o $@ -MMD -MP
 
 JPEG_TEST_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/jpeg_tests.cpp sporekit/jpeg.cpp)
 FIXES_TEST_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/fixes_tests.cpp mods/coop/fixes.cpp)
@@ -249,7 +273,8 @@ SIM_CHAOS_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/sim_chaos_tests
 INFRA_CRYPTO_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/infra_crypto_equivalence_tests.cpp mods/coop/net/crc32.cpp updater/sha256.cpp)
 MODSDK_ABI_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/modsdk_abi_tests.cpp mods/coop/modsdk_hooks.cpp)
 MODSDK_CORE_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/modsdk_core_tests.cpp mods/coop/modsdk_types.cpp mods/coop/net/dbpf.cpp mods/coop/net/crc32.cpp)
-HOST_UNIT_MULTI_OBJ := $(sort $(JPEG_TEST_OBJ) $(FIXES_TEST_OBJ) $(SIM_CHAOS_OBJ) $(INFRA_CRYPTO_OBJ) $(MODSDK_ABI_OBJ) $(MODSDK_CORE_OBJ))
+COMPATHUB_TEST_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/compathub_tests.cpp mods/compathub/compathub_catalog.cpp mods/compathub/compathub_entries_a.cpp mods/compathub/compathub_entries_b.cpp mods/compathub/compathub_entries_c.cpp)
+HOST_UNIT_MULTI_OBJ := $(sort $(JPEG_TEST_OBJ) $(FIXES_TEST_OBJ) $(SIM_CHAOS_OBJ) $(INFRA_CRYPTO_OBJ) $(MODSDK_ABI_OBJ) $(MODSDK_CORE_OBJ) $(COMPATHUB_TEST_OBJ))
 
 $(HOST_UNIT_DIR)/jpeg_tests: $(JPEG_TEST_OBJ) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(JPEG_TEST_OBJ)
@@ -272,6 +297,9 @@ $(HOST_UNIT_DIR)/modsdk_abi_tests: $(MODSDK_ABI_OBJ) | $(HOST_UNIT_DIR)
 $(HOST_UNIT_DIR)/modsdk_core_tests: $(MODSDK_CORE_OBJ) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(MODSDK_CORE_OBJ)
 
+$(HOST_UNIT_DIR)/compathub_tests: $(COMPATHUB_TEST_OBJ) | $(HOST_UNIT_DIR)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(COMPATHUB_TEST_OBJ)
+
 $(HOST_UNIT_DIR):
 	@mkdir -p $(HOST_UNIT_DIR)/jpeg
 
@@ -288,6 +316,7 @@ unit-cpp: sanitizer-probe $(UNIT_CPP_BINS)
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/modsdk_abi_tests
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/modsdk_core_tests
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/compathub_tests
 
 unit-lint:
 	@mkdir -p $(B)/host
@@ -307,6 +336,7 @@ unit-lint:
 	python3 tools/msg_manifest.py --self-test > $(B)/host/msg_manifest_selftest.txt || { cat $(B)/host/msg_manifest_selftest.txt; exit 1; }
 	python3 tools/mod_validate.py --self-test
 	python3 tools/mod_validate.py sdk/examples/hello_coop_mod/mod.json
+	python3 tools/mod_validate.py mods/compathub/mod.json
 	python3 tools/labimpact.py --check
 
 unit-tools:
@@ -406,4 +436,4 @@ fuzz:
 toolchain-path:
 	@echo $(LLVM_MINGW)
 
--include $(KIT_OBJ:.o=.d) $(MH_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(SETUP_OBJ:.o=.d) $(UNIT_CPP_DEPS) $(HOST_UNIT_MULTI_OBJ:.o=.d) $(WIN_TEST_OBJ:.o=.d)
+-include $(KIT_OBJ:.o=.d) $(MH_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(COMPATHUB_OBJ:.o=.d) $(SETUP_OBJ:.o=.d) $(UNIT_CPP_DEPS) $(HOST_UNIT_MULTI_OBJ:.o=.d) $(WIN_TEST_OBJ:.o=.d)
