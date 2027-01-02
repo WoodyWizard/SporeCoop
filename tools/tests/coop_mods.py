@@ -467,6 +467,12 @@ def run(mods_root):
     )
     ck(bool(wobj_h_seen), f'host: received Guest world object 5002 with authoritative owner=1 ({harness.out(hc, "coop.mods v11 wobj_get 5002").strip()!r})')
 
+    # Authority rejection: Guest attempting to remove Host-owned 5001 MUST fail with SC_ERR_PERMISSION (-5)
+    rm_denied = harness.out(gc, 'coop.mods v11 wobj_remove 5001')
+    ck('rc=-5' in rm_denied, f'guest: v11 world_obj_remove on Host-owned 5001 denied ({rm_denied.strip()!r})')
+    ck('rc=0 owner=0 planet=42 scale=1.75 custom=host_prop' in harness.out(hc, 'coop.mods v11 wobj_get 5001'),
+       'host: world object 5001 stays intact and Host-owned after denied Guest removal')
+
     hc.call('coop.mods v11 wobj_remove 5001')
     gc.call('coop.mods v11 wobj_remove 5002')
     wobj_rm_ok = harness.wait_until(

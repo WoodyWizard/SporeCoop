@@ -803,9 +803,26 @@ uint64_t content_hash64(const std::vector<uint8_t>& data)
     return content_hash64(data.empty() ? nullptr : data.data(), data.size());
 }
 
+static bool is_windows_reserved_name(std::string_view s)
+{
+    if (s.empty())
+        return false;
+    if (s.back() == '.' || s.back() == ' ')
+        return true;
+    const size_t dot = s.find('.');
+    const std::string stem = ascii_lower(dot == std::string_view::npos ? s : s.substr(0, dot));
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul")
+        return true;
+    if (stem.size() == 4 && (stem.rfind("com", 0) == 0 || stem.rfind("lpt", 0) == 0) &&
+        stem[3] >= '1' && stem[3] <= '9')
+        return true;
+    return false;
+}
+
 bool is_safe_world_file_key(const std::string& key)
 {
-    // Strict ^[a-zA-Z0-9._-]{1,64}$ plus rejection of "." and any ".." substring.
+    // Strict ^[a-zA-Z0-9._-]{1,64}$ plus rejection of ".", any ".." substring, trailing '.'/' ',
+    // and Windows reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9, with or without .ext).
     // Automatically rejects '/', '\', ':', drive prefixes, whitespace, and control bytes.
     if (key.empty() || key.size() > 64 || key == ".")
         return false;
@@ -818,12 +835,13 @@ bool is_safe_world_file_key(const std::string& key)
         if (c == '.' && i + 1 < key.size() && key[i + 1] == '.')
             return false;
     }
-    return true;
+    return !is_windows_reserved_name(key);
 }
 
 bool is_valid_mod_id(std::string_view id)
 {
     // Matches ^[a-z0-9][a-z0-9._-]{1,35}$ (total 2..36 chars so "mod." + id <= 40 chars).
+    // Rejects "..", reserved "sporecoop.*" namespace, trailing '.'/' ', and Windows reserved device names.
     if (id.size() < 2 || id.size() > 36)
         return false;
     if (id == "sporecoop" || id.rfind("sporecoop.", 0) == 0)
@@ -838,7 +856,7 @@ bool is_valid_mod_id(std::string_view id)
         if (c == '.' && i + 1 < id.size() && id[i + 1] == '.')
             return false;
     }
-    return true;
+    return !is_windows_reserved_name(id);
 }
 
 bool is_valid_option_key(std::string_view key)
@@ -1466,7 +1484,9 @@ ModManifest modinfo_to_manifest(const SporeModXmlInfo& xml)
         if (sid.size() >= 36)
             break;
     }
-    if (sid.size() < 2)
+    while (!sid.empty() && sid.back() == '.')
+        sid.pop_back();
+    if (sid.size() < 2 || !is_valid_mod_id(sid))
         sid = "sporemod_pkg";
     m.id = sid;
     m.name = !xml.display_name.empty() ? xml.display_name : xml.unique_id;
@@ -3002,7 +3022,7 @@ bool WorldObjectStore::upsert(const WorldObjectRecord& rec)
     return true;
 }
 
-bool WorldObjectStore::remove(uint32_t mod_id_hash, uint32_t object_id)
+bool WorldObjectStore::remove(uint32_t mod_id_hash, uint64_t object_id)
 {
     auto it = objects_.find({mod_id_hash, object_id});
     if (it == objects_.end())
@@ -3018,7 +3038,7 @@ bool WorldObjectStore::remove(uint32_t mod_id_hash, uint32_t object_id)
     return true;
 }
 
-bool WorldObjectStore::get(uint32_t mod_id_hash, uint32_t object_id, WorldObjectRecord& out) const
+bool WorldObjectStore::get(uint32_t mod_id_hash, uint64_t object_id, WorldObjectRecord& out) const
 {
     auto it = objects_.find({mod_id_hash, object_id});
     if (it == objects_.end())
@@ -3031,7 +3051,7 @@ std::vector<WorldObjectRecord> WorldObjectStore::list_by_planet(uint32_t planet_
 {
     std::vector<WorldObjectRecord> out;
     if (mod_id_hash != 0) {
-        for (auto it = objects_.lower_bound({mod_id_hash, 0u});
+        for (auto it = objects_.lower_bound({mod_id_hash, 0ull});
              it != objects_.end() && it->first.mod_id_hash == mod_id_hash; ++it) {
             if (it->second.planet_id == planet_id)
                 out.push_back(it->second);
@@ -3050,7 +3070,7 @@ std::vector<WorldObjectRecord> WorldObjectStore::snapshot_all(uint32_t mod_id_ha
     std::vector<WorldObjectRecord> out;
     if (mod_id_hash != 0) {
         out.reserve(mod_count(mod_id_hash));
-        for (auto it = objects_.lower_bound({mod_id_hash, 0u});
+        for (auto it = objects_.lower_bound({mod_id_hash, 0ull});
              it != objects_.end() && it->first.mod_id_hash == mod_id_hash; ++it) {
             out.push_back(it->second);
         }
@@ -3065,7 +3085,7 @@ std::vector<WorldObjectRecord> WorldObjectStore::snapshot_all(uint32_t mod_id_ha
 size_t WorldObjectStore::clear_mod(uint32_t mod_id_hash)
 {
     size_t removed = 0;
-    auto it = objects_.lower_bound({mod_id_hash, 0u});
+    auto it = objects_.lower_bound({mod_id_hash, 0ull});
     while (it != objects_.end() && it->first.mod_id_hash == mod_id_hash) {
         it = objects_.erase(it);
         removed++;
@@ -3084,6 +3104,28 @@ size_t WorldObjectStore::mod_count(uint32_t mod_id_hash) const
 {
     auto it = per_mod_count_.find(mod_id_hash);
     return it != per_mod_count_.end() ? it->second : 0u;
+}
+
+size_t WorldObjectStore::peer_count(uint32_t mod_id_hash, uint8_t owner_peer) const
+{
+    size_t n = 0u;
+    for (auto it = objects_.lower_bound({mod_id_hash, 0ull});
+         it != objects_.end() && it->first.mod_id_hash == mod_id_hash; ++it) {
+        if (it->second.owner_peer == owner_peer)
+            n++;
+    }
+    return n;
+}
+
+size_t WorldObjectStore::non_host_count(uint32_t mod_id_hash) const
+{
+    size_t n = 0u;
+    for (auto it = objects_.lower_bound({mod_id_hash, 0ull});
+         it != objects_.end() && it->first.mod_id_hash == mod_id_hash; ++it) {
+        if (it->second.owner_peer != 0u)
+            n++;
+    }
+    return n;
 }
 
 // ---------------------------------------------------------------- CreationSidecarRegistry

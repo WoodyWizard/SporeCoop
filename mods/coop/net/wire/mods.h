@@ -531,8 +531,8 @@ struct PuppetExtPayload {
 struct WorldObjectPayload {
     uint8_t op = OBJ_OP_SPAWN;
     uint8_t owner_peer = 0;
-    uint16_t flags = 0;
-    uint32_t object_id = 0;
+    uint32_t flags = 0;
+    uint64_t object_id = 0;
     uint32_t planet_id = 0;
     uint32_t type_id = 0;
     uint32_t model_instance = 0;
@@ -569,8 +569,8 @@ struct WorldObjectPayload {
     {
         w.u8(op);
         w.u8(owner_peer);
-        w.u16(flags);
-        w.u32(object_id);
+        w.u32(flags);
+        put_u64(w, object_id);
         w.u32(planet_id);
         w.u32(type_id);
         w.u32(model_instance);
@@ -594,8 +594,8 @@ struct WorldObjectPayload {
         *this = WorldObjectPayload{};
         op = r.u8();
         owner_peer = r.u8();
-        flags = r.u16();
-        object_id = r.u32();
+        flags = r.u32();
+        object_id = get_u64(r);
         planet_id = r.u32();
         type_id = r.u32();
         model_instance = r.u32();

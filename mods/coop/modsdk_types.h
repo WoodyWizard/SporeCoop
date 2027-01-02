@@ -75,10 +75,12 @@ uint64_t fnv1a_64_str(std::string_view s, uint64_t seed = 0xCBF29CE484222325ull)
 uint64_t content_hash64(const uint8_t* data, size_t len);
 uint64_t content_hash64(const std::vector<uint8_t>& data);
 
-// Validates mod world-file storage key against ^[a-zA-Z0-9._-]{1,64}$, rejecting ".", "..", slashes, colons, drive prefixes.
+// Validates mod world-file storage key against ^[a-zA-Z0-9._-]{1,64}$, rejecting ".", "..", slashes, colons,
+// drive prefixes, trailing dots/spaces, and Windows reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9).
 bool is_safe_world_file_key(const std::string& key);
 
-// Validates mod ID against ^[a-z0-9][a-z0-9._-]{1,35}$ (rejects ".." and reserved "sporecoop.*" namespace).
+// Validates mod ID against ^[a-z0-9][a-z0-9._-]{1,35}$ (rejects "..", reserved "sporecoop.*" namespace,
+// trailing dots/spaces, and Windows reserved device names).
 bool is_valid_mod_id(std::string_view id);
 
 // Validates declarative/SDK option key against ^[a-z0-9][a-z0-9._-]{0,47}$ (rejects "kv:" prefix).
@@ -507,12 +509,12 @@ private:
     std::map<uint8_t, PeerBucket> peers_;
 };
 
-// Per-peer rate limiter for paginated MSG_MOD_MANIFEST sequences (default: 20 pages / 5 s, burst 24).
-// Allows legitimate 16-page (4,096-mod) manifest bursts without drops while blocking manifest floods.
+// Per-peer rate limiter for paginated MSG_MOD_MANIFEST sequences (default: 20 pages / 5 s, burst 40).
+// Covers a full 16-page connect + 16-page ACK burst (32 pages in 1 RTT) plus headroom while blocking floods.
 class ManifestPageLimiter {
 public:
     static constexpr double kDefaultPagesPerSec = 20.0 / 5.0; // 4.0 pages/s sustained
-    static constexpr double kDefaultBurst = 24.0;             // >= kMaxManifestPages (16)
+    static constexpr double kDefaultBurst = 40.0;             // >= 2 * kMaxManifestPages (32) + headroom
     static constexpr size_t kMaxPeers = 64;
 
     explicit ManifestPageLimiter(double pages_per_sec = kDefaultPagesPerSec, double burst = kDefaultBurst);
@@ -704,9 +706,9 @@ private:
 
 struct WorldObjectRecord {
     uint32_t mod_id_hash = 0;
-    uint32_t object_id = 0;
+    uint64_t object_id = 0;
     uint8_t owner_peer = 0;
-    uint16_t flags = 0;
+    uint32_t flags = 0;
     uint32_t planet_id = 0;
     uint32_t type_id = 0;
     uint32_t model_instance = 0;
@@ -732,8 +734,8 @@ public:
     static constexpr size_t kMaxCustomBytes = wire::mods::kMaxWorldObjectCustomBytes;
 
     bool upsert(const WorldObjectRecord& rec);
-    bool remove(uint32_t mod_id_hash, uint32_t object_id);
-    bool get(uint32_t mod_id_hash, uint32_t object_id, WorldObjectRecord& out) const;
+    bool remove(uint32_t mod_id_hash, uint64_t object_id);
+    bool get(uint32_t mod_id_hash, uint64_t object_id, WorldObjectRecord& out) const;
     std::vector<WorldObjectRecord> list_by_planet(uint32_t planet_id, uint32_t mod_id_hash = 0) const;
     std::vector<WorldObjectRecord> snapshot_all(uint32_t mod_id_hash = 0) const;
     size_t clear_mod(uint32_t mod_id_hash);
@@ -741,11 +743,13 @@ public:
 
     size_t total_count() const { return objects_.size(); }
     size_t mod_count(uint32_t mod_id_hash) const;
+    size_t peer_count(uint32_t mod_id_hash, uint8_t owner_peer) const;
+    size_t non_host_count(uint32_t mod_id_hash) const;
 
 private:
     struct ObjectKey {
         uint32_t mod_id_hash = 0;
-        uint32_t object_id = 0;
+        uint64_t object_id = 0;
         bool operator<(const ObjectKey& o) const
         {
             return mod_id_hash != o.mod_id_hash ? mod_id_hash < o.mod_id_hash : object_id < o.object_id;

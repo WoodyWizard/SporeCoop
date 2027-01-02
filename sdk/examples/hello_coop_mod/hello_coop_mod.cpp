@@ -319,7 +319,7 @@ private:
                              bridge().world_obj_list(1u, listed) && !listed.empty() &&
                              bridge().world_obj_remove(obj.obj_id) == SC_OK;
 
-        // d) Creation sidecar subscribe + set + get
+        // d) Creation sidecar subscribe + set + get + clean removal
         track_sidecar_sub(bridge().creation_sidecar_subscribe(
             [this](const ScCreationSidecarInfo*, const uint8_t*, uint32_t) {
                 sidecar_events_++;
@@ -333,7 +333,9 @@ private:
                                           reinterpret_cast<const uint8_t*>(meta_str.data()),
                                           static_cast<uint32_t>(meta_str.size())) == SC_OK &&
             bridge().creation_sidecar_get(probe_ck, sc_info, &meta_back) &&
-            sc_info.blob_hash64 == blob_hash && meta_back.size() == meta_str.size();
+            sc_info.blob_hash64 == blob_hash && meta_back.size() == meta_str.size() &&
+            bridge().creation_sidecar_set(probe_ck, 0ull, nullptr, 0u) == SC_OK &&
+            !bridge().creation_sidecar_get(probe_ck, sc_info, &meta_back);
 
         // e) 20 Hz puppet ext state set + read-back + clean zero reset
         ScSessionInfo si{};
@@ -344,11 +346,15 @@ private:
                              pext.custom_flags == 0x01u &&
                              bridge().puppet_set_local_ext(0u, 0.0f, 0.0f, 0.0f) == SC_OK;
 
-        // f) D3D9 overlay depth query & lightweight v1.1 pose / reset hooks
+        // f) D3D9 overlay depth query, scoped pose hook probe (unregisters immediately to preserve
+        //    zero-overhead idle fast-path in puppets.cpp), and lightweight D3D reset hook
         const bool inside_overlay = bridge().d3d_inside_overlay();
-        track_hook<ScEvPuppetPose>([](ScEvPuppetPose&) -> ScHookResult {
-            return SC_HOOK_CONTINUE;
-        });
+        {
+            sc::ScopedHook pose_probe = bridge().on<ScEvPuppetPose>([](ScEvPuppetPose&) -> ScHookResult {
+                return SC_HOOK_CONTINUE;
+            });
+            (void)pose_probe;
+        }
         track_hook<ScEvD3dReset>([this](ScEvD3dReset& ev) -> ScHookResult {
             if (ev.phase == 1u)
                 d3d_resets_++;

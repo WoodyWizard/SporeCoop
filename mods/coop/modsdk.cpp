@@ -88,10 +88,16 @@ constexpr uint64_t kBlobDiskMaxBytes = 256ull * 1024ull * 1024ull;
 constexpr size_t kBlobDiskMaxEntries = 512u;
 constexpr size_t kMaxPendingBlobReqs = 64u;
 constexpr size_t kMaxPendingBlobReqsPerMod = 16u;
-constexpr size_t kMaxBlobTxQueueChunks = 512u;
-constexpr size_t kMaxBlobTxChunksPerPeer = 256u;
+constexpr size_t kMaxBlobTxActivePerPeer = 8u;
+constexpr size_t kMaxBlobTxActiveTotal = 32u;
 constexpr size_t kMaxBlobTxChunksPerTickPerPeer = 8u;
 constexpr size_t kMaxBlobAdvertised = 512u;
+constexpr size_t kMaxBlobAdvertisedPerPeer = 128u;
+constexpr size_t kMaxRelayedBlobReqs = 64u;
+constexpr size_t kMaxWorldObjectsPerGuestPerMod = WorldObjectStore::kMaxPerMod / 2u;
+constexpr size_t kMaxWorldObjectsAllGuestsPerMod = (WorldObjectStore::kMaxPerMod * 3u) / 4u;
+constexpr size_t kMaxSidecarsPerGuestPerMod = CreationSidecarRegistry::kMaxPerMod / 2u;
+constexpr size_t kMaxSidecarsAllGuestsPerMod = (CreationSidecarRegistry::kMaxPerMod * 3u) / 4u;
 constexpr double kBlobStaleSec = 30.0;
 constexpr double kPuppetExtSendIntervalSec = 0.05; // 20 Hz
 constexpr double kPuppetExtKeepaliveSec = 1.0;
@@ -376,22 +382,6 @@ bool read_file_exact_bytes(const std::wstring& path, size_t max_bytes, std::vect
         out.clear();
         return false;
     }
-    return true;
-}
-
-bool is_safe_world_file_key_win(const std::string& key)
-{
-    if (!is_safe_world_file_key(key))
-        return false;
-    if (key.back() == '.')
-        return false;
-    size_t dot = key.find('.');
-    std::string stem = to_lower_ascii(dot == std::string::npos ? std::string_view(key) : std::string_view(key).substr(0, dot));
-    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul")
-        return false;
-    if (stem.size() == 4 && (stem.rfind("com", 0) == 0 || stem.rfind("lpt", 0) == 0) &&
-        stem[3] >= '1' && stem[3] <= '9')
-        return false;
     return true;
 }
 
@@ -729,20 +719,28 @@ struct SyncKvEntry {
 // SDK v1.1 runtime structs
 struct BlobMemCache {
     struct Entry {
-        std::vector<uint8_t> data;
+        std::shared_ptr<const std::vector<uint8_t>> data;
         std::list<uint64_t>::iterator lru_it;
     };
     std::list<uint64_t> lru; // front = MRU, back = LRU
     std::map<uint64_t, Entry> entries;
     size_t total_bytes = 0;
 
-    bool get(uint64_t hash, std::vector<uint8_t>& out)
+    std::shared_ptr<const std::vector<uint8_t>> get_shared(uint64_t hash)
     {
         auto it = entries.find(hash);
         if (it == entries.end())
-            return false;
+            return {};
         lru.splice(lru.begin(), lru, it->second.lru_it);
-        out = it->second.data;
+        return it->second.data;
+    }
+
+    bool get(uint64_t hash, std::vector<uint8_t>& out)
+    {
+        auto sp = get_shared(hash);
+        if (!sp)
+            return false;
+        out = *sp;
         return true;
     }
 
@@ -753,23 +751,23 @@ struct BlobMemCache {
             return false;
         lru.splice(lru.begin(), lru, it->second.lru_it);
         if (out_size)
-            *out_size = (uint32_t)it->second.data.size();
+            *out_size = (uint32_t)it->second.data->size();
         return true;
     }
 
-    void put(uint64_t hash, std::vector<uint8_t> data)
+    void put(uint64_t hash, std::shared_ptr<const std::vector<uint8_t>> data)
     {
-        if (hash == 0 || data.empty() || data.size() > SC_BLOB_MAX_BYTES)
+        if (hash == 0 || !data || data->empty() || data->size() > SC_BLOB_MAX_BYTES)
             return;
         auto it = entries.find(hash);
         if (it != entries.end()) {
-            total_bytes -= it->second.data.size();
+            total_bytes -= it->second.data->size();
             it->second.data = std::move(data);
-            total_bytes += it->second.data.size();
+            total_bytes += it->second.data->size();
             lru.splice(lru.begin(), lru, it->second.lru_it);
         } else {
             lru.push_front(hash);
-            total_bytes += data.size();
+            total_bytes += data->size();
             entries.emplace(hash, Entry{std::move(data), lru.begin()});
         }
         while ((entries.size() > kBlobMemMaxEntries || total_bytes > kBlobMemMaxBytes) && entries.size() > 1u) {
@@ -777,7 +775,7 @@ struct BlobMemCache {
             lru.pop_back();
             auto vit = entries.find(victim);
             if (vit != entries.end()) {
-                total_bytes -= vit->second.data.size();
+                total_bytes -= vit->second.data->size();
                 entries.erase(vit);
             }
         }
@@ -788,7 +786,7 @@ struct BlobMemCache {
         auto it = entries.find(hash);
         if (it == entries.end())
             return;
-        total_bytes -= it->second.data.size();
+        total_bytes -= it->second.data->size();
         lru.erase(it->second.lru_it);
         entries.erase(it);
     }
@@ -813,14 +811,32 @@ struct PendingBlobReq {
     std::shared_ptr<CallbackBox<ScBlobCallbackFn>> cb;
 };
 
-struct QueuedBlobChunk {
+struct BlobTxDesc {
     uint8_t wire_dest = 0;
-    wire::mods::ModBlobMsg msg;
+    uint8_t sender_peer = 0;
+    uint8_t target_peer = 0;
+    uint8_t flags = wire::mods::BF_NONE;
+    uint32_t mod_id_hash = 0;
+    uint64_t blob_hash64 = 0;
+    uint32_t total_bytes = 0;
+    uint16_t chunk_count = 0;
+    uint16_t next_chunk = 0;
+    std::shared_ptr<const std::vector<uint8_t>> data;
+};
+
+struct RelayedBlobReq {
+    uint8_t requester_peer = 0;
+    uint8_t target_peer = 0;
+    uint32_t mod_id_hash = 0;
+    uint64_t blob_hash64 = 0;
+    double timestamp_sec = 0.0;
+    uint16_t chunks_relayed = 0;
 };
 
 struct LocalPuppetExt {
     bool has_value = false;
     bool dirty = false;
+    bool last_sent_non_zero = false;
     uint32_t mod_id_hash = 0;
     uint32_t custom_flags = 0;
     float f[3] = {0.f, 0.f, 0.f};
@@ -918,10 +934,13 @@ ManifestPageAssembler g_manifest_assembler;
 uint32_t g_local_manifest_seq = 0;
 BlobTransferLimiter g_blob_rx_limiter;
 BlobTransferLimiter g_blob_tx_limiter(480.0 * 1024.0, 512.0 * 1024.0);
+ManifestPageLimiter g_blob_ctrl_limiter(16.0, 32.0);
+ManifestPageLimiter g_blob_announce_limiter(4.0, 16.0);
 BlobTransferAssembler g_blob_assembler;
 BlobMemCache g_blob_mem_cache;
 std::vector<PendingBlobReq> g_pending_blob_reqs;
-std::deque<QueuedBlobChunk> g_blob_tx_queue;
+std::deque<BlobTxDesc> g_blob_tx_descs;
+std::vector<RelayedBlobReq> g_relayed_blob_reqs;
 std::map<std::pair<uint32_t, uint64_t>, std::set<uint8_t>> g_blob_advertised;
 uint64_t g_next_blob_req_id = 1ull;
 LocalPuppetExt g_local_puppet_ext;
@@ -1088,8 +1107,9 @@ void blob_cache_put(uint64_t blob_hash64, const uint8_t* bytes, size_t len)
     if (blob_hash64 == 0ull || !bytes || len == 0 || len > SC_BLOB_MAX_BYTES)
         return;
     {
+        auto sp = std::make_shared<const std::vector<uint8_t>>(bytes, bytes + len);
         std::lock_guard<std::mutex> lk(g_mu);
-        g_blob_mem_cache.put(blob_hash64, std::vector<uint8_t>(bytes, bytes + len));
+        g_blob_mem_cache.put(blob_hash64, std::move(sp));
     }
     std::wstring dir = blob_cache_dir_w(true);
     if (!dir.empty()) {
@@ -1099,34 +1119,44 @@ void blob_cache_put(uint64_t blob_hash64, const uint8_t* bytes, size_t len)
     }
 }
 
-bool blob_cache_load(uint64_t blob_hash64, std::vector<uint8_t>& out)
+std::shared_ptr<const std::vector<uint8_t>> blob_cache_load_shared(uint64_t blob_hash64)
 {
-    out.clear();
     if (blob_hash64 == 0ull)
-        return false;
+        return {};
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g_blob_mem_cache.get(blob_hash64, out))
-            return true;
+        if (auto sp = g_blob_mem_cache.get_shared(blob_hash64))
+            return sp;
     }
     std::wstring path = blob_disk_path_w(blob_hash64, false);
     if (path.empty())
-        return false;
+        return {};
+    std::vector<uint8_t> raw;
     bool not_found = false;
-    if (!read_file_exact_bytes(path, SC_BLOB_MAX_BYTES, out, not_found)) {
+    if (!read_file_exact_bytes(path, SC_BLOB_MAX_BYTES, raw, not_found)) {
         if (!not_found)
             DeleteFileW(path.c_str());
-        return false;
+        return {};
     }
-    if (out.empty() || content_hash64(out.data(), out.size()) != blob_hash64) {
-        out.clear();
+    if (raw.empty() || content_hash64(raw.data(), raw.size()) != blob_hash64) {
         DeleteFileW(path.c_str());
-        return false;
+        return {};
     }
+    auto sp = std::make_shared<const std::vector<uint8_t>>(std::move(raw));
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        g_blob_mem_cache.put(blob_hash64, out);
+        g_blob_mem_cache.put(blob_hash64, sp);
     }
+    return sp;
+}
+
+bool blob_cache_load(uint64_t blob_hash64, std::vector<uint8_t>& out)
+{
+    out.clear();
+    auto sp = blob_cache_load_shared(blob_hash64);
+    if (!sp)
+        return false;
+    out = *sp;
     return true;
 }
 
@@ -1139,11 +1169,11 @@ bool blob_cache_has(uint64_t blob_hash64, uint32_t* out_size = nullptr)
         if (g_blob_mem_cache.has(blob_hash64, out_size))
             return true;
     }
-    std::vector<uint8_t> tmp;
-    if (!blob_cache_load(blob_hash64, tmp))
+    auto sp = blob_cache_load_shared(blob_hash64);
+    if (!sp)
         return false;
     if (out_size)
-        *out_size = (uint32_t)tmp.size();
+        *out_size = (uint32_t)sp->size();
     return true;
 }
 
@@ -1659,8 +1689,11 @@ void reset_session_state()
         g_manifest_assembler.clear();
         g_blob_rx_limiter.clear();
         g_blob_tx_limiter.clear();
+        g_blob_ctrl_limiter.clear();
+        g_blob_announce_limiter.clear();
         g_blob_assembler.clear();
-        g_blob_tx_queue.clear();
+        g_blob_tx_descs.clear();
+        g_relayed_blob_reqs.clear();
         g_blob_advertised.clear();
         for (auto& req : g_pending_blob_reqs) {
             if (req.cb)
@@ -1717,9 +1750,10 @@ size_t session_state_held()
 {
     std::lock_guard<std::mutex> lk(g_mu);
     return g_peer_manifests.size() + g_peer_reports.size() + g_manifest_assembler.pending_count() +
-           g_blob_assembler.active_count() + g_blob_tx_queue.size() + g_pending_blob_reqs.size() +
-           g_blob_advertised.size() + g_peer_puppet_ext_seq.size() + g_world_objects.total_count() +
-           g_sidecars.total_count() + g_sync_kv.size() + g_entity_ext.size() + (g_session_started ? 1u : 0u);
+           g_blob_assembler.active_count() + g_blob_tx_descs.size() + g_relayed_blob_reqs.size() +
+           g_pending_blob_reqs.size() + g_blob_advertised.size() + g_peer_puppet_ext_seq.size() +
+           g_world_objects.total_count() + g_sidecars.total_count() + g_sync_kv.size() + g_entity_ext.size() +
+           (g_session_started ? 1u : 0u);
 }
 
 void forget_player_state(uint8_t id)
@@ -1739,13 +1773,20 @@ void forget_player_state(uint8_t id)
         g_manifest_assembler.forget_peer(id);
         g_blob_rx_limiter.forget_peer(id);
         g_blob_tx_limiter.forget_peer(id);
+        g_blob_ctrl_limiter.forget_peer(id);
+        g_blob_announce_limiter.forget_peer(id);
         g_blob_assembler.forget_peer(id);
         g_peer_puppet_ext_seq.erase(id);
-        g_blob_tx_queue.erase(std::remove_if(g_blob_tx_queue.begin(), g_blob_tx_queue.end(),
-                                             [id](const QueuedBlobChunk& q) {
-                                                 return q.wire_dest == id || q.msg.target_peer == id;
+        g_blob_tx_descs.erase(std::remove_if(g_blob_tx_descs.begin(), g_blob_tx_descs.end(),
+                                             [id](const BlobTxDesc& d) {
+                                                 return d.wire_dest == id || d.target_peer == id;
                                              }),
-                              g_blob_tx_queue.end());
+                              g_blob_tx_descs.end());
+        g_relayed_blob_reqs.erase(std::remove_if(g_relayed_blob_reqs.begin(), g_relayed_blob_reqs.end(),
+                                                 [id](const RelayedBlobReq& r) {
+                                                     return r.requester_peer == id || r.target_peer == id;
+                                                 }),
+                                  g_relayed_blob_reqs.end());
         for (auto it = g_blob_advertised.begin(); it != g_blob_advertised.end();) {
             it->second.erase(id);
             if (it->second.empty())
@@ -1777,8 +1818,11 @@ size_t player_state_held(uint8_t id)
     std::lock_guard<std::mutex> lk(g_mu);
     size_t n = g_peer_manifests.count(id) + g_peer_reports.count(id) +
                (g_manifest_assembler.has_pending(id) ? 1u : 0u) + g_peer_puppet_ext_seq.count(id);
-    for (const auto& q : g_blob_tx_queue)
-        if (q.wire_dest == id || q.msg.target_peer == id)
+    for (const auto& d : g_blob_tx_descs)
+        if (d.wire_dest == id || d.target_peer == id)
+            n++;
+    for (const auto& r : g_relayed_blob_reqs)
+        if (r.requester_peer == id || r.target_peer == id)
             n++;
     for (const auto& r : g_pending_blob_reqs)
         if (r.requested_peer == id)
@@ -1942,6 +1986,7 @@ void on_lifecycle_event(const lifecycle::Ctx& c)
             std::lock_guard<std::mutex> lk(g_mu);
             g_world_store_cache.clear();
             g_player_store_cache.clear();
+            g_world_objects.clear_all();
             g_last_store_serial = 0;
             hydrate_store_from_disk_locked();
             prev_w = g_last_world_id;
@@ -2487,7 +2532,47 @@ struct DroppedCallbacks {
     std::vector<std::shared_ptr<CallbackBox<ScBlobCallbackFn>>> blob_reqs;
     std::vector<std::shared_ptr<CallbackBox<ScWorldObjCallbackFn>>> wobj_subs;
     std::vector<std::shared_ptr<CallbackBox<ScCreationSidecarCallbackFn>>> sidecar_subs;
+    struct PuppetExtResetPending {
+        bool clear_local = false;
+        bool send_zero_reliable = false;
+        uint32_t mod_id_hash = 0;
+        uint32_t seq = 0;
+    } pext_reset;
 };
+
+void apply_puppet_ext_reset(const DroppedCallbacks::PuppetExtResetPending& reset)
+{
+    if (!reset.clear_local)
+        return;
+    const bool in_sess = g_ctx.sess && g_ctx.sess->connected();
+    const uint32_t local_pid = in_sess ? static_cast<uint32_t>(g_ctx.sess->my_id()) : 0u;
+    modsdk_hooks::clear_peer_puppet_ext(local_pid);
+    if (!reset.send_zero_reliable || !in_sess)
+        return;
+    wire::mods::PuppetExtPayload pp;
+    pp.player_id = static_cast<uint8_t>(local_pid);
+    pp.pose_flags = 0u;
+    pp.extra[0] = 0.f;
+    pp.extra[1] = 0.f;
+    pp.extra[2] = 0.f;
+    pp.state_id = reset.seq;
+    wire::mods::ModSyncMsg msg;
+    msg.subkind = wire::mods::SYNC_PUPPET_EXT;
+    msg.mod_id_hash = reset.mod_id_hash ? reset.mod_id_hash : mod_id_hash(kPuppetExtFallbackModId);
+    msg.target_net_id = local_pid;
+    msg.key = "pext";
+    msg.seq = reset.seq;
+    msg.value = pp.encode();
+    if (msg.valid_for_send()) {
+        if (g_ctx.sess->role() == net::Role::Host) {
+            broadcast_v11_sync_from_host(msg, -1, /*unreliable=*/false);
+        } else if (peer_supports_mods_v11(0u)) {
+            net::Writer w;
+            msg.write(w);
+            g_ctx.sess->send_reliable_to(0u, net::MSG_MOD_SYNC, w);
+        }
+    }
+}
 
 void cleanup_mod_resources_locked(ScModHandle owner, DroppedCallbacks& dropped)
 {
@@ -2574,6 +2659,22 @@ void cleanup_mod_resources_locked(ScModHandle owner, DroppedCallbacks& dropped)
         g_world_objects.clear_mod(rec->id_hash);
         g_sidecars.remove_mod(rec->id_hash);
         remove_sidecar_index_for_mod_locked(rec->id_hash);
+        if (g_local_puppet_ext.has_value && g_local_puppet_ext.mod_id_hash == rec->id_hash) {
+            const bool was_non_zero = g_local_puppet_ext.last_sent_non_zero ||
+                                      g_local_puppet_ext.custom_flags != 0u ||
+                                      g_local_puppet_ext.f[0] != 0.f ||
+                                      g_local_puppet_ext.f[1] != 0.f ||
+                                      g_local_puppet_ext.f[2] != 0.f;
+            uint32_t next_seq = g_local_puppet_ext.seq + 1u;
+            if (next_seq == 0u)
+                next_seq = 1u;
+            dropped.pext_reset.clear_local = true;
+            dropped.pext_reset.send_zero_reliable = was_non_zero;
+            dropped.pext_reset.mod_id_hash = rec->id_hash;
+            dropped.pext_reset.seq = next_seq;
+            g_local_puppet_ext = {};
+            g_local_puppet_ext.seq = next_seq;
+        }
         for (auto& o : rec->options) {
             if (o.cb) {
                 o.cb->removed.store(true, std::memory_order_release);
@@ -2610,8 +2711,11 @@ void teardown_loaded_mod(ScModHandle handle, void(SC_CDECL *on_unload)(void), HM
         restore_props_for_mod(handle);
         {
             DroppedCallbacks dropped;
-            std::lock_guard<std::mutex> lk(g_mu);
-            cleanup_mod_resources_locked(handle, dropped);
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                cleanup_mod_resources_locked(handle, dropped);
+            }
+            apply_puppet_ext_reset(dropped.pext_reset);
         }
     }
     if (on_unload)
@@ -2626,19 +2730,22 @@ void teardown_loaded_mod(ScModHandle handle, void(SC_CDECL *on_unload)(void), HM
         restore_props_for_mod(handle);
         {
             DroppedCallbacks dropped;
-            std::lock_guard<std::mutex> lk(g_mu);
-            cleanup_mod_resources_locked(handle, dropped);
-            if (clear_record_fields) {
-                if (ModRecord* rec = find_mod_by_handle_locked(handle)) {
-                    rec->handle = SC_MOD_HANDLE_INVALID;
-                    rec->on_unload = nullptr;
-                    rec->module = nullptr;
-                    rec->shadow_dll_w.clear();
-                    rec->img_base = 0;
-                    rec->img_size = 0;
-                    rec->loaded = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                cleanup_mod_resources_locked(handle, dropped);
+                if (clear_record_fields) {
+                    if (ModRecord* rec = find_mod_by_handle_locked(handle)) {
+                        rec->handle = SC_MOD_HANDLE_INVALID;
+                        rec->on_unload = nullptr;
+                        rec->module = nullptr;
+                        rec->shadow_dll_w.clear();
+                        rec->img_base = 0;
+                        rec->img_size = 0;
+                        rec->loaded = false;
+                    }
                 }
             }
+            apply_puppet_ext_reset(dropped.pext_reset);
         }
     }
     if (module) {
@@ -2679,6 +2786,7 @@ int32_t SC_CDECL api_unregister_mod(ScModHandle self)
             }
         }
     }
+    apply_puppet_ext_reset(dropped.pext_reset);
     // `dropped` releases outside g_mu so destroy(user) never runs under lock.
     return found ? SC_OK : SC_ERR_NOT_FOUND;
 }
@@ -4533,11 +4641,10 @@ int32_t SC_CDECL api_blob_request(ScModHandle self, uint32_t peer_id, uint64_t b
 
     // Fast path: already cached locally (memory LRU or verified disk cache).
     // Invoke outside all locks and destroy user exactly once via CallbackBox.
-    std::vector<uint8_t> local_data;
-    if (blob_cache_load(blob_hash64, local_data)) {
+    if (auto local_data = blob_cache_load_shared(blob_hash64)) {
         auto box = std::make_shared<CallbackBox<ScBlobCallbackFn>>(cb, user, destroy);
-        box->fn(box->user, blob_hash64, SC_BLOB_OK, (uint32_t)local_data.size(), (uint32_t)local_data.size(),
-                local_data.empty() ? nullptr : local_data.data());
+        box->fn(box->user, blob_hash64, SC_BLOB_OK, (uint32_t)local_data->size(), (uint32_t)local_data->size(),
+                local_data->empty() ? nullptr : local_data->data());
         return SC_OK;
     }
 
@@ -4605,15 +4712,20 @@ int32_t SC_CDECL api_blob_request(ScModHandle self, uint32_t peer_id, uint64_t b
     net::Writer w;
     msg.write(w);
     if (!g_ctx.sess->send_reliable_to(wire_peer, net::MSG_MOD_BLOB, w)) {
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end(); ++it) {
-            if (it->req_id == req_id) {
-                g_pending_blob_reqs.erase(it);
-                break;
+        bool erased = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end(); ++it) {
+                if (it->req_id == req_id) {
+                    if (it->cb)
+                        it->cb->destroy = nullptr; // caller retains ownership on error return
+                    g_pending_blob_reqs.erase(it);
+                    erased = true;
+                    break;
+                }
             }
         }
-        box->destroy = nullptr; // caller retains ownership on error return
-        return SC_ERR_NOT_FOUND;
+        return erased ? SC_ERR_NOT_FOUND : SC_OK;
     }
     return SC_OK;
 }
@@ -4640,24 +4752,24 @@ int32_t SC_CDECL api_blob_read(ScModHandle self, uint64_t blob_hash64, uint8_t* 
         if (!find_mod_by_handle_locked(self))
             return SC_ERR_NOT_FOUND;
     }
-    std::vector<uint8_t> data;
-    if (!blob_cache_load(blob_hash64, data))
+    auto data = blob_cache_load_shared(blob_hash64);
+    if (!data)
         return SC_ERR_NOT_FOUND;
     if (out_len)
-        *out_len = (uint32_t)data.size();
-    if (cap < data.size())
+        *out_len = (uint32_t)data->size();
+    if (cap < data->size())
         return SC_ERR_BUFFER_TOO_SMALL;
-    if (!data.empty()) {
+    if (!data->empty()) {
         if (!out_buf)
             return SC_ERR_INVALID_ARG;
-        memcpy(out_buf, data.data(), data.size());
+        memcpy(out_buf, data->data(), data->size());
     }
     return SC_OK;
 }
 
 int32_t SC_CDECL api_world_file_put(ScModHandle self, const char* key, const uint8_t* bytes, uint32_t len)
 {
-    if (!key || !*key || !is_safe_world_file_key_win(key))
+    if (!key || !*key || !is_safe_world_file_key(key))
         return SC_ERR_INVALID_ARG;
     if (len > SC_WORLD_FILE_MAX_BYTES)
         return SC_ERR_TOO_LARGE;
@@ -4703,7 +4815,7 @@ int32_t SC_CDECL api_world_file_put(ScModHandle self, const char* key, const uin
 int32_t SC_CDECL api_world_file_get(ScModHandle self, const char* key, uint8_t* out_buf, uint32_t cap,
                                     uint32_t* out_len)
 {
-    if (!key || !*key || !is_safe_world_file_key_win(key))
+    if (!key || !*key || !is_safe_world_file_key(key))
         return SC_ERR_INVALID_ARG;
     std::string mod_id;
     {
@@ -4736,7 +4848,7 @@ int32_t SC_CDECL api_world_file_get(ScModHandle self, const char* key, uint8_t* 
 
 int32_t SC_CDECL api_world_file_delete(ScModHandle self, const char* key)
 {
-    if (!key || !*key || !is_safe_world_file_key_win(key))
+    if (!key || !*key || !is_safe_world_file_key(key))
         return SC_ERR_INVALID_ARG;
     std::string mod_id;
     {
@@ -4822,7 +4934,7 @@ int32_t SC_CDECL api_world_obj_upsert(ScModHandle self, const ScWorldObjectState
 {
     if (!state || state->struct_size < sizeof(ScWorldObjectState))
         return SC_ERR_INVALID_ARG;
-    if (state->obj_id == 0ull || state->obj_id > 0xFFFFFFFFull)
+    if (state->obj_id == 0ull)
         return SC_ERR_INVALID_ARG;
     if (custom_len > SC_WOBJ_MAX_CUSTOM_BYTES)
         return SC_ERR_TOO_LARGE;
@@ -4852,9 +4964,9 @@ int32_t SC_CDECL api_world_obj_upsert(ScModHandle self, const ScWorldObjectState
 
     WorldObjectRecord rec;
     rec.mod_id_hash = mod_hash;
-    rec.object_id = (uint32_t)state->obj_id;
+    rec.object_id = state->obj_id;
     rec.owner_peer = in_sess ? g_ctx.sess->my_id() : 0u;
-    rec.flags = (uint16_t)(state->flags & 0xFFFFu);
+    rec.flags = state->flags;
     rec.planet_id = state->planet_id;
     rec.type_id = state->type_id;
     rec.model_instance = state->model_instance;
@@ -4874,7 +4986,7 @@ int32_t SC_CDECL api_world_obj_upsert(ScModHandle self, const ScWorldObjectState
         wire::mods::ModSyncMsg msg;
         msg.subkind = wire::mods::SYNC_OBJECT_OP;
         msg.mod_id_hash = mod_hash;
-        msg.target_net_id = rec.object_id;
+        msg.target_net_id = (uint32_t)(rec.object_id & 0xFFFFFFFFull);
         msg.key = "wobj";
         msg.value = rec.to_payload(wire::mods::OBJ_OP_SPAWN).encode();
         if (!msg.valid_for_send())
@@ -4904,7 +5016,7 @@ int32_t SC_CDECL api_world_obj_upsert(ScModHandle self, const ScWorldObjectState
         wire::mods::ModSyncMsg msg;
         msg.subkind = wire::mods::SYNC_OBJECT_OP;
         msg.mod_id_hash = mod_hash;
-        msg.target_net_id = rec.object_id;
+        msg.target_net_id = (uint32_t)(rec.object_id & 0xFFFFFFFFull);
         msg.key = "wobj";
         msg.seq = rec.revision;
         msg.value = rec.to_payload(existed ? wire::mods::OBJ_OP_UPDATE : wire::mods::OBJ_OP_SPAWN).encode();
@@ -4923,7 +5035,7 @@ int32_t SC_CDECL api_world_obj_upsert(ScModHandle self, const ScWorldObjectState
 
 int32_t SC_CDECL api_world_obj_remove(ScModHandle self, uint64_t obj_id)
 {
-    if (obj_id == 0ull || obj_id > 0xFFFFFFFFull)
+    if (obj_id == 0ull)
         return SC_ERR_INVALID_ARG;
 
     const bool in_sess = g_ctx.sess && g_ctx.sess->connected();
@@ -4946,17 +5058,17 @@ int32_t SC_CDECL api_world_obj_remove(ScModHandle self, uint64_t obj_id)
         {
             std::lock_guard<std::mutex> lk(g_mu);
             WorldObjectRecord existing;
-            if (g_world_objects.get(mod_hash, (uint32_t)obj_id, existing) && existing.owner_peer != my_id)
+            if (g_world_objects.get(mod_hash, obj_id, existing) && existing.owner_peer != my_id)
                 return SC_ERR_PERMISSION;
         }
         wire::mods::WorldObjectPayload p;
         p.op = wire::mods::OBJ_OP_REMOVE;
         p.owner_peer = my_id;
-        p.object_id = (uint32_t)obj_id;
+        p.object_id = obj_id;
         wire::mods::ModSyncMsg msg;
         msg.subkind = wire::mods::SYNC_OBJECT_OP;
         msg.mod_id_hash = mod_hash;
-        msg.target_net_id = (uint32_t)obj_id;
+        msg.target_net_id = (uint32_t)(obj_id & 0xFFFFFFFFull);
         msg.key = "wobj";
         msg.value = p.encode();
         net::Writer w;
@@ -4968,9 +5080,9 @@ int32_t SC_CDECL api_world_obj_remove(ScModHandle self, uint64_t obj_id)
     std::vector<std::shared_ptr<CallbackBox<ScWorldObjCallbackFn>>> subs;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_world_objects.get(mod_hash, (uint32_t)obj_id, prev))
+        if (!g_world_objects.get(mod_hash, obj_id, prev))
             return SC_ERR_NOT_FOUND;
-        g_world_objects.remove(mod_hash, (uint32_t)obj_id);
+        g_world_objects.remove(mod_hash, obj_id);
         for (const auto& s : g_wobj_subs) {
             if (s.mod_id_hash == mod_hash && s.cb && s.cb->fn)
                 subs.push_back(s.cb);
@@ -4981,7 +5093,7 @@ int32_t SC_CDECL api_world_obj_remove(ScModHandle self, uint64_t obj_id)
         wire::mods::ModSyncMsg msg;
         msg.subkind = wire::mods::SYNC_OBJECT_OP;
         msg.mod_id_hash = mod_hash;
-        msg.target_net_id = prev.object_id;
+        msg.target_net_id = (uint32_t)(prev.object_id & 0xFFFFFFFFull);
         msg.key = "wobj";
         msg.seq = prev.revision + 1u;
         msg.value = prev.to_payload(wire::mods::OBJ_OP_REMOVE).encode();
@@ -5000,7 +5112,7 @@ int32_t SC_CDECL api_world_obj_remove(ScModHandle self, uint64_t obj_id)
 int32_t SC_CDECL api_world_obj_get(ScModHandle self, uint64_t obj_id, ScWorldObjectState* out_state,
                                    uint8_t* out_custom, uint32_t custom_cap, uint32_t* out_custom_len)
 {
-    if (obj_id == 0ull || obj_id > 0xFFFFFFFFull)
+    if (obj_id == 0ull)
         return SC_ERR_INVALID_ARG;
     if (out_state && out_state->struct_size < sizeof(ScWorldObjectState))
         return SC_ERR_INVALID_ARG;
@@ -5011,7 +5123,7 @@ int32_t SC_CDECL api_world_obj_get(ScModHandle self, uint64_t obj_id, ScWorldObj
         ModRecord* mod = find_mod_by_handle_locked(self);
         if (!mod)
             return SC_ERR_NOT_FOUND;
-        if (!g_world_objects.get(mod->id_hash, (uint32_t)obj_id, rec))
+        if (!g_world_objects.get(mod->id_hash, obj_id, rec))
             return SC_ERR_NOT_FOUND;
     }
 
@@ -5110,53 +5222,47 @@ int32_t SC_CDECL api_creation_sidecar_set(ScModHandle self, const ScResourceKey*
     if (meta_len > 0u && !meta_bytes)
         return SC_ERR_INVALID_ARG;
 
+    const bool is_remove = (blob_hash64 == 0ull && meta_len == 0u);
     uint32_t blob_sz = 0u;
     if (blob_hash64 != 0ull)
         blob_cache_has(blob_hash64, &blob_sz);
 
     const bool in_sess = g_ctx.sess && g_ctx.sess->connected();
+    const bool is_host = in_sess && g_ctx.sess->role() == net::Role::Host;
+    const bool is_guest = in_sess && g_ctx.sess->role() == net::Role::Client;
     const uint32_t owner_peer = in_sess ? (uint32_t)g_ctx.sess->my_id() : 0u;
 
-    CreationSidecarRecord rec;
-    std::vector<std::shared_ptr<CallbackBox<ScCreationSidecarCallbackFn>>> subs;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        ModRecord* mod = find_mod_by_handle_locked(self);
-        if (!mod)
-            return SC_ERR_NOT_FOUND;
-
-        CreationSidecarRecord prev;
-        bool existed = g_sidecars.get(mod->id_hash, creation_key->instance, creation_key->group, prev);
-        rec.mod_id_hash = mod->id_hash;
-        rec.creation_instance = creation_key->instance;
-        rec.creation_type = creation_key->type;
-        rec.creation_group = creation_key->group;
-        rec.blob_hash64 = blob_hash64;
-        rec.blob_size = blob_sz;
-        rec.revision = existed ? (prev.revision + 1u) : 1u;
-        rec.flags = (blob_hash64 != 0ull) ? wire::mods::SIDECAR_FLAG_HAS_BLOB : wire::mods::SIDECAR_FLAG_NONE;
-        if (meta_len > 0u)
-            rec.metadata.assign(meta_bytes, meta_bytes + meta_len);
-
-        if (!g_sidecars.set(rec))
-            return SC_ERR_LIMIT_REACHED;
-        g_sidecar_owners[{rec.mod_id_hash, rec.creation_instance, rec.creation_group}] = owner_peer;
-        g_sidecars_by_creation[{rec.creation_instance, rec.creation_group}].insert(rec.mod_id_hash);
-
-        for (const auto& s : g_sidecar_subs) {
-            if (s.mod_id_hash == rec.mod_id_hash && s.cb && s.cb->fn)
-                subs.push_back(s.cb);
+    if (is_guest) {
+        if (!peer_supports_mods_v11(0u))
+            return SC_ERR_UNSUPPORTED;
+        CreationSidecarRecord rec;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            ModRecord* mod = find_mod_by_handle_locked(self);
+            if (!mod)
+                return SC_ERR_NOT_FOUND;
+            const SidecarIndexKey idx{mod->id_hash, creation_key->instance, creation_key->group};
+            auto oit = g_sidecar_owners.find(idx);
+            if (oit != g_sidecar_owners.end() && oit->second != owner_peer)
+                return SC_ERR_PERMISSION;
+            if (is_remove && oit == g_sidecar_owners.end())
+                return SC_OK;
+            CreationSidecarRecord prev;
+            const bool existed = g_sidecars.get(mod->id_hash, creation_key->instance, creation_key->group, prev);
+            rec.mod_id_hash = mod->id_hash;
+            rec.creation_instance = creation_key->instance;
+            rec.creation_type = creation_key->type;
+            rec.creation_group = creation_key->group;
+            rec.blob_hash64 = blob_hash64;
+            rec.blob_size = blob_sz;
+            rec.revision = existed ? (prev.revision + 1u) : 1u;
+            rec.flags = is_remove
+                            ? wire::mods::SIDECAR_FLAG_REMOVE
+                            : ((blob_hash64 != 0ull) ? wire::mods::SIDECAR_FLAG_HAS_BLOB
+                                                     : wire::mods::SIDECAR_FLAG_NONE);
+            if (!is_remove && meta_len > 0u)
+                rec.metadata.assign(meta_bytes, meta_bytes + meta_len);
         }
-    }
-
-    const ScCreationSidecarInfo info = sidecar_record_to_sc(rec, owner_peer);
-    for (const auto& cb : subs) {
-        if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
-            cb->fn(cb->user, &info, rec.metadata.empty() ? nullptr : rec.metadata.data(),
-                   (uint32_t)rec.metadata.size());
-    }
-
-    if (in_sess) {
         wire::mods::ModSyncMsg msg;
         msg.subkind = wire::mods::SYNC_CREATION_SIDECAR;
         msg.mod_id_hash = rec.mod_id_hash;
@@ -5164,15 +5270,83 @@ int32_t SC_CDECL api_creation_sidecar_set(ScModHandle self, const ScResourceKey*
         msg.key = "sc";
         msg.seq = rec.revision;
         msg.value = rec.to_payload().encode();
-        if (msg.valid_for_send()) {
-            if (g_ctx.sess->role() == net::Role::Host) {
-                broadcast_v11_sync_from_host(msg, -1, false);
-            } else if (peer_supports_mods_v11(0u)) {
-                net::Writer w;
-                msg.write(w);
-                g_ctx.sess->send_reliable_to(0u, net::MSG_MOD_SYNC, w);
+        if (!msg.valid_for_send())
+            return SC_ERR_INVALID_ARG;
+        net::Writer w;
+        msg.write(w);
+        return g_ctx.sess->send_reliable_to(0u, net::MSG_MOD_SYNC, w) ? SC_OK : SC_ERR_NOT_IN_SESSION;
+    }
+
+    // Host or Solo: apply authoritatively, broadcast if Host, and notify local subscribers.
+    CreationSidecarRecord rec;
+    bool did_remove = false;
+    std::vector<std::shared_ptr<CallbackBox<ScCreationSidecarCallbackFn>>> subs;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        ModRecord* mod = find_mod_by_handle_locked(self);
+        if (!mod)
+            return SC_ERR_NOT_FOUND;
+
+        const SidecarIndexKey idx{mod->id_hash, creation_key->instance, creation_key->group};
+        CreationSidecarRecord prev;
+        const bool existed = g_sidecars.get(mod->id_hash, creation_key->instance, creation_key->group, prev);
+        rec.mod_id_hash = mod->id_hash;
+        rec.creation_instance = creation_key->instance;
+        rec.creation_type = creation_key->type;
+        rec.creation_group = creation_key->group;
+        rec.revision = existed ? (prev.revision + 1u) : 1u;
+
+        if (is_remove) {
+            rec.flags = wire::mods::SIDECAR_FLAG_REMOVE;
+            if (existed) {
+                g_sidecars.remove(rec.mod_id_hash, rec.creation_instance, rec.creation_group);
+                g_sidecar_owners.erase(idx);
+                auto cit = g_sidecars_by_creation.find({rec.creation_instance, rec.creation_group});
+                if (cit != g_sidecars_by_creation.end()) {
+                    cit->second.erase(rec.mod_id_hash);
+                    if (cit->second.empty())
+                        g_sidecars_by_creation.erase(cit);
+                }
+                did_remove = true;
+            }
+        } else {
+            rec.blob_hash64 = blob_hash64;
+            rec.blob_size = blob_sz;
+            rec.flags = (blob_hash64 != 0ull) ? wire::mods::SIDECAR_FLAG_HAS_BLOB : wire::mods::SIDECAR_FLAG_NONE;
+            if (meta_len > 0u)
+                rec.metadata.assign(meta_bytes, meta_bytes + meta_len);
+
+            if (!g_sidecars.set(rec))
+                return SC_ERR_LIMIT_REACHED;
+            g_sidecar_owners[idx] = owner_peer;
+            g_sidecars_by_creation[{rec.creation_instance, rec.creation_group}].insert(rec.mod_id_hash);
+
+            for (const auto& s : g_sidecar_subs) {
+                if (s.mod_id_hash == rec.mod_id_hash && s.cb && s.cb->fn)
+                    subs.push_back(s.cb);
             }
         }
+    }
+
+    if (!is_remove) {
+        const ScCreationSidecarInfo info = sidecar_record_to_sc(rec, owner_peer);
+        for (const auto& cb : subs) {
+            if (cb && cb->fn && !cb->removed.load(std::memory_order_acquire))
+                cb->fn(cb->user, &info, rec.metadata.empty() ? nullptr : rec.metadata.data(),
+                       (uint32_t)rec.metadata.size());
+        }
+    }
+
+    if (is_host && (!is_remove || did_remove)) {
+        wire::mods::ModSyncMsg msg;
+        msg.subkind = wire::mods::SYNC_CREATION_SIDECAR;
+        msg.mod_id_hash = rec.mod_id_hash;
+        msg.target_net_id = owner_peer;
+        msg.key = "sc";
+        msg.seq = rec.revision;
+        msg.value = rec.to_payload().encode();
+        if (msg.valid_for_send())
+            broadcast_v11_sync_from_host(msg, -1, false);
     }
     return SC_OK;
 }
@@ -6152,6 +6326,7 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
                     rec->handle = SC_MOD_HANDLE_INVALID;
                 }
             }
+            apply_puppet_ext_reset(dropped.pext_reset);
             // Drop callbacks before checking can_unload / FreeLibrary.
             dropped = {};
             auto can_fn = reinterpret_cast<ScModCanUnloadFn>(
@@ -6385,7 +6560,7 @@ void push_host_sync_state_to_peer(uint8_t peer_id)
                 wire::mods::ModSyncMsg msg;
                 msg.subkind = wire::mods::SYNC_OBJECT_OP;
                 msg.mod_id_hash = rec.mod_id_hash;
-                msg.target_net_id = rec.object_id;
+                msg.target_net_id = (uint32_t)(rec.object_id & 0xFFFFFFFFull);
                 msg.key = "wobj";
                 msg.seq = rec.revision;
                 msg.value = rec.to_payload(wire::mods::OBJ_OP_SPAWN).encode();
@@ -7077,18 +7252,24 @@ int cmd_coop_mods(void*, int argc, const char* const* argv, SkOut* out)
                       "v1.1 creation_sidecar_set rejects >8192B");
                 check(api_creation_sidecar_set(sh, &good_ck, 0xABCD1234567890EFull, meta, sizeof(meta)) == SC_OK,
                       "v1.1 creation_sidecar_set valid");
-                check(scprobe.hits == 1 && scprobe.blob == 0xABCD1234567890EFull,
-                      "v1.1 creation_sidecar subscriber fired");
-                ScCreationSidecarInfo scinfo{};
-                scinfo.struct_size = (uint32_t)sizeof(scinfo);
-                uint8_t mback[32] = {};
-                uint32_t mlen = 0u;
-                check(api_creation_sidecar_get(sh, &good_ck, &scinfo, mback, 4u, &mlen) == SC_ERR_BUFFER_TOO_SMALL &&
-                          mlen == sizeof(meta),
-                      "v1.1 creation_sidecar_get BUFFER_TOO_SMALL");
-                check(api_creation_sidecar_get(sh, &good_ck, &scinfo, mback, sizeof(mback), &mlen) == SC_OK &&
-                          scinfo.blob_hash64 == 0xABCD1234567890EFull && memcmp(mback, meta, sizeof(meta)) == 0,
-                      "v1.1 creation_sidecar_get round-trip");
+                if (!g_ctx.sess || !g_ctx.sess->connected() || g_ctx.sess->role() == net::Role::Host) {
+                    check(scprobe.hits == 1 && scprobe.blob == 0xABCD1234567890EFull,
+                          "v1.1 creation_sidecar subscriber fired");
+                    ScCreationSidecarInfo scinfo{};
+                    scinfo.struct_size = (uint32_t)sizeof(scinfo);
+                    uint8_t mback[32] = {};
+                    uint32_t mlen = 0u;
+                    check(api_creation_sidecar_get(sh, &good_ck, &scinfo, mback, 4u, &mlen) == SC_ERR_BUFFER_TOO_SMALL &&
+                              mlen == sizeof(meta),
+                          "v1.1 creation_sidecar_get BUFFER_TOO_SMALL");
+                    check(api_creation_sidecar_get(sh, &good_ck, &scinfo, mback, sizeof(mback), &mlen) == SC_OK &&
+                              scinfo.blob_hash64 == 0xABCD1234567890EFull && memcmp(mback, meta, sizeof(meta)) == 0,
+                          "v1.1 creation_sidecar_get round-trip");
+                    check(api_creation_sidecar_set(sh, &good_ck, 0ull, nullptr, 0u) == SC_OK &&
+                              api_creation_sidecar_get(sh, &good_ck, &scinfo, mback, sizeof(mback), &mlen) ==
+                                  SC_ERR_NOT_FOUND,
+                          "v1.1 creation_sidecar_set(0, null, 0) removes sidecar");
+                }
                 check(api_creation_sidecar_unsubscribe(sh, scsub) == SC_OK && scprobe.destroyed == 1,
                       "v1.1 creation_sidecar_unsubscribe invokes destroy once");
             }
@@ -7486,28 +7667,55 @@ void tick(double now, float dt)
     }
 
     // 3b. SDK v1.1: Pump rate-limited outbound blob chunks, prune stale inbound blob transfers,
-    //     and emit 20 Hz unreliable SYNC_PUPPET_EXT updates.
+    //     and emit 20 Hz SYNC_PUPPET_EXT updates (reliable on non-zero -> zero reset).
     if (in_sess) {
-        // Outbound blob TX pump (bounded per-peer per-tick + BlobTransferLimiter).
-        std::vector<QueuedBlobChunk> tx_batch;
+        // Outbound blob TX pump (bounded per-peer per-tick + BlobTransferLimiter, round-robin over descriptors).
+        struct OutboundBlobPkt {
+            uint8_t wire_dest = 0;
+            wire::mods::ModBlobMsg msg;
+        };
+        std::vector<OutboundBlobPkt> tx_batch;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            if (!g_blob_tx_queue.empty()) {
+            if (!g_blob_tx_descs.empty()) {
                 std::map<uint8_t, size_t> per_peer_sent;
-                std::deque<QueuedBlobChunk> remaining;
-                while (!g_blob_tx_queue.empty()) {
-                    QueuedBlobChunk q = std::move(g_blob_tx_queue.front());
-                    g_blob_tx_queue.pop_front();
-                    const size_t wire_bytes = q.msg.payload.size() + 26u;
-                    if (per_peer_sent[q.wire_dest] < kMaxBlobTxChunksPerTickPerPeer &&
-                        g_blob_tx_limiter.allow(q.wire_dest, wire_bytes, now)) {
-                        per_peer_sent[q.wire_dest]++;
-                        tx_batch.push_back(std::move(q));
-                    } else {
-                        remaining.push_back(std::move(q));
+                bool made_progress = true;
+                while (made_progress && !g_blob_tx_descs.empty()) {
+                    made_progress = false;
+                    const size_t round_n = g_blob_tx_descs.size();
+                    for (size_t i = 0; i < round_n; i++) {
+                        BlobTxDesc desc = std::move(g_blob_tx_descs.front());
+                        g_blob_tx_descs.pop_front();
+                        if (!desc.data || desc.data->empty() || desc.next_chunk >= desc.chunk_count)
+                            continue;
+                        const size_t off = (size_t)desc.next_chunk * wire::mods::kMaxBlobChunkBytes;
+                        if (off >= desc.data->size())
+                            continue;
+                        const size_t chunk_len =
+                            std::min<size_t>(wire::mods::kMaxBlobChunkBytes, desc.data->size() - off);
+                        const size_t wire_bytes = chunk_len + 26u;
+                        if (per_peer_sent[desc.wire_dest] < kMaxBlobTxChunksPerTickPerPeer &&
+                            g_blob_tx_limiter.allow(desc.wire_dest, wire_bytes, now)) {
+                            wire::mods::ModBlobMsg ch;
+                            ch.subkind = wire::mods::BLOB_CHUNK;
+                            ch.flags = desc.flags;
+                            ch.sender_peer = desc.sender_peer;
+                            ch.target_peer = desc.target_peer;
+                            ch.mod_id_hash = desc.mod_id_hash;
+                            ch.blob_hash64 = desc.blob_hash64;
+                            ch.total_size = desc.total_bytes;
+                            ch.chunk_index = desc.next_chunk;
+                            ch.chunk_count = desc.chunk_count;
+                            ch.payload.assign(desc.data->data() + off, desc.data->data() + off + chunk_len);
+                            tx_batch.push_back({desc.wire_dest, std::move(ch)});
+                            per_peer_sent[desc.wire_dest]++;
+                            desc.next_chunk++;
+                            made_progress = true;
+                        }
+                        if (desc.next_chunk < desc.chunk_count)
+                            g_blob_tx_descs.push_back(std::move(desc));
                     }
                 }
-                g_blob_tx_queue = std::move(remaining);
             }
         }
         for (const auto& q : tx_batch) {
@@ -7516,7 +7724,8 @@ void tick(double now, float dt)
             g_ctx.sess->send_reliable_to(q.wire_dest, net::MSG_MOD_BLOB, w);
         }
 
-        // Prune stale inbound blob transfers (> 30 s idle) and fail expired pending requests.
+        // Prune stale inbound blob transfers (> 30 s idle), stale relayed Guest->Guest requests,
+        // and fail expired pending requests.
         struct ExpiredBlobReq {
             std::shared_ptr<CallbackBox<ScBlobCallbackFn>> cb;
             uint64_t hash = 0;
@@ -7526,6 +7735,10 @@ void tick(double now, float dt)
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g_blob_assembler.prune_stale(now, kBlobStaleSec);
+            g_relayed_blob_reqs.erase(
+                std::remove_if(g_relayed_blob_reqs.begin(), g_relayed_blob_reqs.end(),
+                               [now](const RelayedBlobReq& r) { return now - r.timestamp_sec >= kBlobStaleSec; }),
+                g_relayed_blob_reqs.end());
             for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end();) {
                 if (now - it->last_activity >= kBlobStaleSec) {
                     if (it->cb)
@@ -7541,8 +7754,9 @@ void tick(double now, float dt)
                 ex.cb->fn(ex.cb->user, ex.hash, SC_BLOB_ERROR, 0u, ex.total, nullptr);
         }
 
-        // 20 Hz unreliable SYNC_PUPPET_EXT transmission (on dirty or 1 s keepalive while non-zero).
+        // 20 Hz SYNC_PUPPET_EXT transmission (unreliable during active pose, reliable on non-zero -> zero reset).
         bool send_pext = false;
+        bool send_pext_reliable = false;
         LocalPuppetExt pext_snap{};
         {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -7552,8 +7766,10 @@ void tick(double now, float dt)
                 const double elapsed = now - g_local_puppet_ext.last_send_sec;
                 if ((g_local_puppet_ext.dirty && elapsed >= kPuppetExtSendIntervalSec) ||
                     (non_zero && elapsed >= kPuppetExtKeepaliveSec)) {
+                    send_pext_reliable = (!non_zero && g_local_puppet_ext.last_sent_non_zero);
                     g_local_puppet_ext.dirty = false;
                     g_local_puppet_ext.last_send_sec = now;
+                    g_local_puppet_ext.last_sent_non_zero = non_zero;
                     pext_snap = g_local_puppet_ext;
                     send_pext = true;
                 }
@@ -7577,11 +7793,14 @@ void tick(double now, float dt)
             msg.value = pp.encode();
             if (msg.valid_for_send()) {
                 if (g_ctx.sess->role() == net::Role::Host) {
-                    broadcast_v11_sync_from_host(msg, -1, true);
+                    broadcast_v11_sync_from_host(msg, -1, !send_pext_reliable);
                 } else if (peer_supports_mods_v11(0u)) {
                     net::Writer w;
                     msg.write(w);
-                    g_ctx.sess->send_unreliable_to(0u, net::MSG_MOD_SYNC, w);
+                    if (send_pext_reliable)
+                        g_ctx.sess->send_reliable_to(0u, net::MSG_MOD_SYNC, w);
+                    else
+                        g_ctx.sess->send_unreliable_to(0u, net::MSG_MOD_SYNC, w);
                 }
             }
         }
@@ -7799,10 +8018,13 @@ void shutdown()
         g_manifest_assembler.clear();
         g_blob_rx_limiter.clear();
         g_blob_tx_limiter.clear();
+        g_blob_ctrl_limiter.clear();
+        g_blob_announce_limiter.clear();
         g_blob_assembler.clear();
         g_blob_mem_cache.clear();
         g_pending_blob_reqs.clear();
-        g_blob_tx_queue.clear();
+        g_blob_tx_descs.clear();
+        g_relayed_blob_reqs.clear();
         g_blob_advertised.clear();
         g_local_puppet_ext = {};
         g_peer_puppet_ext_seq.clear();
@@ -7873,6 +8095,20 @@ void on_peer_connected(uint8_t peer_id)
     if (!g_initialized.load(std::memory_order_acquire) || !g_ctx.sess || !g_ctx.sess->connected())
         return;
     sync_session_authority();
+    if (g_ctx.sess->role() == net::Role::Client && peer_id == 0u) {
+        // Clear any solo-mode state before receiving Host's authoritative snapshot so
+        // solo g_puppet_ext[0], solo world objects, or solo sidecars never impersonate Host.
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_local_puppet_ext = {};
+            g_peer_puppet_ext_seq.clear();
+            g_world_objects.clear_all();
+            g_sidecars.clear_all();
+            g_sidecar_owners.clear();
+            g_sidecars_by_creation.clear();
+        }
+        modsdk_hooks::clear_all_peer_puppet_ext();
+    }
     send_manifest_to_peer(peer_id, wire::mods::MF_NONE, 0u, "");
     if (g_ctx.sess->role() == net::Role::Host && peer_id != 0)
         push_host_sync_state_to_peer(peer_id);
@@ -7882,8 +8118,10 @@ void on_mod_manifest(uint8_t from, net::Reader& r)
 {
     if (!g_initialized.load(std::memory_order_acquire) || !g_ctx.sess)
         return;
+    const bool is_host = g_ctx.sess->role() == net::Role::Host;
     const double now = g_H ? g_H->time_seconds() : 0.0;
-    {
+    // Exempt trusted Host (peer 0) on Client so 16-page connect + ACK manifest bursts are never throttled.
+    if (is_host || from != 0u) {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_manifest_page_limiter.allow(from, now)) {
             static uint32_t mf_drops = 0;
@@ -7899,7 +8137,6 @@ void on_mod_manifest(uint8_t from, net::Reader& r)
     if (!msg.read(r))
         return;
 
-    const bool is_host = g_ctx.sess->role() == net::Role::Host;
     ManifestPageAssembler::CompletedManifest completed;
     ModMatchReport report;
     MismatchPolicy cur_policy = MismatchPolicy::Warn;
@@ -8166,6 +8403,14 @@ void on_mod_sync(uint8_t from, net::Reader& r)
                     return;
                 g_peer_puppet_ext_seq[from] = seq;
             }
+            ScPuppetExtState prev_st{};
+            const bool had_prev = modsdk_hooks::get_peer_puppet_ext(from, &prev_st);
+            const bool prev_non_zero = had_prev && (prev_st.custom_flags != 0u || prev_st.ext_f[0] != 0.f ||
+                                                    prev_st.ext_f[1] != 0.f || prev_st.ext_f[2] != 0.f);
+            const bool new_non_zero = pp.pose_flags != 0u || pp.extra[0] != 0.f || pp.extra[1] != 0.f ||
+                                      pp.extra[2] != 0.f;
+            const bool relay_reliable = (prev_non_zero && !new_non_zero);
+
             ScPuppetExtState st{};
             st.struct_size = (uint32_t)sizeof(st);
             st.peer_id = from;
@@ -8181,7 +8426,7 @@ void on_mod_sync(uint8_t from, net::Reader& r)
             relay.target_net_id = from;
             relay.seq = seq;
             relay.value = pp.encode();
-            broadcast_v11_sync_from_host(relay, from, true);
+            broadcast_v11_sync_from_host(relay, from, !relay_reliable);
         } else {
             if (pp.player_id >= 8u || pp.player_id == g_ctx.sess->my_id())
                 return;
@@ -8224,6 +8469,11 @@ void on_mod_sync(uint8_t from, net::Reader& r)
                     const bool existed = g_world_objects.get(msg.mod_id_hash, op.object_id, prev);
                     if (existed && prev.owner_peer != from)
                         return; // Guests cannot overwrite another player's world object.
+                    if (!existed &&
+                        (g_world_objects.peer_count(msg.mod_id_hash, from) >= kMaxWorldObjectsPerGuestPerMod ||
+                         g_world_objects.non_host_count(msg.mod_id_hash) >= kMaxWorldObjectsAllGuestsPerMod)) {
+                        return; // Cap Guest world object quota below kMaxPerMod so Host is never starved.
+                    }
                     op.owner_peer = from;
                     rec = WorldObjectRecord::from_payload(msg.mod_id_hash, op);
                     rec.owner_peer = from;
@@ -8252,7 +8502,7 @@ void on_mod_sync(uint8_t from, net::Reader& r)
             wire::mods::ModSyncMsg bcast;
             bcast.subkind = wire::mods::SYNC_OBJECT_OP;
             bcast.mod_id_hash = msg.mod_id_hash;
-            bcast.target_net_id = rec.object_id;
+            bcast.target_net_id = (uint32_t)(rec.object_id & 0xFFFFFFFFull);
             bcast.key = "wobj";
             bcast.seq = rec.revision;
             bcast.value = rec.to_payload(wire_op).encode();
@@ -8333,15 +8583,39 @@ void on_mod_sync(uint8_t from, net::Reader& r)
         std::vector<std::shared_ptr<CallbackBox<ScCreationSidecarCallbackFn>>> subs;
         {
             std::lock_guard<std::mutex> lk(g_mu);
+            const SidecarIndexKey idx{rec.mod_id_hash, rec.creation_instance, rec.creation_group};
             if (is_host) {
                 ModRecord* mod = find_mod_by_hash_locked(msg.mod_id_hash);
                 if (!mod || !mod->enabled || !mod->loaded)
                     return;
-                auto oit = g_sidecar_owners.find({rec.mod_id_hash, rec.creation_instance, rec.creation_group});
-                if (oit != g_sidecar_owners.end() && oit->second != from)
-                    return; // Guests cannot overwrite another player's creation sidecar.
+                auto oit = g_sidecar_owners.find(idx);
+                if (is_remove) {
+                    if (oit == g_sidecar_owners.end() || oit->second != from)
+                        return; // Drop unowned or absent Guest remove requests.
+                } else {
+                    if (oit != g_sidecar_owners.end() && oit->second != from)
+                        return; // Guests cannot overwrite another player's creation sidecar.
+                    if (oit == g_sidecar_owners.end()) {
+                        size_t guest_cnt = 0u;
+                        size_t all_guests_cnt = 0u;
+                        for (const auto& [k, own] : g_sidecar_owners) {
+                            if (k.mod_id_hash != rec.mod_id_hash)
+                                continue;
+                            if (own == from)
+                                guest_cnt++;
+                            if (own != 0u)
+                                all_guests_cnt++;
+                        }
+                        if (guest_cnt >= kMaxSidecarsPerGuestPerMod ||
+                            all_guests_cnt >= kMaxSidecarsAllGuestsPerMod) {
+                            return; // Cap Guest sidecar quota below kMaxPerMod so Host is never starved.
+                        }
+                    }
+                }
+                CreationSidecarRecord prev;
+                const bool existed = g_sidecars.get(rec.mod_id_hash, rec.creation_instance, rec.creation_group, prev);
+                rec.revision = existed ? (prev.revision + 1u) : 1u;
             }
-            const SidecarIndexKey idx{rec.mod_id_hash, rec.creation_instance, rec.creation_group};
             if (is_remove) {
                 g_sidecars.remove(rec.mod_id_hash, rec.creation_instance, rec.creation_group);
                 g_sidecar_owners.erase(idx);
@@ -8363,9 +8637,15 @@ void on_mod_sync(uint8_t from, net::Reader& r)
             }
         }
         if (is_host) {
-            wire::mods::ModSyncMsg relay = msg;
+            wire::mods::ModSyncMsg relay;
+            relay.subkind = wire::mods::SYNC_CREATION_SIDECAR;
+            relay.mod_id_hash = rec.mod_id_hash;
             relay.target_net_id = from;
-            broadcast_v11_sync_from_host(relay, from, false);
+            relay.key = "sc";
+            relay.seq = rec.revision;
+            relay.value = rec.to_payload().encode();
+            // Echo authoritatively to all v1.1 Guests including sender so Guest state stays in sync with Host.
+            broadcast_v11_sync_from_host(relay, -1, false);
         }
         if (!is_remove) {
             const ScCreationSidecarInfo info = sidecar_record_to_sc(rec, owner_peer);
@@ -8400,63 +8680,170 @@ void on_mod_blob(uint8_t from, net::Reader& r)
         ModRecord* mod = find_mod_by_hash_locked(msg.mod_id_hash);
         if (!mod || !mod->enabled || !mod->loaded)
             return;
+        // Rate-limit Guest blob control packets (ANNOUNCE/REQUEST/NOT_FOUND) before any cache/disk/relay work.
+        if (msg.subkind != wire::mods::BLOB_CHUNK && !g_blob_ctrl_limiter.allow(from, now)) {
+            static uint32_t ctrl_drops = 0u;
+            if (++ctrl_drops <= 5u || ctrl_drops % 50u == 0u) {
+                if (g_H && g_M)
+                    g_H->log(g_M, SK_WARN, "modsdk: rate-limited MSG_MOD_BLOB ctrl subkind=%u from peer %u (%u drops)",
+                             (unsigned)msg.subkind, (unsigned)from, ctrl_drops);
+            }
+            return;
+        }
     }
 
+    auto send_not_found = [&](uint8_t dest_peer, uint8_t target_peer) {
+        wire::mods::ModBlobMsg nf;
+        nf.subkind = wire::mods::BLOB_NOT_FOUND;
+        nf.flags = wire::mods::BF_NONE;
+        nf.sender_peer = my_id;
+        nf.target_peer = target_peer;
+        nf.mod_id_hash = msg.mod_id_hash;
+        nf.blob_hash64 = msg.blob_hash64;
+        net::Writer w;
+        nf.write(w);
+        g_ctx.sess->send_reliable_to(dest_peer, net::MSG_MOD_BLOB, w);
+    };
+
+    auto blob_sender_matches = [&](const PendingBlobReq& req) -> bool {
+        // On Client, Host (msg.sender_peer == 0u) is authoritative (may answer from cache or report
+        // unavailable target); relayed Guest packets carry Host-stamped msg.sender_peer != 0u and
+        // MUST strictly match req.requested_peer so peer 2 can never sabotage peer 0 or peer 3 downloads.
+        return (!is_host && msg.sender_peer == 0u) || req.requested_peer == msg.sender_peer;
+    };
+
     if (msg.subkind == wire::mods::BLOB_ANNOUNCE) {
+        bool should_relay = false;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            auto key = std::make_pair(msg.mod_id_hash, msg.blob_hash64);
-            if (g_blob_advertised.size() < kMaxBlobAdvertised || g_blob_advertised.count(key) > 0)
-                g_blob_advertised[key].insert(msg.sender_peer);
+            const auto key = std::make_pair(msg.mod_id_hash, msg.blob_hash64);
+            auto it = g_blob_advertised.find(key);
+            if (it != g_blob_advertised.end() && it->second.count(msg.sender_peer) > 0u)
+                return; // Duplicate announce: ignore without N-1 broadcast amplification.
+            size_t peer_adv = 0u;
+            for (const auto& [_, peers] : g_blob_advertised)
+                if (peers.count(msg.sender_peer) > 0u)
+                    peer_adv++;
+            if (peer_adv < kMaxBlobAdvertisedPerPeer &&
+                (g_blob_advertised.size() < kMaxBlobAdvertised || it != g_blob_advertised.end())) {
+                if (!is_host || g_blob_announce_limiter.allow(from, now)) {
+                    g_blob_advertised[key].insert(msg.sender_peer);
+                    should_relay = is_host;
+                }
+            }
         }
-        if (is_host)
+        if (should_relay)
             broadcast_v11_blob_from_host(msg, from);
         return;
     }
 
     if (msg.subkind == wire::mods::BLOB_REQUEST) {
-        std::vector<uint8_t> data;
-        if (blob_cache_load(msg.blob_hash64, data)) {
-            auto chunks = BlobTransferAssembler::split_blob(my_id, msg.sender_peer, msg.mod_id_hash, data.data(),
-                                                            data.size(), wire::mods::BF_NONE);
-            if (!chunks.empty()) {
-                std::lock_guard<std::mutex> lk(g_mu);
-                // Deduplicate in-flight outbound transfer of the same blob to the same peer.
-                bool already_queued = false;
-                size_t peer_queued = 0u;
-                for (const auto& q : g_blob_tx_queue) {
-                    if (q.wire_dest == from) {
-                        peer_queued++;
-                        if (q.msg.mod_id_hash == msg.mod_id_hash && q.msg.blob_hash64 == msg.blob_hash64 &&
-                            q.msg.target_peer == msg.sender_peer)
-                            already_queued = true;
-                    }
-                }
-                if (!already_queued && g_blob_tx_queue.size() + chunks.size() <= kMaxBlobTxQueueChunks &&
-                    peer_queued + chunks.size() <= kMaxBlobTxChunksPerPeer) {
-                    for (auto& ch : chunks)
-                        g_blob_tx_queue.push_back({from, std::move(ch)});
+        auto try_enqueue_desc_locked = [&](const std::shared_ptr<const std::vector<uint8_t>>& data) -> int {
+            // Returns: 1 = queued or already queued, 0 = queue full.
+            size_t peer_active = 0u;
+            for (const auto& d : g_blob_tx_descs) {
+                if (d.wire_dest == from) {
+                    peer_active++;
+                    if (d.mod_id_hash == msg.mod_id_hash && d.blob_hash64 == msg.blob_hash64 &&
+                        d.target_peer == msg.sender_peer)
+                        return 1;
                 }
             }
-            return;
+            if (g_blob_tx_descs.size() >= kMaxBlobTxActiveTotal || peer_active >= kMaxBlobTxActivePerPeer)
+                return 0;
+            BlobTxDesc desc;
+            desc.wire_dest = from;
+            desc.sender_peer = my_id;
+            desc.target_peer = msg.sender_peer;
+            desc.flags = wire::mods::BF_NONE;
+            desc.mod_id_hash = msg.mod_id_hash;
+            desc.blob_hash64 = msg.blob_hash64;
+            desc.total_bytes = (uint32_t)data->size();
+            desc.chunk_count =
+                (uint16_t)((data->size() + wire::mods::kMaxBlobChunkBytes - 1u) / wire::mods::kMaxBlobChunkBytes);
+            desc.next_chunk = 0u;
+            desc.data = data;
+            g_blob_tx_descs.push_back(std::move(desc));
+            return 1;
+        };
+
+        // Check duplicate / queue caps & RAM cache under g_mu FIRST (zero disk I/O or 8 MiB alloc/hash before check).
+        bool tx_full = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            size_t peer_active = 0u;
+            for (const auto& d : g_blob_tx_descs) {
+                if (d.wire_dest == from) {
+                    peer_active++;
+                    if (d.mod_id_hash == msg.mod_id_hash && d.blob_hash64 == msg.blob_hash64 &&
+                        d.target_peer == msg.sender_peer)
+                        return; // Duplicate in-flight request: ignore with zero alloc/I/O.
+                }
+            }
+            tx_full = (g_blob_tx_descs.size() >= kMaxBlobTxActiveTotal || peer_active >= kMaxBlobTxActivePerPeer);
+            if (auto cached = g_blob_mem_cache.get_shared(msg.blob_hash64); cached && !cached->empty()) {
+                if (!tx_full && try_enqueue_desc_locked(cached) == 1)
+                    return;
+                // Local cache hit, but TX descriptor cap is saturated -> reply cleanly instead of 30s hang.
+                tx_full = true;
+            }
         }
+        if (tx_full) {
+            // Only bypass to Guest->Guest relay if this request targeted another Guest and wasn't locally served.
+            if (!is_host || msg.target_peer == 0u || msg.target_peer == from || msg.target_peer >= SC_MAX_PLAYERS ||
+                !peer_supports_mods_v11(msg.target_peer)) {
+                send_not_found(from, msg.sender_peer);
+                return;
+            }
+        } else {
+            // Not in RAM cache and TX headroom exists -> load once from verified disk cache (outside g_mu).
+            if (auto disk_data = blob_cache_load_shared(msg.blob_hash64); disk_data && !disk_data->empty()) {
+                int enq = 0;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    enq = try_enqueue_desc_locked(disk_data);
+                }
+                if (enq == 0)
+                    send_not_found(from, msg.sender_peer);
+                return;
+            }
+        }
+
+        // Host relays Guest->Guest BLOB_REQUEST only with an active tracked entry in g_relayed_blob_reqs.
         if (is_host && msg.target_peer != 0u && msg.target_peer != from && msg.target_peer < SC_MAX_PLAYERS &&
             peer_supports_mods_v11(msg.target_peer)) {
-            net::Writer w;
-            msg.write(w);
-            g_ctx.sess->send_reliable_to(msg.target_peer, net::MSG_MOD_BLOB, w);
-            return;
+            bool relay_allowed = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_relayed_blob_reqs.erase(
+                    std::remove_if(g_relayed_blob_reqs.begin(), g_relayed_blob_reqs.end(),
+                                   [now](const RelayedBlobReq& rr) { return now - rr.timestamp_sec >= kBlobStaleSec; }),
+                    g_relayed_blob_reqs.end());
+                bool found = false;
+                for (auto& rr : g_relayed_blob_reqs) {
+                    if (rr.requester_peer == from && rr.target_peer == msg.target_peer &&
+                        rr.mod_id_hash == msg.mod_id_hash && rr.blob_hash64 == msg.blob_hash64) {
+                        rr.timestamp_sec = now;
+                        rr.chunks_relayed = 0u;
+                        found = true;
+                        relay_allowed = true;
+                        break;
+                    }
+                }
+                if (!found && g_relayed_blob_reqs.size() < kMaxRelayedBlobReqs) {
+                    g_relayed_blob_reqs.push_back(
+                        RelayedBlobReq{from, msg.target_peer, msg.mod_id_hash, msg.blob_hash64, now, 0u});
+                    relay_allowed = true;
+                }
+            }
+            if (relay_allowed) {
+                net::Writer w;
+                msg.write(w);
+                g_ctx.sess->send_reliable_to(msg.target_peer, net::MSG_MOD_BLOB, w);
+                return;
+            }
         }
-        wire::mods::ModBlobMsg nf;
-        nf.subkind = wire::mods::BLOB_NOT_FOUND;
-        nf.flags = wire::mods::BF_NONE;
-        nf.sender_peer = my_id;
-        nf.target_peer = msg.sender_peer;
-        nf.mod_id_hash = msg.mod_id_hash;
-        nf.blob_hash64 = msg.blob_hash64;
-        net::Writer w;
-        nf.write(w);
-        g_ctx.sess->send_reliable_to(from, net::MSG_MOD_BLOB, w);
+        send_not_found(from, msg.sender_peer);
         return;
     }
 
@@ -8475,19 +8862,34 @@ void on_mod_blob(uint8_t from, net::Reader& r)
         }
         if (is_host && msg.target_peer != 0u && msg.target_peer != from && msg.target_peer < SC_MAX_PLAYERS &&
             peer_supports_mods_v11(msg.target_peer)) {
-            net::Writer w;
-            msg.write(w);
-            g_ctx.sess->send_reliable_to(msg.target_peer, net::MSG_MOD_BLOB, w);
-            // If Host itself did not request this blob, forwarding is complete.
+            bool relay_authorized = false;
             bool host_wants = false;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
+                for (auto it = g_relayed_blob_reqs.begin(); it != g_relayed_blob_reqs.end(); ++it) {
+                    if (it->requester_peer == msg.target_peer && it->target_peer == from &&
+                        it->mod_id_hash == msg.mod_id_hash && it->blob_hash64 == msg.blob_hash64 &&
+                        now - it->timestamp_sec < kBlobStaleSec) {
+                        relay_authorized = true;
+                        it->timestamp_sec = now;
+                        it->chunks_relayed++;
+                        if (it->chunks_relayed >= msg.chunk_count)
+                            g_relayed_blob_reqs.erase(it);
+                        break;
+                    }
+                }
                 for (const auto& req : g_pending_blob_reqs) {
-                    if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64) {
+                    if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64 &&
+                        blob_sender_matches(req)) {
                         host_wants = true;
                         break;
                     }
                 }
+            }
+            if (relay_authorized) {
+                net::Writer w;
+                msg.write(w);
+                g_ctx.sess->send_reliable_to(msg.target_peer, net::MSG_MOD_BLOB, w);
             }
             if (!host_wants)
                 return;
@@ -8507,18 +8909,20 @@ void on_mod_blob(uint8_t from, net::Reader& r)
             std::lock_guard<std::mutex> lk(g_mu);
             bool any_req = false;
             for (const auto& req : g_pending_blob_reqs) {
-                if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64) {
+                if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64 &&
+                    blob_sender_matches(req)) {
                     any_req = true;
                     break;
                 }
             }
             if (!any_req)
-                return; // Reject unsolicited chunks before allocating assembler state.
+                return; // Reject unsolicited or mismatched-originator chunks before allocating assembler state.
 
             auto st = g_blob_assembler.push_chunk(msg.sender_peer, msg, now, &completed);
             if (st == BlobTransferAssembler::Status::InProgress) {
                 for (auto& req : g_pending_blob_reqs) {
-                    if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64) {
+                    if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64 &&
+                        blob_sender_matches(req)) {
                         req.last_activity = now;
                         req.total_bytes = msg.total_size;
                         req.received_bytes =
@@ -8529,7 +8933,8 @@ void on_mod_blob(uint8_t from, net::Reader& r)
                 }
             } else if (st == BlobTransferAssembler::Status::Duplicate) {
                 for (auto& req : g_pending_blob_reqs) {
-                    if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64)
+                    if (req.mod_id_hash == msg.mod_id_hash && req.blob_hash64 == msg.blob_hash64 &&
+                        blob_sender_matches(req))
                         req.last_activity = now;
                 }
             } else if (st == BlobTransferAssembler::Status::Complete) {
@@ -8544,10 +8949,10 @@ void on_mod_blob(uint8_t from, net::Reader& r)
                     }
                 }
             } else {
-                // HashMismatch or Rejected
+                // HashMismatch or Rejected: fail ONLY requests matching this originator.
                 for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end();) {
                     if (it->mod_id_hash == msg.mod_id_hash && it->blob_hash64 == msg.blob_hash64 &&
-                        (it->requested_peer == msg.sender_peer || it->requested_peer == from || from == 0u)) {
+                        blob_sender_matches(*it)) {
                         if (it->cb)
                             err_list.push_back(std::move(it->cb));
                         it = g_pending_blob_reqs.erase(it);
@@ -8581,17 +8986,30 @@ void on_mod_blob(uint8_t from, net::Reader& r)
     if (msg.subkind == wire::mods::BLOB_NOT_FOUND) {
         if (is_host && msg.target_peer != 0u && msg.target_peer != from && msg.target_peer < SC_MAX_PLAYERS &&
             peer_supports_mods_v11(msg.target_peer)) {
-            net::Writer w;
-            msg.write(w);
-            g_ctx.sess->send_reliable_to(msg.target_peer, net::MSG_MOD_BLOB, w);
+            bool relay_authorized = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                for (auto it = g_relayed_blob_reqs.begin(); it != g_relayed_blob_reqs.end(); ++it) {
+                    if (it->requester_peer == msg.target_peer && it->target_peer == from &&
+                        it->mod_id_hash == msg.mod_id_hash && it->blob_hash64 == msg.blob_hash64) {
+                        g_relayed_blob_reqs.erase(it);
+                        relay_authorized = true;
+                        break;
+                    }
+                }
+            }
+            if (relay_authorized) {
+                net::Writer w;
+                msg.write(w);
+                g_ctx.sess->send_reliable_to(msg.target_peer, net::MSG_MOD_BLOB, w);
+            }
         }
         std::vector<std::shared_ptr<CallbackBox<ScBlobCallbackFn>>> nf_list;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             for (auto it = g_pending_blob_reqs.begin(); it != g_pending_blob_reqs.end();) {
-                const bool peer_match = (it->requested_peer == msg.sender_peer || it->requested_peer == from ||
-                                         (from == 0u && msg.sender_peer == 0u));
-                if (it->mod_id_hash == msg.mod_id_hash && it->blob_hash64 == msg.blob_hash64 && peer_match) {
+                if (it->mod_id_hash == msg.mod_id_hash && it->blob_hash64 == msg.blob_hash64 &&
+                    blob_sender_matches(*it)) {
                     if (it->cb)
                         nf_list.push_back(std::move(it->cb));
                     it = g_pending_blob_reqs.erase(it);

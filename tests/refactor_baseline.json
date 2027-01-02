@@ -5836,7 +5836,7 @@
     "missing_hook_symbols": []
   },
   "wire_manifest": {
-    "message_count": 83,
+    "message_count": 84,
     "family_count": 11,
     "space_feature_count": 11,
     "space_kind_count": 72,
@@ -6664,10 +6664,20 @@
       {
         "id": 85,
         "name": "MSG_MOD_SYNC",
-        "chan": "R",
-        "dir": "Host",
+        "chan": "RU",
+        "dir": "Any",
         "cls": "Session",
         "route": "ModSync",
+        "recv": "Both",
+        "family": "mods"
+      },
+      {
+        "id": 86,
+        "name": "MSG_MOD_BLOB",
+        "chan": "R",
+        "dir": "Any",
+        "cls": "Session",
+        "route": "ModBlob",
         "recv": "Both",
         "family": "mods"
       }
@@ -6821,7 +6831,7 @@
         "name": "mods",
         "id": 11,
         "rev": 1,
-        "minor": 0,
+        "minor": 1,
         "stages": [
           "STAGE_ALWAYS"
         ],
@@ -8099,6 +8109,7 @@
       "dna.gd_caps",
       "drama.flock_owners",
       "fields.writes",
+      "game.ac_cache",
       "game.air",
       "game.held_poses",
       "game.holds",
@@ -9828,15 +9839,15 @@
   "loc": {
     "prod_cpp": {
       "files": 449,
-      "lines": 361452,
+      "lines": 368247,
       "by_dir": {
         "mods/coop": {
           "files": 391,
-          "lines": 338761
+          "lines": 344733
         },
         "sporekit": {
           "files": 35,
-          "lines": 13234
+          "lines": 13333
         },
         "updater": {
           "files": 7,
@@ -9848,7 +9859,7 @@
         },
         "sdk": {
           "files": 10,
-          "lines": 4202
+          "lines": 4926
         },
         "loader": {
           "files": 2,
@@ -9858,15 +9869,15 @@
     },
     "cpp_tests": {
       "files": 50,
-      "lines": 97319
+      "lines": 99480
     },
     "python_tools": {
       "files": 977,
-      "lines": 171194
+      "lines": 171585
     },
     "total_executable": {
       "files": 1476,
-      "lines": 629965
+      "lines": 639312
     }
   },
   "allow_removed_registrations": {},

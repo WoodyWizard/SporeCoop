@@ -3190,6 +3190,15 @@ static void air_reassert(void* c, int where)
         }
 }
 
+struct AcCreatureCacheEntry {
+    LiveRef ref{};
+    double ts = 0.0;
+};
+static std::unordered_map<void*, AcCreatureCacheEntry> g_ac_cache;
+LIFECYCLE_STATE("game.ac_cache", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_ac_cache.clear(); },
+                []() -> size_t { return g_ac_cache.size(); });
+
 static void* find_creature_for_ac(void* ac)
 {
     if (!ac)
@@ -3203,6 +3212,36 @@ static void* find_creature_for_ac(void* ac)
     for (const AirHold& h : g_air) {
         if (h.ac == ac && air_hold_live(h))
             return h.c;
+    }
+    const double now = H ? H->time_seconds() : 0.0;
+    if (auto it = g_ac_cache.find(ac); it != g_ac_cache.end()) {
+        if (it->second.ref.p != nullptr) {
+            void* c = it->second.ref.p;
+            if (alive(it->second.ref) && skg::readable(c, 0xB58) && field<void*>(c, 0xB54) == ac)
+                return c;
+            g_ac_cache.erase(it);
+        } else if (now - it->second.ts < 5.0) {
+            return nullptr;
+        } else {
+            g_ac_cache.erase(it);
+        }
+    }
+    auto cache_put = [&](void* creature) {
+        if (g_ac_cache.size() >= 512u)
+            g_ac_cache.clear();
+        g_ac_cache[ac] = {creature ? live_ref(creature, 0x18EB45Eu) : LiveRef{}, now};
+    };
+    for (void* c : g_seen) {
+        if (c && listed(c, 0x18EB45Eu) && skg::readable(c, 0xB58) && field<void*>(c, 0xB54) == ac) {
+            cache_put(c);
+            return c;
+        }
+    }
+    for (void* c : g_seen_out) {
+        if (c && listed(c, 0x18EB45Eu) && skg::readable(c, 0xB58) && field<void*>(c, 0xB54) == ac) {
+            cache_put(c);
+            return c;
+        }
     }
     if (!g_ready)
         return nullptr;
@@ -3220,6 +3259,7 @@ static void* find_creature_for_ac(void* ac)
             return true;
         },
         &ctx);
+    cache_put(ctx.found);
     return ctx.found;
 }
 
@@ -3230,22 +3270,30 @@ static int SK_THISCALL h_AcPlay(void* ac, uint32_t id, int a)
     if (modsdk_hooks::has_hooks(SC_HOOK_PLAY_ANIMATION) && on_main() && !t_in_play_anim_hook) {
         PlayAnimHookScope scope;
         void* creature_obj = find_creature_for_ac(ac);
-        uint8_t loop_flag = 0u;
-        if (a != 0 && skg::readable(reinterpret_cast<const void*>(static_cast<uintptr_t>(a)), sizeof(int))) {
-            const int choice = *reinterpret_cast<const int*>(static_cast<uintptr_t>(a));
-            loop_flag = (choice < 0) ? 1u : 0u;
+        if (creature_obj != nullptr) {
+            const bool a_is_ptr =
+                (a != 0 && skg::readable(reinterpret_cast<const void*>(static_cast<uintptr_t>(a)), sizeof(int)));
+            const uint8_t orig_loop =
+                (a_is_ptr && *reinterpret_cast<const int*>(static_cast<uintptr_t>(a)) < 0) ? 1u : 0u;
+            uint8_t loop_flag = orig_loop;
+            const ScHookResult rc = dispatch_play_anim_sdk(creature_obj, id, loop_flag);
+            if (rc == SC_HOOK_BLOCK)
+                return 0;
+            int mod_choice = 0;
+            int call_a = a;
+            if (rc == SC_HOOK_MODIFIED && loop_flag != orig_loop && (a == 0 || a_is_ptr)) {
+                mod_choice = loop_flag ? -1 : 0;
+                call_a = static_cast<int>(reinterpret_cast<uintptr_t>(&mod_choice));
+            }
+            int r = o_AcPlay(ac, id, call_a);
+            if (!g_air.empty())
+                for (auto& h : g_air)
+                    if (h.ac == ac) {
+                        air_reassert(h.c, 4); // (may drop h: BUG-0995)
+                        break;
+                    }
+            return r;
         }
-        const ScHookResult rc = dispatch_play_anim_sdk(creature_obj, id, loop_flag);
-        if (rc == SC_HOOK_BLOCK)
-            return 0;
-        int r = o_AcPlay(ac, id, a);
-        if (!g_air.empty())
-            for (auto& h : g_air)
-                if (h.ac == ac) {
-                    air_reassert(h.c, 4); // (may drop h: BUG-0995)
-                    break;
-                }
-        return r;
     }
     int r = o_AcPlay(ac, id, a);
     if (!g_air.empty())

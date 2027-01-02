@@ -2158,8 +2158,10 @@ static void fuzz_wire_mods(Rng& R, int iters)
         wm::WorldObjectPayload o;
         o.op = (uint8_t)R.below(wm::OBJ_OP_MAX + 1u);
         o.owner_peer = (uint8_t)R.below(8);
-        o.flags = R.u16();
-        o.object_id = (o.op == wm::OBJ_OP_SNAPSHOT_END && R.below(2) == 0) ? 0u : (R.u32() | 1u);
+        o.flags = R.u32();
+        o.object_id = (o.op == wm::OBJ_OP_SNAPSHOT_END && R.below(2) == 0)
+                          ? 0ull
+                          : ((((uint64_t)R.u32() << 32) | R.u32()) | 1ull);
         o.planet_id = R.u32();
         o.type_id = R.u32();
         o.model_instance = R.u32();

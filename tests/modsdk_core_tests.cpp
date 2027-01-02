@@ -1270,10 +1270,37 @@ static void test_p0_p1_hardening_and_bem_strip()
         CHECK(!is_valid_ini_token("has space"));
 
         CHECK(is_valid_mod_id("example.hello_coop"));
+        CHECK(is_valid_mod_id("console"));
+        CHECK(is_valid_mod_id("com0"));
+        CHECK(is_valid_mod_id("com10"));
         CHECK(!is_valid_mod_id("sporecoop"));
         CHECK(!is_valid_mod_id("sporecoop.diag"));
         CHECK(!is_valid_mod_id("sporecoop.limits"));
         CHECK(!is_valid_mod_id("sporecoop.custom"));
+        // P2-10: Windows reserved device names & trailing dots/spaces rejected in portable is_valid_mod_id.
+        CHECK(!is_valid_mod_id("con"));
+        CHECK(!is_valid_mod_id("prn"));
+        CHECK(!is_valid_mod_id("aux"));
+        CHECK(!is_valid_mod_id("nul"));
+        CHECK(!is_valid_mod_id("com1"));
+        CHECK(!is_valid_mod_id("com9"));
+        CHECK(!is_valid_mod_id("lpt1"));
+        CHECK(!is_valid_mod_id("lpt9"));
+        CHECK(!is_valid_mod_id("con.mod"));
+        CHECK(!is_valid_mod_id("nul.pack"));
+        CHECK(!is_valid_mod_id("com1.dat"));
+        CHECK(!is_valid_mod_id("lpt4.mod"));
+        CHECK(!is_valid_mod_id("my.mod."));
+        CHECK(!is_valid_mod_id("my.mod "));
+        // modinfo_to_manifest sanitizes reserved/trailing-dot XML IDs into a valid mod_id.
+        {
+            SporeModXmlInfo rx;
+            rx.unique_id = "CON";
+            rx.display_name = "Reserved";
+            CHECK(is_valid_mod_id(modinfo_to_manifest(rx).id));
+            rx.unique_id = "my.mod.";
+            CHECK(is_valid_mod_id(modinfo_to_manifest(rx).id));
+        }
 
         ModManifest m{};
         std::string err;
@@ -1790,13 +1817,14 @@ static void test_paginated_manifest_and_limiter()
         check_bad_trailer(0, 2, 1);                               // total_entries < entries.size()
     }
 
-    // 4. ManifestPageLimiter: 16-page burst NEVER dropped, 24 burst max, flood blocked, 20 pages / 5s refill.
+    // 4. ManifestPageLimiter: full 16-page connect + 16-page ACK burst (32 pages in 1 tick) + headroom (40 burst),
+    //    flood blocked on 41st, 20 pages / 5s refill.
     {
         ManifestPageLimiter plim;
-        // Full 16-page 4,096-mod manifest at t=1.0 succeeds completely.
-        for (int i = 0; i < (int)kMaxManifestPages; i++)
+        // Full 16-page connect + 16-page ACK = 32 pages in 1 tick NEVER dropped!
+        for (int i = 0; i < (int)(2u * kMaxManifestPages); i++)
             CHECK(plim.allow(1, 1.0));
-        // Remaining 8 tokens of 24-page burst succeed; 25th blocked!
+        // Remaining 8 tokens of 40-page burst succeed; 41st blocked!
         for (int i = 0; i < 8; i++)
             CHECK(plim.allow(1, 1.0));
         CHECK(!plim.allow(1, 1.0));
@@ -1882,14 +1910,14 @@ static void test_sync_v11_payloads_and_stores()
         }
     }
 
-    // 2. WorldObjectPayload wire round-trip + negative bounds.
+    // 2. WorldObjectPayload wire round-trip (full 64-bit object_id & 32-bit flags) + negative bounds.
     {
         for (uint8_t op : {OBJ_OP_SPAWN, OBJ_OP_UPDATE, OBJ_OP_REMOVE, OBJ_OP_SNAPSHOT_END}) {
             WorldObjectPayload o;
             o.op = op;
             o.owner_peer = 1;
-            o.flags = 0x0007u;
-            o.object_id = (op == OBJ_OP_SNAPSHOT_END) ? 0u : 77u;
+            o.flags = 0xABCD1234u;
+            o.object_id = (op == OBJ_OP_SNAPSHOT_END) ? 0ull : 0x0123456789ABCDEFull;
             o.planet_id = 0x40001234u;
             o.type_id = 0x99887766u;
             o.model_instance = 0x11111111u;
@@ -2045,29 +2073,35 @@ static void test_sync_v11_payloads_and_stores()
 
         WorldObjectRecord r1;
         r1.mod_id_hash = m1;
-        r1.object_id = 10;
+        r1.object_id = 0x000001230000000Aull;
+        r1.owner_peer = 0u;
+        r1.flags = 0xF00D0001u;
         r1.planet_id = 0x100u;
         r1.pos[0] = 5.f;
         r1.scale = 2.f;
         r1.custom_data = {1, 2, 3};
         CHECK(store.upsert(r1));
         CHECK(store.total_count() == 1 && store.mod_count(m1) == 1);
+        CHECK(store.peer_count(m1, 0u) == 1 && store.non_host_count(m1) == 0);
 
         // Update in place.
         r1.pos[0] = 9.f;
         r1.revision = 2;
         CHECK(store.upsert(r1) && store.total_count() == 1);
         WorldObjectRecord got;
-        CHECK(store.get(m1, 10, got) && got.pos[0] == 9.f && got.revision == 2);
+        CHECK(store.get(m1, 0x000001230000000Aull, got) && got.pos[0] == 9.f && got.revision == 2 &&
+              got.flags == 0xF00D0001u);
 
-        // Second object on another planet and another mod on planet 0x100.
+        // Second object on another planet (owned by Guest 1) and another mod on planet 0x100.
         WorldObjectRecord r2 = r1;
-        r2.object_id = 20;
+        r2.object_id = 0x0000012300000014ull;
+        r2.owner_peer = 1u;
         r2.planet_id = 0x200u;
         CHECK(store.upsert(r2));
+        CHECK(store.peer_count(m1, 1u) == 1 && store.non_host_count(m1) == 1);
         WorldObjectRecord r3 = r1;
         r3.mod_id_hash = m2;
-        r3.object_id = 10;
+        r3.object_id = 10ull;
         r3.planet_id = 0x100u;
         CHECK(store.upsert(r3));
 
@@ -2091,7 +2125,8 @@ static void test_sync_v11_payloads_and_stores()
         CHECK(!store.upsert(bad));
 
         // Remove & clear_mod.
-        CHECK(store.remove(m1, 20) && !store.remove(m1, 20));
+        CHECK(store.remove(m1, 0x0000012300000014ull) && !store.remove(m1, 0x0000012300000014ull));
+        CHECK(store.peer_count(m1, 1u) == 0 && store.non_host_count(m1) == 0);
         CHECK(store.clear_mod(m1) == 1 && store.mod_count(m1) == 0 && store.total_count() == 1);
         store.clear_all();
         CHECK(store.total_count() == 0);
@@ -2200,11 +2235,14 @@ static void test_sync_v11_payloads_and_stores()
         CHECK(reg.set(extra));
     }
 
-    // 6. is_safe_world_file_key path traversal & format rejection tests.
+    // 6. is_safe_world_file_key path traversal, trailing dot/space, & Windows device name rejection tests.
     {
         CHECK(is_safe_world_file_key("a"));
         CHECK(is_safe_world_file_key("world_state-01.bin"));
         CHECK(is_safe_world_file_key("ABC.def_123-xyz"));
+        CHECK(is_safe_world_file_key("console.bin"));
+        CHECK(is_safe_world_file_key("com0.bin"));
+        CHECK(is_safe_world_file_key("com10.bin"));
         CHECK(is_safe_world_file_key(std::string(64, 'k')));
 
         CHECK(!is_safe_world_file_key(""));
@@ -2223,6 +2261,17 @@ static void test_sync_v11_payloads_and_stores()
         CHECK(!is_safe_world_file_key("stream:ads"));
         CHECK(!is_safe_world_file_key("has space.bin"));
         CHECK(!is_safe_world_file_key("bad*name"));
+        CHECK(!is_safe_world_file_key("bad."));
+        CHECK(!is_safe_world_file_key("bad "));
+        CHECK(!is_safe_world_file_key("CON"));
+        CHECK(!is_safe_world_file_key("con"));
+        CHECK(!is_safe_world_file_key("Prn.bin"));
+        CHECK(!is_safe_world_file_key("AUX"));
+        CHECK(!is_safe_world_file_key("nul.bin"));
+        CHECK(!is_safe_world_file_key("com1.dat"));
+        CHECK(!is_safe_world_file_key("COM9"));
+        CHECK(!is_safe_world_file_key("lpt1"));
+        CHECK(!is_safe_world_file_key("LPT9.bin"));
         CHECK(!is_safe_world_file_key(std::string(65, 'k')));
         std::string with_nul = "abc";
         with_nul.push_back('\0');

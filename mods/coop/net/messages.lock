@@ -11,7 +11,7 @@ civ 1 4 e84908103095f6ac
 space 1 14 753b90f55cec97a0
 shared 1 0 2063c751b801a9ef
 creations 1 3 56d59736df30ae84
-mods 1 1 f4dc0c057ba2e8d2
+mods 1 1 fad39fd6ba49d7da
 # rebased space: C6 (BUG-1133): the Space wire structs join the lock; golden bytes identical (tests/wire_tests.cpp)
 # rebased shared: C6 (BUG-1133): the shared resource wire struct joins the lock; golden bytes identical (tests/wire_tests.cpp)
 # rebased creations: feat/w54-shims: species_line_core.h gets the Cell / Creature rule creation_counts (no wire change, golden bytes of tests/species_tests.cpp identical); MSG_CREATION kind 9 of WP-C2 (never released) removed: the designs ride MSG_SPECIES_LINE; still 1.1, unreleased
@@ -78,3 +78,4 @@ mods 1 1 f4dc0c057ba2e8d2
 # rebased session: CAP_MODS write gated strictly by has_mods (matches CAP_TOKEN/JOIN_PROOF/RESUME_WORLD; same wire format for session 1.7)
 # rebased mods: MOD_SYNC runtime is Host-only; align manifest direction without changing wire bytes
 # rebased mods: SDK v1.1: allow Guest->Host MSG_MOD_SYNC for PuppetExt/ObjectOp/CreationSidecar
+# rebased mods: SDK v1.1: widen WorldObjectPayload obj_id to u64 and flags to u32
