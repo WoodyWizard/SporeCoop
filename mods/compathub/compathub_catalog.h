@@ -171,6 +171,27 @@ struct DetectedItem {
     uint32_t    pkg_source = SC_PKG_SRC_STOCK; // ScPackageSource for packages, 0 for DLLs
 };
 
+struct NativeSdkMod {
+    std::string              id;
+    std::string              name;
+    std::string              author;
+    uint32_t                 kind    = SC_MOD_KIND_UNKNOWN;
+    bool                     enabled = false;
+    bool                     loaded  = false;
+    std::vector<std::string> claims; // optional explicit claims discovered via @claim:
+};
+
+struct YieldedMod {
+    const ModProfile* profile = nullptr;
+    std::string       native_mod_id;
+    std::string       reason; // e.g. "claim:compathub.yield.sporeeat-spainter", "claim:compathub.yield.all", "auto:id", "auto:name"
+};
+
+struct SubsystemClaimSpec {
+    const char* claim;
+    uint32_t    shim_flag;
+};
+
 struct MatchedMod {
     const ModProfile*        profile = nullptr;
     std::vector<std::string> matched_files;
@@ -178,7 +199,9 @@ struct MatchedMod {
 
 struct MatchSummary {
     std::vector<MatchedMod> matched;
+    std::vector<YieldedMod> yielded;
     uint32_t                active_shims = 0u;
+    uint32_t                yielded_shims = 0u;
     uint32_t                effective_limits[SC_LIMIT_COUNT] = {};
     uint32_t                client_only_count  = 0u;
     uint32_t                content_pack_count = 0u;
@@ -205,6 +228,27 @@ inline bool has_matched_slug(const MatchSummary& summary, std::string_view slug)
     return false;
 }
 
+inline bool has_yielded_slug(const MatchSummary& summary, std::string_view slug) noexcept
+{
+    for (const auto& y : summary.yielded) {
+        if (y.profile && y.profile->slug && slug == y.profile->slug)
+            return true;
+    }
+    return false;
+}
+
+// Returns the static table of well-known subsystem claims that yield individual ShimFlags bits.
+const SubsystemClaimSpec* subsystem_claim_specs(size_t* out_count) noexcept;
+
+// Maps a single subsystem claim string (case-insensitive ASCII) to its ShimFlags bit (0 if unknown).
+uint32_t subsystem_shim_for_claim(std::string_view claim) noexcept;
+
+// Returns true iff m is an active, loaded, enabled third-party native SDK or ModAPI bridge mod.
+bool is_native_sdk_mod(const NativeSdkMod& m) noexcept;
+
+// Returns true iff an active native SDK mod covers catalog profile p (explicit claim or auto ID/name match).
+bool native_mod_matches_profile(const NativeSdkMod& m, const ModProfile& p, std::string* out_reason = nullptr);
+
 // Returns true for vanilla stock Spore/EP1 archives and SporeCoop core binaries that
 // must never match any third-party mod profile (note: BP1 BoosterPack_01 / BP1_Data
 // and BP2_Data are NOT stock exclusions and match their respective DLC profiles).
@@ -213,9 +257,12 @@ bool is_vanilla_stock_file(const std::string& filename_lower);
 // Case-normalized filename matcher (expects lowercase filename_lower and pattern).
 bool pattern_matches_filename(const char* pattern, const std::string& filename_lower);
 
-// Evaluates a detected package + DLL inventory against all 103 profiles, deduplicating
-// per profile, computing unioned active_shims, per-kind maximum effective_limits,
-// tier counts, and deterministic FNV-1a 64-bit gameplay_digest64.
+// Evaluates a detected package + DLL inventory against all 103 profiles, automatically
+// yielding profiles and subsystem shims owned by active native SDK / ModAPI bridge mods.
+MatchSummary evaluate_inventory_with_native(const std::vector<DetectedItem>& items,
+                                            const std::vector<NativeSdkMod>& native_mods);
+
+// Evaluates a detected package + DLL inventory against all 103 profiles (no native yields).
 MatchSummary evaluate_inventory(const std::vector<DetectedItem>& items);
 
 // Formats a concise human-readable summary for HUD/log/diagnostics (showing up to max_names).

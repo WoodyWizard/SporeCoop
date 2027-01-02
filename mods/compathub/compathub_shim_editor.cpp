@@ -92,6 +92,10 @@ ScHookResult SC_CDECL on_validation_policy(void* /*user*/, ScHookId /*hook_id*/,
     if (ev->struct_size < sizeof(ScEvValidationPolicy))
         return SC_HOOK_CONTINUE;
 
+    // Fallback law (+500): respect an earlier native SDK mod that already allowed validation.
+    if (ev->allow != 0u)
+        return SC_HOOK_CONTINUE;
+
     if (!g.rt->opts.allow_force_save)
         return SC_HOOK_CONTINUE;
 
@@ -171,6 +175,10 @@ ScHookResult SC_CDECL on_part_substitute(void* /*user*/, ScHookId /*hook_id*/, v
     if (ev->struct_size < sizeof(ScEvPartSubstitute))
         return SC_HOOK_CONTINUE;
 
+    // Fallback law (+500): respect an earlier native SDK mod's replacement or omission decision.
+    if (ev->replacement_part.instance != 0u || ev->omit_part != 0u)
+        return SC_HOOK_CONTINUE;
+
     g.parts_observed++;
     constexpr uint32_t kOmitMask = SC_PART_HINT_INVISIBLE |
                                    SC_PART_HINT_EFFECT |
@@ -221,7 +229,7 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
 
     if (want_val) {
         if (g.h_validation == SC_HOOK_HANDLE_INVALID)
-            g.h_validation = rt.add_hook(SC_HOOK_VALIDATION_POLICY, 0, &on_validation_policy);
+            g.h_validation = rt.add_hook(SC_HOOK_VALIDATION_POLICY, kCompatHubFallbackPriority, &on_validation_policy);
     } else {
         rt.remove_hook(g.h_validation);
     }
@@ -229,7 +237,7 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
 
     if (want_ser) {
         if (g.h_serialize == SC_HOOK_HANDLE_INVALID)
-            g.h_serialize = rt.add_hook(SC_HOOK_CREATION_SERIALIZE, 0, &on_creation_serialize);
+            g.h_serialize = rt.add_hook(SC_HOOK_CREATION_SERIALIZE, kCompatHubFallbackPriority, &on_creation_serialize);
     } else {
         rt.remove_hook(g.h_serialize);
     }
@@ -238,7 +246,7 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     if (want_part) {
         register_fallback_hints_once(rt);
         if (g.h_part_sub == SC_HOOK_HANDLE_INVALID)
-            g.h_part_sub = rt.add_hook(SC_HOOK_PART_SUBSTITUTE, 0, &on_part_substitute);
+            g.h_part_sub = rt.add_hook(SC_HOOK_PART_SUBSTITUTE, kCompatHubFallbackPriority, &on_part_substitute);
     } else {
         rt.remove_hook(g.h_part_sub);
     }

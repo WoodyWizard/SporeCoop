@@ -979,6 +979,9 @@ uint32_t g_diag_rpc_sent = 0;
 uint32_t g_diag_rpc_recv = 0;
 std::string g_diag_rpc_last;
 
+// Simulated native bridge mods registered via `coop.mods sim_native` (cleaned up on shutdown).
+std::map<std::string, ScModHandle> g_sim_native_mods;
+
 // Forward declarations
 void persist_disabled_ids_locked();
 void persist_policy_locked();
@@ -2831,6 +2834,27 @@ int32_t SC_CDECL api_find_mod(const char* mod_id, ScModQueryInfo* out_info)
 {
     if (!mod_id || !out_info || out_info->struct_size < sizeof(ScModQueryInfo))
         return SC_ERR_INVALID_ARG;
+    if (is_claim_query(mod_id)) {
+        std::string want_claim;
+        if (!parse_claim_query(mod_id, want_claim))
+            return SC_ERR_INVALID_ARG;
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto& rec : g_mods) {
+            if (!rec || !rec->enabled || !rec->loaded)
+                continue;
+            if (rec->manifest.kind == ModKind::Package)
+                continue;
+            if (rec->manifest.id == "sporecoop.compathub")
+                continue;
+            for (const auto& cl : rec->manifest.claims) {
+                if (claim_equals_ci(cl, want_claim)) {
+                    fill_query_info(*rec, out_info);
+                    return SC_OK;
+                }
+            }
+        }
+        return SC_ERR_NOT_FOUND;
+    }
     std::lock_guard<std::mutex> lk(g_mu);
     ModRecord* rec = find_mod_by_id_locked(mod_id);
     if (!rec)
@@ -7361,6 +7385,50 @@ int cmd_coop_mods(void*, int argc, const char* const* argv, SkOut* out)
                 }
             }
 
+            // 13. Zero-ABI-break @claim: lookup via api_find_mod()
+            {
+                ScModInfo cinfo{};
+                cinfo.abi_version = SC_MOD_ABI_VERSION;
+                cinfo.struct_size = (uint32_t)sizeof(cinfo);
+                cinfo.id = "selftest.claim_probe";
+                cinfo.name = "Claim Probe";
+                cinfo.version = "1.0.0";
+                cinfo.kind = SC_MOD_KIND_MODAPI_BRIDGE;
+                cinfo.tier = SC_MOD_TIER_GAMEPLAY_SYNC;
+                static constexpr const char* kProbeClaims[2] = {
+                    "compathub.yield.sporeeat-spainter",
+                    "GA.Checkpoints",
+                };
+                ScModDescriptor cdesc{};
+                cdesc.struct_size = (uint32_t)sizeof(cdesc);
+                cdesc.claim_count = 2u;
+                cdesc.claims = kProbeClaims;
+                ScModHandle ch = SC_MOD_HANDLE_INVALID;
+                check(api_register_mod(&cinfo, &cdesc, &ch) == SC_OK && ch != SC_MOD_HANDLE_INVALID,
+                      "claim_probe register_mod with claims");
+                if (ch != SC_MOD_HANDLE_INVALID) {
+                    ScModQueryInfo qi{};
+                    qi.struct_size = (uint32_t)sizeof(qi);
+                    check(api_find_mod("@claim:compathub.yield.sporeeat-spainter", &qi) == SC_OK &&
+                              std::string(qi.id) == "selftest.claim_probe",
+                          "api_find_mod @claim: exact match");
+                    qi.struct_size = (uint32_t)sizeof(qi);
+                    check(api_find_mod("@claim:ga.checkpoints", &qi) == SC_OK &&
+                              std::string(qi.id) == "selftest.claim_probe",
+                          "api_find_mod @claim: case-insensitive match");
+                    qi.struct_size = (uint32_t)sizeof(qi);
+                    check(api_find_mod("@claim:compathub.yield.nonexistent", &qi) == SC_ERR_NOT_FOUND,
+                          "api_find_mod @claim: missing returns NOT_FOUND");
+                    qi.struct_size = (uint32_t)sizeof(qi);
+                    check(api_find_mod("@claim:", &qi) == SC_ERR_INVALID_ARG,
+                          "api_find_mod @claim: empty returns INVALID_ARG");
+                    check(api_unregister_mod(ch) == SC_OK, "claim_probe unregister_mod");
+                    qi.struct_size = (uint32_t)sizeof(qi);
+                    check(api_find_mod("@claim:compathub.yield.sporeeat-spainter", &qi) == SC_ERR_NOT_FOUND,
+                          "api_find_mod @claim: cleared after unregister");
+                }
+            }
+
             check(api_unregister_mod(sh) == SC_OK, "unregister selftest mod");
             sh = SC_MOD_HANDLE_INVALID;
             check(api_dbpf_gameplay_hash(&gp4, nullptr) == SC_OK && gp4 == gp0,
@@ -7533,7 +7601,76 @@ int cmd_coop_mods(void*, int argc, const char* const* argv, SkOut* out)
         say("usage: coop.mods v11 <blob_pub|blob_req|blob_status|wobj_upsert|wobj_get|wobj_remove|sidecar_set|sidecar_get|pext_set|pext_get>");
         return 1;
     }
-    say("usage: coop.mods [list | enable <id> | disable <id> | rescan | policy <warn|strict|allow> | diff | diag | test_rpc <msg> | selftest | v11 ...]");
+    if (sub == "sim_native") {
+        std::string act = argc > 2 ? to_lower_ascii(argv[2]) : "";
+        if (act == "register" && argc >= 5) {
+            std::string id = argv[3];
+            std::string name = argv[4];
+            std::vector<const char*> claim_ptrs;
+            for (int i = 5; i < argc && claim_ptrs.size() < 16u; ++i) {
+                if (argv[i] && argv[i][0] != '\0')
+                    claim_ptrs.push_back(argv[i]);
+            }
+            ScModInfo sinfo{};
+            sinfo.abi_version = SC_MOD_ABI_VERSION;
+            sinfo.struct_size = (uint32_t)sizeof(sinfo);
+            sinfo.id = id.c_str();
+            sinfo.name = name.c_str();
+            sinfo.version = "1.0.0";
+            sinfo.author = "sim_native";
+            sinfo.description = "Simulated native ModAPI bridge mod";
+            sinfo.kind = SC_MOD_KIND_MODAPI_BRIDGE;
+            sinfo.tier = SC_MOD_TIER_GAMEPLAY_SYNC;
+            sinfo.flags = SC_MOD_FLAG_USES_NET;
+
+            ScModDescriptor sdesc{};
+            sdesc.struct_size = (uint32_t)sizeof(sdesc);
+            sdesc.claim_count = (uint32_t)claim_ptrs.size();
+            sdesc.claims = claim_ptrs.empty() ? nullptr : claim_ptrs.data();
+
+            ScModHandle h = SC_MOD_HANDLE_INVALID;
+            int32_t rc = api_register_mod(&sinfo, claim_ptrs.empty() ? nullptr : &sdesc, &h);
+            if (rc == SC_OK && h != SC_MOD_HANDLE_INVALID) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_sim_native_mods[id] = h;
+            }
+            say("sim_native register: rc=" + std::to_string(rc) + " id=" + id +
+                " handle=" + std::to_string(static_cast<unsigned>(h)));
+            return rc == SC_OK ? 0 : 1;
+        }
+        if (act == "unregister" && argc >= 4) {
+            std::string id = argv[3];
+            ScModHandle h = SC_MOD_HANDLE_INVALID;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                auto it = g_sim_native_mods.find(id);
+                if (it != g_sim_native_mods.end()) {
+                    h = it->second;
+                    g_sim_native_mods.erase(it);
+                }
+            }
+            int32_t rc = (h != SC_MOD_HANDLE_INVALID) ? api_unregister_mod(h) : SC_ERR_NOT_FOUND;
+            say("sim_native unregister: rc=" + std::to_string(rc) + " id=" + id);
+            return rc == SC_OK ? 0 : 1;
+        }
+        if (act == "clear") {
+            std::map<std::string, ScModHandle> to_clear;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                to_clear.swap(g_sim_native_mods);
+            }
+            size_t cleared = 0u;
+            for (const auto& [_, h] : to_clear) {
+                if (h != SC_MOD_HANDLE_INVALID && api_unregister_mod(h) == SC_OK)
+                    ++cleared;
+            }
+            say("sim_native clear: count=" + std::to_string(cleared));
+            return 0;
+        }
+        say("usage: coop.mods sim_native <register <id> <name> [claim...] | unregister <id> | clear>");
+        return 1;
+    }
+    say("usage: coop.mods [list | enable <id> | disable <id> | rescan | policy <warn|strict|allow> | diff | diag | test_rpc <msg> | selftest | v11 ... | sim_native ...]");
     return 0;
 }
 
@@ -7908,6 +8045,19 @@ void shutdown()
 {
     if (!g_initialized.exchange(false, std::memory_order_acq_rel))
         return;
+
+    // Clean up any simulated native bridge mods registered via `coop.mods sim_native`.
+    {
+        std::map<std::string, ScModHandle> sim_mods;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            sim_mods.swap(g_sim_native_mods);
+        }
+        for (const auto& [_, h] : sim_mods) {
+            if (h != SC_MOD_HANDLE_INVALID)
+                api_unregister_mod(h);
+        }
+    }
 
     struct UnloadItem {
         ScModHandle handle;

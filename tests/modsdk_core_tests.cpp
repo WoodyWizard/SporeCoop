@@ -2279,6 +2279,36 @@ static void test_sync_v11_payloads_and_stores()
         with_nul += "def";
         CHECK(!is_safe_world_file_key(with_nul));
     }
+
+    // 7. Zero-ABI-break @claim: query parser and case-insensitive claim matching.
+    {
+        CHECK(!is_valid_mod_id("@claim:compathub.yield.all"));
+        CHECK(is_claim_query("@claim:compathub.yield.sporeeat-spainter"));
+        CHECK(is_claim_query("@claim:"));
+        CHECK(!is_claim_query("example.hello_coop"));
+        CHECK(!is_claim_query("sporecoop.compathub"));
+        CHECK(!is_claim_query("@other:foo"));
+
+        std::string claim;
+        CHECK(parse_claim_query("@claim:compathub.yield.sporeeat-spainter", claim));
+        CHECK(claim == "compathub.yield.sporeeat-spainter");
+        CHECK(parse_claim_query("@claim:GA.Checkpoints", claim));
+        CHECK(claim == "ga.checkpoints");
+        CHECK(parse_claim_query("@claim:compathub.yield.*", claim));
+        CHECK(claim == "compathub.yield.*");
+        CHECK(parse_claim_query("@claim:" + std::string(128, 'a'), claim));
+        CHECK(claim.size() == 128u);
+
+        CHECK(!parse_claim_query("@claim:", claim));
+        CHECK(!parse_claim_query("@claim:" + std::string(129, 'a'), claim));
+        CHECK(!parse_claim_query("@claim:has space", claim));
+        CHECK(!parse_claim_query("@claim:bad\nline", claim));
+        CHECK(!parse_claim_query("example.hello_coop", claim));
+
+        CHECK(claim_equals_ci("GA.Checkpoints", "ga.checkpoints"));
+        CHECK(claim_equals_ci("  compathub.yield.all  ", "COMPATHUB.YIELD.ALL"));
+        CHECK(!claim_equals_ci("ga.checkpoints", "ga.overhaul"));
+    }
 }
 
 int main()

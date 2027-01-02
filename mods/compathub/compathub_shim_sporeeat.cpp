@@ -1361,6 +1361,12 @@ ScHookResult SC_CDECL on_puppet_pose(void* /*user*/, ScHookId /*hook_id*/, void*
     if (ev->struct_size < sizeof(ScEvPuppetPose))
         return SC_HOOK_CONTINUE;
 
+    // Fallback law (+500): never clobber pose overrides already set by an earlier native SDK mod.
+    if (ev->override_pos != 0u || ev->override_quat != 0u ||
+        ev->override_anim != 0u || ev->skip_ground_clamp != 0u) {
+        return SC_HOOK_CONTINUE;
+    }
+
     if ((ev->custom_flags & (kSeFlagDive | kSeFlagFlight)) != 0u) {
         ev->skip_ground_clamp = 1u;
         // Apply any explicit non-zero radial offset along normalize(ev->pos) on Spore's spherical planet.
@@ -1476,7 +1482,7 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     // 1. Spainter DDS sync hooks & sidecar subscription.
     if (want_dds) {
         if (g.h_creation_ser == SC_HOOK_HANDLE_INVALID)
-            g.h_creation_ser = rt.add_hook(SC_HOOK_CREATION_SERIALIZE, 0, &on_creation_serialize);
+            g.h_creation_ser = rt.add_hook(SC_HOOK_CREATION_SERIALIZE, kCompatHubFallbackPriority, &on_creation_serialize);
         if (g.sub_sidecar == SC_SIDECAR_SUB_INVALID && SC_SDK_HAS(rt.api, creation_sidecar_subscribe)) {
             g.sub_sidecar = rt.api->creation_sidecar_subscribe(rt.self, &on_creation_sidecar, nullptr, nullptr);
         }
@@ -1496,7 +1502,7 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     // 2. World file mirroring hook.
     if (want_wfiles) {
         if (g.h_save_before == SC_HOOK_HANDLE_INVALID)
-            g.h_save_before = rt.add_hook(SC_HOOK_SAVE_BEFORE, 0, &on_save_before);
+            g.h_save_before = rt.add_hook(SC_HOOK_SAVE_BEFORE, kCompatHubFallbackPriority, &on_save_before);
     } else {
         rt.remove_hook(g.h_save_before);
     }
@@ -1505,11 +1511,11 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     // 3. Puppet pose sync hooks.
     if (want_pose) {
         if (g.h_creature_action == SC_HOOK_HANDLE_INVALID)
-            g.h_creature_action = rt.add_hook(SC_HOOK_CREATURE_ACTION, 0, &on_creature_action);
+            g.h_creature_action = rt.add_hook(SC_HOOK_CREATURE_ACTION, kCompatHubFallbackPriority, &on_creature_action);
         if (g.h_play_anim == SC_HOOK_HANDLE_INVALID)
-            g.h_play_anim = rt.add_hook(SC_HOOK_PLAY_ANIMATION, 0, &on_play_animation);
+            g.h_play_anim = rt.add_hook(SC_HOOK_PLAY_ANIMATION, kCompatHubFallbackPriority, &on_play_animation);
         if (g.h_puppet_pose == SC_HOOK_HANDLE_INVALID)
-            g.h_puppet_pose = rt.add_hook(SC_HOOK_PUPPET_POSE, 0, &on_puppet_pose);
+            g.h_puppet_pose = rt.add_hook(SC_HOOK_PUPPET_POSE, kCompatHubFallbackPriority, &on_puppet_pose);
     } else {
         rt.remove_hook(g.h_creature_action);
         rt.remove_hook(g.h_play_anim);
@@ -1535,7 +1541,7 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     // 5. EatDepth D3D9 reset hook.
     if (want_d3d) {
         if (g.h_d3d_reset == SC_HOOK_HANDLE_INVALID)
-            g.h_d3d_reset = rt.add_hook(SC_HOOK_D3D_RESET, 0, &on_d3d_reset);
+            g.h_d3d_reset = rt.add_hook(SC_HOOK_D3D_RESET, kCompatHubFallbackPriority, &on_d3d_reset);
     } else {
         rt.remove_hook(g.h_d3d_reset);
     }

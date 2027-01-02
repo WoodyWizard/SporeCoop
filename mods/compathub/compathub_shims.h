@@ -36,6 +36,14 @@ inline constexpr const char* kCompatHubModId       = "sporecoop.compathub";
 inline constexpr const char* kCompatHubVersion     = "1.0.0";
 inline constexpr const char* kCompatHubChannelName = "compathub";
 
+// Hook priority contract (modsdk_hooks executes LOWER numeric priorities first):
+//   - Native SDK / ModAPI bridge mods run at default priority 0 (or negative pre-hooks).
+//   - CompatHub interception hooks run at +500 so native mods ALWAYS execute first and
+//     CompatHub acts strictly as a fallback when no native mod handled the event.
+//   - CompatHub admin console commands (`compathub ...`) run at -100 before cheat guards.
+inline constexpr int32_t kCompatHubFallbackPriority = 500;
+inline constexpr int32_t kCompatHubAdminCmdPriority = -100;
+
 // F9 declarative option keys (kept 1:1 with mods/compathub/mod.json).
 inline constexpr const char* kOptEnabled              = "enabled";
 inline constexpr const char* kOptAutoLimits           = "auto_limits";

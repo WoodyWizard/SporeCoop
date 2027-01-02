@@ -21,6 +21,7 @@ runtime shims without modifying a single byte of any third-party mod.
 3. [F9 Mods Menu Options Reference](#3-f9-mods-menu-options-reference)
 4. [Full 103-Mod Compatibility Matrix](#4-full-103-mod-compatibility-matrix)
 5. [Adding Profile #104+ or Writing a Custom Shim](#5-adding-profile-104-or-writing-a-custom-shim)
+6. [Official / Native SDK Mod Priority and Auto-Yield](#6-official--native-sdk-mod-priority-and-auto-yield)
 
 ---
 
@@ -387,3 +388,75 @@ done
 # 3. Docs & em-dash lint
 python3 tools/docs_lint.py
 ```
+
+---
+
+## 6. Official / Native SDK Mod Priority and Auto-Yield
+
+Bundled `SporeCoop CompatHub` is strictly a **fallback compatibility layer** for third-party mods
+that do not ship native SporeCoop integration. Whenever a mod developer builds official SporeCoop
+SDK support into their mod (`SC_MOD_KIND_SDK_DLL`, `SC_MOD_KIND_HYBRID`, or an external MSVC
+ModAPI DLL calling `sporecoop_try_connect(1)` + `register_mod(...)` with
+`SC_MOD_KIND_MODAPI_BRIDGE`), CompatHub automatically yields so the official native mod always
+takes strict priority and is never intercepted, overridden, or fought.
+
+### Four-Layer Native-First Priority Architecture
+
+1. **Zero-Config Auto-Yield by Mod ID or Display Name:**
+   Before applying catalog profiles, CompatHub enumerates active loaded and enabled native SDK /
+   ModAPI bridge mods via `get_mod_count()` / `get_mod_at()`. If a native mod's normalized `id` or
+   `name` matches a catalog profile's slug, display name, or non-generic pattern stem (for example
+   `luci.sporeeat` / `"SporeEat 0.20"` -> `#101 sporeeat-spainter`, `davo.dark-injection` /
+   `"Dark Injection Native"` -> `#1 dark-injection`, `nedether.rattlerspore` -> `#41 rattlerspore`),
+   that profile is automatically moved to `summary.yielded` and excluded from `summary.matched`,
+   `summary.active_shims`, `summary.effective_limits`, tier counts, and `gameplay_digest64`.
+   Disabled mods, unloaded mods, pure `.package` entries, external loaders, and unrelated native
+   mods (such as `example.hello_coop`) never trigger yields.
+2. **Explicit Profile and Subsystem Claims (`@claim:` Zero-ABI-Break Query):**
+   `ScModApi::find_mod("@claim:<name>", &out_info)` resolves active claim owners across loaded,
+   enabled non-package mods (case-insensitive ASCII match, skipping `sporecoop.compathub`; `@` is
+   never a valid `mod_id` first character, preserving 100% `ScModApi` v1.1 ABI stability):
+   * `compathub.yield.<slug>` or `compathub.native.<slug>`: yields the named catalog profile even
+     when the native mod uses an unrelated `id` and `name`.
+   * `compathub.yield.all` or `compathub.yield.*`: yields all CompatHub profiles globally.
+   * **Subsystem claims** clear specific `ShimFlags` bits even for brand-new native mods not listed
+     in the 103-mod catalog:
+
+| Subsystem Claim(s) | Yielded `ShimFlags` Bit |
+|---|---|
+| `sporeeat.runtime` | `SHIM_SPOREEAT` |
+| `editor.validation` | `SHIM_EDITOR_VALIDATION` |
+| `editor.serialize` | `SHIM_EDITOR_SERIALIZE` |
+| `editor.part_fallback` | `SHIM_PART_FALLBACK` |
+| `space.colonies`, `space.overhaul` | `SHIM_SPACE_STAGE` |
+| `space.economy` | `SHIM_SPACE_ECONOMY` |
+| `space.badges` | `SHIM_SPACE_BADGE` |
+| `ga.checkpoints`, `ga.overhaul` | `SHIM_GA_STAGE` |
+| `creature.overhaul` | `SHIM_CREATURE_STAGE` |
+| `tribe.overhaul` | `SHIM_TRIBE_STAGE` |
+| `civ.overhaul` | `SHIM_CIV_STAGE` |
+| `d3d9.depth`, `d3d9.overlay` | `SHIM_D3D9_GUARD` |
+| `autosave.coordinator` | `SHIM_AUTOSAVE_GUARD` |
+| `cheat.guard` | `SHIM_CHEAT_GUARD` |
+| `save.strip` | `SHIM_SAVE_STRIP` |
+| `ribosome.bridge` | `SHIM_RIBOSOME` |
+| `molecular.stage` | `SHIM_MOLECULAR` |
+
+3. **Fallback Hook Priority Law (`+500`) and Non-Clobbering Guards:**
+   Because `modsdk_hooks` executes lower numeric priorities first, CompatHub registers all
+   interception hooks across `compathub_shim_*.cpp` and lifecycle hooks at priority `+500`
+   (`kCompatHubFallbackPriority`), while registering its admin diagnostic command (`compathub ...`)
+   at `-100` (`kCompatHubAdminCmdPriority`) ahead of the `+500` cheat guard. Native mods at
+   default priority `0` always run first, and CompatHub's `+500` handlers never overwrite prior
+   native mutations in `SC_HOOK_PUPPET_POSE`, `SC_HOOK_PART_SUBSTITUTE`, `SC_HOOK_SPACE_BADGE`,
+   `SC_HOOK_CIV_VEHICLE_SPAWN`, or `SC_HOOK_VALIDATION_POLICY`.
+4. **Dynamic Hot-Yield Watch for Late-Loading ModAPI DLLs:**
+   CompatHub maintains a fast fingerprint of registered non-package SDK mods and global yield
+   claims, checking it on session/world/stage transitions and every `0.5s` inside `SC_HOOK_TICK`
+   whenever `matched > 0 || yielded > 0` (keeping `SC_HOOK_TICK` unregistered for zero overhead on
+   pure vanilla). When an external ModAPI DLL calls `register_mod()` after CompatHub has already
+   booted, CompatHub hot-yields automatically, logs
+   `[compathub] yielding profile '<slug>' to native SDK mod '<native_id>' (<reason>)`, releases
+   elevated `SC_LIMIT_*` caps, unregisters superseded hooks, and reports `yielded=<N>` and
+   `yield_map=...` in `compathub status` and `coop.mods diag`. When that native mod later calls
+   `unregister_mod()`, CompatHub seamlessly resumes fallback.

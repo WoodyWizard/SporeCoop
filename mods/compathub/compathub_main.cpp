@@ -62,12 +62,20 @@ struct HubContext {
     ScSubHandle  sub_active_slugs = SC_SUB_HANDLE_INVALID;
 
     uint32_t last_pkg_count = 0u;
+    uint64_t last_native_fp = 0ull;
+    double   last_native_watch_sec = -10.0;
     uint32_t effective_limits[SC_LIMIT_COUNT] = {};
     std::string active_slugs_csv;
     std::string last_selftest = "NONE";
     std::unordered_map<uint32_t, std::string> peer_slug_csv;
     std::unordered_map<uint32_t, std::string> peer_last_alert;
 };
+
+constexpr double   kNativeWatchIntervalSec = 0.5;
+constexpr uint64_t kFpFnvOffsetBasis64     = 14695981039346656037ull;
+constexpr uint64_t kFpFnvPrime64           = 1099511628211ull;
+
+void scan_and_apply(CompatHubRuntime& rt);
 
 HubContext        g_hub;
 ScModInfo         g_mod_info{};
@@ -212,16 +220,17 @@ void update_hud(CompatHubRuntime& rt)
 void rebuild_diag_string()
 {
     CompatHubRuntime& rt = g_hub.rt;
-    char head[384] = {};
+    char head[448] = {};
     std::snprintf(
         head, sizeof(head),
-        "catalog=%zu matched=%zu shims=0x%X enabled=%u "
+        "catalog=%zu matched=%zu shims=0x%X enabled=%u yielded=%zu "
         "limits=cities:%u,colonies:%u,nests:%u,pack:%u,tribe:%u,gaprops:%u,gatext:%u,pradius:%u,spices:%u "
         "selftest=%s",
         kCatalogCountTotal,
         rt.summary.matched.size(),
         static_cast<unsigned>(rt.summary.active_shims),
         rt.opts.enabled ? 1u : 0u,
+        rt.summary.yielded.size(),
         static_cast<unsigned>(g_hub.effective_limits[SC_LIMIT_CITIES]),
         static_cast<unsigned>(g_hub.effective_limits[SC_LIMIT_COLONIES]),
         static_cast<unsigned>(g_hub.effective_limits[SC_LIMIT_NESTS]),
@@ -234,6 +243,29 @@ void rebuild_diag_string()
         g_hub.last_selftest.c_str());
 
     std::string tmp = head;
+    if (rt.summary.yielded_shims != 0u) {
+        char ybuf[32] = {};
+        std::snprintf(ybuf, sizeof(ybuf), " yshims=0x%X", static_cast<unsigned>(rt.summary.yielded_shims));
+        tmp += ybuf;
+    }
+    if (!rt.summary.yielded.empty()) {
+        tmp += " yield_map=";
+        size_t shown = 0u;
+        for (const auto& y : rt.summary.yielded) {
+            if (!y.profile || !y.profile->slug)
+                continue;
+            if (shown > 0u)
+                tmp.push_back(',');
+            tmp += y.profile->slug;
+            tmp += "->";
+            tmp += y.native_mod_id;
+            tmp.push_back('(');
+            tmp += y.reason;
+            tmp.push_back(')');
+            if (++shown >= 12u)
+                break;
+        }
+    }
     if (!g_hub.active_slugs_csv.empty()) {
         tmp += " slugs=";
         tmp += g_hub.active_slugs_csv;
@@ -307,6 +339,85 @@ void apply_limits(CompatHubRuntime& rt)
     }
 }
 
+uint64_t fp_mix_byte(uint64_t h, uint8_t b) noexcept
+{
+    h ^= static_cast<uint64_t>(b);
+    h *= kFpFnvPrime64;
+    return h;
+}
+
+uint64_t fp_mix_u32(uint64_t h, uint32_t v) noexcept
+{
+    h = fp_mix_byte(h, static_cast<uint8_t>(v & 0xFFu));
+    h = fp_mix_byte(h, static_cast<uint8_t>((v >> 8) & 0xFFu));
+    h = fp_mix_byte(h, static_cast<uint8_t>((v >> 16) & 0xFFu));
+    h = fp_mix_byte(h, static_cast<uint8_t>((v >> 24) & 0xFFu));
+    return h;
+}
+
+uint64_t fp_mix_str(uint64_t h, const char* s) noexcept
+{
+    if (s) {
+        while (*s) {
+            h = fp_mix_byte(h, static_cast<uint8_t>(*s));
+            ++s;
+        }
+    }
+    return fp_mix_byte(h, 0u);
+}
+
+uint64_t compute_native_mod_fingerprint(CompatHubRuntime& rt)
+{
+    if (!rt.ready() || !SC_SDK_HAS(rt.api, get_mod_count) || !SC_SDK_HAS(rt.api, get_mod_at))
+        return 0ull;
+
+    uint64_t h = kFpFnvOffsetBasis64;
+    const uint32_t count = rt.api->get_mod_count();
+    h = fp_mix_u32(h, count);
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        ScModQueryInfo q{};
+        q.struct_size = static_cast<uint32_t>(sizeof(q));
+        if (rt.api->get_mod_at(i, &q) != SC_OK)
+            continue;
+        if (q.kind == SC_MOD_KIND_PACKAGE)
+            continue;
+        h = fp_mix_str(h, q.id);
+        h = fp_mix_str(h, q.name);
+        h = fp_mix_u32(h, q.kind);
+        h = fp_mix_byte(h, q.enabled);
+        h = fp_mix_byte(h, q.loaded);
+    }
+
+    if (SC_SDK_HAS(rt.api, find_mod)) {
+        static constexpr const char* kGlobalYieldQueries[2] = {
+            "@claim:compathub.yield.all",
+            "@claim:compathub.yield.*",
+        };
+        for (const char* qstr : kGlobalYieldQueries) {
+            ScModQueryInfo q{};
+            q.struct_size = static_cast<uint32_t>(sizeof(q));
+            const bool found = (rt.api->find_mod(qstr, &q) == SC_OK);
+            h = fp_mix_byte(h, found ? 1u : 0u);
+            if (found)
+                h = fp_mix_str(h, q.id);
+        }
+    }
+
+    return (h == 0ull) ? 1ull : h;
+}
+
+bool check_native_mod_watch(CompatHubRuntime& rt)
+{
+    if (!rt.ready() || !rt.opts.enabled)
+        return false;
+    const uint64_t fp = compute_native_mod_fingerprint(rt);
+    if (fp == g_hub.last_native_fp)
+        return false;
+    scan_and_apply(rt);
+    return true;
+}
+
 ScHookResult SC_CDECL on_tick(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev)
 {
     if (!g_hub_alive.load(std::memory_order_acquire) || !g_hub.rt.opts.enabled || !raw_ev)
@@ -314,6 +425,15 @@ ScHookResult SC_CDECL on_tick(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev
     const auto* ev = static_cast<const ScEvTick*>(raw_ev);
     if (ev->struct_size < sizeof(ScEvTick))
         return SC_HOOK_CONTINUE;
+
+    // Hot-yield watch: check every 0.5s for late-loading ModAPI bridges or unloaded SDK mods
+    // whenever any catalog profile is active or yielded (0 overhead when pure vanilla).
+    if (!g_hub.rt.summary.matched.empty() || !g_hub.rt.summary.yielded.empty()) {
+        if (ev->now_seconds - g_hub.last_native_watch_sec >= kNativeWatchIntervalSec) {
+            g_hub.last_native_watch_sec = ev->now_seconds;
+            check_native_mod_watch(g_hub.rt);
+        }
+    }
 
     shim_sporeeat::on_tick(g_hub.rt, ev->now_seconds, ev->dt_seconds);
     shim_editor::on_tick(g_hub.rt, ev->now_seconds, ev->dt_seconds);
@@ -324,13 +444,17 @@ ScHookResult SC_CDECL on_tick(void* /*user*/, ScHookId /*hook_id*/, void* raw_ev
 
 void update_tick_hook(CompatHubRuntime& rt)
 {
-    // Zero-overhead idle: register SC_HOOK_TICK ONLY when a shim genuinely uses periodic polling.
+    // Zero-overhead idle: register SC_HOOK_TICK ONLY when matched > 0 || yielded > 0
+    // (for 0.5s native-mod hot-yield watch and periodic shim polling). Pure vanilla
+    // (matched == 0 && yielded == 0) keeps h_tick UNREGISTERED (0 per-frame overhead).
+    const bool has_profiles = !rt.summary.matched.empty() || !rt.summary.yielded.empty();
     const bool want_tick = rt.opts.enabled &&
-                           ((has_shim(rt.summary, SHIM_SPOREEAT) && rt.opts.sporeeat_spainter_dds) ||
+                           (has_profiles ||
+                            (has_shim(rt.summary, SHIM_SPOREEAT) && rt.opts.sporeeat_spainter_dds) ||
                             (has_shim(rt.summary, SHIM_MEM_LAA_WARN) && rt.opts.laa_warn));
     if (want_tick) {
         if (g_hub.h_tick == SC_HOOK_HANDLE_INVALID)
-            g_hub.h_tick = rt.add_hook(SC_HOOK_TICK, 0, &on_tick);
+            g_hub.h_tick = rt.add_hook(SC_HOOK_TICK, kCompatHubFallbackPriority, &on_tick);
     } else {
         rt.remove_hook(g_hub.h_tick);
     }
@@ -491,21 +615,121 @@ void collect_inventory(CompatHubRuntime& rt, std::vector<DetectedItem>& out_item
     }
 }
 
+void collect_native_mods(CompatHubRuntime& rt,
+                         const MatchSummary& provisional,
+                         std::vector<NativeSdkMod>& out_native)
+{
+    out_native.clear();
+    if (!rt.ready() || !SC_SDK_HAS(rt.api, get_mod_count) || !SC_SDK_HAS(rt.api, get_mod_at))
+        return;
+
+    std::unordered_map<std::string, size_t> id_to_idx;
+    const uint32_t count = rt.api->get_mod_count();
+    for (uint32_t i = 0u; i < count; ++i) {
+        ScModQueryInfo q{};
+        q.struct_size = static_cast<uint32_t>(sizeof(q));
+        if (rt.api->get_mod_at(i, &q) != SC_OK || q.id[0] == '\0')
+            continue;
+        NativeSdkMod nm{};
+        nm.id = q.id;
+        nm.name = q.name;
+        nm.author = q.author;
+        nm.kind = q.kind;
+        nm.enabled = (q.enabled != 0u);
+        nm.loaded = (q.loaded != 0u);
+        if (!is_native_sdk_mod(nm))
+            continue;
+        const std::string id_lo = ascii_lower(nm.id);
+        if (id_to_idx.find(id_lo) == id_to_idx.end()) {
+            id_to_idx.emplace(id_lo, out_native.size());
+            out_native.push_back(std::move(nm));
+        }
+    }
+
+    // Probe @claim: only when active native SDK mods exist and provisional profiles matched.
+    if (out_native.empty() || provisional.matched.empty() || !SC_SDK_HAS(rt.api, find_mod))
+        return;
+
+    auto probe_claim = [&](const std::string& claim_name) {
+        if (claim_name.empty())
+            return;
+        const std::string query = "@claim:" + claim_name;
+        ScModQueryInfo q{};
+        q.struct_size = static_cast<uint32_t>(sizeof(q));
+        if (rt.api->find_mod(query.c_str(), &q) != SC_OK || q.id[0] == '\0')
+            return;
+        auto it = id_to_idx.find(ascii_lower(q.id));
+        if (it == id_to_idx.end())
+            return;
+        auto& claims = out_native[it->second].claims;
+        if (std::find(claims.begin(), claims.end(), claim_name) == claims.end())
+            claims.push_back(claim_name);
+    };
+
+    probe_claim("compathub.yield.all");
+    probe_claim("compathub.yield.*");
+
+    for (const auto& mm : provisional.matched) {
+        if (!mm.profile || !mm.profile->slug || mm.profile->slug[0] == '\0')
+            continue;
+        const std::string slug = mm.profile->slug;
+        probe_claim("compathub.yield." + slug);
+        probe_claim("compathub.native." + slug);
+    }
+
+    size_t spec_count = 0u;
+    const SubsystemClaimSpec* specs = subsystem_claim_specs(&spec_count);
+    for (size_t i = 0u; i < spec_count; ++i) {
+        if ((provisional.active_shims & specs[i].shim_flag) != 0u)
+            probe_claim(specs[i].claim);
+    }
+}
+
 void scan_and_apply(CompatHubRuntime& rt)
 {
     std::vector<DetectedItem> items;
     collect_inventory(rt, items);
-    rt.summary = evaluate_inventory(items);
+
+    const MatchSummary provisional = evaluate_inventory(items);
+    std::vector<NativeSdkMod> native_mods;
+    collect_native_mods(rt, provisional, native_mods);
+
+    rt.summary = native_mods.empty()
+                     ? provisional
+                     : evaluate_inventory_with_native(items, native_mods);
+    g_hub.last_native_fp = compute_native_mod_fingerprint(rt);
+
+    if (SC_SDK_HAS(rt.api, log)) {
+        for (const auto& y : rt.summary.yielded) {
+            if (!y.profile || !y.profile->slug)
+                continue;
+            rt.api->log(
+                rt.self, SC_LOG_INFO,
+                "[compathub] yielding profile '%s' to native SDK mod '%s' (%s)",
+                y.profile->slug,
+                y.native_mod_id.c_str(),
+                y.reason.c_str());
+        }
+        if (rt.summary.yielded_shims != 0u) {
+            rt.api->log(
+                rt.self, SC_LOG_INFO,
+                "[compathub] yielding subsystem shims 0x%X to native SDK claims",
+                static_cast<unsigned>(rt.summary.yielded_shims));
+        }
+    }
+
     apply_all_shims(rt);
 
     if (SC_SDK_HAS(rt.api, log)) {
         rt.api->log(
             rt.self, SC_LOG_INFO,
-            "compathub: scanned %zu items -> matched %zu/%zu profiles (shims=0x%X, gp=%u, pack=%u, client=%u)",
+            "compathub: scanned %zu items -> matched %zu/%zu profiles, yielded %zu (shims=0x%X, yshims=0x%X, gp=%u, pack=%u, client=%u)",
             items.size(),
             rt.summary.matched.size(),
             kCatalogCountTotal,
+            rt.summary.yielded.size(),
             static_cast<unsigned>(rt.summary.active_shims),
+            static_cast<unsigned>(rt.summary.yielded_shims),
             static_cast<unsigned>(rt.summary.gameplay_count),
             static_cast<unsigned>(rt.summary.content_pack_count),
             static_cast<unsigned>(rt.summary.client_only_count));
@@ -614,7 +838,10 @@ void SC_CDECL on_option_changed(void* /*user*/, const char* key, int32_t new_val
 {
     if (!g_hub_alive.load(std::memory_order_acquire) || !key)
         return;
+    const bool was_enabled = g_hub.rt.opts.enabled;
     apply_option_value(g_hub.rt.opts, key, new_val);
+    if (!was_enabled && g_hub.rt.opts.enabled && check_native_mod_watch(g_hub.rt))
+        return;
     apply_all_shims(g_hub.rt);
 }
 
@@ -721,7 +948,11 @@ void register_translations(CompatHubRuntime& rt)
 void dispatch_session_change(CompatHubRuntime& rt)
 {
     refresh_session_snapshot(rt);
-    if (SC_SDK_HAS(rt.api, dbpf_package_count) && rt.api->dbpf_package_count() != g_hub.last_pkg_count)
+    const bool pkg_changed =
+        SC_SDK_HAS(rt.api, dbpf_package_count) && rt.api->dbpf_package_count() != g_hub.last_pkg_count;
+    const bool native_changed =
+        rt.opts.enabled && compute_native_mod_fingerprint(rt) != g_hub.last_native_fp;
+    if (pkg_changed || native_changed)
         scan_and_apply(rt);
 
     shim_sporeeat::on_session_change(rt, rt.in_session, rt.is_host, rt.current_stage, rt.current_world_id);
@@ -810,6 +1041,23 @@ bool run_compathub_selftest(CompatHubRuntime& rt, std::string& out_detail)
     const PeerDiff same = diff_gameplay_slugs(ms, parsed);
     if (!same.missing_local.empty() || !same.missing_remote.empty()) {
         out_detail = "FAIL:slug_diff";
+        return false;
+    }
+
+    // Verify native-first auto-yield drops SporeEat shims/limits while preserving other profiles.
+    NativeSdkMod sim_se{};
+    sim_se.id = "luci.sporeeat";
+    sim_se.name = "SporeEat 0.20";
+    sim_se.kind = SC_MOD_KIND_MODAPI_BRIDGE;
+    sim_se.enabled = true;
+    sim_se.loaded = true;
+    const MatchSummary ms_yielded = evaluate_inventory_with_native(probe_items, {sim_se});
+    if (!has_yielded_slug(ms_yielded, "sporeeat-spainter") ||
+        has_matched_slug(ms_yielded, "sporeeat-spainter") ||
+        has_shim(ms_yielded, SHIM_SPOREEAT) ||
+        ms_yielded.effective_limits[SC_LIMIT_PLANET_RADIUS_SCALE] != 0u ||
+        ms_yielded.effective_limits[SC_LIMIT_CITIES] <= 10u) {
+        out_detail = "FAIL:native_yield";
         return false;
     }
 
@@ -1038,16 +1286,17 @@ extern "C" SC_MOD_EXPORT const ScModInfo* SC_CDECL sporecoop_mod_main(
             g_hub.sub_active_slugs = sub;
     }
 
-    // Register lightweight lifecycle & diagnostic cheat command hooks.
-    g_hub.h_session_start = rt.add_hook(SC_HOOK_SESSION_START, 0, &on_lifecycle_event);
-    g_hub.h_session_end   = rt.add_hook(SC_HOOK_SESSION_END,   0, &on_lifecycle_event);
-    g_hub.h_world_enter   = rt.add_hook(SC_HOOK_WORLD_ENTER,   0, &on_lifecycle_event);
-    g_hub.h_world_change  = rt.add_hook(SC_HOOK_WORLD_CHANGE,  0, &on_lifecycle_event);
-    g_hub.h_stage_change  = rt.add_hook(SC_HOOK_STAGE_CHANGE,  0, &on_lifecycle_event);
-    g_hub.h_player_join   = rt.add_hook(SC_HOOK_PLAYER_JOIN,   0, &on_lifecycle_event);
-    g_hub.h_player_leave  = rt.add_hook(SC_HOOK_PLAYER_LEAVE,  0, &on_lifecycle_event);
-    // Higher priority (+100) so `compathub ...` executes before shim_stages' cheat guard (priority 0).
-    g_hub.h_cheat_cmd     = rt.add_hook(SC_HOOK_CHEAT_COMMAND, 100, &on_cheat_command);
+    // Register lightweight lifecycle hooks at fallback priority (+500) so native SDK mods
+    // at default priority 0 always execute first, and admin console hook at -100 so
+    // `compathub ...` runs BEFORE shim_stages' cheat guard (+500).
+    g_hub.h_session_start = rt.add_hook(SC_HOOK_SESSION_START, kCompatHubFallbackPriority, &on_lifecycle_event);
+    g_hub.h_session_end   = rt.add_hook(SC_HOOK_SESSION_END,   kCompatHubFallbackPriority, &on_lifecycle_event);
+    g_hub.h_world_enter   = rt.add_hook(SC_HOOK_WORLD_ENTER,   kCompatHubFallbackPriority, &on_lifecycle_event);
+    g_hub.h_world_change  = rt.add_hook(SC_HOOK_WORLD_CHANGE,  kCompatHubFallbackPriority, &on_lifecycle_event);
+    g_hub.h_stage_change  = rt.add_hook(SC_HOOK_STAGE_CHANGE,  kCompatHubFallbackPriority, &on_lifecycle_event);
+    g_hub.h_player_join   = rt.add_hook(SC_HOOK_PLAYER_JOIN,   kCompatHubFallbackPriority, &on_lifecycle_event);
+    g_hub.h_player_leave  = rt.add_hook(SC_HOOK_PLAYER_LEAVE,  kCompatHubFallbackPriority, &on_lifecycle_event);
+    g_hub.h_cheat_cmd     = rt.add_hook(SC_HOOK_CHEAT_COMMAND, kCompatHubAdminCmdPriority, &on_cheat_command);
 
     if (SC_SDK_HAS(api, diag_set_context))
         api->diag_set_context(self, &on_diag_context, nullptr, nullptr);

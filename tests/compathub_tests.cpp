@@ -805,6 +805,249 @@ void test_pattern_matcher_and_fuzz_edge_inputs()
     CHECK(all_gp_diff.missing_remote.empty());
 }
 
+void test_native_first_auto_yield_priority()
+{
+    const std::vector<DetectedItem> mixed_stack = {
+        {"DarkInjection_9r.package", false, SC_PKG_SRC_DATA_EP1},
+        {"Civ-Insanity.package", false, SC_PKG_SRC_DATA_EP1},
+        {"Spore-AdventureCheckpoints.dll", true, 0u},
+        {"SporeEat.dll", true, 0u},
+        {"mLibs/SporeEat_Water.package", false, SC_PKG_SRC_MODAPI},
+        {"DataEP1/SporeEat_Parts.package", false, SC_PKG_SRC_DATA_EP1},
+    };
+    const MatchSummary baseline = evaluate_inventory(mixed_stack);
+    CHECK_EQ(baseline.matched.size(), 4u);
+    CHECK(baseline.yielded.empty());
+    CHECK_EQ(baseline.yielded_shims, 0u);
+    CHECK(has_shim(baseline, SHIM_SPOREEAT));
+    CHECK(has_shim(baseline, SHIM_CIV_STAGE));
+    CHECK(has_shim(baseline, SHIM_GA_STAGE));
+    CHECK_EQ(baseline.effective_limits[SC_LIMIT_PLANET_RADIUS_SCALE], 800u);
+    CHECK_EQ(baseline.effective_limits[SC_LIMIT_CITIES], 16u);
+    CHECK_EQ(baseline.effective_limits[SC_LIMIT_PACK_SIZE], 8u);
+
+    // 1. Auto-yield by mod_id: luci.sporeeat -> yields #101 sporeeat-spainter cleanly.
+    {
+        NativeSdkMod se{};
+        se.id = "luci.sporeeat";
+        se.name = "SporeEat 0.20";
+        se.kind = SC_MOD_KIND_MODAPI_BRIDGE;
+        se.enabled = true;
+        se.loaded = true;
+        CHECK(is_native_sdk_mod(se));
+
+        const MatchSummary s = evaluate_inventory_with_native(mixed_stack, {se});
+        CHECK_EQ(s.matched.size(), 3u);
+        CHECK_EQ(s.yielded.size(), 1u);
+        CHECK(has_yielded_slug(s, "sporeeat-spainter"));
+        CHECK(!has_matched_slug(s, "sporeeat-spainter"));
+        CHECK(has_matched_slug(s, "dark-injection"));
+        CHECK(has_matched_slug(s, "civ-insanity"));
+        CHECK(has_matched_slug(s, "spore-adventure-checkpoints"));
+        if (s.yielded.size() == 1u) {
+            CHECK_EQ(s.yielded[0].profile->index, 101u);
+            CHECK_EQ(s.yielded[0].native_mod_id, std::string("luci.sporeeat"));
+            CHECK_EQ(s.yielded[0].reason, std::string("auto:id"));
+        }
+        CHECK(!has_shim(s, SHIM_SPOREEAT));
+        CHECK(has_shim(s, SHIM_CIV_STAGE));
+        CHECK(has_shim(s, SHIM_GA_STAGE));
+        CHECK_EQ(s.effective_limits[SC_LIMIT_PLANET_RADIUS_SCALE], 0u);
+        CHECK_EQ(s.effective_limits[SC_LIMIT_NESTS], 0u);
+        CHECK_EQ(s.effective_limits[SC_LIMIT_GA_PROPS], 0u);
+        CHECK_EQ(s.effective_limits[SC_LIMIT_CITIES], 16u);
+        CHECK_EQ(s.effective_limits[SC_LIMIT_PACK_SIZE], 8u);
+        CHECK_EQ(s.gameplay_count, 3u);
+        CHECK(s.gameplay_digest64 != 0ull);
+        CHECK(s.gameplay_digest64 != baseline.gameplay_digest64);
+        CHECK(serialize_active_slugs(s).find("sporeeat-spainter") == std::string::npos);
+
+        const std::string fmt = format_active_summary(s, 4u);
+        CHECK(fmt.find("(1 yielded to native)") != std::string::npos, "expected yielded suffix: %s", fmt.c_str());
+    }
+
+    // 2. Auto-yield by display name: unrelated ID with name "Dark Injection Native" -> yields #1 dark-injection.
+    {
+        NativeSdkMod di{};
+        di.id = "acme.di_bridge";
+        di.name = "Dark Injection Native";
+        di.kind = SC_MOD_KIND_SDK_DLL;
+        di.enabled = true;
+        di.loaded = true;
+
+        const MatchSummary s = evaluate_inventory_with_native(mixed_stack, {di});
+        CHECK_EQ(s.matched.size(), 3u);
+        CHECK_EQ(s.yielded.size(), 1u);
+        CHECK(has_yielded_slug(s, "dark-injection"));
+        CHECK(!has_matched_slug(s, "dark-injection"));
+        if (s.yielded.size() == 1u) {
+            CHECK_EQ(s.yielded[0].profile->index, 1u);
+            CHECK_EQ(s.yielded[0].native_mod_id, std::string("acme.di_bridge"));
+            CHECK_EQ(s.yielded[0].reason, std::string("auto:name"));
+        }
+        CHECK_EQ(s.effective_limits[SC_LIMIT_PACK_SIZE], 0u);
+        CHECK_EQ(s.effective_limits[SC_LIMIT_PLANET_RADIUS_SCALE], 800u);
+        CHECK(has_shim(s, SHIM_SPOREEAT));
+    }
+
+    // 3. Additional canonical auto-ID matches (davo.dark-injection, nedether.rattlerspore, luci.spore-eat).
+    {
+        const std::vector<DetectedItem> rat_stack = {
+            {"mLibs/Rattler.dll", true, 0u},
+            {"DataEP1/DarkInjection_9r.package", false, SC_PKG_SRC_DATA_EP1},
+        };
+        NativeSdkMod m_di{"davo.dark-injection", "DI Official", "Davo", SC_MOD_KIND_HYBRID, true, true, {}};
+        NativeSdkMod m_rat{"nedether.rattlerspore", "Rattler Native", "NeDether", SC_MOD_KIND_MODAPI_BRIDGE, true, true, {}};
+        const MatchSummary s = evaluate_inventory_with_native(rat_stack, {m_di, m_rat});
+        CHECK(s.matched.empty());
+        CHECK_EQ(s.yielded.size(), 2u);
+        CHECK(has_yielded_slug(s, "dark-injection"));
+        CHECK(has_yielded_slug(s, "rattlerspore"));
+        CHECK_EQ(format_active_summary(s), std::string("0 mods intercepted (2 yielded to native)"));
+    }
+
+    // 4. Explicit slug claim yield ("compathub.yield.<slug>" and "compathub.native.<slug>") with unrelated ID & name.
+    {
+        NativeSdkMod custom{};
+        custom.id = "acme.custom";
+        custom.name = "Acme Overhaul Engine";
+        custom.kind = SC_MOD_KIND_MODAPI_BRIDGE;
+        custom.enabled = true;
+        custom.loaded = true;
+        custom.claims = {"compathub.yield.sporeeat-spainter", "compathub.native.civ-insanity"};
+
+        const MatchSummary s = evaluate_inventory_with_native(mixed_stack, {custom});
+        CHECK_EQ(s.matched.size(), 2u);
+        CHECK_EQ(s.yielded.size(), 2u);
+        CHECK(has_yielded_slug(s, "sporeeat-spainter"));
+        CHECK(has_yielded_slug(s, "civ-insanity"));
+        CHECK(!has_shim(s, SHIM_SPOREEAT));
+        CHECK(!has_shim(s, SHIM_CIV_STAGE));
+        CHECK_EQ(s.effective_limits[SC_LIMIT_PLANET_RADIUS_SCALE], 0u);
+        CHECK_EQ(s.effective_limits[SC_LIMIT_CITIES], 0u);
+        for (const auto& y : s.yielded) {
+            if (y.profile->index == 101u)
+                CHECK_EQ(y.reason, std::string("claim:compathub.yield.sporeeat-spainter"));
+            if (y.profile->index == 40u)
+                CHECK_EQ(y.reason, std::string("claim:compathub.native.civ-insanity"));
+        }
+    }
+
+    // 5. Wildcard yield ("compathub.yield.all" and "compathub.yield.*") yields ALL profiles cleanly.
+    for (const char* wild : {"compathub.yield.all", "compathub.yield.*"}) {
+        NativeSdkMod total_conv{};
+        total_conv.id = "acme.total_conversion";
+        total_conv.name = "Acme Total Conversion";
+        total_conv.kind = SC_MOD_KIND_SDK_DLL;
+        total_conv.enabled = true;
+        total_conv.loaded = true;
+        total_conv.claims = {wild};
+
+        const MatchSummary s = evaluate_inventory_with_native(mixed_stack, {total_conv});
+        CHECK(s.matched.empty());
+        CHECK_EQ(s.yielded.size(), 4u);
+        CHECK_EQ(s.active_shims, 0u);
+        CHECK_EQ(s.client_only_count, 0u);
+        CHECK_EQ(s.content_pack_count, 0u);
+        CHECK_EQ(s.gameplay_count, 0u);
+        CHECK_EQ(s.gameplay_digest64, 0ull);
+        for (int k = 0; k < SC_LIMIT_COUNT; ++k)
+            CHECK_EQ(s.effective_limits[k], 0u);
+        for (const auto& y : s.yielded)
+            CHECK_EQ(y.reason, std::string("claim:compathub.yield.all"));
+    }
+
+    // 6. Subsystem claim yield ("ga.checkpoints" clears SHIM_GA_STAGE only, leaving other shims intact).
+    {
+        NativeSdkMod ga_mod{};
+        ga_mod.id = "alice.ga_sync";
+        ga_mod.name = "Alice Custom Adventure Sync";
+        ga_mod.kind = SC_MOD_KIND_SDK_DLL;
+        ga_mod.enabled = true;
+        ga_mod.loaded = true;
+        ga_mod.claims = {"ga.checkpoints"};
+
+        const MatchSummary s = evaluate_inventory_with_native(mixed_stack, {ga_mod});
+        CHECK_EQ(s.matched.size(), 4u);
+        CHECK(s.yielded.empty());
+        CHECK_EQ(s.yielded_shims, static_cast<uint32_t>(SHIM_GA_STAGE));
+        CHECK(!has_shim(s, SHIM_GA_STAGE));
+        CHECK(has_shim(s, SHIM_SPOREEAT));
+        CHECK(has_shim(s, SHIM_CIV_STAGE));
+        CHECK(has_shim(s, SHIM_EDITOR_VALIDATION));
+
+        // Verify all registered subsystem claim specs resolve to non-zero ShimFlags bits.
+        size_t spec_n = 0u;
+        const SubsystemClaimSpec* specs = subsystem_claim_specs(&spec_n);
+        CHECK(specs != nullptr && spec_n >= 20u);
+        for (size_t i = 0u; i < spec_n; ++i) {
+            CHECK(specs[i].claim != nullptr && specs[i].claim[0] != '\0');
+            CHECK_EQ(subsystem_shim_for_claim(specs[i].claim), specs[i].shim_flag);
+        }
+        CHECK_EQ(subsystem_shim_for_claim("SPOREEAT.RUNTIME"), static_cast<uint32_t>(SHIM_SPOREEAT));
+        CHECK_EQ(subsystem_shim_for_claim("unknown.claim"), 0u);
+    }
+
+    // 7. Negative yield tests: disabled, unloaded, pure .package, external loader, self, and unrelated mods NEVER yield!
+    {
+        const std::vector<NativeSdkMod> non_yielding = {
+            {"luci.sporeeat", "SporeEat Disabled", "luci", SC_MOD_KIND_MODAPI_BRIDGE, false, true, {"compathub.yield.all"}},
+            {"luci.sporeeat", "SporeEat Unloaded", "luci", SC_MOD_KIND_MODAPI_BRIDGE, true, false, {"compathub.yield.all"}},
+            {"pkg.sporeeat", "SporeEat Package", "luci", SC_MOD_KIND_PACKAGE, true, true, {"compathub.yield.all"}},
+            {"loader.sporeeat", "External Loader", "ext", SC_MOD_KIND_EXTERNAL_LOADER, true, true, {"compathub.yield.all"}},
+            {"sporecoop.compathub", "SporeCoop CompatHub", "SporeCoop", SC_MOD_KIND_SDK_DLL, true, true, {"compathub.yield.all"}},
+            {"example.hello_coop", "Hello Co-op Mod", "SporeCoop", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"alice.coolmod", "Alice Cool Mod", "Alice", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"alice.custom_hud", "Custom HUD", "Alice", SC_MOD_KIND_MODAPI_BRIDGE, true, true, {}},
+            {"bob.version_check", "Version Checker", "Bob", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"bob.graphics_mod", "Graphics Mod", "Bob", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"bob.d3d9_hud", "D3D9 HUD", "Bob", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"bob.autosave_ui", "Autosave Indicator", "Bob", SC_MOD_KIND_SDK_DLL, true, true, {}},
+            {"bob.flora_pack", "My Flora Editor", "Bob", SC_MOD_KIND_SDK_DLL, true, true, {}},
+        };
+        const MatchSummary s = evaluate_inventory_with_native(mixed_stack, non_yielding);
+        CHECK(s.yielded.empty());
+        CHECK_EQ(s.yielded_shims, 0u);
+        CHECK_EQ(s.matched.size(), baseline.matched.size());
+        CHECK_EQ(s.active_shims, baseline.active_shims);
+        CHECK_EQ(s.gameplay_digest64, baseline.gameplay_digest64);
+
+        // Exhaustively verify NONE of the unrelated native mods falsely match ANY of the 103 profiles!
+        const std::vector<const ModProfile*> all = all_profiles();
+        for (size_t ni = 5u; ni < non_yielding.size(); ++ni) {
+            CHECK(is_native_sdk_mod(non_yielding[ni]));
+            for (const ModProfile* p : all) {
+                std::string why;
+                CHECK(!native_mod_matches_profile(non_yielding[ni], *p, &why),
+                      "false auto-yield: mod '%s' ('%s') matched #%u (%s) via %s",
+                      non_yielding[ni].id.c_str(), non_yielding[ni].name.c_str(),
+                      p->index, p->slug, why.c_str());
+            }
+        }
+
+        // Exhaustively verify every catalog profile's canonical native mod matches ONLY itself (0 cross-yields).
+        for (const ModProfile* p : all) {
+            NativeSdkMod self_native{};
+            self_native.id = std::string("dev.") + p->slug;
+            self_native.name = p->display_name;
+            self_native.kind = SC_MOD_KIND_SDK_DLL;
+            self_native.enabled = true;
+            self_native.loaded = true;
+            uint32_t match_count = 0u;
+            for (const ModProfile* other : all) {
+                std::string why;
+                if (native_mod_matches_profile(self_native, *other, &why)) {
+                    CHECK_EQ(other->index, p->index,
+                             "native mod for #%u (%s) cross-matched #%u (%s) via %s",
+                             p->index, p->slug, other->index, other->slug, why.c_str());
+                    ++match_count;
+                }
+            }
+            CHECK_EQ(match_count, 1u, "native mod for #%u (%s) failed to self-match", p->index, p->slug);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -817,6 +1060,7 @@ int main()
         {"discord_flagships_ribosome_and_molecular", test_discord_flagships_ribosome_and_molecular},
         {"real_multimod_stack_aggregation_and_determinism", test_real_multimod_stack_aggregation_and_determinism},
         {"pattern_matcher_and_fuzz_edge_inputs", test_pattern_matcher_and_fuzz_edge_inputs},
+        {"native_first_auto_yield_priority", test_native_first_auto_yield_priority},
     };
     tkit::run_all(kTests);
     return tkit::summary("compathub_tests");

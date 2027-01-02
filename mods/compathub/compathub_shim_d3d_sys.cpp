@@ -243,7 +243,7 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     // 2. D3D9 / Ribosome coexistence hook.
     if (g.want_d3d) {
         if (g.h_d3d_reset == SC_HOOK_HANDLE_INVALID)
-            g.h_d3d_reset = rt.add_hook(SC_HOOK_D3D_RESET, 0, &on_d3d_reset);
+            g.h_d3d_reset = rt.add_hook(SC_HOOK_D3D_RESET, kCompatHubFallbackPriority, &on_d3d_reset);
         if (SC_SDK_HAS(rt.api, get_hook_collision_count))
             g.hook_collisions = rt.api->get_hook_collision_count();
         if (has_shim(summary, SHIM_RIBOSOME) && SC_SDK_HAS(rt.api, log)) {
@@ -258,11 +258,11 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     // 3. Molecular Stage / early Cell hooks.
     if (g.want_molecular) {
         if (g.h_stage_chg == SC_HOOK_HANDLE_INVALID)
-            g.h_stage_chg = rt.add_hook(SC_HOOK_STAGE_CHANGE, 0, &on_molecular_stage_change);
+            g.h_stage_chg = rt.add_hook(SC_HOOK_STAGE_CHANGE, kCompatHubFallbackPriority, &on_molecular_stage_change);
         if (g.h_cell_step == SC_HOOK_HANDLE_INVALID)
-            g.h_cell_step = rt.add_hook(SC_HOOK_CELL_STEP, 0, &on_molecular_cell_step);
+            g.h_cell_step = rt.add_hook(SC_HOOK_CELL_STEP, kCompatHubFallbackPriority, &on_molecular_cell_step);
         if (g.h_cell_model == SC_HOOK_HANDLE_INVALID)
-            g.h_cell_model = rt.add_hook(SC_HOOK_CELL_MODEL_KEY, 0, &on_molecular_cell_model);
+            g.h_cell_model = rt.add_hook(SC_HOOK_CELL_MODEL_KEY, kCompatHubFallbackPriority, &on_molecular_cell_model);
     } else {
         rt.remove_hook(g.h_stage_chg);
         rt.remove_hook(g.h_cell_step);

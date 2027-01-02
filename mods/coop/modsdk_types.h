@@ -83,6 +83,15 @@ bool is_safe_world_file_key(const std::string& key);
 // except official bundled "sporecoop.compathub", trailing dots/spaces, and Windows reserved device names).
 bool is_valid_mod_id(std::string_view id);
 
+// Returns true if query starts with the reserved "@claim:" prefix (zero collision with valid mod IDs).
+bool is_claim_query(std::string_view query);
+
+// Parses an api_find_mod() "@claim:<name>" query (non-empty, <= 128 chars, printable ASCII, lowercased).
+bool parse_claim_query(std::string_view query, std::string& out_claim_lower);
+
+// Case-insensitive ASCII claim comparison (trims outer ASCII whitespace).
+bool claim_equals_ci(std::string_view a, std::string_view b);
+
 // Validates declarative/SDK option key against ^[a-z0-9][a-z0-9._-]{0,47}$ (rejects "kv:" prefix).
 bool is_valid_option_key(std::string_view key);
 

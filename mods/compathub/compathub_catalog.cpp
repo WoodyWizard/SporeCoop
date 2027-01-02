@@ -22,6 +22,34 @@ inline constexpr size_t   kMaxSlugLen           = 64u;
 inline constexpr size_t   kMaxSerializedCsvBytes = 4096u;
 inline constexpr size_t   kMaxParsedSlugs       = 256u;
 
+static constexpr SubsystemClaimSpec kSubsystemClaimSpecs[] = {
+    {"sporeeat.runtime",     SHIM_SPOREEAT},
+    {"editor.validation",    SHIM_EDITOR_VALIDATION},
+    {"editor.serialize",     SHIM_EDITOR_SERIALIZE},
+    {"editor.part_fallback", SHIM_PART_FALLBACK},
+    {"space.colonies",       SHIM_SPACE_STAGE},
+    {"space.overhaul",       SHIM_SPACE_STAGE},
+    {"space.economy",        SHIM_SPACE_ECONOMY},
+    {"space.badges",         SHIM_SPACE_BADGE},
+    {"ga.checkpoints",       SHIM_GA_STAGE},
+    {"ga.overhaul",          SHIM_GA_STAGE},
+    {"creature.overhaul",    SHIM_CREATURE_STAGE},
+    {"tribe.overhaul",       SHIM_TRIBE_STAGE},
+    {"civ.overhaul",         SHIM_CIV_STAGE},
+    {"d3d9.depth",           SHIM_D3D9_GUARD},
+    {"d3d9.overlay",         SHIM_D3D9_GUARD},
+    {"autosave.coordinator", SHIM_AUTOSAVE_GUARD},
+    {"cheat.guard",          SHIM_CHEAT_GUARD},
+    {"save.strip",           SHIM_SAVE_STRIP},
+    {"ribosome.bridge",      SHIM_RIBOSOME},
+    {"molecular.stage",      SHIM_MOLECULAR},
+};
+
+bool is_ascii_alnum(char c) noexcept
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
 char ascii_tolower(char c) noexcept
 {
     const unsigned char u = static_cast<unsigned char>(c);
@@ -61,6 +89,190 @@ std::string to_lower_ascii(std::string_view sv)
     for (char c : sv)
         out.push_back(ascii_tolower(c));
     return out;
+}
+
+// Converts text into space-separated lowercase ASCII alphanumeric tokens.
+std::string normalize_tokens_ascii(std::string_view sv)
+{
+    std::string out;
+    out.reserve(sv.size());
+    bool in_word = false;
+    for (char c : sv) {
+        if (is_ascii_alnum(c)) {
+            if (!out.empty() && !in_word)
+                out.push_back(' ');
+            out.push_back(ascii_tolower(c));
+            in_word = true;
+        } else {
+            in_word = false;
+        }
+    }
+    return out;
+}
+
+// Strips all non-alphanumeric characters and lowercases ASCII.
+std::string normalize_compact_ascii(std::string_view sv)
+{
+    std::string out;
+    out.reserve(sv.size());
+    for (char c : sv) {
+        if (is_ascii_alnum(c))
+            out.push_back(ascii_tolower(c));
+    }
+    return out;
+}
+
+// Whole-token containment check on normalized space-delimited token strings.
+bool contains_whole_tokens(std::string_view haystack, std::string_view needle) noexcept
+{
+    if (haystack.empty() || needle.empty() || needle.size() > haystack.size())
+        return false;
+    size_t pos = haystack.find(needle);
+    while (pos != std::string_view::npos) {
+        const bool left_ok = (pos == 0u || haystack[pos - 1u] == ' ');
+        const size_t end = pos + needle.size();
+        const bool right_ok = (end == haystack.size() || haystack[end] == ' ');
+        if (left_ok && right_ok)
+            return true;
+        pos = haystack.find(needle, pos + 1u);
+    }
+    return false;
+}
+
+// Generic stems stripped from loader/filename patterns that must NEVER trigger automatic yield.
+bool is_overly_generic_auto_stem(std::string_view stem) noexcept
+{
+    static constexpr std::string_view kGenericStems[] = {
+        "version",
+        "graphics",
+        "dinput8",
+        "d3d9",
+        "d3d9 wrapper",
+        "flora editor",
+        "free rotate",
+        "all parts editors",
+        "expanded cargo",
+        "clean ui theme",
+        "autosave",
+        "zerbie",
+    };
+    for (std::string_view g : kGenericStems) {
+        if (stem == g)
+            return true;
+    }
+    return false;
+}
+
+std::string strip_pattern_stem_tokens(std::string_view pattern)
+{
+    std::string_view sv = trim_ascii(pattern);
+    const size_t slash = sv.find_last_of("/\\");
+    if (slash != std::string_view::npos)
+        sv.remove_prefix(slash + 1u);
+    std::string lo = to_lower_ascii(sv);
+    static constexpr std::string_view kExts[] = {".dll", ".package", ".lua", ".sporemod"};
+    for (std::string_view ext : kExts) {
+        if (lo.size() > ext.size() && ends_with(lo, ext)) {
+            lo.resize(lo.size() - ext.size());
+            break;
+        }
+    }
+    return normalize_tokens_ascii(lo);
+}
+
+bool match_native_claim_for_profile(const NativeSdkMod& m, const ModProfile& p, std::string* out_reason)
+{
+    if (!p.slug || p.slug[0] == '\0')
+        return false;
+    const std::string slug = to_lower_ascii(p.slug);
+    const std::string yield_slug = "compathub.yield." + slug;
+    const std::string native_slug = "compathub.native." + slug;
+
+    for (const std::string& raw_claim : m.claims) {
+        const std::string cl = to_lower_ascii(trim_ascii(raw_claim));
+        if (cl == "compathub.yield.all" || cl == "compathub.yield.*") {
+            if (out_reason)
+                *out_reason = "claim:compathub.yield.all";
+            return true;
+        }
+    }
+    for (const std::string& raw_claim : m.claims) {
+        const std::string cl = to_lower_ascii(trim_ascii(raw_claim));
+        if (cl == yield_slug || cl == native_slug) {
+            if (out_reason)
+                *out_reason = "claim:" + cl;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool match_native_auto_for_profile(const NativeSdkMod& m, const ModProfile& p, std::string* out_reason)
+{
+    if (!p.slug || p.slug[0] == '\0')
+        return false;
+
+    const std::string id_tok = normalize_tokens_ascii(m.id);
+    const std::string name_tok = normalize_tokens_ascii(m.name);
+
+    std::string_view id_tail_sv = trim_ascii(m.id);
+    const size_t dot = id_tail_sv.find('.');
+    if (dot != std::string_view::npos && dot + 1u < id_tail_sv.size())
+        id_tail_sv.remove_prefix(dot + 1u);
+    const std::string id_tail_compact = normalize_compact_ascii(id_tail_sv);
+
+    const std::string slug_tok = normalize_tokens_ascii(p.slug);
+    const std::string slug_compact = normalize_compact_ascii(p.slug);
+
+    std::string dname_full_tok;
+    std::string dname_base_tok;
+    if (p.display_name && p.display_name[0] != '\0') {
+        const std::string_view dn(p.display_name);
+        dname_full_tok = normalize_tokens_ascii(dn);
+        const size_t lparen = dn.find('(');
+        if (lparen != std::string_view::npos)
+            dname_base_tok = normalize_tokens_ascii(dn.substr(0u, lparen));
+    }
+
+    auto matches_haystack = [&](const std::string& hay_tok, bool check_id_compact) -> bool {
+        if (slug_tok.size() >= 5u && contains_whole_tokens(hay_tok, slug_tok))
+            return true;
+        if (check_id_compact && slug_compact.size() >= 5u && id_tail_compact == slug_compact)
+            return true;
+        if (dname_full_tok.size() >= 6u && contains_whole_tokens(hay_tok, dname_full_tok))
+            return true;
+        if (dname_base_tok.size() >= 6u && contains_whole_tokens(hay_tok, dname_base_tok))
+            return true;
+        if (p.patterns && p.pattern_count > 0u) {
+            for (uint8_t pi = 0u; pi < p.pattern_count; ++pi) {
+                if (!p.patterns[pi] || p.patterns[pi][0] == '\0')
+                    continue;
+                const std::string stem = strip_pattern_stem_tokens(p.patterns[pi]);
+                if (stem.size() < 5u || is_overly_generic_auto_stem(stem))
+                    continue;
+                if (contains_whole_tokens(hay_tok, stem))
+                    return true;
+                if (check_id_compact) {
+                    const std::string stem_compact = normalize_compact_ascii(stem);
+                    if (stem_compact.size() >= 6u && id_tail_compact == stem_compact)
+                        return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    if (!id_tok.empty() && matches_haystack(id_tok, true)) {
+        if (out_reason)
+            *out_reason = "auto:id";
+        return true;
+    }
+    if (!name_tok.empty() && matches_haystack(name_tok, false)) {
+        if (out_reason)
+            *out_reason = "auto:name";
+        return true;
+    }
+    return false;
 }
 
 std::string normalize_path_lower(std::string_view input)
@@ -299,10 +511,68 @@ bool pattern_matches_filename(const char* pattern, const std::string& filename_l
     return false;
 }
 
-MatchSummary evaluate_inventory(const std::vector<DetectedItem>& items)
+const SubsystemClaimSpec* subsystem_claim_specs(size_t* out_count) noexcept
+{
+    if (out_count)
+        *out_count = sizeof(kSubsystemClaimSpecs) / sizeof(kSubsystemClaimSpecs[0]);
+    return kSubsystemClaimSpecs;
+}
+
+uint32_t subsystem_shim_for_claim(std::string_view claim) noexcept
+{
+    const std::string cl = to_lower_ascii(trim_ascii(claim));
+    if (cl.empty())
+        return SHIM_NONE;
+    for (const auto& spec : kSubsystemClaimSpecs) {
+        if (cl == spec.claim)
+            return spec.shim_flag;
+    }
+    return SHIM_NONE;
+}
+
+bool is_native_sdk_mod(const NativeSdkMod& m) noexcept
+{
+    if (!m.enabled || !m.loaded)
+        return false;
+    const std::string_view id_trim = trim_ascii(m.id);
+    if (id_trim.empty())
+        return false;
+    if (to_lower_ascii(id_trim) == "sporecoop.compathub")
+        return false;
+    return m.kind == SC_MOD_KIND_SDK_DLL ||
+           m.kind == SC_MOD_KIND_MODAPI_BRIDGE ||
+           m.kind == SC_MOD_KIND_HYBRID;
+}
+
+bool native_mod_matches_profile(const NativeSdkMod& m, const ModProfile& p, std::string* out_reason)
+{
+    if (!is_native_sdk_mod(m))
+        return false;
+    if (match_native_claim_for_profile(m, p, out_reason))
+        return true;
+    return match_native_auto_for_profile(m, p, out_reason);
+}
+
+MatchSummary evaluate_inventory_with_native(const std::vector<DetectedItem>& items,
+                                            const std::vector<NativeSdkMod>& native_mods)
 {
     MatchSummary summary{};
     const std::vector<const ModProfile*> profiles = all_profiles();
+
+    // Collect active native SDK / ModAPI bridge mods and their subsystem-level claims.
+    std::vector<const NativeSdkMod*> active_native;
+    active_native.reserve(native_mods.size());
+    for (const NativeSdkMod& nm : native_mods) {
+        if (!is_native_sdk_mod(nm))
+            continue;
+        active_native.push_back(&nm);
+        for (const std::string& raw_claim : nm.claims) {
+            const uint32_t shim = subsystem_shim_for_claim(raw_claim);
+            if (shim != SHIM_NONE)
+                summary.yielded_shims |= shim;
+        }
+    }
+
     if (profiles.empty() || items.empty())
         return summary;
 
@@ -353,13 +623,37 @@ MatchSummary evaluate_inventory(const std::vector<DetectedItem>& items)
         if (bucket.empty())
             continue;
 
+        const ModProfile* p = profiles[i];
+
+        // Native-first priority: if any active native SDK / ModAPI bridge mod covers this
+        // profile (preferring explicit claim match over automatic ID/name match), yield it.
+        const NativeSdkMod* yielding_mod = nullptr;
+        std::string yield_reason;
+        for (const NativeSdkMod* nm : active_native) {
+            if (match_native_claim_for_profile(*nm, *p, &yield_reason)) {
+                yielding_mod = nm;
+                break;
+            }
+        }
+        if (!yielding_mod) {
+            for (const NativeSdkMod* nm : active_native) {
+                if (match_native_auto_for_profile(*nm, *p, &yield_reason)) {
+                    yielding_mod = nm;
+                    break;
+                }
+            }
+        }
+        if (yielding_mod) {
+            summary.yielded.push_back(YieldedMod{p, yielding_mod->id, std::move(yield_reason)});
+            continue;
+        }
+
         std::sort(bucket.begin(), bucket.end(), [](const auto& a, const auto& b) {
             if (a.first != b.first)
                 return a.first < b.first;
             return a.second < b.second;
         });
 
-        const ModProfile* p = profiles[i];
         MatchedMod mm{};
         mm.profile = p;
         mm.matched_files.reserve(bucket.size());
@@ -394,6 +688,9 @@ MatchSummary evaluate_inventory(const std::vector<DetectedItem>& items)
         }
     }
 
+    // Clear any subsystem shims explicitly claimed by active native SDK mods.
+    summary.active_shims &= ~summary.yielded_shims;
+
     if (!gameplay_slugs.empty()) {
         std::sort(gameplay_slugs.begin(), gameplay_slugs.end());
         gameplay_slugs.erase(std::unique(gameplay_slugs.begin(), gameplay_slugs.end()), gameplay_slugs.end());
@@ -409,36 +706,50 @@ MatchSummary evaluate_inventory(const std::vector<DetectedItem>& items)
     return summary;
 }
 
+MatchSummary evaluate_inventory(const std::vector<DetectedItem>& items)
+{
+    return evaluate_inventory_with_native(items, {});
+}
+
 std::string format_active_summary(const MatchSummary& summary, size_t max_names)
 {
     const size_t total = summary.matched.size();
-    if (total == 0u)
-        return "0 mods intercepted (standby)";
+    const size_t yielded_count = summary.yielded.size();
+    if (total == 0u) {
+        if (yielded_count == 0u)
+            return "0 mods intercepted (standby)";
+        return "0 mods intercepted (" + std::to_string(yielded_count) + " yielded to native)";
+    }
 
     std::string out = std::to_string(total);
     out += (total == 1u) ? " mod intercepted" : " mods intercepted";
 
-    if (max_names == 0u)
-        return out;
+    if (max_names > 0u) {
+        const size_t shown = std::min(total, max_names);
+        out += ": ";
+        for (size_t i = 0u; i < shown; ++i) {
+            if (i > 0u)
+                out += ", ";
+            const ModProfile* p = summary.matched[i].profile;
+            if (p && p->display_name && p->display_name[0] != '\0')
+                out += p->display_name;
+            else if (p && p->slug && p->slug[0] != '\0')
+                out += p->slug;
+            else
+                out += "unknown";
+        }
 
-    const size_t shown = std::min(total, max_names);
-    out += ": ";
-    for (size_t i = 0u; i < shown; ++i) {
-        if (i > 0u)
-            out += ", ";
-        const ModProfile* p = summary.matched[i].profile;
-        if (p && p->display_name && p->display_name[0] != '\0')
-            out += p->display_name;
-        else if (p && p->slug && p->slug[0] != '\0')
-            out += p->slug;
-        else
-            out += "unknown";
+        if (total > shown) {
+            out += " (+";
+            out += std::to_string(total - shown);
+            out += " more)";
+        }
     }
 
-    if (total > shown) {
-        out += " (+";
-        out += std::to_string(total - shown);
-        out += " more)";
+    if (yielded_count > 0u) {
+        out += " (";
+        out += std::to_string(yielded_count);
+        out += " yielded to native)";
     }
     return out;
 }

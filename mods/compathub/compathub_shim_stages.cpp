@@ -146,7 +146,11 @@ ScHookResult SC_CDECL on_space_badge(void* /*user*/, ScHookId /*hook_id*/, void*
     if (ev->struct_size < sizeof(ScEvSpaceBadge))
         return SC_HOOK_CONTINUE;
 
-    if (g.rt->opts.allow_no_joker && ev->is_joker_lock != 0u) {
+    // Fallback law (+500): if Joker lock was already cleared by an earlier native mod, leave untouched.
+    if (ev->is_joker_lock == 0u)
+        return SC_HOOK_CONTINUE;
+
+    if (g.rt->opts.allow_no_joker) {
         ev->is_joker_lock = 0u;
         g.joker_suppressed++;
         update_diag(*g.rt);
@@ -375,13 +379,16 @@ ScHookResult SC_CDECL on_civ_vehicle_spawn(void* /*user*/, ScHookId /*hook_id*/,
     if (ev->struct_size < sizeof(ScEvCivVehicleSpawn))
         return SC_HOOK_CONTINUE;
 
+    // Fallback law (+500): respect an earlier native SDK mod that already permitted out-of-bounds spawn.
+    if (ev->allow_out_of_bounds != 0u)
+        return SC_HOOK_CONTINUE;
+
     // Allow Host-side Civ-Insanity / expanded-city vehicle spawns strictly past vanilla 0..9 bounds
     // while preserving Guest AI suppression (BUG-1478) and Rivals guest-city protection (BUG-1581).
     if (g.rt->summary.effective_limits[SC_LIMIT_CITIES] > 10u &&
         ev->is_host != 0u &&
         ev->city_index >= 10u &&
-        ev->city_index != 0xFFFFFFFFu &&
-        ev->allow_out_of_bounds == 0u) {
+        ev->city_index != 0xFFFFFFFFu) {
         ev->allow_out_of_bounds = 1u;
         g.civ_oob_allowed++;
         update_diag(*g.rt);
@@ -520,30 +527,30 @@ void apply_matches(CompatHubRuntime& rt, const MatchSummary& summary)
     const bool want_cheat    = (active_mask & SHIM_CHEAT_GUARD) != 0u;
     const bool want_strip    = (active_mask & SHIM_SAVE_STRIP) != 0u;
 
-    sync_hook(rt, g.h_space_badge,     want_badge,                 SC_HOOK_SPACE_BADGE,            0, &on_space_badge);
-    sync_hook(rt, g.h_adv_editor_op,   want_ga,                    SC_HOOK_ADV_EDITOR_OP,          0, &on_adv_editor_op);
-    sync_hook(rt, g.h_adv_checkpoint,  want_ga,                    SC_HOOK_ADV_CHECKPOINT,         0, &on_adv_checkpoint);
-    sync_hook(rt, g.h_adv_goal,        want_ga,                    SC_HOOK_ADV_GOAL,               0, &on_adv_goal);
-    sync_hook(rt, g.h_adv_reward,      want_ga,                    SC_HOOK_ADV_REWARD,             0, &on_adv_reward);
-    sync_hook(rt, g.h_space_colony,    want_space,                 SC_HOOK_SPACE_COLONY,           0, &on_space_colony);
-    sync_hook(rt, g.h_space_terraform, want_space,                 SC_HOOK_SPACE_TERRAFORM,        0, &on_space_terraform);
-    sync_hook(rt, g.h_space_tool,      want_space,                 SC_HOOK_SPACE_TOOL_USE,         0, &on_space_tool_use);
-    sync_hook(rt, g.h_resource_reg,    want_econ,                  SC_HOOK_RESOURCE_REGISTER,      0, &on_resource_register);
-    sync_hook(rt, g.h_diplomacy_delta, want_econ,                  SC_HOOK_DIPLOMACY_DELTA,        0, &on_diplomacy_delta);
-    sync_hook(rt, g.h_space_trade,     want_econ,                  SC_HOOK_SPACE_TRADE,            0, &on_space_trade);
-    sync_hook(rt, g.h_npc_lifecycle,   want_creature,              SC_HOOK_NPC_LIFECYCLE,          0, &on_npc_lifecycle);
-    sync_hook(rt, g.h_creature_social, want_creature,              SC_HOOK_CREATURE_SOCIAL_RESULT, 0, &on_creature_social);
-    sync_hook(rt, g.h_tribe_command,   want_tribe,                 SC_HOOK_TRIBE_COMMAND,          0, &on_tribe_command);
-    sync_hook(rt, g.h_tribe_food,      want_tribe,                 SC_HOOK_TRIBE_FOOD_DELTA,       0, &on_tribe_food);
-    sync_hook(rt, g.h_civ_city,        want_civ,                   SC_HOOK_CIV_CITY_EVENT,         0, &on_civ_city);
-    sync_hook(rt, g.h_civ_vehicle,     want_civ,                   SC_HOOK_CIV_VEHICLE_SPAWN,      0, &on_civ_vehicle_spawn);
+    sync_hook(rt, g.h_space_badge,     want_badge,                 SC_HOOK_SPACE_BADGE,            kCompatHubFallbackPriority, &on_space_badge);
+    sync_hook(rt, g.h_adv_editor_op,   want_ga,                    SC_HOOK_ADV_EDITOR_OP,          kCompatHubFallbackPriority, &on_adv_editor_op);
+    sync_hook(rt, g.h_adv_checkpoint,  want_ga,                    SC_HOOK_ADV_CHECKPOINT,         kCompatHubFallbackPriority, &on_adv_checkpoint);
+    sync_hook(rt, g.h_adv_goal,        want_ga,                    SC_HOOK_ADV_GOAL,               kCompatHubFallbackPriority, &on_adv_goal);
+    sync_hook(rt, g.h_adv_reward,      want_ga,                    SC_HOOK_ADV_REWARD,             kCompatHubFallbackPriority, &on_adv_reward);
+    sync_hook(rt, g.h_space_colony,    want_space,                 SC_HOOK_SPACE_COLONY,           kCompatHubFallbackPriority, &on_space_colony);
+    sync_hook(rt, g.h_space_terraform, want_space,                 SC_HOOK_SPACE_TERRAFORM,        kCompatHubFallbackPriority, &on_space_terraform);
+    sync_hook(rt, g.h_space_tool,      want_space,                 SC_HOOK_SPACE_TOOL_USE,         kCompatHubFallbackPriority, &on_space_tool_use);
+    sync_hook(rt, g.h_resource_reg,    want_econ,                  SC_HOOK_RESOURCE_REGISTER,      kCompatHubFallbackPriority, &on_resource_register);
+    sync_hook(rt, g.h_diplomacy_delta, want_econ,                  SC_HOOK_DIPLOMACY_DELTA,        kCompatHubFallbackPriority, &on_diplomacy_delta);
+    sync_hook(rt, g.h_space_trade,     want_econ,                  SC_HOOK_SPACE_TRADE,            kCompatHubFallbackPriority, &on_space_trade);
+    sync_hook(rt, g.h_npc_lifecycle,   want_creature,              SC_HOOK_NPC_LIFECYCLE,          kCompatHubFallbackPriority, &on_npc_lifecycle);
+    sync_hook(rt, g.h_creature_social, want_creature,              SC_HOOK_CREATURE_SOCIAL_RESULT, kCompatHubFallbackPriority, &on_creature_social);
+    sync_hook(rt, g.h_tribe_command,   want_tribe,                 SC_HOOK_TRIBE_COMMAND,          kCompatHubFallbackPriority, &on_tribe_command);
+    sync_hook(rt, g.h_tribe_food,      want_tribe,                 SC_HOOK_TRIBE_FOOD_DELTA,       kCompatHubFallbackPriority, &on_tribe_food);
+    sync_hook(rt, g.h_civ_city,        want_civ,                   SC_HOOK_CIV_CITY_EVENT,         kCompatHubFallbackPriority, &on_civ_city);
+    sync_hook(rt, g.h_civ_vehicle,     want_civ,                   SC_HOOK_CIV_VEHICLE_SPAWN,      kCompatHubFallbackPriority, &on_civ_vehicle_spawn);
     sync_hook(rt, g.h_damage_generic,  want_creature || want_tribe || want_civ,
-              SC_HOOK_DAMAGE_GENERIC, 0, &on_damage_generic);
+              SC_HOOK_DAMAGE_GENERIC, kCompatHubFallbackPriority, &on_damage_generic);
     sync_hook(rt, g.h_transaction,     want_tribe || want_civ || want_econ,
-              SC_HOOK_TRANSACTION, 0, &on_transaction);
-    sync_hook(rt, g.h_cheat_command,   want_cheat,                 SC_HOOK_CHEAT_COMMAND,          0, &on_cheat_guard);
-    sync_hook(rt, g.h_save_strip_obj,  want_strip,                 SC_HOOK_SAVE_STRIP_OBJ,         0, &on_save_strip_obj);
-    sync_hook(rt, g.h_save_strip_key,  want_strip,                 SC_HOOK_SAVE_STRIP_KEY,         0, &on_save_strip_key);
+              SC_HOOK_TRANSACTION, kCompatHubFallbackPriority, &on_transaction);
+    sync_hook(rt, g.h_cheat_command,   want_cheat,                 SC_HOOK_CHEAT_COMMAND,          kCompatHubFallbackPriority, &on_cheat_guard);
+    sync_hook(rt, g.h_save_strip_obj,  want_strip,                 SC_HOOK_SAVE_STRIP_OBJ,         kCompatHubFallbackPriority, &on_save_strip_obj);
+    sync_hook(rt, g.h_save_strip_key,  want_strip,                 SC_HOOK_SAVE_STRIP_KEY,         kCompatHubFallbackPriority, &on_save_strip_key);
 
     if (active_mask != 0u) {
         update_diag(rt);

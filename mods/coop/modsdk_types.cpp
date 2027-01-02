@@ -860,6 +860,50 @@ bool is_valid_mod_id(std::string_view id)
     return !is_windows_reserved_name(id);
 }
 
+bool is_claim_query(std::string_view query)
+{
+    constexpr std::string_view kPrefix = "@claim:";
+    return query.size() >= kPrefix.size() && query.substr(0, kPrefix.size()) == kPrefix;
+}
+
+bool parse_claim_query(std::string_view query, std::string& out_claim_lower)
+{
+    out_claim_lower.clear();
+    if (!is_claim_query(query))
+        return false;
+    constexpr size_t kPrefixLen = 7u;
+    constexpr size_t kMaxClaimLen = 128u;
+    std::string_view tail = query.substr(kPrefixLen);
+    if (tail.empty() || tail.size() > kMaxClaimLen)
+        return false;
+    out_claim_lower.reserve(tail.size());
+    for (unsigned char c : tail) {
+        if (c < 0x21u || c > 0x7Eu)
+            return false;
+        out_claim_lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+    }
+    return true;
+}
+
+bool claim_equals_ci(std::string_view a, std::string_view b)
+{
+    std::string_view ta = trim_ws(a);
+    std::string_view tb = trim_ws(b);
+    if (ta.size() != tb.size())
+        return false;
+    for (size_t i = 0; i < ta.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(ta[i]);
+        unsigned char cb = static_cast<unsigned char>(tb[i]);
+        if (ca >= 'A' && ca <= 'Z')
+            ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z')
+            cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        if (ca != cb)
+            return false;
+    }
+    return true;
+}
+
 bool is_valid_option_key(std::string_view key)
 {
     // Matches ^[a-z0-9][a-z0-9._-]{0,47}$ (forbids "kv:" wire prefix and special chars).

@@ -27,6 +27,7 @@ and zero-edit CompatHub shims) to work cleanly in SporeCoop multiplayer.
 3. [Mod Source Pattern to SporeCoop SDK v1.1 Primitive Lookup Table](#3-mod-source-pattern-to-sporecoop-sdk-v11-primitive-lookup-table)
 4. [Exact SDK v1.1 Reference: All 65 Hooks, 9 Limits, and 20 v1.1 Methods](#4-exact-sdk-v11-reference-all-65-hooks-9-limits-and-20-v11-methods)
 5. [Two Integration Recipes](#5-two-integration-recipes)
+   - [Official / Native SDK Mod Priority and Auto-Yield](#official--native-sdk-mod-priority-and-auto-yield)
 6. [Hard Safety Invariants](#6-hard-safety-invariants)
 7. [Step-by-Step Verification Checklist](#7-step-by-step-verification-checklist)
 
@@ -478,6 +479,52 @@ centralized compatibility handling without modifying the original mod's files. C
 5. **Add unit tests for the new profile:** verify pattern detection matches the target mod,
    produces zero false positives against stock Spore packages, activates only the intended limits
    and shim flags, and cleans up cleanly on unload.
+
+### Official / Native SDK Mod Priority and Auto-Yield
+
+Whenever a mod author builds official native SporeCoop SDK support into their mod (either as a
+Native SDK DLL `SC_MOD_KIND_SDK_DLL`, a Hybrid mod `SC_MOD_KIND_HYBRID`, or an external MSVC
+ModAPI bridge calling `sporecoop_try_connect(1)` + `register_mod(...)` with
+`SC_MOD_KIND_MODAPI_BRIDGE`), that official native mod **always takes strict priority** over
+bundled `SporeCoop CompatHub`:
+
+1. **Zero-Config Automatic Yield (by ID or Display Name):**
+   CompatHub inspects all loaded, enabled native SDK / ModAPI bridge mods before activating its
+   catalog profiles. If an active native mod's `id` or `name` matches a catalog profile's slug,
+   display name, or distinctive pattern stem (for example `luci.sporeeat` / `"SporeEat 0.20"`
+   matching `#101 sporeeat-spainter`, `davo.dark-injection` / `"Dark Injection Native"` matching
+   `#1 dark-injection`, or `nedether.rattlerspore` matching `#41 rattlerspore`), CompatHub
+   automatically moves that profile to `yielded` and **never** activates its shims, limit
+   elevations, or gameplay-slug digest entry. Unrelated mods (`example.hello_coop`, custom HUDs)
+   never trigger false yields.
+2. **Explicit Claim Yields (`@claim:` zero-ABI-break lookup):**
+   Mods whose ID/name differ from a catalog entry (or total conversions replacing all shims) can
+   declare explicit claims in `mod.json` `claims[]` or `ScModDescriptor::claims`:
+   * `compathub.yield.<slug>` or `compathub.native.<slug>`: yield one specific CompatHub profile.
+   * `compathub.yield.all` or `compathub.yield.*`: yield every CompatHub profile.
+   * **Subsystem claims** (work even for brand-new mods not in the 103 catalog):
+     `sporeeat.runtime`, `editor.validation`, `editor.serialize`, `editor.part_fallback`,
+     `space.colonies`, `space.overhaul`, `space.economy`, `space.badges`, `ga.checkpoints`,
+     `ga.overhaul`, `creature.overhaul`, `tribe.overhaul`, `civ.overhaul`, `d3d9.depth`,
+     `d3d9.overlay`, `autosave.coordinator`, `cheat.guard`, `save.strip`, `ribosome.bridge`,
+     `molecular.stage`.
+   * Hosts and mods can query active claim ownership without any ABI change via
+     `api->find_mod("@claim:<claim_name>", &query_info)` (case-insensitive ASCII match over
+     loaded, enabled non-package mods; `@` is never a valid `mod_id` first character).
+3. **Fallback Hook Priority Law (`+500`):**
+   `modsdk_hooks` executes lower numeric priorities first (`-100` pre, `0` normal, `+500`
+   fallback). Every CompatHub interception hook registers at `+500` (and its admin diagnostic
+   command `compathub ...` at `-100`), so native mods registered at default priority `0` always
+   execute first. CompatHub's `+500` fallback handlers also refuse to clobber mutations already
+   applied by an earlier native mod (`SC_HOOK_PUPPET_POSE`, `SC_HOOK_PART_SUBSTITUTE`,
+   `SC_HOOK_SPACE_BADGE`, `SC_HOOK_CIV_VEHICLE_SPAWN`, `SC_HOOK_VALIDATION_POLICY`).
+4. **Dynamic Hot-Yield for Late-Loading ModAPI DLLs:**
+   When any CompatHub profile is active or yielded, CompatHub watches a lightweight fingerprint of
+   registered non-package SDK mods on session/world/stage transitions and every `0.5s` on tick
+   (keeping `SC_HOOK_TICK` completely unregistered with zero overhead on pure vanilla). If a
+   ModAPI DLL calls `register_mod()` after CompatHub booted, CompatHub hot-yields within `0.5s`
+   and releases its limits and hooks immediately; if that native mod unloads via
+   `unregister_mod()`, CompatHub cleanly resumes fallback.
 
 ---
 

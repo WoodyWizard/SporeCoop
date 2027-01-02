@@ -976,6 +976,69 @@ def run(mods_root):
         hc.call('coop.uistate 0')
         hc.call('wait.frames 10 5000')
 
+        # Native-First Auto-Yield live hot-yield & un-yield proof:
+        # Register a simulated native ModAPI bridge mod for SporeEat -> CompatHub MUST
+        # automatically hot-yield #101 sporeeat-spainter (pradius -> vanilla 100, yielded=1)
+        # while keeping non-yielded profiles (civ-insanity -> cities > 10) active!
+        reg_out = harness.out(
+            hc,
+            'coop.mods sim_native register luci.sporeeat SporeEat compathub.yield.sporeeat-spainter',
+        )
+        ck('rc=0' in reg_out, f'host: registered simulated native ModAPI bridge luci.sporeeat ({reg_out.strip()!r})')
+        yielded_ok = harness.wait_until(
+            lambda: (
+                'yielded=1 ' in harness.out(hc, 'coop.mods diag')
+                and 'pradius:100,' in harness.out(hc, 'coop.mods diag')
+            ),
+            10,
+            step=0.25,
+            what='CompatHub automatic hot-yield to native luci.sporeeat',
+        )
+        hc.call('cheat compathub status')
+        diag_yield = harness.out(hc, 'coop.mods diag')
+        m_lim_y = re.search(
+            r'limits=cities:(\d+),colonies:(\d+),nests:(\d+),pack:(\d+),tribe:(\d+),gaprops:(\d+),gatext:(\d+),pradius:(\d+),spices:(\d+)',
+            diag_yield,
+        )
+        ck(
+            bool(yielded_ok)
+            and 'yielded=1 ' in diag_yield
+            and 'sporeeat-spainter->luci.sporeeat' in diag_yield
+            and m_lim_y is not None
+            and int(m_lim_y.group(8)) == 100
+            and int(m_lim_y.group(1)) > 10,
+            f'host: CompatHub automatically hot-yielded SporeEat to native luci.sporeeat while keeping civ-insanity active '
+            f'(pradius={m_lim_y.group(8) if m_lim_y else "?"}, cities={m_lim_y.group(1) if m_lim_y else "?"}, '
+            f'diag={diag_yield.strip()[-220:]!r})',
+        )
+
+        # Unregister the simulated native mod -> CompatHub MUST cleanly resume fallback (pradius=800, yielded=0)!
+        unreg_out = harness.out(hc, 'coop.mods sim_native unregister luci.sporeeat')
+        ck('rc=0' in unreg_out, f'host: unregistered simulated native luci.sporeeat ({unreg_out.strip()!r})')
+        resumed_ok = harness.wait_until(
+            lambda: (
+                'yielded=0 ' in harness.out(hc, 'coop.mods diag')
+                and 'pradius:800,' in harness.out(hc, 'coop.mods diag')
+            ),
+            10,
+            step=0.25,
+            what='CompatHub automatic resume fallback after native luci.sporeeat unload',
+        )
+        diag_resume = harness.out(hc, 'coop.mods diag')
+        m_lim_r = re.search(
+            r'limits=cities:(\d+),colonies:(\d+),nests:(\d+),pack:(\d+),tribe:(\d+),gaprops:(\d+),gatext:(\d+),pradius:(\d+),spices:(\d+)',
+            diag_resume,
+        )
+        ck(
+            bool(resumed_ok)
+            and 'yielded=0 ' in diag_resume
+            and m_lim_r is not None
+            and int(m_lim_r.group(8)) >= 800
+            and int(m_lim_r.group(1)) > 10,
+            f'host: CompatHub cleanly resumed fallback after luci.sporeeat unload '
+            f'(pradius={m_lim_r.group(8) if m_lim_r else "?"}, cities={m_lim_r.group(1) if m_lim_r else "?"})',
+        )
+
         # Host & Guest connect in session -> replicate Spainter DDS sheet byte-for-byte via SDK v1.1 blobs + sidecars.
         ck(twoinst.host_up(hc), 'host: started session for CompatHub Spainter DDS replication')
         gc.call(f'coop.join 127.0.0.1:{lane.PORT}')
@@ -1002,6 +1065,7 @@ def run(mods_root):
         # and cleanly disable CompatHub before removing ch_dir and running final rescan.
         for con in (hc, gc):
             con.call('coop.uistate 0')
+            con.call('coop.mods sim_native clear')
             con.call('cheat compathub sporeeat_dir')
         gc.call('coop.leave')
         hc.call('coop.leave')
