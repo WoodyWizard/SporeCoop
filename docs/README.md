@@ -16,11 +16,14 @@ Core numbered guides describing the live architecture, protocol, reverse-enginee
 10. [Development pipeline](10-dev-pipeline.md) - test lanes, the lab, warm resets, invariants, chaos bot, bad network, fixtures, git and knowledge rules.
 11. [Rivals: own bases in one world](11-rivals.md) - the second session mode (design): every player with its own nest, tribe, nation and empire, a race through every stage, war, peace and alliances between players, influence over NPC factions, the draft and the Chronicle.
 12. [AI playtest runner](12-ai-playtest.md) - automated long-run multi-instance AI playtesting across stages.
+17. [Modding SDK](17-modding-sdk.md) - C99/C++17 cross-compiler SDK (v1.1), 12 API domains, 65 typed hooks, 50-mod porting matrix, and total-conversion extensions.
+18. [CompatHub](18-compathub.md) - bundled default compatibility hub (`sporecoop.compathub`) with third-party mod profile detection, limit guards, and zero-edit runtime shims.
 
 ### Operational & Player Guides
 
 * [Installation and troubleshooting](INSTALL.md) (for players), [Reporting a problem](REPORTING.md), [known issues](known-issues.md), [tickets index](tickets/README.md).
 * [Contributing](../CONTRIBUTING.md), [Release trust](release-trust.md) (antivirus false positives, provenance, signing; owner steps), [security](../SECURITY.md).
+* [Modding & Compatibility Agent Playbook](../sdk/AGENTS.md) - mod classification tree, static conflict audit checklist, SDK v1.1 pattern lookup, integration recipes, and verification steps for AI coding agents.
 * Stage-by-stage reverse engineering notes: [re/](re/).
 
 ## Historical Plans, Audits & Archive

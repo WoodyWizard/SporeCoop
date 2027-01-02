@@ -515,9 +515,11 @@ bool has_sporecoop(const std::wstring& root)
         return true;
     if (!g_uninstall_fix)
         return false;
-    // BUG-0851 / BUG-1767: a half removed install (the version file gone, or package/symbols still there)
+    // BUG-0851 / BUG-1767: a half removed install (the version file gone, or package/symbols/compathub still there)
+    std::wstring ch_dir = bin + L"\\mods\\coop_mods\\sporecoop.compathub";
     if (upd::is_loader(bin + L"\\steam_api.dll") || exists(bin + L"\\mods\\coop.dll") ||
-        exists(bin + L"\\sporekit.dll") || exists(join_root(root, L"\\Data\\SporeCoop.package")))
+        exists(bin + L"\\sporekit.dll") || exists(join_root(root, L"\\Data\\SporeCoop.package")) ||
+        exists(ch_dir + L"\\compathub.dll") || exists(ch_dir + L"\\mod.json"))
         return true;
     for (const char* n : upd::kSymbolFiles)
         if (exists(bin + L"\\mods\\sporekit\\symbols\\" + upd::widen(n)))
@@ -637,8 +639,10 @@ bool do_uninstall(const std::wstring& root, std::string& msg)
         }
     }
     // only SporeCoop's own files (BUG-0851: every *.sym was deleted, also a player's or another mod's)
+    std::wstring ch_dir = bin + L"\\mods\\coop_mods\\sporecoop.compathub";
     std::vector<std::wstring> files = {bin + L"\\sporekit.dll", bin + L"\\mods\\coop.dll",
-                                       join_root(root, L"\\Data\\SporeCoop.package")};
+                                       join_root(root, L"\\Data\\SporeCoop.package"),
+                                       ch_dir + L"\\compathub.dll", ch_dir + L"\\mod.json"};
     for (const char* n : upd::kSymbolFiles)
         files.push_back(bin + L"\\mods\\sporekit\\symbols\\" + upd::widen(n));
     size_t prefix_len = root.size() + ((!root.empty() && (root.back() == L'\\' || root.back() == L'/')) ? 0 : 1);
@@ -666,6 +670,8 @@ bool do_uninstall(const std::wstring& root, std::string& msg)
         bin + L"\\mods\\sporecoop.version",
         bin + L"\\mods\\sporecoop.pending",
         join_root(root, L"\\Data\\SporeCoop.package"),
+        ch_dir + L"\\compathub.dll",
+        ch_dir + L"\\mod.json",
     };
     for (const char* n : upd::kSymbolFiles)
         staging_bases.push_back(bin + L"\\mods\\sporekit\\symbols\\" + upd::widen(n));
@@ -692,6 +698,10 @@ bool do_uninstall(const std::wstring& root, std::string& msg)
     }
     RemoveDirectoryW(shadow.c_str());
     upd::cleanup_old(root);
+    // Remove bundled CompatHub directory (and parent coop_mods ONLY when completely empty,
+    // leaving any user-installed third-party mods under mods\coop_mods\<other> untouched).
+    RemoveDirectoryW(ch_dir.c_str());
+    RemoveDirectoryW((bin + L"\\mods\\coop_mods").c_str());
     if (!failed.empty()) {
         msg = "The game's steam_api.dll is back, but these files could not be removed (in use? is Spore closed?): " +
               failed + ". Close Spore and press Uninstall again.";

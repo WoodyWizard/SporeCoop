@@ -50,12 +50,21 @@ if errorlevel 1 goto copyfailed
 set SCFAIL=0
 for %%f in (SporeCoop\mods\*.ini) do if not exist "mods\%%~nxf" copy /y "%%f" "mods\%%~nxf" >nul || set SCFAIL=1
 if "%SCFAIL%"=="1" goto copyfailed
+rem Bundled CompatHub default mod (if shipped in this zip)
+if exist SporeCoop\mods\coop_mods\sporecoop.compathub (
+  if not exist mods\coop_mods\sporecoop.compathub mkdir mods\coop_mods\sporecoop.compathub
+  for %%f in (SporeCoop\mods\coop_mods\sporecoop.compathub\*) do (
+    if exist "mods\coop_mods\sporecoop.compathub\%%~nxf" attrib -r "mods\coop_mods\sporecoop.compathub\%%~nxf" >nul 2>nul
+    copy /y "%%f" "mods\coop_mods\sporecoop.compathub\%%~nxf" >nul || set SCFAIL=1
+  )
+)
+if "%SCFAIL%"=="1" goto copyfailed
 if exist ..\Data\SporeCoop.package attrib -r ..\Data\SporeCoop.package >nul 2>nul
 copy /y SporeCoop\SporeCoop.package ..\Data\SporeCoop.package >nul
 if errorlevel 1 goto copyfailed
 rem BUG-1767 / INF-10: drop any deferred files from an earlier in-game update so the loader does not overwrite this install
 if exist mods\sporecoop.pending del /f /q mods\sporecoop.pending >nul 2>nul
-for %%f in (steam_api.dll.new sporekit.dll.new mods\coop.dll.new mods\coop.ini.new mods\sporekit.ini.new mods\sporecoop.version.new ..\Data\SporeCoop.package.new) do (
+for %%f in (steam_api.dll.new sporekit.dll.new mods\coop.dll.new mods\coop.ini.new mods\sporekit.ini.new mods\sporecoop.version.new mods\coop_mods\sporecoop.compathub\compathub.dll.new mods\coop_mods\sporecoop.compathub\mod.json.new ..\Data\SporeCoop.package.new) do (
   if exist "%%f" del /f /q "%%f" >nul 2>nul
 )
 if exist mods\sporekit\symbols\*.sym.new del /f /q mods\sporekit\symbols\*.sym.new >nul 2>nul

@@ -71,6 +71,12 @@ bool allowed_path(const std::string& path)
     return allowed_path_old(path);
 }
 
+static bool is_bundled_compathub_path(const std::string& path)
+{
+    return path == "SporebinEP1/mods/coop_mods/sporecoop.compathub/compathub.dll" ||
+           path == "SporebinEP1/mods/coop_mods/sporecoop.compathub/mod.json";
+}
+
 static bool allowed_path_old(const std::string& path)
 {
     if (path.empty() || path.size() > 200 || path.find('\\') != std::string::npos ||
@@ -89,8 +95,17 @@ static bool allowed_path_old(const std::string& path)
                 return false;
         start = end + 1;
     }
-    return path == "SporebinEP1/steam_api.dll" || path == "SporebinEP1/sporekit.dll" ||
-           path == "Data/SporeCoop.package" || path.rfind("SporebinEP1/mods/", 0) == 0;
+    if (path == "SporebinEP1/steam_api.dll" || path == "SporebinEP1/sporekit.dll" ||
+        path == "Data/SporeCoop.package")
+        return true;
+    if (path.rfind("SporebinEP1/mods/", 0) != 0)
+        return false;
+    // Allowlist only the two exact bundled CompatHub files under coop_mods/; reject any other
+    // third-party or arbitrary coop_mods/ path (case-insensitively on Windows).
+    std::string l = lower(path);
+    if (l == "sporebinep1/mods/coop_mods" || l.rfind("sporebinep1/mods/coop_mods/", 0) == 0)
+        return is_bundled_compathub_path(path);
+    return true;
 }
 
 FIX_SWITCH(g_dup_fix); // update.dup, BUG-0089: a pack with the same path twice is refused
