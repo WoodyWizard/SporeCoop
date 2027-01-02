@@ -7398,7 +7398,10 @@ static std::string tooltip_for(const std::string& name)
         std::string tip = std::string(l1) + "\n" + l2 + "\n" + l3;
         if (!mem.laa_enabled) {
             tip += "\n";
-            tip += T("Install the 4GB (LAA) patch to prevent crashes with mods.");
+            if (GetModuleHandleW(L"ribosome.dll") != nullptr)
+                tip += T("Ribosome v0.1.3 requires an unpatched SporeApp.exe (do not apply 4GB/LAA patch).");
+            else
+                tip += T("Install the 4GB (LAA) patch to prevent crashes with mods.");
         }
         return tip;
     }

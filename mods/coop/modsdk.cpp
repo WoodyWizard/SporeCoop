@@ -6622,9 +6622,13 @@ void scan_and_load_disk_mods(bool allow_load_dlls)
     if (!bin_dir.empty())
         scan_packages_in_dir(bin_dir + L"\\mLibs", SC_PKG_SRC_MODAPI, "SporebinEP1\\mLibs\\", false, true,
                              declared_pkg_lower, seen_pkg_paths, seen_pkg_names);
-    if (!game_root.empty())
+    if (!game_root.empty()) {
         scan_packages_in_dir(game_root + L"\\mLibs", SC_PKG_SRC_MODAPI, "mLibs\\", false, true, declared_pkg_lower,
                              seen_pkg_paths, seen_pkg_names);
+        scan_packages_in_dir(game_root + L"\\SporeModLoader\\ModLibs", SC_PKG_SRC_MODAPI,
+                             "SporeModLoader\\ModLibs\\", false, true, declared_pkg_lower, seen_pkg_paths,
+                             seen_pkg_names);
+    }
     wchar_t progdata[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, progdata)) && progdata[0]) {
         scan_packages_in_dir(std::wstring(progdata) + L"\\Spore ModAPI Launcher Kit\\mLibs", SC_PKG_SRC_MODAPI,
