@@ -64,7 +64,7 @@ Create a directory `SporebinEP1/mods/coop_mods/demo.damage-scaler/` containing `
   "kind": "sdk_dll",
   "tier": "gameplay_sync",
   "entry": "damage_scaler.dll",
-  "min_coop_version": "0.8.18",
+  "min_coop_version": "0.8.99",
   "claims": ["combat.creature_damage"],
   "options": [
     {
@@ -377,7 +377,7 @@ python3 tools/mod_validate.py --self-test
 | `tier` | Yes | `client_only` \| `asset_compat` \| `gameplay_sync` | Multiplayer handshake classification. |
 | `entry` | `sdk_dll`, `hybrid` | Safe relative `.dll` path | No `..`, no drive letters, no leading slash; disallowed for `package`. |
 | `packages` | `package`, `hybrid` | Array of safe relative `.package` paths | Mounted in listed order; hashed into `gameplay_hash` / `asset_hash`. |
-| `min_coop_version` | No | `X.Y.Z` or `X.Y.Z.W` | Minimum SporeCoop version required (e.g. `"0.8.18"`). |
+| `min_coop_version` | No | `X.Y.Z` or `X.Y.Z.W` | Minimum SporeCoop version required (e.g. `"0.8.99"`). |
 | `dependencies` | No | Array of `{ "id", "min_version"? }` | Hard dependencies; missing or too-old deps block load. |
 | `load_after` | No | Array of mod IDs | Soft ordering hint (applied if target mod is installed). |
 | `load_before` | No | Array of mod IDs | Soft ordering hint (applied if target mod is installed). |

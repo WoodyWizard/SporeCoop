@@ -7,7 +7,7 @@
   "kind": "sdk_dll",
   "tier": "asset_compat",
   "entry": "compathub.dll",
-  "min_coop_version": "0.8.18",
+  "min_coop_version": "0.8.99",
   "channels": [
     "compathub"
   ],

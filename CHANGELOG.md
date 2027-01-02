@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+## [0.8.99] - 2027-01-02
+
+Major **Modding SDK v1.0 + v1.1**, **Cosmic Glass F9 Mod Manager**, **Bundled 103-Mod `SporeCoop CompatHub`**, **AI Agent Modding Documentation Suite**, and **Full UI Redesign Polish** pre-0.9 milestone release. Introduces a full cross-compiler multiplayer modding platform, in-game mod inventory and peer mismatch management, out-of-the-box compatibility for 103 verified Spore community mods, and comprehensive code & visual audit hardening across the entire UI. Fully wire-compatible with `0.8.6` through `0.8.18` vanilla peers (Family 11 `CAP_MODS` packets are gated cleanly behind capability negotiation).
+
+### Added
+- **SporeCoop Modding SDK v1.0 + v1.1 (`sdk/include/sporecoop_mod_sdk.h`, `sdk/include/sporecoop_mod.hpp`)**:
+  - Cross-compiler C99 ABI (`sporecoop_mod_sdk.h`, `__cdecl`, explicit struct sizing & `SC_SDK_HAS` feature checks) plus an optional C++17 RAII wrapper (`sporecoop_mod.hpp`) supporting both native `mods/coop_mods/<id>/` SDK DLLs and single-player-safe 32-bit MSVC Spore ModAPI bridges (`sporecoop_try_connect(1)`).
+  - **100 API methods** across 12 domains (Manifest/Claims, Session/Peers, Networking/Blobs, Typed Hooks, Limit Guards, World Store & Files, UI/Options/i18n/HUD, Game/Puppet/WorldObj/Creations, D3D9 Overlay Coexistence, DBPF/PropManager, Console/Diagnostics, Memory/LAA).
+  - **65 typed hooks** across every stage, editor, networking, save, creation, and render lifecycle, plus **9 cooperative limit guards** (cities, colonies, nests, pack, tribe, GA props/text, planet scale, spices) with automatic multi-mod max-value arbitration and clean session reset.
+  - **Family 11 Wire Protocol (`CAP_MODS`)**: `MSG_MOD_MANIFEST`, `MSG_MOD_NET`, `MSG_MOD_SYNC`, and `MSG_MOD_BLOB` with trailing-byte handshake compatibility so vanilla `0.8.6`-`0.8.18` peers connect cleanly without protocol breaks.
+  - **All 6 SDK v1.1 Total-Conversion Extensions**:
+    1. Content-addressed P2P binary blobs up to **8 MiB** (`MSG_MOD_BLOB`) with SHA-256 verification and rate/quota guards.
+    2. Per-world persistent binary files up to **4 MiB/file** scoped cleanly to the active co-op planet save.
+    3. **20 Hz puppet pose extensions** plus diving, swimming, and flight pose hooks for custom locomotion mods.
+    4. Replicated custom world objects (**up to 4,096** per world) with host authority and spatial/owner updates.
+    5. Creation transfer sidecars so mods can attach extra metadata/assets alongside synced `.png` creations.
+    6. D3D9 overlay coexistence (`d3d_inside_overlay()` + `SC_HOOK_D3D_RESET`) plus `mLibs` external ModAPI discovery and paginated **4,096-mod manifests**.
+- **Cosmic Glass F9 Mod Manager (`F9 -> Mods`)**:
+  - Accessible both before a session on the **Connect** screen and inside the active **Lobby**, displaying a unified inventory of native SDK DLLs, managed `.package` packs, and external ModAPI / Ribosome loaders with category filter pills (`All`, `Co-op SDK`, `Packages`, `External`, `Issues`) and live search.
+  - Live **32-bit VA / 4GB Large Address Aware (LAA)** memory health bar with severity indicators when heavy texture/overhaul packs approach 32-bit address limits.
+  - Inline declarative **Mod Options** panel supporting toggles, `< >` numeric steppers, paginated option lists, and dropdown choices (local and host-synced), alongside **Peer Sync Status** mismatch diff matrices, host mismatch policy selector (`Warn` / `Strict` / `Allow`), **Copy Mod List**, **Open Folder**, and full 5-language localization (`EN` / `RU` / `HU` / `ES` / `ZH`).
+- **Bundled Default `SporeCoop CompatHub` (`mods/compathub/`)**:
+  - Ships enabled by default in the release zip, `.pack`, and `SporeCoopSetup.exe` (with zero overhead on vanilla installs and clean preservation of user mods during updates/uninstalls).
+  - Catalogs and automatically detects **103 verified Spore mods**: the top 100 popular community mods (Dark Injection, SRNS, Solar Spore, BetterSpore, PlatinumSpore, RattlerSPORE, CamBen Color Pack, Bot Parts, Creepy & Cute, Unlimited Colonies, Expanded Vanilla Party, and more) plus Discord community flagships **`SporeEat 0.19.429` / `Spainter` / No Man's Spore**, **`Ribosome`**, and **`Spore Molecular Stage`**, verified **103/103 isolated live in Wine** (`tools/tests/coop_mods_103.py`).
+  - Automatically requests cooperative limit guards and activates zero-edit runtime shims without modifying third-party mod files, including `SporeEat` Spainter DDS terrain-paint P2P sync, diving/flight puppet pose sync, Build-mode world objects sync, and per-world save-file sync (`saves/game_*.txt`, `foods_*.txt`, `creatures_*.txt`).
+  - **4-Layer Native-First Auto-Yield Priority**: official SDK or ModAPI-bridge implementations automatically supersede CompatHub shims via automatic ID/name matching, explicit `@claim:compathub.yield.<slug>` claims, `+500` fallback hook priority, and dynamic hot-yield.
+- **AI Agent Modding Documentation Suite & Tooling**:
+  - Added reusable AI coding agent skill [`.agents/skills/sporecoop-modding/SKILL.md`](.agents/skills/sporecoop-modding/SKILL.md), SDK landing page [`sdk/README.md`](sdk/README.md), complete agent playbook [`sdk/AGENTS.md`](sdk/AGENTS.md), copy-paste porting prompts & top-10 pitfalls [`sdk/AI_PROMPT.md`](sdk/AI_PROMPT.md), full Modding SDK manual [`docs/17-modding-sdk.md`](docs/17-modding-sdk.md), CompatHub 103-mod matrix [`docs/18-compathub.md`](docs/18-compathub.md), example mods (`sdk/examples/hello_coop_mod/`, `sdk/examples/modapi_bridge_example/`), and manifest validator `tools/mod_validate.py`.
+
+### Changed & Improved
+- **Full Cosmic Glass UI Redesign Polish**:
+  - Polished responsive layouts across **Lobby** (1280x720 2-column players/chat + creation spotlight & actions), **Creations Gallery** (clean 2x4 3D thumbnail grid with tier indicators and search), **Settings**, **Mods Manager**, **800x600 compact mode**, and the top-right **HUD Dock & Notifications**.
+  - Updated installer (`SporeCoopSetup.exe`, `install.bat`, `uninstall.bat`), in-game updater allowlists, and `package.sh` / `repack_signed.sh` / `symbols_pack.sh` to bundle, version-stamp, and cleanly maintain `mods/coop_mods/sporecoop.compathub/compathub.dll`.
+
+### Fixed
+- **Astra 6.3 Pre-Release Code & Visual Audit Hardening**:
+  - Resolved all **9 P0** and **27 P1** code audit findings across SDK core (`modsdk.cpp`, `modsdk_types.cpp`, `modsdk_hooks.cpp`), SporeKit export lookup, manifest validator (`mod_validate.py`), gameplay/D3D9 hook bridges, CompatHub shims/quotas/packaging, and per-world hydration/DoS defenses.
+  - Resolved all **visual P0/P1** findings across Waves 6C-6E: exact HWND-to-UTFWin coordinate click scaling, 1280x720 line pitch and left alignment, Policy/Rescan/Copy/Folder button spacing, 800x600 description wrapping, gold active-tab contrast, RU and 5-language mod option translations, Galaxy offline notice dismissal after F9 close, and refreshed pixel-checked `ui_golden` references.
+
 ## [0.8.18] - 2026-12-31
 
 **Unified Cosmic Glass HUD + Slim Coalesced Notifications** polish release. Replaces the legacy top-right debug status block and bulky notification banners with one cohesive, unobtrusive right-side Cosmic Glass dock, drastically reducing on-screen clutter while keeping every important multiplayer cue crisp and legible. Fully wire-compatible with `0.8.6` through `0.8.17`.

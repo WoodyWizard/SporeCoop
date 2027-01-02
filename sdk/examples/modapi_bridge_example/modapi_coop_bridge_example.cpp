@@ -66,7 +66,7 @@ public:
         desc.struct_size = static_cast<uint32_t>(sizeof(desc));
         desc.claim_count = 1u;
         desc.claims = kClaims;
-        desc.min_coop_version = "0.8.18";
+        desc.min_coop_version = "0.8.99";
 
         if (bridge_.register_mod(info, &desc) != SC_OK) {
             bridge_ = sc::Bridge();

@@ -7,7 +7,7 @@
   "kind": "sdk_dll",
   "tier": "gameplay_sync",
   "entry": "hello_coop_mod.dll",
-  "min_coop_version": "0.8.18",
+  "min_coop_version": "0.8.99",
   "options": [
     {
       "key": "ping_toast",

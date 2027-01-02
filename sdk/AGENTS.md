@@ -407,7 +407,7 @@ static void try_attach_sporecoop()
     desc.struct_size      = static_cast<uint32_t>(sizeof(desc));
     desc.claim_count      = 1u;
     desc.claims           = claims;
-    desc.min_coop_version = "0.8.18";
+    desc.min_coop_version = "0.8.99";
 
     if (g_coop.register_mod(info, &desc) != SC_OK)
         return;

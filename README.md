@@ -30,7 +30,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-0818">What's new</a> ·
+  <a href="#whats-new-in-0899">What's new</a> ·
   <a href="#two-ways-to-play-together-vs-rivals">Together vs Rivals</a> ·
   <a href="#every-stage-together-and-as-rivals">Every stage</a> ·
   <a href="#features-and-quality-of-life">Features</a> ·
@@ -75,17 +75,28 @@
 
 ---
 
-## What's new in 0.8.18
+## What's new in 0.8.99
 
-The **0.8 line** brings the **Cosmic Glass F9 UI**, **Unified Cosmic Glass HUD & Notifications**, **Visual Creations &
-Models Gallery**, full **Rivals mode** across all five stages, **co-op Galactic Adventures** with a **Shared Adventure
-Editor**, independent per-player evolution, native Windows performance optimizations, and 5-language UI. The latest
-releases (**`v0.8.10` through `v0.8.18`**) eliminate unwanted global multiplayer pauses (`core.no_mp_pause`), cut
-`coop.dll` binary size by **58.3%** (`29.98 MB -> 12.49 MB`), lower send latency by a full frame, disable the localhost
-devkit console by default for normal players, and resolve **690+ verified bugs** across retail-binary cross-audits, full
-1,270-test Wine lab sweeps, and multi-hour co-op playthroughs (`BUG-1983` - `BUG-2262`).
+The **0.8 line** brings the **Modding SDK v1.1**, **Cosmic Glass F9 Mod Manager**, bundled **103-Mod `SporeCoop
+CompatHub`**, **Cosmic Glass F9 UI & Unified HUD**, **Visual Creations & Models Gallery**, full **Rivals mode** across
+all five stages, **co-op Galactic Adventures** with a **Shared Adventure Editor**, independent per-player evolution,
+native Windows performance optimizations, and 5-language UI. **`v0.8.99`** is the pre-0.9 milestone adding a complete
+multiplayer modding platform and full UI polish, while staying wire-compatible with vanilla `0.8.6` through `0.8.18`
+peers.
 
-### Latest highlights (`0.8.10` - `0.8.18`)
+### Latest highlights (`0.8.10` - `0.8.99`)
+- **🧩 Modding SDK v1.0 + v1.1, Cosmic Glass F9 Mod Manager & Bundled 103-Mod CompatHub (`0.8.99`):** introduces a
+  cross-compiler C99/C++17 **Modding SDK** (100 API methods across 12 domains, **65 typed hooks**, **9 cooperative
+  limit guards**, Family 11 `CAP_MODS` protocol with `MSG_MOD_MANIFEST`/`MSG_MOD_NET`/`MSG_MOD_SYNC`/`MSG_MOD_BLOB`,
+  and all 6 v1.1 total-conversion extensions: 8 MiB blobs, 4 MiB per-world files, 20 Hz puppet dive/flight poses, 4,096
+  custom world objects, creation sidecars, D3D9 overlay coexistence, and `mLibs`/4,096-mod manifest discovery); a
+  built-in **F9 -> Mods Manager** (accessible from Connect & Lobby with 32-bit VA/LAA memory bar, inline mod options,
+  per-peer mismatch diff matrix, `Warn`/`Strict`/`Allow` policy, Copy Mod List, Open Folder, and 5 languages); the
+  bundled **`SporeCoop CompatHub`** detecting **103 verified Spore mods** (top 100 community mods + `SporeEat 0.19.429`/
+  `Spainter` + `Ribosome` + `Spore Molecular Stage`, verified 103/103 isolated live in Wine) with **Native-First
+  Auto-Yield Priority**; a full **AI Agent Modding Documentation Suite**; and complete **Cosmic Glass UI polish** +
+  Astra 6.3 pre-release audit hardening (all 9 P0 + 27 P1 code fixes and all visual P0/P1 fixes across Lobby, Gallery,
+  Settings, Mods, 800x600 compact mode, and HUD).
 - **💎 Unified Cosmic Glass HUD & Slim Coalesced Notifications (`0.8.18`):** replaced the old top-right black debug box
   and oversized `560x58` notification banners with one sleek, translucent `400 px` **Cosmic Glass** dock synced to
   **Menu glass opacity** (`Light` / `Medium` / `Deep`). Removed debug counters, ports, and solo `Pack: alone` noise
@@ -273,12 +284,12 @@ Full Rivals specification: **[docs/11-rivals.md](docs/11-rivals.md)**.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/media/ui_lobby.jpg" alt="Cosmic Glass F9 Lobby in the galaxy menu: players, colours, chat, creation spotlight, and navigation tabs"></td>
-    <td width="50%"><img src="docs/media/ui_creations.jpg" alt="Visual Creations & Models Gallery: 3D thumbnail grid with categories, search, and one-click selection"></td>
+    <td width="50%"><img src="docs/media/ui_0899_lobby.jpg" alt="Cosmic Glass F9 Lobby: 2-column players, colours, creation spotlight, chat, and navigation tabs"></td>
+    <td width="50%"><img src="docs/media/ui_0899_gallery.jpg" alt="Visual Creations & Models Gallery: 2x4 3D thumbnail grid with categories, search, and one-click selection"></td>
   </tr>
   <tr>
-    <td><b>Cosmic Glass Lobby:</b> responsive translucent overlay with players, colours, creation spotlight, chat, and tabs.</td>
-    <td><b>Visual Creations Gallery:</b> browse and pick Creatures, Cells, Spaceships, Civ vehicles/buildings, and Outfits by 3D thumbnail.</td>
+    <td><b>Cosmic Glass Lobby:</b> responsive 2-column translucent overlay with players, colours, creation spotlight, chat, and tabs.</td>
+    <td><b>Visual Creations Gallery:</b> browse and pick Creatures, Cells, Spaceships, Civ vehicles/buildings, and Outfits in a crisp 2x4 3D thumbnail grid.</td>
   </tr>
   <tr>
     <td><img src="docs/media/ui_ingame.jpg" alt="In-game Cosmic Glass F9 overlay over live gameplay: players, chat, Space/Rivals tabs, and quick actions"></td>
@@ -379,6 +390,17 @@ cross-compiler **Modding SDK v1.1** designed for both human developers and AI co
 - **Full Modding SDK Manual &amp; 50-Mod Porting Matrix:** [`docs/17-modding-sdk.md`](docs/17-modding-sdk.md)
 - **CompatHub 103-Mod Matrix &amp; Auto-Yield Architecture:** [`docs/18-compathub.md`](docs/18-compathub.md)
 
+<table>
+  <tr>
+    <td width="50%"><img src="docs/media/ui_0899_mods_compathub.jpg" alt="Cosmic Glass F9 Mod Manager showing SporeCoop CompatHub active with 103-mod detection, inline options, and 32-bit VA/LAA health bar"></td>
+    <td width="50%"><img src="docs/media/ui_0899_mods_mismatch.jpg" alt="Cosmic Glass F9 Mod Manager highlighting a peer mod mismatch with Warn policy, Issues badge, and inline host-synced options"></td>
+  </tr>
+  <tr>
+    <td><b>F9 Mod Manager &amp; CompatHub:</b> unified SDK/package/ModAPI inventory, inline options, peer status, and live 32-bit VA / 4GB LAA meter.</td>
+    <td><b>Peer Mismatch Diff &amp; Policy:</b> instant missing-mod alerts across peers with `Warn` / `Strict` / `Allow` lobby policies and inline host-synced settings.</td>
+  </tr>
+</table>
+
 ---
 
 ## Install
@@ -422,7 +444,7 @@ SporeCoop runs Galactic Adventures (`SporebinEP1\SporeApp.exe`).
 | **EA app / Origin / Disc / GOG 2016** | ❌ | ❌ |
 
 GOG and Steam players play together seamlessly; every player should install the same SporeCoop release (`0.8.6` through
-`0.8.18` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
+`0.8.99` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
 normally, co-op stays off). Build hashes and full test matrix:
 [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-details).
 
@@ -463,7 +485,7 @@ normally, co-op stays off). Build hashes and full test matrix:
 **Example: two friends over the internet**
 
 ```text
-Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.18 version.
+Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.99 version.
 Alice: Co-op -> "Alice" -> Host a game -> picks "All rivals" (or "All together") -> Host -> loads her planet.
        The lobby shows: Friends connect to: 100.64.12.7:47810
 Bob:   Co-op -> "Bob" -> Join a game -> enters 100.64.12.7 -> Join.
@@ -495,7 +517,7 @@ Yes. Every player needs their own copy of Spore + Galactic Adventures (GOG or St
 <details>
 <summary><b>Why is my FPS low or capped at 30/60?</b></summary>
 
-Make sure every player is updated to the latest **`v0.8.18`** release (press **F9 -> Update**), which includes the
+Make sure every player is updated to the latest **`v0.8.99`** release (press **F9 -> Update**), which includes the
 native Windows Host & Guest CPU/FPS optimizations (`ReadRegionCache` + O(1) simulation caches) and 1-frame lower send
 latency. Then open **F9 -> Settings -> Display -> Frame rate cap** and pick a fixed limit such as **`60`**, **`120`**,
 or **`144 fps`** instead of **`Auto`** so SporeKit replaces Spore's coarse stock 16 ms frame limiter with a
@@ -557,10 +579,11 @@ per-connection SHA-256 challenge, and downloads updates exclusively from this re
 
 ## Status and roadmap
 
-**Current release: `v0.8.18`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
+**Current release: `v0.8.99`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
 2-4 player co-op **and** Rivals mode across Cell, Creature, Tribe, Civilization, Space, and Galactic Adventures (plus
-the Shared Adventure Editor), with 100% 5-language UI coverage (1,500+ strings), zero-pause multiplayer, Rivals
-Fog-of-War privacy, and native Windows performance optimizations.
+the Shared Adventure Editor), with the **Modding SDK v1.1**, **Cosmic Glass F9 Mod Manager**, bundled **103-Mod
+`SporeCoop CompatHub`**, 100% 5-language UI coverage, zero-pause multiplayer, Rivals Fog-of-War privacy, and native
+Windows performance optimizations.
 
 Verified automatically on real game instances in a parallel Linux/Wine test lab:
 - **1,600+ scenario test scripts** (+ regression twins, pixel-checked `ui_golden` snapshots, bad-network proxies, and
@@ -582,6 +605,7 @@ Found a bug? Type `/bug <what happened>` in co-op chat and follow [docs/REPORTIN
 - [x] **Native Windows Host & Guest FPS overhaul & seamless guest away-play** (shipped in `0.8.3` - `0.8.5`)
 - [x] **Full stage action parity, Rivals Fog-of-War privacy & deep ABI/gameplay hardening** (shipped in `0.8.6` - `0.8.9.1`)
 - [x] **Zero-pause multiplayer, all-stage UI parity, retail binary cross-audits, default-off console & 58.3% smaller binary** (shipped in `0.8.10` - `0.8.14`)
+- [x] **Cosmic Glass F9 UI, Unified HUD, Visual Creations Gallery, Modding SDK v1.1, F9 Mod Manager & bundled 103-Mod CompatHub** (shipped in `0.8.17` - `0.8.99`)
 - [ ] Easier internet play (built-in NAT traversal / relay without VPN or manual port forwarding)
 - [ ] Testing and support for the EA app build, plus Steam online overlay verification
 - [ ] Expanded 4-player stress tests for co-op Galactic Adventures and cross-stage mixed Together/Rivals campaigns
